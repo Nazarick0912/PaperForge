@@ -1,3 +1,5 @@
+import { fitVisualBox, useBoxCitations } from "./visualBoxes";
+import { withBox } from "./boxes";
 import { unique } from "./writeDeck";
 import { VisualDialog, withVisual } from "./VisualDialog";
 import { measureEquation } from "../../components/studio/VisualPreview";
@@ -95,6 +97,7 @@ function Studio({ id }: { id: string }) {
     );
     return new Map(laidOut.map(({ slide, number }) => [slide.id, number]));
   }, [deck]);
+  const credits = useBoxCitations(rows.map((r) => r.slide));
   const original = row?.slide;
   function commit(slideId: string, change: (current: SlideDoc) => SlideDoc, field?: string) {
     editor.update(
@@ -110,12 +113,14 @@ function Studio({ id }: { id: string }) {
       { coalesceKey: field && slideId + field },
     );
   }
-  const proposal = useProposal(deck?.id ?? id, original, (next) => commit(next.id, () => next));
+  const proposal = useProposal(deck?.id ?? id, original, (next) =>
+    commit(next.id, () => (deck ? fitVisualBox(next, deck.theme, credits.citation(next)) : next)),
+  );
   const { value } = proposal;
   const busy = proposal.phase === "writing";
   const comparing = proposal.view === "original";
   const showing = comparing ? original : (value ?? original);
-  const slide = value ?? original;
+  const slide = value && deck ? fitVisualBox(value, deck.theme, credits.citation(value)) : original;
   function updateSlide(change: (current: SlideDoc) => SlideDoc, field?: string) {
     if (value) proposal.edit(change(value), field);
     else if (original) commit(original.id, change, field);
@@ -258,6 +263,7 @@ function Studio({ id }: { id: string }) {
   };
   const locked = busy || !!value;
   const hasVisual = slide.layout === "titleAndContent" && !!slide.visual;
+  const removesContent = layout === "title" || layout === "sectionDivider";
   const full = rows.length >= MAX_DECK_SLIDES;
   return (
     <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
@@ -373,9 +379,19 @@ function Studio({ id }: { id: string }) {
         <span className="mx-1 hidden h-6 w-px bg-ed-line sm:block" />
         <LayoutMenu
           current={slide.layout}
+          reset={
+            slide.boxes
+              ? () =>
+                  updateSlide((current) => {
+                    const next = { ...current };
+                    delete next.boxes;
+                    return next;
+                  })
+              : undefined
+          }
           onChoose={(kind) => {
             if (
-              (hasVisual && kind !== slide.layout) ||
+              ((hasVisual || slide.boxes) && kind !== slide.layout) ||
               ((kind === "title" || kind === "sectionDivider") &&
                 (slide.layout === "twoColumn" || slide.layout === "titleAndContent"))
             )
@@ -396,11 +412,16 @@ function Studio({ id }: { id: string }) {
           </Button>
         )}
         <Themes
-          slide={previewSlide(slide)}
+          disabled={credits.pending}
+          slide={(theme) => previewSlide(fitVisualBox(slide, theme, credits.citation(slide)))}
           theme={deck.theme}
           onChange={(theme) =>
             editor.update((d) => {
               d.theme = theme;
+              for (const section of d.sections)
+                section.slides = section.slides.map((s) =>
+                  fitVisualBox(s, theme, credits.citation(s)),
+                );
             })
           }
         />
@@ -509,9 +530,15 @@ function Studio({ id }: { id: string }) {
           slide={slide}
           deck={deck}
           close={() => setEditingVisual(false)}
-          apply={(visual) => {
+          apply={(visual, citation) => {
             updateSlide((current) =>
-              current.layout === "titleAndContent" ? withVisual(current, visual) : current,
+              current.layout === "titleAndContent"
+                ? fitVisualBox(
+                    withVisual(visual ? current : withBox(current, "visual"), visual),
+                    deck.theme,
+                    citation,
+                  )
+                : current,
             );
             setEditingVisual(false);
           }}
@@ -532,15 +559,17 @@ function Studio({ id }: { id: string }) {
             )
           }
         >
-          This removes{" "}
-          {slide.layout === "twoColumn"
-            ? "both columns and their headings"
-            : layout === "twoColumn"
-              ? "the visual"
-              : hasVisual
-                ? "the slide body and visual"
-                : "the slide body"}
-          . The title, subtitle and notes stay. You can undo this change.
+          {slide.boxes && "This resets the positions and sizes of all boxes. "}
+          {removesContent &&
+            slide.layout === "twoColumn" &&
+            "This removes both columns and their headings. "}
+          {removesContent &&
+            slide.layout === "titleAndContent" &&
+            (hasVisual
+              ? "This removes the slide body and visual. "
+              : "This removes the slide body. ")}
+          {!removesContent && hasVisual && "This removes the visual. "}
+          The title, subtitle and notes stay. You can undo this change.
         </ConfirmDialog>
       )}
       {exporting && <DeckExport deck={deck} save={editor.save} close={() => setExporting(false)} />}

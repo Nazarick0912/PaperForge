@@ -1235,6 +1235,7 @@ it("keeps code and citations across undo, redo, a rewrite and a warned layout ch
   fireEvent.click(screen.getByRole("menuitem", { name: "Two columns" }));
   expect(screen.getByText(/This removes the visual/)).toBeInTheDocument();
   click("Cancel");
+  fireEvent.keyDown(button("Move Slide title"), { key: "ArrowRight" });
   click("Rewrite");
   click("Add an example");
   await screen.findByText("A shorter path");
@@ -1242,6 +1243,7 @@ it("keeps code and citations across undo, redo, a rewrite and a warned layout ch
   await waitFor(() => expect(saved.length).toBeGreaterThan(0));
   expect(saved.at(-1)!.sections[0]!.slides[0]).toMatchObject({
     title: "A shorter path",
+    boxes: { title: { x: 64 } },
     sourceReferences,
     visual: { kind: "code", block: { type: "codeBlock", text } },
   });
@@ -1608,6 +1610,45 @@ it("invalidates only the changed visual in the finished slides cache", async () 
   expect(requests).toEqual([["Point 1", "Point 2", "Point 3"], ["Point 2"], ["Point 2"]]);
 });
 
+it("undoes, redoes, duplicates and resets box changes and warns before changing layout", async () => {
+  open();
+  await screen.findByLabelText("Speaker notes");
+  const reset = () => screen.getByRole("menuitem", { name: "Reset layout" });
+  click("Layout");
+  expect(reset()).toBeDisabled();
+  fireEvent.keyDown(reset(), { key: "Escape" });
+  const frame = button("Move Slide body");
+  act(() => frame.focus());
+  fireEvent.keyDown(frame, { key: "ArrowRight" });
+  fireEvent.keyDown(frame, { key: "ArrowUp", shiftKey: true });
+  const moved = frame.parentElement!.style.cssText;
+  click("Undo");
+  expect(frame.parentElement!.style.cssText).not.toBe(moved);
+  click("Redo");
+  expect(frame.parentElement!.style.cssText).toBe(moved);
+  click("Theme");
+  fireEvent.click(screen.getByText("Deep Navy"));
+  expect(button("Move Slide body").parentElement!.style.cssText).toBe(moved);
+  click("Duplicate slide");
+  expect(button("Move Slide body").parentElement!.style.cssText).toBe(moved);
+  click("Layout");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Two columns" }));
+  expect(screen.getByText(/resets the positions/)).toBeVisible();
+  click("Change layout");
+  click("Layout");
+  expect(reset()).toBeDisabled();
+  fireEvent.keyDown(reset(), { key: "Escape" });
+  click("Undo");
+  expect(button("Move Slide body").parentElement!.style.cssText).toBe(moved);
+  click("Layout");
+  fireEvent.click(reset());
+  expect(button("Move Slide body").parentElement!.style.cssText).not.toBe(moved);
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]!.boxes?.body?.x).toBe(64);
+  expect(saved[0]!.sections[0]!.slides[1]!.boxes).toBeUndefined();
+});
+
 it("preserves a text citation across figure edits and releases a figure-only reference", () => {
   const slide = {
     id: slideId,
@@ -1648,6 +1689,107 @@ it("removes stale section and deck references after a visual change", async () =
   await waitFor(() => expect(saved.length).toBeGreaterThan(0));
   expect(saved.at(-1)!.sourceReferences).toEqual(sourceReferences);
   expect(saved.at(-1)!.sections[0]!.sourceReferences).toEqual(sourceReferences);
+});
+
+it("undoes a held arrow in one step without losing earlier changes", async () => {
+  open();
+  await screen.findByLabelText("Speaker notes");
+  fill("Speaker notes", "A reminder");
+  const frame = button("Move Slide body");
+  const before = frame.parentElement!.style.cssText;
+  for (let i = 0; i < 10; i++) fireEvent.keyDown(frame, { key: "ArrowRight", repeat: i > 0 });
+  expect(frame.parentElement!.style.cssText).not.toBe(before);
+  click("Undo");
+  expect(frame.parentElement!.style.cssText).toBe(before);
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("A reminder");
+});
+function openTable(x: number, y: number) {
+  const original = fetcher.getMockImplementation()!;
+  const table = {
+    ...slide,
+    sourceReferences: [],
+    visual: {
+      kind: "table",
+      header: ["Treatment", "Days"],
+      rows: [
+        ["Wet", "7"],
+        ["Dry", "21"],
+      ],
+    },
+    boxes: {
+      title: { x: 24, y: 40, width: 600, height: 70 },
+      visual: { x, y, width: 141, height: 72 },
+    },
+  };
+  fetcher.mockImplementation(async (url, init) =>
+    String(url).endsWith("slides/" + deckId) && !init?.method?.includes("PUT")
+      ? Response.json({
+          ...deck,
+          theme: "academic-clean",
+          sections: [{ ...deck.sections[0], slides: [table] }],
+        })
+      : original(url, init),
+  );
+  open();
+}
+it("grows a table for a new font and undoes the theme and rectangle together", async () => {
+  openTable(360, 170);
+  await screen.findByLabelText("Speaker notes");
+  const frame = () => button("Move Visual").parentElement!.style.cssText;
+  const original = frame();
+  click("Theme");
+  expect(screen.queryAllByText(/Shorten the table/)).toHaveLength(0);
+  fireEvent.click(screen.getByText("Deep Navy"));
+  expect(frame()).not.toBe(original);
+  click("Undo");
+  expect(frame()).toBe(original);
+  click("Redo");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]!.boxes?.visual).toMatchObject({
+    x: 360,
+    y: 170,
+    height: 72,
+    width: 143,
+  });
+});
+it("removes only the visual override when an edited table cannot grow in place", async () => {
+  openTable(819, 422);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit visual" }));
+  click("Add row");
+  fill("Row 3, column 1", "Rain");
+  expect(button("Apply changes")).toBeEnabled();
+  click("Apply changes");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]!.boxes).toEqual({
+    title: { x: 24, y: 40, width: 600, height: 70 },
+  });
+});
+
+it("undoes table growth and the section and deck reference refresh together", async () => {
+  // The only slide no longer cites the source still listed on the section and deck.
+  openTable(360, 170);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit visual" }));
+  click("Add row");
+  fill("Row 3, column 1", "Rain");
+  click("Apply changes");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  const check = (d: SlideDeck, height: number, refs: SlideDeck["sourceReferences"]) => {
+    expect(d.sourceReferences).toEqual(refs);
+    expect(d.sections[0]!.sourceReferences).toEqual(refs);
+    const s = d.sections[0]!.slides[0]!;
+    expect(s.boxes?.visual).toEqual({ x: 360, y: 170, width: 141, height });
+    expect(
+      s.layout === "titleAndContent" && s.visual?.kind === "table" && s.visual.rows,
+    ).toHaveLength(height === 96 ? 3 : 2);
+  };
+  check(saved[0]!, 96, []);
+  click("Undo");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(2));
+  check(saved[1]!, 72, sourceReferences);
 });
 
 it.each(["duplicate", "move", "delete", "delete section", "undo removal", "restore from toast"])(

@@ -15,6 +15,7 @@ import { measureEquation, EquationPreview } from "../../components/studio/Visual
 import { SourceFigure } from "../../components/studio/SourceFigure";
 import { requestSource } from "../../lib/api/sources";
 import { useLibrary, type SlideDoc, type SlidesDoc } from "../../lib/workspace";
+import { fitVisualBox, useBoxCitations } from "./visualBoxes";
 import { previewSlide } from "./deck";
 import { TableFields, DiagramFields, linked, ordered } from "./VisualFields";
 
@@ -176,7 +177,7 @@ export function VisualDialog({
   slide: Content;
   deck: SlidesDoc;
   close: () => void;
-  apply: (visual?: SlideVisual) => void;
+  apply: (visual?: SlideVisual, citation?: string) => void;
 }) {
   const [kind, setKind] = useState<Kind>(slide.visual?.kind ?? "table");
   const [drafts, setDrafts] = useState<Partial<Record<Kind, SlideVisual>>>(() => ({
@@ -201,7 +202,10 @@ export function VisualDialog({
   const draft = drafts[kind];
   const update = (v: SlideVisual) => setDrafts({ ...drafts, [v.kind]: v });
   const parsed = SlideVisualSchema.safeParse(draft);
-  const next = parsed.success ? withVisual(slide, parsed.data) : undefined;
+  const changed = parsed.success ? withVisual(slide, parsed.data) : undefined;
+  const credits = useBoxCitations(changed ? [changed] : []);
+  const citation = changed && credits.citation(changed);
+  const next = changed && fitVisualBox(changed, deck.theme, citation);
   const preview = next && previewSlide(next);
   const pages = preview && slidePresentation.layout(preview, deck.theme, measureEquation);
   const error = pages?.find((page) => page.visual)?.visual?.error;
@@ -222,8 +226,8 @@ export function VisualDialog({
           <Button onClick={close}>Cancel</Button>
           <Button
             variant="primary"
-            disabled={!next || !!error}
-            onClick={() => next && apply(next.visual)}
+            disabled={!next || !!error || credits.pending}
+            onClick={() => next && apply(next.visual, citation)}
           >
             {slide.visual ? "Apply changes" : "Insert visual"}
           </Button>

@@ -163,7 +163,7 @@ export function SlideStrip({
                     mode,
                     signal,
                   );
-                  const next = result[0];
+                  const next = result[0] && { ...result[0] };
                   if (
                     result.length !== 1 ||
                     !next ||
@@ -171,6 +171,12 @@ export function SlideStrip({
                     next.outlineSlideId !== slide.outlineSlideId
                   )
                     throw new Error("This change does not match the selected slide. Try again.");
+                  if (slide.boxes && slide.layout !== next.layout)
+                    throw new Error(
+                      "This rewrite would reset your boxes. Try keeping the same layout.",
+                    );
+                  if (slide.boxes) next.boxes = slide.boxes;
+                  else delete next.boxes;
                   if (slide.layout === "titleAndContent" && slide.visual) {
                     if (next.layout !== "titleAndContent")
                       throw new Error(

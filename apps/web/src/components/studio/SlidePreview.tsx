@@ -138,7 +138,13 @@ export function SlidePreview({
   footer?: string;
   thumbnail?: boolean;
   canvas?: boolean;
-  editor?: { pages: SlidePage[]; index: number; onPage: (index: number) => void; text: ReactNode };
+  editor?: {
+    onCitation?: (text: string) => void;
+    pages: SlidePage[];
+    index: number;
+    onPage: (index: number) => void;
+    text: ReactNode;
+  };
 }) {
   const supplied = editor?.pages;
   const pages = useMemo(
@@ -163,6 +169,14 @@ export function SlidePreview({
       {[...page.artwork, ...page.rules].map((shape, index) => (
         <Artwork key={index} shape={shape} color={page.accent} />
       ))}
+      {page.visual && (
+        <VisualPreview
+          onCitation={editor?.onCitation}
+          area={page.visual}
+          refs={slide.sourceReferences}
+          theme={theme}
+        />
+      )}
       {page.areas
         .filter((area) => !editor || area.role === "continuation")
         .map((area) => (
@@ -191,9 +205,6 @@ export function SlidePreview({
           </div>
         ))}
       {editor?.text}
-      {page.visual && (
-        <VisualPreview area={page.visual} refs={slide.sourceReferences} theme={theme} />
-      )}
       {number !== undefined && <Footer theme={theme} text={footer} number={number + pageIndex} />}
     </article>
   );

@@ -1,6 +1,7 @@
+import { visualArea } from "../../slide-visual-area.js";
 import { z } from "zod";
 import { SlideContentSchema } from "./content.js";
-import { SlideBaseSchema, enforceSlideSelfAssociation, nonWhitespaceString } from "./internal.js";
+import { SlideBaseSchema, validateSlideFields, nonWhitespaceString } from "./internal.js";
 import { hasVisualEvidence, SlideVisualSchema } from "./visual.js";
 
 export const SlideLayoutKindSchema = z.enum([
@@ -23,13 +24,13 @@ export type SlideColumn = z.infer<typeof SlideColumnSchema>;
 
 export const TitleSlideSchema = SlideBaseSchema.extend({
   layout: z.literal("title"),
-}).superRefine(enforceSlideSelfAssociation);
+}).superRefine(validateSlideFields);
 
 export type TitleSlide = z.infer<typeof TitleSlideSchema>;
 
 export const SectionDividerSlideSchema = SlideBaseSchema.extend({
   layout: z.literal("sectionDivider"),
-}).superRefine(enforceSlideSelfAssociation);
+}).superRefine(validateSlideFields);
 
 export type SectionDividerSlide = z.infer<typeof SectionDividerSlideSchema>;
 
@@ -38,7 +39,17 @@ export const TitleAndContentSlideSchema = SlideBaseSchema.extend({
   body: SlideContentSchema,
   visual: SlideVisualSchema.optional(),
 })
-  .superRefine(enforceSlideSelfAssociation)
+  .superRefine(validateSlideFields)
+  .refine(
+    ({ visual, boxes, sourceReferences }) =>
+      !visual ||
+      !boxes?.visual ||
+      visual.kind === "maths" ||
+      (["Arial", "Segoe UI", "Trebuchet MS"] as const).some(
+        (font) => !visualArea(visual, boxes.visual!, font, sourceReferences.length > 0).error,
+      ),
+    { path: ["boxes", "visual"], message: "Enlarge the box so the visual fits" },
+  )
   .refine(
     ({ visual, sourceReferences }) => !visual || hasVisualEvidence(visual, sourceReferences),
     {
@@ -53,7 +64,7 @@ export const TwoColumnSlideSchema = SlideBaseSchema.extend({
   layout: z.literal("twoColumn"),
   leftColumn: SlideColumnSchema,
   rightColumn: SlideColumnSchema,
-}).superRefine(enforceSlideSelfAssociation);
+}).superRefine(validateSlideFields);
 
 export type TwoColumnSlide = z.infer<typeof TwoColumnSlideSchema>;
 

@@ -1,5 +1,6 @@
 import {
   exportFilename,
+  slidePresentation,
   MAX_DECK_SLIDES,
   type SlideDeck,
   DeletedResponseSchema,
@@ -8,6 +9,7 @@ import {
   SlideDeckListResponseSchema,
   SlideDeckSchema,
 } from "@paperforge/shared";
+import { equationTree } from "./slide-equation.js";
 import { Hono, type Context } from "hono";
 import type { AppEnv } from "../../config/env.js";
 import type { openLocalPersistence } from "../../infrastructure/database/index.js";
@@ -107,6 +109,25 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
       );
     }
 
+    const font = slidePresentation.themes[body.data.theme].body.label;
+    for (const section of body.data.sections)
+      for (const slide of section.slides) {
+        if (slide.layout !== "titleAndContent" || !slide.visual || !slide.boxes?.visual) continue;
+        const area = slidePresentation.visualArea(
+          slide.visual,
+          slide.boxes.visual,
+          font,
+          slide.sourceReferences.length > 0,
+          equationTree,
+        );
+        if (area.error)
+          return createErrorResponse(
+            c,
+            422,
+            "VALIDATION_ERROR",
+            `On “${slide.title}”, enlarge the visual box or reset the slide layout.`,
+          );
+      }
     const count = slideCount(body.data);
     if (count > MAX_DECK_SLIDES) {
       const previous = decks.get(id.data);

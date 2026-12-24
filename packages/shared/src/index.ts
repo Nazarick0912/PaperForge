@@ -400,3 +400,5 @@ export {
 } from "./slide-presentation.js";
 export { summarizeExtraction } from "./extraction-summary.js";
 export { exportFilename } from "./export-filename.js";
+
+export type { SlideBoxRole, SlideBoxes } from "./schemas/slides/boxes.js";
