@@ -54,7 +54,7 @@ function NewMenu() {
     />
   );
 }
-function Status() {
+function ServiceStatus() {
   const [status, setStatus] = useState("Checking");
   useEffect(() => {
     let timer: number | undefined;
@@ -89,28 +89,25 @@ function Status() {
     };
   }, []);
   return (
-    <footer className="ed-footer">
-      <PolicyLinks sidebar />
+    <span
+      role="status"
+      title={"Service: " + status}
+      className="ed-service flex items-center gap-2 text-xs text-ed-board-ink-2"
+    >
       <span
-        role="status"
-        title={"Service: " + status}
-        className="ed-service relative flex items-center gap-2 text-xs text-ed-board-ink-2"
-      >
-        <span
-          className={
-            "size-2 shrink-0 rounded-full " +
-            (status === "Connected"
-              ? "bg-green-400"
-              : status === "Checking"
-                ? "bg-slate-400"
-                : "bg-amber-400")
-          }
-        />
-        <span className="sr-only">Service: </span>
-        <span className="ed-health">{status}</span>
-      </span>
-      <AccountMenu />
-    </footer>
+        aria-hidden="true"
+        className={
+          "size-2 shrink-0 rounded-full " +
+          (status === "Connected"
+            ? "bg-green-400"
+            : status === "Checking"
+              ? "bg-slate-400"
+              : "bg-amber-400")
+        }
+      />
+      <span className="sr-only">Service: </span>
+      <span className="ed-health">{status}</span>
+    </span>
   );
 }
 export function Shell({ children }: { children: ReactNode }) {
@@ -198,7 +195,10 @@ export function Shell({ children }: { children: ReactNode }) {
             </NavLink>
           ))}
         </nav>
-        <Status />
+        <footer className="ed-footer">
+          <AccountMenu status={<ServiceStatus />} />
+          <PolicyLinks placement="sidebar" />
+        </footer>
       </aside>
       <main tabIndex={-1} id="ed-main" className="min-w-0 flex-1">
         {children}

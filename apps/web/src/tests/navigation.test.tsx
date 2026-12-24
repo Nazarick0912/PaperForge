@@ -3,6 +3,7 @@ import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { listCourses } from "../lib/api/courses";
+import { setWorkspaceUser } from "../lib/workspace";
 import { clearNotices } from "../lib/workspace/notifications";
 
 const id = crypto.randomUUID();
@@ -57,6 +58,7 @@ let kind: keyof typeof docs | undefined;
 const fetcher = vi.fn<typeof fetch>();
 beforeEach(() => {
   kind = undefined;
+  setWorkspaceUser(null);
   vi.stubGlobal(
     "fetch",
     fetcher.mockReset().mockImplementation(async (url) => {
@@ -116,14 +118,30 @@ it("shows five destinations, account, health and the New menu", async () => {
       .getAllByRole("link")
       .map((link) => link.getAttribute("href")),
   ).toEqual(["/", "/sources", "/exams", "/quizzes", "/slides"]);
-  expect(await screen.findByTitle("Service: Connected")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: /Account for Lee/ }));
+  const status = await screen.findByTitle("Service: Connected");
+  const account = screen.getByRole("button", { name: /Account for Lee/ });
+  const policies = screen.getByRole("navigation", { name: "PaperForge policies" });
+  expect(status).toHaveAttribute("role", "status");
+  expect(status).toHaveTextContent("Service: Connected");
+  expect(account.parentElement).toContainElement(status);
+  expect(account.compareDocumentPosition(status)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(status.compareDocumentPosition(policies)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  fireEvent.click(account);
   expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "New" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "Exam" }));
   await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/exams/new"));
   expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
   await waitFor(() => expect(document.title).toBe("New exam \u00b7 PaperForge"));
+});
+it("opens the account menu from the service status without renaming the button", async () => {
+  open();
+  const status = await screen.findByTitle("Service: Connected");
+  const account = screen.getByRole("button", { name: "Account for Lee Tan (lee@example.test)" });
+  fireEvent.click(status);
+  expect(account).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(status);
+  expect(account).toHaveAttribute("aria-expanded", "false");
 });
 it.each([
   ["Terms of Use", "/terms"],
@@ -141,6 +159,20 @@ it.each([
   fireEvent.click(screen.getByRole("link", { name: "Back to dashboard" }));
   expect(await screen.findByRole("navigation", { name: "Main" })).toBeVisible();
 });
+
+it.each(["Terms of Use", "Privacy Policy"])(
+  "opens %s from the studio account menu",
+  async (name) => {
+    open("/exams/new");
+    const account = await screen.findByRole("button", { name: /Account for Lee/ });
+    const panel = document.getElementById(account.getAttribute("aria-controls")!)!;
+    expect(panel).not.toBeVisible();
+    fireEvent.click(account);
+    const policies = within(panel).getByRole("navigation", { name: "PaperForge policies" });
+    fireEvent.click(within(policies).getByRole("link", { name }));
+    expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible();
+  },
+);
 
 it.each(["Terms of Use", "Privacy Policy"])(
   "dismisses the admin denial when an educator opens %s",
@@ -211,6 +243,26 @@ it.each(["bad-id", id])("explains missing or invalid links (%s)", async (value) 
   open("/editor/" + value);
   expect(await screen.findByRole("alert")).toHaveTextContent("Assessment not found");
   await waitFor(() => expect(document.title).toBe("Assessment editor \u00b7 PaperForge"));
+});
+it.each([
+  ["exams", "exam", "assessments"],
+  ["quizzes", "quiz", "assessments"],
+  ["slides", "slide deck", "slides"],
+])("offers Retry and Back after a load failure in /%s", async (route, label, resource) => {
+  const request = "/api/v1/" + resource;
+  const fallback = fetcher.getMockImplementation()!;
+  let loads = 0;
+  fetcher.mockImplementation(async (url, init) =>
+    url === request && ++loads === 1 ? new Response(null, { status: 503 }) : fallback(url, init),
+  );
+  open("/" + route + "/" + id);
+  await screen.findByRole("heading", { name: "Could not load " + label });
+  expect(screen.getByRole("button", { name: "Back" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByRole("heading", { name: new RegExp(label + " not found", "i") });
+  expect(loads).toBe(2);
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/" + route));
 });
 it("opens the exam composer from the dashboard", async () => {
   open();
