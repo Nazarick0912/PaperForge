@@ -35,7 +35,7 @@
   --color-ed-ok: var(--color-pf-success);
   --color-ed-ok-soft: var(--color-pf-success-soft);
   --color-ed-board-line: var(--color-pf-sidebar-border);
-  --font-ed-paper: "KaTeX_Main", "Latin Modern Roman", Cambria, Georgia, serif;
+  --font-ed-paper: "PaperForge Paper", "Latin Modern Roman", Cambria, Georgia, serif;
   --radius-ed-control: 6px;
   --radius-ed-panel: 10px;
   --radius-ed-dialog: 14px;

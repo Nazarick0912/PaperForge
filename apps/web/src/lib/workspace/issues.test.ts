@@ -1,3 +1,4 @@
+import { newExamProfile } from "@paperforge/shared";
 import { expect, it } from "vitest";
 import { toCanonical } from "./codecs";
 import {
@@ -246,4 +247,18 @@ it("reports starter sentences only in their own fields", () => {
     "guidance",
     "explanation",
   ]);
+});
+
+it("names questions by their printed number and still totals the right marks", () => {
+  const doc = newExam();
+  const section = doc.sections[0]!;
+  const later = { ...newExam().sections[0]!, items: [newLeaf(), newLeaf()] };
+  later.items[1] = { ...newLeaf(), marksHundredths: "" };
+  section.items = [newLeaf(), newLeaf(), newLeaf()];
+  doc.sections.push(later);
+  const last = () => outstanding(doc).find((issue) => issue.field === "score")?.text;
+  expect(last()).toMatch(/^Section B, Question 2 needs/);
+  doc.presentationProfile = newExamProfile();
+  expect(last()).toMatch(/^Section B, Question 5 needs/);
+  expect(outstanding(doc).filter((issue) => issue.field === "score")).toHaveLength(1);
 });

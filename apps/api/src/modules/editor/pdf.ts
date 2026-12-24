@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   calculateExamAssessmentMarks,
   letters,
+  sectionStarts,
   type Assessment,
   type ExamQuestionItem,
   type PdfExportRequest,
@@ -39,16 +40,11 @@ function quizItem(
   q: QuizQuestion,
   i: number,
   profile: PrintProfile,
-  { inline, render }: ReturnType<typeof contentRenderer>,
+  { render, sentence }: ReturnType<typeof contentRenderer>,
 ) {
   const prompt =
     q.kind === "fillInBlank"
-      ? render(q.context) +
-        "<p>" +
-        inline(q.blankSentence.before) +
-        " ________ " +
-        inline(q.blankSentence.after) +
-        "</p>"
+      ? render(q.context) + sentence(q.blankSentence, (code) => (code ? "________" : " ________ "))
       : render(q.prompt);
   let choices = "",
     key = "";
@@ -90,15 +86,21 @@ function quizItem(
   return `<section><div class="stem">${row(profile.number(i), prompt, profile.marks(q.marksHundredths))}${choices}</div>${answer}${space}</section>`;
 }
 
+// Code longer than a printed line. An unbreakable box could also be cut at the end of a page.
+const longCode = 72;
+
 export function printHtml(
   a: Assessment,
   view: PdfExportRequest["view"],
   math = inspectAssessmentMath(a),
   count?: number,
+  courseCode?: string | null,
 ) {
-  const profile = printProfile(a, view);
+  const profile = printProfile(a, view, courseCode);
   const { p, answers, marks, number, pair, label } = profile;
-  const renderer = contentRenderer(math.html);
+  const renderer = contentRenderer(math.html, (length) =>
+    length > longCode ? '<code class="flow">' : "<code>",
+  );
   const { render } = renderer;
   let body: string;
   if (a.kind === "quiz")
@@ -147,6 +149,7 @@ export function printHtml(
         "</section>"
       );
     }
+    const starts = sectionStarts(a);
     body = a.sections
       .map((s, i) => {
         const en = "Section " + letters(i),
@@ -185,7 +188,7 @@ export function printHtml(
           rule +
           render(s.instructions) +
           "</header>" +
-          s.items.map((q, j) => item(q, j, 0)).join("")
+          s.items.map((q, j) => item(q, starts[i]! + j, 0)).join("")
         );
       })
       .join("");
