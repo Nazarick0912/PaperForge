@@ -1,6 +1,12 @@
 import { expect, it } from "vitest";
 import type { SourceRetrieval } from "@paperforge/shared";
-import { chooseScope, documentScope, locationLabel, selectionLabel } from "./scope";
+import {
+  chooseScope,
+  documentScope,
+  locationLabel,
+  selectionDetail,
+  selectionLabel,
+} from "./scope";
 
 const ids = Array.from({ length: 100 }, () => crypto.randomUUID());
 const documentId = crypto.randomUUID();
@@ -88,4 +94,31 @@ it("counts pages and slides across partially chosen sections, and names Word sec
   expect(selectionLabel(doc, selected)).toBe("8 of 10 pages");
   expect(selectionLabel({ ...doc, unit: "Slide" }, selected)).toBe("8 of 10 slides");
   expect(selectionLabel({ ...doc, unit: "Paragraph" }, selected)).toBe("Parts of 2 sections");
+});
+
+it("names chosen sections, and uses pages for partial or long selections", () => {
+  const doc = documentScope(detail);
+  expect(selectionDetail(doc, doc.ids)).toBe("");
+  expect(selectionDetail(doc, new Set(ids.slice(50)))).toBe("Rail");
+  const partial = new Set([...ids.slice(0, 10), ...ids.slice(60, 80)]);
+  expect(selectionDetail(doc, partial)).toBe("Pages 1, 7 to 8");
+  expect(selectionDetail({ ...doc, unit: "Paragraph" }, partial)).toBe("Walking · Rail");
+
+  const many = documentScope({
+    ...detail,
+    overview: {
+      ...detail.overview!,
+      sections: Array.from({ length: 10 }, (_, i) => ({
+        title: "Unit " + (i + 1),
+        keyConcepts: [],
+        characterCount: 80,
+        segmentIds: ids.slice(i * 10, i * 10 + 10),
+      })),
+    },
+  });
+  const chosen = new Set(ids.slice(0, 60));
+  expect(selectionDetail(many, chosen)).toBe("Pages 1 to 6");
+  expect(selectionDetail({ ...many, unit: "Paragraph" }, chosen)).toBe(
+    "Unit 1 · Unit 2 · Unit 3 · Unit 4 · 2 more",
+  );
 });

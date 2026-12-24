@@ -1908,7 +1908,49 @@ it("explains an upload that the server cancelled while shutting down", async () 
   open("/sources?upload=1");
   await choose("one.pdf");
   click("Upload");
-  expect(await screen.findByText(/shut down before it saved this document/)).toBeVisible();
+  expect(await screen.findByText(/stopped before the document was saved/)).toBeVisible();
+});
+
+it("does not blame a shutdown when a cancel worked but its response was lost", async () => {
+  const { states } = queueUploads();
+  const answer = job;
+  job = (id, method) => {
+    if (method !== "DELETE") return answer(id, method);
+    states["one.pdf"] = { status: "cancelled" };
+    throw new TypeError("Failed to fetch");
+  };
+  open("/sources?upload=1");
+  await choose("one.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Cancel uploads");
+  fireEvent.click(await screen.findByRole("button", { name: "Retry progress" }));
+  expect(await screen.findByText(/stopped before the document was saved/)).toBeVisible();
+  expect(screen.queryByText(/shut down/)).toBeNull();
+});
+
+it("keeps text typed in Manage courses while the library reloads", async () => {
+  courses = [];
+  open("/sources");
+  await screen.findByText("Teaching notes");
+  click("Manage courses");
+  fireEvent.change(await screen.findByLabelText("Course code"), { target: { value: "BIO101" } });
+  fireEvent.change(screen.getByLabelText("Course title"), { target: { value: "Biology" } });
+  const held = holdRequest("/api/v1/courses");
+  let finished!: Promise<unknown>;
+  act(() => {
+    finished = reload();
+  });
+  await held.reached();
+  expect(screen.getByLabelText("Course title")).toHaveValue("Biology");
+  courses = [course];
+  await held.release();
+  await act(async () => {
+    await finished;
+  });
+  expect(await screen.findByRole("button", { name: "Rename " + course.code })).toBeVisible();
+  expect(screen.getByLabelText("Course code")).toHaveValue("BIO101");
+  expect(screen.getByLabelText("Course title")).toHaveValue("Biology");
 });
 
 it("explains unusable text-only scans in the result, table and details and counts them separately", async () => {

@@ -224,7 +224,7 @@ describe("Slide deck persistence routes", () => {
     expect(xml).toContain("Updated note");
     expect(xml).toContain("Second line of notes");
     expect(xml).toContain('val="0B1832"');
-    expect(xml).toContain('<a:buAutoNum type="arabicPeriod" startAt="2"');
+    expect(xml).toContain('<a:buAutoNum type="arabicPeriod" startAt="1"');
     expect(xml).toContain("Editable first item");
     expect(xml).toContain("with italics");
     expect(xml).toContain("ppt/slides/slide4.xml");
@@ -285,8 +285,10 @@ describe("Slide deck persistence routes", () => {
     expect(pages.length).toBeGreaterThan(1);
     expect(
       pages
-        .flatMap(({ text }) => text)
-        .every((box) => box.y + box.lineHeight * box.lines.length <= 501),
+        .flatMap(({ areas }) => areas)
+        .every(({ lineHeight, paragraphs }) =>
+          paragraphs.every(({ y, lines }) => y + lineHeight * lines.length <= 494.1),
+        ),
     ).toBe(true);
     asTestOwner(persistence, () => persistence.repositories.slideDecks.save(deck));
 
@@ -300,7 +302,11 @@ describe("Slide deck persistence routes", () => {
         .flatMap(({ slides }) => slides)
         .reduce((count, slide) => count + slidePresentation.layout(slide, deck.theme).length, 0),
     );
-    expect(xml).toContain('type="arabicPeriod" startAt="42"');
+    // Each page numbers on from the first item it shows.
+    const continued = pages.at(-1)!.areas.flatMap(({ paragraphs }) => paragraphs);
+    const start = continued.find(({ list }) => list)!.list!.start;
+    expect(start).toBeGreaterThan(1);
+    expect(xml).toContain(`type="arabicPeriod" startAt="${start}"`);
     expect(xml).toContain("Last sentence on the right.");
     expect(xml).toContain("Verify notes survive on the first export page.");
   });

@@ -4,12 +4,14 @@
 - Module 4 handles source-grounded lecture slide outlining, generation, and editing.
 - `PUT /api/v1/slides/:deckId` saves a complete `SlideDeck` and returns it. `GET /api/v1/slides/:deckId` returns the saved `SlideDeck`. Successful responses use the existing `SlideDeckSchema`. Errors use `ApiErrorResponse`.
 - Both routes use the shared SQLite slide-deck repository. Updating an existing deck ID replaces its saved snapshot. The browser opens saved decks at `/slides?deck=<deckId>`.
-- `GET /api/v1/slides/:deckId/export.pptx` downloads the saved deck as an editable 16:9 PowerPoint file. It generates the file in memory with PptxGenJS from the same SQLite snapshot and supports all four slide layouts and themes, with native text, lists, and speaker notes. Save changes before exporting. The preview's temporary text size is independent of export.
+- `GET /api/v1/slides/:deckId/export.pptx` downloads the saved deck as an editable 16:9 PowerPoint file. It generates the file in memory with PptxGenJS from the same SQLite snapshot and supports all four slide layouts and themes, with placeholders, native lists, slide numbers, an optional footer and speaker notes. Save changes before exporting. `pptx-export.ts` draws the shared layout. `pptx-package.ts` then completes what PptxGenJS 4.0.1 cannot write, such as placeholder styles, footer links and theme colours.
 - **Specification**: See [Module 4 Specification](../../../../../docs/modules/04-slide-generator.md).
 - Routes and services consume approved contracts from `@paperforge/shared` and reuse centrally coordinated infrastructure.
 
 ## Generation
 
+- Every generated two-column slide has a heading above each column. An answer without one is rejected.
+- Prompts say that slides hold text only. Speaker notes may mention a figure only by naming its page or slide number in the source.
 - `GET /api/v1/slides/generation/options` reports the server mode. The browser must confirm the same mode and consent to send extracted text. Live requests require the loopback origin.
 - With `AI_PROVIDER=openai-compatible`, `POST /api/v1/slides/generate-outline` sends the lesson settings and sampled passages to the model. Review the outline, then send `{ outline, theme, sourceReferences }` to `POST /api/v1/slides/generate-deck`. The model receives the edited plan and a fresh sample that retains every cited passage. Slides without planned references may cite any selected passage. Both requests require the loopback origin and support up to 24 slides. The [passage packer](../../../../../docs/architecture/decisions/0012-source-understanding.md#retrieval-for-generation) handles whole documents and individual sections. Other providers use the deterministic mock for this two-step workflow.
 - `POST /api/v1/slides/generate-deck` also accepts a generation configuration with partial-extraction acknowledgement or a selection of cited slides and revision instructions. Live generation returns a validated deck or only validated replacements.

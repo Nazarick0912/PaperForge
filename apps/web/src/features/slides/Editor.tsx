@@ -1,17 +1,15 @@
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
-import type { SlideLayoutKind } from "@paperforge/shared";
+import { slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
 import {
-  Button,
   ConfirmDialog,
   EditorBar,
   useEditorBack,
   IconButton,
   InlineText,
   Menu,
-  Popover,
   useProposal,
   ReviewSurface,
 } from "../../components/studio";
@@ -21,13 +19,12 @@ import {
   useDraftEditor,
   type SlideDoc,
   type SlidesDoc,
-  sourceTitle,
-  useLibrary,
 } from "../../lib/workspace";
+import { Citation } from "../../components/studio/Citation";
 import { Canvas } from "./Canvas";
 import { changeLayout, moveSlide, positions, previewSlide } from "./deck";
 import { Filmstrip } from "./Filmstrip";
-import { LayoutMenu, Themes } from "./Tools";
+import { FooterMenu, LayoutMenu, Themes } from "./Tools";
 import { SlideStrip } from "./SlideStrip";
 import { DeckExport } from "./Export";
 
@@ -45,7 +42,6 @@ function Studio({ id }: { id: string }) {
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
   const deck = editor.doc;
-  const { sources } = useLibrary();
   const rows = positions(deck?.sections ?? []);
   const index = Math.max(
     0,
@@ -53,6 +49,12 @@ function Studio({ id }: { id: string }) {
   );
   const row = rows[index];
   const section = row && deck?.sections[row.s];
+  const numbers = useMemo(() => {
+    if (!deck) return;
+    const slides = positions(deck.sections).map((row) => previewSlide(row.slide));
+    const laidOut = slidePresentation.layoutDeck({ sections: [{ slides }], theme: deck.theme });
+    return new Map(laidOut.map(({ slide, number }) => [slide.id, number]));
+  }, [deck]);
   const original = row?.slide;
   function commit(next: SlideDoc, field?: string) {
     editor.update(
@@ -201,11 +203,6 @@ function Studio({ id }: { id: string }) {
     );
   };
   const locked = busy || !!value;
-  const cited = sources.filter((source) =>
-    showing.sourceReferences.some(
-      (ref) => ref.documentId.toLowerCase() === source.id.toLowerCase(),
-    ),
-  );
   return (
     <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
       <EditorBar
@@ -217,6 +214,7 @@ function Studio({ id }: { id: string }) {
         }
         onCourseChange={(course) =>
           editor.update((d) => {
+            if (d.footer === d.courseCode) d.footer = course || undefined;
             d.courseCode = course;
           })
         }
@@ -321,6 +319,17 @@ function Studio({ id }: { id: string }) {
             })
           }
         />
+        <FooterMenu
+          value={deck.footer}
+          onChange={(footer) =>
+            editor.update(
+              (d) => {
+                d.footer = footer;
+              },
+              { coalesceKey: "footer" },
+            )
+          }
+        />
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
@@ -349,12 +358,23 @@ function Studio({ id }: { id: string }) {
               tone={
                 deck.theme === "deep-navy" || slide.layout === "sectionDivider" ? "dark" : "light"
               }
-              original={<Canvas slide={original} theme={deck.theme} readOnly replace={() => {}} />}
+              original={
+                <Canvas
+                  slide={original}
+                  theme={deck.theme}
+                  number={numbers?.get(original.id)}
+                  footer={deck.footer}
+                  readOnly
+                  replace={() => {}}
+                />
+              }
             >
               <Canvas
                 key={slide.id + slide.layout + key}
                 slide={slide}
                 theme={deck.theme}
+                number={numbers?.get(original.id)}
+                footer={deck.footer}
                 replace={replace}
                 focus={focusSection ? undefined : (field ?? undefined)}
               />
@@ -375,33 +395,14 @@ function Studio({ id }: { id: string }) {
                   <span className="text-xs font-semibold text-ed-accent">Changed</span>
                 )}
               </div>
-              {cited.length > 0 && (
-                <Popover
-                  label="Sources"
-                  align="end"
-                  className="w-72"
-                  trigger={
-                    <Button compact variant="ghost">
-                      Sources ({cited.length})
-                    </Button>
-                  }
-                >
-                  <ul>
-                    {cited.map((source) => (
-                      <li key={source.id} className="wrap-anywhere">
-                        {sourceTitle(source)}
-                      </li>
-                    ))}
-                  </ul>
-                </Popover>
-              )}
+              <Citation references={showing.sourceReferences} />
               <span className="shrink-0 text-[13px] text-ed-ink-3">
                 {index + 1} / {rows.length}
               </span>
             </div>
             <textarea
               id="speaker-notes"
-              className="block h-24 aria-busy:opacity-60 w-full resize-none rounded-sm py-1 leading-relaxed text-ed-ink-2 max-lg:flex-1 sm:h-16"
+              className="block max-lg:min-h-32 aria-busy:opacity-60 w-full resize-none rounded-sm py-1 leading-relaxed text-ed-ink-2 max-lg:flex-1 lg:h-30 lg:max-h-[50dvh] lg:min-h-16 lg:resize-y"
               placeholder="Add speaker notes"
               value={showing.speakerNotes ?? ""}
               aria-label="Speaker notes"
