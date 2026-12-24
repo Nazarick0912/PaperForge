@@ -12,7 +12,5 @@ export const HANDWRITING_REMOVED =
   "Text matching handwriting was left out. Some handwriting may still be included.";
 export const SCAN_INCOMPLETE =
   "The page could not be read in full. Its text layer was left out because it may include handwriting.";
-export const UNKNOWN_LAYER =
-  "The text layer could not be verified. Check the visual reading for missing print or handwriting.";
 export const QUESTION_ORDER = "The questions may be mixed up. Check their reading order.";
 export const DOCX_HEADING_SUFFIX = "/heading";

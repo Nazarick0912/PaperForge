@@ -11,7 +11,6 @@ import {
   HANDWRITING_OVERLAP,
   HANDWRITING_REMOVED,
   SCAN_INCOMPLETE,
-  UNKNOWN_LAYER,
   QUESTION_ORDER,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
@@ -50,7 +49,6 @@ export function pageOrSlideCount(document: SourceDocument): SourceContentSummary
 const messages = {
   order: QUESTION_ORDER,
   scan: SCAN_INCOMPLETE,
-  layer: UNKNOWN_LAYER,
   unread: "Some pages could not be read.",
   visual: "Some images could not be fully read.",
   loss: "Some text could not be read.",
@@ -205,7 +203,6 @@ export function readiness(
   for (const { message, locator } of document.warnings) {
     if (message === QUESTION_ORDER) add("order", position(locator));
     if (message === SCAN_INCOMPLETE) add("scan", position(locator));
-    if (message === UNKNOWN_LAYER) add("layer", position(locator));
     if (
       document.format === "docx" &&
       (message === DOCX_CONTENT_OMITTED ||
@@ -223,7 +220,7 @@ export function readiness(
     lostTables++;
     add("tables", position(locator));
   }
-  let ambiguousHandwriting = issues.has("scan") || issues.has("layer");
+  let ambiguousHandwriting = issues.has("scan");
   let removed = false;
   for (const { kind, provenance, limitations } of document.ingestion?.auxiliaryContent ?? []) {
     if (kind !== "handwriting") continue;

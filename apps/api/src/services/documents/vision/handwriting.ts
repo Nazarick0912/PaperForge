@@ -1,4 +1,4 @@
-﻿import { HANDWRITING_OVERLAP, HANDWRITING_REMOVED } from "../source-markers.js";
+import { HANDWRITING_OVERLAP, HANDWRITING_REMOVED } from "../source-markers.js";
 import type { VisualExtractionPayloadV2 } from "./response-v2.js";
 
 function key(value: string) {
@@ -8,12 +8,8 @@ function key(value: string) {
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
 
-// Each response describes one region. Never compare it with native print or another crop.
-export function excludeHandwriting(
-  raw: VisualExtractionPayloadV2,
-  extractionWarnings: readonly string[],
-) {
-  const notes = raw.handwrittenText
+export function handwritingFilter(handwrittenText: readonly string[]) {
+  const notes = handwrittenText
     .flatMap((s) => s.split(/\r?\n/))
     .map(key)
     .filter(Boolean);
@@ -23,8 +19,7 @@ export function excludeHandwriting(
   let removed = false;
   let ambiguous = false;
 
-  function cleanLines(values: readonly string[]) {
-    const lines = values.flatMap((value) => value.split(/\r?\n/));
+  function keepLines(lines: readonly string[]) {
     const keys = lines.map(key);
     const text = keys.join("");
     const mask = new Uint8Array(text.length);
@@ -38,8 +33,7 @@ export function excludeHandwriting(
         mask.fill(1, at, at + phrase.length);
     }
     let offset = 0;
-    return lines.filter((_, index) => {
-      const value = keys[index]!;
+    return keys.map((value) => {
       const start = offset;
       offset += value.length;
       if (!value) return true;
@@ -53,6 +47,25 @@ export function excludeHandwriting(
       if (joined.includes(value)) ambiguous = true;
       return true;
     });
+  }
+  return {
+    keepLines,
+    get limitation() {
+      return removed ? HANDWRITING_REMOVED : ambiguous ? HANDWRITING_OVERLAP : undefined;
+    },
+  };
+}
+
+// A visual answer covers one page or crop. Other crops retain their own print.
+export function excludeHandwriting(
+  raw: VisualExtractionPayloadV2,
+  extractionWarnings: readonly string[],
+) {
+  const filter = handwritingFilter(raw.handwrittenText);
+  function cleanLines(values: readonly string[]) {
+    const lines = values.flatMap((value) => value.split(/\r?\n/));
+    const keep = filter.keepLines(lines);
+    return lines.filter((_, i) => keep[i]);
   }
   function clean(value: string) {
     const lines = cleanLines([value]);
@@ -114,6 +127,6 @@ export function excludeHandwriting(
   return {
     observation,
     warnings,
-    limitation: removed ? HANDWRITING_REMOVED : ambiguous ? HANDWRITING_OVERLAP : undefined,
+    limitation: filter.limitation,
   };
 }

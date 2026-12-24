@@ -45,13 +45,13 @@ import {
 } from "@paperforge/shared";
 import {
   SCAN_INCOMPLETE,
-  UNKNOWN_LAYER,
+  HANDWRITING_OVERLAP,
   QUESTION_ORDER,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
 } from "../source-markers.js";
 import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
-import { excludeHandwriting } from "./handwriting.js";
+import { excludeHandwriting, handwritingFilter } from "./handwriting.js";
 import { COMPATIBLE_PROMPT_VERSION_V2, DECORATION_ONLY } from "./prompt-v2.js";
 import { z } from "zod";
 import { ServiceError } from "../../errors.js";
@@ -189,8 +189,8 @@ interface VisualReading {
 }
 
 function questionNumber(text: string) {
-  const match = /^(?:(?:question|q)\s*(\d+)\b|(\d+)[.)]\s+)/i.exec(text.trim());
-  return match ? Number(match[1] ?? match[2]) : undefined;
+  const match = /^(?:(?:question|q)\s*(\d+)\b|\((\d+)\)|(\d+)[.):](?=\s|$))/i.exec(text.trim());
+  return match ? Number(match[1] ?? match[2] ?? match[3]) : undefined;
 }
 
 function interleaved(lines: SourceSegment[], items: SourceSegmentEvidence[]) {
@@ -230,7 +230,7 @@ function applyReadingOrder(
     native.map((i) => segments[i]!),
     native.map((i) => evidence[i]!),
   );
-  if (!repair && !indices.some((i) => evidence[i]!.kind === "equation")) return true;
+  if (!readings.length) return !repair;
   const positions = new Map<
     string,
     { rank: number; reading: VisualReading; native: boolean; ai: boolean }[]
@@ -247,6 +247,7 @@ function applyReadingOrder(
   const matches: {
     index: number;
     rank: number;
+    reading: VisualReading;
     segment: SourceSegment;
     item: SourceSegmentEvidence;
   }[] = [];
@@ -273,7 +274,7 @@ function applyReadingOrder(
       if (!match) continue;
       if (item.origin === "ai") match.ai = true;
       else match.native = true;
-      matches.push({ index, rank: match.rank, segment, item });
+      matches.push({ index, rank: match.rank, reading: match.reading, segment, item });
       break;
     }
   }
@@ -289,12 +290,47 @@ function applyReadingOrder(
       print.map((m) => m.segment),
       print.map((m) => m.item),
     );
-  const slots = safe ? matches : matches.filter((m) => m.item.origin === "ai");
-  const sorted = safe ? ordered : ordered.filter((m) => m.item.origin === "ai");
-  sorted.forEach(({ segment, item }, i) => {
-    const index = slots[i]!.index;
-    segments[index] = segment;
-    evidence[index] = item;
+  // Keep native order unless a complete repair is justified. Only insert new
+  // lines next to anchors from their own crop. Echoes remain available as evidence.
+  const first = new Map<VisualReading, number>();
+  const previous = new Map<VisualReading, number>();
+  const anchors = new Set(print.map((m) => m.rank));
+  for (const m of print) if (!first.has(m.reading)) first.set(m.reading, m.index);
+  const before = new Map<number, number[]>();
+  const after = new Map<number, number[]>();
+  const inserted = new Set<number>();
+  for (const m of ordered) {
+    if (m.item.origin === "native") {
+      previous.set(m.reading, m.index);
+      continue;
+    }
+    if (anchors.has(m.rank)) continue;
+    const preceding = previous.get(m.reading);
+    const anchor = preceding ?? first.get(m.reading);
+    if (anchor === undefined) continue;
+    const side = preceding === undefined ? before : after;
+    const group = side.get(anchor) ?? [];
+    group.push(m.index);
+    side.set(anchor, group);
+    inserted.add(m.index);
+  }
+  const remaining = ordered.filter((m) => m.item.origin === "ai" && !inserted.has(m.index));
+  const order = new Map<number, number>();
+  if (safe) native.forEach((index, i) => order.set(index, print[i]!.index));
+  let next = 0;
+  for (const m of matches)
+    if (m.item.origin === "ai" && !inserted.has(m.index))
+      order.set(m.index, remaining[next++]!.index);
+  const output = indices
+    .filter((i) => !inserted.has(i))
+    .flatMap((i) => {
+      const index = order.get(i) ?? i;
+      return [...(before.get(index) ?? []), index, ...(after.get(index) ?? [])];
+    })
+    .map((i) => ({ segment: segments[i]!, item: evidence[i]! }));
+  output.forEach(({ segment, item }, i) => {
+    segments[indices[i]!] = segment;
+    evidence[indices[i]!] = item;
   });
   return !repair || safe;
 }
@@ -2085,35 +2121,61 @@ export function normalizeHybridDocument(
 
   // Decide once per page after all crops, retries and failures have settled.
   const layers = new Map(input.pdfPages?.map((page) => [page.pageNumber, page.textLayer]));
-  const marked = new Set(
-    handwriting.flatMap(({ provenance: p }) => (p.kind === "pdf" ? [p.pageNumber] : [])),
-  );
-  const incomplete = new Set<number>();
-  for (const { unresolved } of pendingUnresolved) {
-    const p = unresolved.provenance;
-    if (p.kind === "pdf" && !unresolved.explanation.startsWith(NO_READING_NEEDED_PREFIX))
-      incomplete.add(p.pageNumber);
+  const marked = new Map<number, SourceAuxiliaryContent[]>();
+  for (const note of handwriting) {
+    if (note.provenance.kind !== "pdf") continue;
+    const page = note.provenance.pageNumber;
+    const notes = marked.get(page) ?? [];
+    notes.push(note);
+    marked.set(page, notes);
   }
-  const omitted = new Set<number>();
-  const omittedSegments = new Set<string>();
-  for (const item of nativeIngestion.segmentEvidence) {
+  const nativeByPage = new Map<number, SourceSegment[]>();
+  nativeIngestion.segmentEvidence.forEach((item, i) => {
     const p = item.provenance;
-    if (p.kind !== "pdf" || item.kind !== "text") continue;
-    const page = p.pageNumber;
+    if (p.kind !== "pdf" || item.kind !== "text" || !marked.has(p.pageNumber)) return;
+    const lines = nativeByPage.get(p.pageNumber) ?? [];
+    lines.push(nativeDocument.segments[i]!);
+    nativeByPage.set(p.pageNumber, lines);
+  });
+  const omittedSegments = new Set<string>();
+  for (const [page, notes] of marked) {
     const layer = layers.get(page);
-    if (layer === "digital" || (layer === "scan" && !marked.has(page) && !incomplete.has(page)))
+    if (layer === "digital") continue;
+    const segments = nativeByPage.get(page);
+    if (!segments?.length) continue;
+    if (layer === "scan") {
+      for (const segment of segments) omittedSegments.add(normalizeUuid(segment.id));
+      if (
+        pendingUnresolved.some(
+          ({ unresolved: u }) =>
+            u.provenance.kind === "pdf" &&
+            u.provenance.pageNumber === page &&
+            !u.explanation.startsWith(NO_READING_NEEDED_PREFIX),
+        )
+      )
+        addNewWarning({
+          code: "UNREADABLE_CONTENT",
+          message: SCAN_INCOMPLETE,
+          locator: { kind: "pdf-page", pageNumber: page },
+        });
       continue;
-    if (!layers.has(page) && !marked.has(page) && !incomplete.has(page) && !readings.has(page))
-      continue;
-    if (!omitted.has(page)) {
-      const locator = { kind: "pdf-page" as const, pageNumber: page };
-      if (layer !== "scan")
-        addNewWarning({ code: "OTHER_LIMITATION", message: UNKNOWN_LAYER, locator });
-      if (incomplete.has(page))
-        addNewWarning({ code: "UNREADABLE_CONTENT", message: SCAN_INCOMPLETE, locator });
-      omitted.add(page);
     }
-    omittedSegments.add(normalizeUuid(item.segmentId));
+    // Mixed layers can include both real print and OCR. Preserve the IDs of surviving lines.
+    const filter = handwritingFilter(notes.map((note) => note.text));
+    const parts = segments.map((segment) => segment.text.split(/\r?\n/));
+    const keep = filter.keepLines(parts.flat());
+    let offset = 0;
+    segments.forEach((segment, i) => {
+      const lines = parts[i]!;
+      const kept = lines.filter(() => keep[offset++]);
+      if (kept.length === lines.length) return;
+      if (kept.join("").trim()) segment.text = kept.join("\n");
+      else omittedSegments.add(normalizeUuid(segment.id));
+    });
+    for (const note of notes)
+      note.limitations = [
+        ...new Set([...(note.limitations ?? []), filter.limitation ?? HANDWRITING_OVERLAP]),
+      ];
   }
 
   // Assemble deterministic final warnings and build exact oldIndex/newRef -> finalIndex mappings.

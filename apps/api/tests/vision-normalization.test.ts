@@ -217,7 +217,7 @@ function buildNativeMixedDoc(): {
 function readPage(
   native: string[],
   reading: Partial<VisualExtractionPayloadV2>,
-  textLayer: "digital" | "scan" | "unknown" = "scan",
+  textLayer: "digital" | "scan" | "mixed" = "scan",
 ) {
   const { doc, jobId, target } = buildNativeMixedDoc();
   const provenance = makePageProvenance(1);
@@ -303,24 +303,68 @@ it("drops the whole marked scan layer even when the OCR does not resemble the ha
   });
 });
 
-it.each(["scan", "unknown"] as const)(
-  "warns when the %s text layer cannot safely fill a partial reading",
+it("warns when a scan cannot safely fill a partial reading", () => {
+  const { document, understanding } = readPage(
+    ["Smudged OCR"],
+    {
+      handwrittenText: ["Answer"],
+      newlyRecoveredText: ["Printed prompt"],
+      unreadableOrUncertain: ["Missing line"],
+    },
+    "scan",
+  );
+  checkOutputs(document, "Printed", ["Smudged"]);
+  expect(understanding.readiness.state).toBe("needs-check");
+  expect(understanding.readiness.reasons).toContainEqual(
+    expect.objectContaining({ code: "scan", severity: "gap" }),
+  );
+  expect(JSON.stringify(understanding.readiness)).not.toContain("found and left out");
+});
+
+it("removes only matching mixed-layer lines and warns even without a match", () => {
+  const { document, understanding } = readPage(
+    ["Printed instruction", "Oxbow-", "meanders", "Tail"],
+    {
+      handwrittenText: ["OXBOW meanders."],
+      newlyRecoveredText: ["Tail"],
+    },
+    "mixed",
+  );
+  expect(checkOutputs(document, "Printed", ["Oxbow", "meanders"])).toBe(
+    "Printed instruction\nTail",
+  );
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "handwriting", severity: "gap" }],
+  });
+  const separate = readPage(
+    ["Printed instruction"],
+    { handwrittenText: ["Oxbow"], newlyRecoveredText: ["Tail"] },
+    "mixed",
+  );
+  expect(checkOutputs(separate.document, "Printed")).toContain("instruction");
+  expect(separate.understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ message: expect.stringContaining("may still be included") }],
+  });
+});
+
+it.each(["mixed", "scan", "digital"] as const)(
+  "keeps unmarked %s native print on a partial reading",
   (layer) => {
     const { document, understanding } = readPage(
-      ["Smudged OCR"],
+      ["Printed instruction"],
       {
-        handwrittenText: ["Answer"],
-        newlyRecoveredText: ["Printed prompt"],
-        unreadableOrUncertain: ["Missing line"],
+        newlyRecoveredText: ["Tail"],
+        unreadableOrUncertain: ["Unclear detail"],
       },
       layer,
     );
-    checkOutputs(document, "Printed", ["Smudged"]);
-    expect(understanding.readiness.state).toBe("needs-check");
-    expect(understanding.readiness.reasons).toContainEqual(
-      expect.objectContaining({ code: "scan", severity: "gap" }),
-    );
-    expect(JSON.stringify(understanding.readiness)).not.toContain("found and left out");
+    expect(checkOutputs(document, "Printed")).toContain("instruction");
+    expect(understanding.readiness).toMatchObject({
+      state: "ready",
+      reasons: [{ code: "partial", severity: "note" }],
+    });
   },
 );
 
@@ -396,6 +440,37 @@ it("keeps native order for partial, reversed and table readings", () => {
   const partial = readPage(lines, { newlyRecoveredText: [lines[3]!, lines[0]!, lines[1]!] });
   expect(checkOutputs(partial.document, "colour").split("\n")).toEqual(lines);
 });
+
+it.each([
+  [
+    ["17. Choose a planet", "A. Mars", "B. Venus", "18. Choose a star", "A. Sun"],
+    ["C. Jupiter"],
+    3,
+    "planet",
+  ],
+  [["Boil water", "Serve tea"], ["Add tea leaves", "Steep"], 1, "tea"],
+  [["Serve tea"], ["Add tea leaves"], 0, "tea"],
+] as const)("inserts visual lines at the correct anchor in %j", (native, extra, index, term) => {
+  const reading = [...native.slice(0, index), ...extra, ...native.slice(index)];
+  const { document, doc } = readPage([...native], { newlyRecoveredText: reading });
+  expect(checkOutputs(document, term).split("\n")).toEqual(reading);
+  expect(document.segments.filter((s) => doc.segments.some((n) => n.id === s.id))).toEqual(
+    doc.segments,
+  );
+});
+
+it.each(["(17)", "17:", "17)", "Q17", "Question 17"])(
+  "repairs columns starting with %s",
+  (label) => {
+    const left = [label + " Choose a colour", "A. Red", "B. Green"];
+    const right = [label.replace("17", "18") + " Choose a shape", "A. Circle", "B. Square"];
+    const rows = left.flatMap((line, i) => [line, right[i]!]);
+    const reading = [...left, "C. Blue", ...right];
+    const { document, understanding } = readPage(rows, { newlyRecoveredText: reading });
+    expect(checkOutputs(document, "colour").split("\n")).toEqual(reading);
+    expect(understanding.readiness.state).toBe("ready");
+  },
+);
 
 it("only repairs interleaved choices with complete, rising visual evidence", () => {
   const left = ["17. Choose a colour", "A. Red", "B. Green"];

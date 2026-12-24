@@ -19,7 +19,14 @@ import {
   LiveSurfaceBudget,
   SurfaceBudgetExceededError,
 } from "./canvas-budget.js";
-import { IDENTITY_MATRIX, multiplyMatrix, normalizeRect, transformRect } from "./geometry.js";
+import {
+  bboxArea,
+  intersectBBox,
+  IDENTITY_MATRIX,
+  multiplyMatrix,
+  normalizeRect,
+  transformRect,
+} from "./geometry.js";
 import {
   appendUnresolvedVisualLimitations,
   buildNativePdfSourceDocumentWithRenderPlan,
@@ -40,6 +47,8 @@ import { clusterPageVectorPrimitives, detectDocumentVisualRegions } from "./visu
 import { normalizePdfRotationDegrees, renderPlannedPdfVisuals } from "./visual-renderer.js";
 
 const OPS = pdfjsLib.OPS;
+// A scan inset by 10% on each edge still occupies 64% of the page.
+const LARGE_RASTER_SHARE = 0.6;
 
 // Verified pdfjs-dist 6.5.438 internal DrawOPS paint operator classification
 const PAINT_OPS = new Set<number>([
@@ -226,6 +235,7 @@ function computeRegionVisualHash(
 }
 
 interface GraphicsState {
+  uncertainCover: boolean;
   textMode: number;
   ctm: MutableMatrix6;
   fillRgb: [number, number, number];
@@ -235,6 +245,9 @@ interface GraphicsState {
 }
 
 interface RawImagePlacement {
+  readonly paintIndex: number;
+  readonly canCoverText: boolean;
+  readonly inlineKind?: unknown;
   readonly id: string;
   readonly bbox: SourceNormalizedBoundingBox;
   readonly displayedTransform: Matrix6;
@@ -244,6 +257,7 @@ interface RawImagePlacement {
 }
 
 interface OperatorListInspection {
+  readonly lastVisibleText: number;
   readonly invisibleText: boolean;
   readonly imagePlacements: readonly RawImagePlacement[];
   readonly vectorPrimitives: readonly RawVectorPrimitive[];
@@ -282,7 +296,9 @@ export function inspectPdfOperatorList(params: {
 
   const stack: GraphicsState[] = [];
   let invisibleText = false;
+  let lastVisibleText = -1;
   let state: GraphicsState = {
+    uncertainCover: false,
     textMode: 0,
     ctm: [...IDENTITY_MATRIX] as MutableMatrix6,
     fillRgb: [0, 0, 0],
@@ -293,6 +309,7 @@ export function inspectPdfOperatorList(params: {
 
   const pushState = (): void => {
     stack.push({
+      uncertainCover: state.uncertainCover,
       textMode: state.textMode,
       ctm: [...state.ctm] as MutableMatrix6,
       fillRgb: [...state.fillRgb] as [number, number, number],
@@ -327,8 +344,13 @@ export function inspectPdfOperatorList(params: {
         const fill = mode !== 1 && mode !== 3 && state.fillAlpha > 0;
         const stroke = (mode === 1 || mode === 2) && state.strokeAlpha > 0;
         if (!fill && !stroke) invisibleText = true;
+        else lastVisibleText = i;
         break;
       }
+      case OPS.clip:
+      case OPS.eoClip:
+        state.uncertainCover = true;
+        break;
       case OPS.save:
         pushState();
         break;
@@ -391,6 +413,7 @@ export function inspectPdfOperatorList(params: {
             continue;
           }
           const [key, val] = entry;
+          if (key === "SMask" || key === "BM") state.uncertainCover = true;
           if (key === "ca" && typeof val === "number" && Number.isFinite(val)) {
             state.fillAlpha = val;
           } else if (key === "CA" && typeof val === "number" && Number.isFinite(val)) {
@@ -415,7 +438,7 @@ export function inspectPdfOperatorList(params: {
         const objectKey = typeof args[0] === "string" ? args[0] : undefined;
         const inlineData =
           typeof args[0] === "object" && args[0] !== null
-            ? (args[0] as { width?: unknown; height?: unknown })
+            ? (args[0] as { width?: unknown; height?: unknown; kind?: unknown })
             : undefined;
         const inlineWidth =
           typeof inlineData?.width === "number" && inlineData.width > 0
@@ -442,6 +465,10 @@ export function inspectPdfOperatorList(params: {
         if (norm) {
           imgIdx += 1;
           imagePlacements.push({
+            paintIndex: i,
+            canCoverText:
+              !state.uncertainCover && state.fillAlpha === 1 && fn !== OPS.paintImageMaskXObject,
+            inlineKind: inlineData?.kind,
             id: `p${pageNumber}-img-${imgIdx}`,
             bbox: norm,
             displayedTransform: totalMatrix,
@@ -581,6 +608,7 @@ export function inspectPdfOperatorList(params: {
   }
 
   return {
+    lastVisibleText,
     invisibleText,
     imagePlacements,
     vectorPrimitives,
@@ -950,7 +978,11 @@ export async function extractNativePdfDocument(
         // 4. Resolve image dimensions & compute small visual hashes while refCanvas is live.
         let oversizedDetectedInObjs = 0;
         const embeddedImages: EmbeddedImageCandidate[] = [];
+        let largeRaster = false;
+        let overlapsText = false;
+        let coversText = false;
         for (const placement of opInspection.imagePlacements) {
+          let kind = placement.inlineKind;
           let pixelWidth = placement.inlineWidth;
           let pixelHeight = placement.inlineHeight;
 
@@ -958,12 +990,13 @@ export async function extractNativePdfDocument(
             try {
               const obj = page.objs.has(placement.objectKey)
                 ? (page.objs.get(placement.objectKey) as
-                    { width?: unknown; height?: unknown } | undefined)
+                    { width?: unknown; height?: unknown; kind?: unknown } | undefined)
                 : page.commonObjs.has(placement.objectKey)
                   ? (page.commonObjs.get(placement.objectKey) as
-                      { width?: unknown; height?: unknown } | undefined)
+                      { width?: unknown; height?: unknown; kind?: unknown } | undefined)
                   : undefined;
               if (obj) {
+                kind = obj.kind;
                 if (typeof obj.width === "number" && obj.width > 0) {
                   pixelWidth = obj.width;
                 }
@@ -996,6 +1029,29 @@ export async function extractNativePdfDocument(
           const isQuarterTurnAxisAligned =
             absB > 0.01 && absC > 0.01 && absA <= absB * 1e-3 && absD <= absC * 1e-3;
           const isAxisAligned = isNormalAxisAligned || isQuarterTurnAxisAligned;
+
+          const box = placement.bbox;
+          if (bboxArea(box) >= LARGE_RASTER_SHARE) {
+            largeRaster = true;
+            overlapsText ||= assembledText.blocks.some(
+              (b) => !b.bounds || intersectBBox(b.bounds, box),
+            );
+            const opaque =
+              kind === pdfjsLib.ImageKind.RGB_24BPP || kind === pdfjsLib.ImageKind.GRAYSCALE_1BPP;
+            coversText ||=
+              placement.paintIndex > opInspection.lastVisibleText &&
+              placement.canCoverText &&
+              opaque &&
+              isAxisAligned &&
+              assembledText.blocks.every(
+                ({ bounds }) =>
+                  bounds &&
+                  bounds.x0 >= box.x0 &&
+                  bounds.y0 >= box.y0 &&
+                  bounds.x1 <= box.x1 &&
+                  bounds.y1 <= box.y1,
+              );
+          }
 
           let displayedDpiX: number | undefined;
           let displayedDpiY: number | undefined;
@@ -1058,7 +1114,19 @@ export async function extractNativePdfDocument(
             : undefined,
         });
 
+        const visible = opInspection.lastVisibleText >= 0;
+        const textLayer =
+          largeRaster && (!visible || coversText)
+            ? "scan"
+            : visible &&
+                !opInspection.invisibleText &&
+                !overlapsText &&
+                !visualInspectionIncomplete &&
+                !oversizedDetectedInObjs
+              ? "digital"
+              : "mixed";
         pageInputs.push({
+          textLayer,
           invisibleText: opInspection.invisibleText,
           pageNumber,
           displayedWidthPt: dispW,
@@ -1124,19 +1192,10 @@ export async function extractNativePdfDocument(
       );
       const plan: WorkerVisualRenderPlan = {
         jobId: input.visualRendering.jobId,
-        pages: built.renderPages.map((page) => {
-          const input = pageInputs[page.pageNumber - 1]!;
-          const detection = detections[page.pageNumber - 1]!;
-          return {
-            ...page,
-            textLayer:
-              input.invisibleText || detection.hasFullPageRaster
-                ? "scan"
-                : input.visualInspectionIncomplete || detection.hasFullPageRaster === undefined
-                  ? "unknown"
-                  : "digital",
-          };
-        }),
+        pages: built.renderPages.map((page) => ({
+          ...page,
+          textLayer: pageInputs[page.pageNumber - 1]!.textLayer,
+        })),
         targets: [...built.renderTargets].sort(
           (a, b) => priority.get(a.unresolvedVisualId)! - priority.get(b.unresolvedVisualId)!,
         ),

@@ -274,22 +274,34 @@ it("budgets across the document before staging and joins fragmented figures", as
   }
 }, 20000);
 
-it("separates digital print, invisible OCR and raster overlays across retries and failures", async () => {
-  const hidden = pdfTextOp("Smudged OCR", 15, 100, 10).replace("BT", "BT 3 Tr");
-  const overlay = {
-    ...scan,
-    operations: [...scan.operations, pdfTextOp("Oxbow meanders", 15, 100, 10)],
-  };
-  const digital = {
-    ...scan,
-    operations: [pdfImageOp("Diagram", 10, 10, 55, 40), pdfTextOp("Photosynthesis", 15, 100, 10)],
-  };
+it("distinguishes margin scans, opaque covers and digital backgrounds across retries", async () => {
+  const page = { width: 600, height: 800, images: [picture] };
+  const margin = pdfImageOp("Diagram", 40, 80, 520, 640);
+  const full = pdfImageOp("Diagram", 0, 0, 600, 800);
+  const note = pdfTextOp("Oxbow meanders", 100, 500, 12);
+  const hidden = note.replace("BT", "BT 3 Tr");
   const content = buildSyntheticPdf([
-    overlay,
-    { ...scan, operations: [...digital.operations, hidden] },
-    overlay,
-    digital,
-    scan,
+    { ...page, operations: [margin, note] },
+    { ...page, operations: [note, pdfTextOp("Concealed OCR", 100, 400, 12), margin] },
+    { ...page, operations: [full, pdfTextOp("Background instruction", 100, 600, 12), note] },
+    {
+      ...page,
+      operations: [
+        pdfImageOp("Diagram", 50, 50, 200, 140),
+        pdfTextOp("Photosynthesis", 100, 500, 12),
+      ],
+    },
+    { ...page, operations: [pdfTextOp("Visible instruction", 100, 600, 12), hidden] },
+    { ...page, operations: [margin, hidden] },
+    {
+      ...page,
+      operations: [
+        pdfTextOp("Outside clipping", 100, 500, 12),
+        "q 40 80 520 100 re W n",
+        margin,
+        "Q",
+      ],
+    },
   ]);
   const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
     { ...input, content },
@@ -297,44 +309,87 @@ it("separates digital print, invisible OCR and raster overlays across retries an
   );
   try {
     const pages = new Map(pdf.pages?.map((p) => [p.pageNumber, p.textLayer]));
-    expect([1, 2, 3, 4, 5].map((n) => pages.get(n))).toEqual([
+    expect([1, 2, 3, 4, 5, 6, 7].map((n) => pages.get(n))).toEqual([
+      "mixed",
       "scan",
-      "scan",
-      "scan",
+      "mixed",
       "digital",
+      "mixed",
       "scan",
+      "mixed",
     ]);
     let attempts = 0;
     const { source } = await run(
       async (request) => {
         const page = pageOf(request);
         if (page === 1 && ++attempts === 1) throw new StructuredModelError("timeout");
-        if (page === 3) throw new StructuredModelError("network");
         return answer(request, {
           handwrittenText: [page === 4 ? "Photosynthesis" : "Oxbow meanders."],
           newlyRecoveredText:
-            page === 5
-              ? []
-              : page === 1
-                ? ["Recovered 1", "Ox-bow", "meanders"]
-                : ["Recovered " + page],
+            page === 1 ? ["Recovered 1", "Ox-bow", "meanders"] : ["Recovered " + page],
         });
       },
       { pdf },
     ).result;
     expect(attempts).toBe(2);
-    const text = checkOutputs(source, "Photosynthesis", ["Smudged", "oxbow", "meanders"]);
+    const text = checkOutputs(source, "Photosynthesis", ["Concealed", "oxbow", "meanders"]);
     expect(text).toContain("Recovered 1");
     expect(text).toContain("Recovered 2");
-    expect(text).toContain("Recovered 4");
+    expect(text).toContain("Background instruction");
+    expect(text).toContain("Visible instruction");
+    expect(text).toContain("Outside clipping");
     const { readiness } = buildSourceUnderstanding(source);
     expect(readiness.state).toBe("needs-check");
     expect(readiness.reasons).toContainEqual(
-      expect.objectContaining({ code: "scan", location: { unit: "page", numbers: [3] } }),
+      expect.objectContaining({
+        code: "handwriting",
+        severity: "gap",
+        message: expect.stringContaining("may still be included"),
+      }),
     );
-    expect(readiness.reasons).toContainEqual(
-      expect.objectContaining({ code: "handwriting", severity: "gap" }),
-    );
+  } finally {
+    pdf.cleanupStaging();
+  }
+}, 20000);
+
+it("retains unmarked print with gradients, banners and failed readings", async () => {
+  const content = buildSyntheticPdf([
+    {
+      width: 600,
+      height: 800,
+      shadings: [{ name: "Sh1" }],
+      operations: [
+        "q 0 700 600 100 re W n /Sh1 sh Q",
+        pdfTextOp("Gradient instruction", 100, 500, 12),
+      ],
+    },
+    {
+      ...scan,
+      operations: [
+        pdfImageOp("Diagram", 0, 90, 180, 50),
+        pdfTextOp("Banner instruction", 20, 50, 10),
+      ],
+    },
+    { ...scan, operations: [...scan.operations, pdfTextOp("Background instruction", 15, 80, 10)] },
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    const { source } = await run(async (request) => answer(request), { pdf }).result;
+    const text = checkOutputs(source, "Gradient");
+    expect(text).toContain("Banner instruction");
+    expect(text).toContain("Background instruction");
+    expect(buildSourceUnderstanding(source).readiness).toEqual({ state: "ready", reasons: [] });
+    const failed = await run(
+      async () => {
+        throw new StructuredModelError("network");
+      },
+      { pdf },
+    ).result;
+    expect(checkOutputs(failed.source, "Gradient")).toContain("Background instruction");
+    expect(buildSourceUnderstanding(failed.source).readiness.state).toBe("needs-check");
   } finally {
     pdf.cleanupStaging();
   }

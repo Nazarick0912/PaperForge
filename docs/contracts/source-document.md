@@ -212,7 +212,7 @@ Read `ingestion.unresolvedVisuals` by occurrence. The v1 enum has no separate ad
 
 Progress counts processed targets once, including calls that failed. Retries do not increase the total. Unattempted targets remain in the total. Saved evidence follows the original document order even if calls finish out of order. Repeated text within an observation retains its order and multiplicity. A full page or separate box readings can reorder matching native PDF lines while keeping their IDs and provenance. A matching equation takes the position of its text in the reading. Consecutive numeric answers stay in passages even when a choice equals the page number.
 
-The API keeps digital print and excludes the text layer on marked scans. It checks each visual reading for [duplicate handwriting](../architecture/decisions/0009-hybrid-document-ingestion-contracts.md#amendment-handwriting-24-december-2026). Ambiguous matches require review before generation.
+The API keeps digital print and excludes the text layer on marked scans. On mixed pages with reported handwriting, it removes matching native lines and flags the source for review. It checks each visual reading for [duplicate handwriting](../architecture/decisions/0009-hybrid-document-ingestion-contracts.md#amendment-handwriting-24-december-2026). Ambiguous matches require review before generation.
 
 ### Word tables
 
