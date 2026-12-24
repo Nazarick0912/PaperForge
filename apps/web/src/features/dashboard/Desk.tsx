@@ -110,7 +110,7 @@ export function Desk({ sources, compact = false }: { sources: Source[]; compact?
       </div>
       <div className="pf-samples grid min-w-0 items-end">
         {kinds.map((kind) => {
-          const name = source ? suggestTitle(kind, source, []) : undefined;
+          const name = source ? suggestTitle(kind, [source], []) : undefined;
           const sample = (
             <>
               <span className="mb-2 block text-center text-xs font-medium text-ed-ink-2">

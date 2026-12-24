@@ -1,17 +1,12 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import type {
-  SourceDocument,
-  SourceOverview,
-  SourceSegmentEvidence,
-  SourceVisualAsset,
-} from "@paperforge/shared";
+import type { SourceDocument, SourceOverview, SourceVisualAsset } from "@paperforge/shared";
 import {
-  ChartView,
-  FigureView,
-  StructuredTableView,
+  ImageReadingLabel,
+  StructuredContent,
   VisualPreview,
+  type StructuredEntry,
 } from "../../components/sources/EvidenceContent";
-import { Button, Chip, RichTextView, serialiseRichText } from "../../components/studio";
+import { Button } from "../../components/studio";
 import { isPreviewable } from "../../lib/api/sources";
 
 import { locationUnit, sourcePosition } from "../../components/studio/scope";
@@ -83,38 +78,6 @@ function Visuals({ source, captions }: { source: SourceDocument; captions: Map<s
       )}
     </details>
   );
-}
-
-type StructuredEntry = Exclude<SourceSegmentEvidence, { kind: "text" }>;
-
-function StructuredContent({ entry }: { entry: StructuredEntry }) {
-  switch (entry.kind) {
-    case "table":
-      return <StructuredTableView table={entry.table} />;
-    case "figure":
-      return <FigureView figure={entry.figure} />;
-    case "chart":
-      return <ChartView chart={entry.chart} />;
-    case "equation":
-      return (
-        <div className="grid gap-2 overflow-auto text-sm">
-          {entry.equation.isApproximate && (
-            <span className="text-ed-warn">Approximate expression</span>
-          )}
-          {entry.equation.latex ? (
-            <div role="math" aria-label={entry.equation.displayText ?? entry.equation.latex.source}>
-              <RichTextView
-                value={serialiseRichText([{ text: entry.equation.latex.source, display: true }])}
-              />
-            </div>
-          ) : (
-            <p className="whitespace-pre-wrap wrap-anywhere">
-              {entry.equation.displayText ?? "No readable expression"}
-            </p>
-          )}
-        </div>
-      );
-  }
 }
 
 type EvidenceBlock =
@@ -244,11 +207,7 @@ export function EducatorEvidence({
                 if (block.kind === "text") {
                   return (
                     <div key={index} className="grid gap-1">
-                      {block.fromImage && (
-                        <div>
-                          <Chip>Read from image</Chip>
-                        </div>
-                      )}
+                      {block.fromImage && <ImageReadingLabel />}
                       <p className="text-sm whitespace-pre-wrap wrap-anywhere">
                         {block.parts.join("\n")}
                       </p>
@@ -264,11 +223,7 @@ export function EducatorEvidence({
                     : undefined;
                 return (
                   <div key={entry.segmentId} className="grid min-w-0 gap-2">
-                    {entry.origin === "ai" && (
-                      <div>
-                        <Chip>Read from image</Chip>
-                      </div>
-                    )}
+                    {entry.origin === "ai" && <ImageReadingLabel />}
                     <StructuredContent entry={entry} />
                     {image && (
                       <VisualPreview
