@@ -562,14 +562,13 @@ it("preserves associations, supports undo and moves a duplicate into another sec
   click("Layout");
   fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
   click("Change layout");
-  expect(screen.queryByLabelText("Edit slide body")).toBeNull();
+  expect(screen.queryByLabelText("Slide body")).toBeNull();
   click("Undo");
-  click("Edit slide body");
   expect(screen.queryByLabelText("Insert equation")).toBeNull();
   const input = screen.getByLabelText("Slide body");
   input.textContent = "- Price $5\n- Price $7";
   fireEvent.input(input);
-  click("Done");
+  fireEvent.keyDown(input, { key: "Escape" });
   click("Duplicate slide");
   click("Slide actions");
   fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
@@ -622,15 +621,146 @@ it("keeps both kinds of refinement separate from the draft until Keep", async ()
   await waitFor(() => expect(saved).toHaveLength(1));
   expect(saved[0]!.sections[0]!.slides[0]).toEqual({ ...slide, title: "A shorter path" });
 });
+
+it("saves current typing by shortcut and keeps original and suggested edits separate", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  function edit(text: string) {
+    const field = screen.getByLabelText("Slide body");
+    field.textContent = text;
+    fireEvent.input(field);
+  }
+  edit("Original edit");
+  fireEvent.keyDown(input, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({ body: body("Original edit") });
+  await improve();
+  await screen.findByText("Begin at any vertex.");
+  edit("Discard this edit");
+  click("Revert");
+  expect(screen.getByLabelText("Slide body")).toHaveTextContent("Original edit");
+  await improve();
+  await screen.findByText("Begin at any vertex.");
+  edit("Keep this edit");
+  click("Keep");
+  await waitFor(() => expect(saved).toHaveLength(2));
+  expect(saved[1]!.sections[0]!.slides[0]).toMatchObject({ body: body("Keep this edit") });
+});
+
+it("restores the insertion point on undo and redo beside an emoji", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  input.textContent = "A🍁BCD";
+  fireEvent.input(input);
+  fireEvent(input, new Event("paperforge:edit-boundary", { bubbles: true }));
+  window.getSelection()!.collapse(input.firstChild!.firstChild!, 1);
+  fireEvent(
+    input,
+    new InputEvent("beforeinput", {
+      inputType: "insertText",
+      data: "X",
+      cancelable: true,
+      bubbles: true,
+    }),
+  );
+  expect(input.textContent).toBe("AX🍁BCD");
+  fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+  expect(window.getSelection()!.focusOffset).toBe(1);
+  fireEvent.keyDown(input, { key: "y", ctrlKey: true });
+  expect(window.getSelection()!.focusOffset).toBe(2);
+  fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+  fireEvent.keyDown(input, { key: "Backspace" });
+  expect(input.textContent).toBe("🍁BCD");
+});
+
+it("undoes clearing the title before earlier typing and saves exactly what is visible", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  input.textContent = "Visit another vertex";
+  fireEvent.input(input);
+  const title = screen.getByLabelText("Slide title");
+  act(() => title.focus());
+  window.getSelection()!.selectAllChildren(title);
+  fireEvent.keyDown(title, { key: "Backspace" });
+  fireEvent.keyDown(title, { key: "z", ctrlKey: true });
+  expect(title.textContent).toBe(slide.title);
+  expect(input.textContent).toBe("Visit another vertex");
+  window.getSelection()!.selectAllChildren(title);
+  fireEvent.keyDown(title, { key: "Backspace" });
+  fireEvent.keyDown(title, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(title.textContent).toBe(saved[0]!.sections[0]!.slides[0]!.title);
+  act(() => title.blur());
+  expect(title.textContent).toBe(saved[0]!.sections[0]!.slides[0]!.title);
+});
+
+it("formats the current draft when undo runs while Bold has focus", async () => {
+  open();
+  const title = await screen.findByLabelText("Slide title");
+  act(() => title.focus());
+  title.textContent = "Discard this title";
+  fireEvent.input(title);
+  const input = screen.getByLabelText("Slide body");
+  act(() => input.focus());
+  window.getSelection()!.selectAllChildren(input);
+  fireEvent.keyDown(input, { key: "Tab" });
+  const bold = button("Bold");
+  expect(bold).toHaveFocus();
+  fireEvent.keyDown(bold, { key: "z", ctrlKey: true });
+  expect(title.textContent).toBe(slide.title);
+  fireEvent.click(bold);
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({
+    title: slide.title,
+    body: { blocks: [{ inlines: [{ text: "Visit a vertex", marks: ["bold"] }] }] },
+  });
+});
+
+it("formats the restored body if undo changes the field while the toolbar has focus", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  input.textContent = "Discard this body";
+  fireEvent.input(input);
+  window.getSelection()!.selectAllChildren(input);
+  fireEvent.keyDown(input, { key: "Tab" });
+  const bold = button("Bold");
+  fireEvent.keyDown(bold, { key: "z", ctrlKey: true });
+  fireEvent.click(bold);
+  expect(input.querySelector("strong")?.textContent).toBe("Visit a vertex");
+});
+
+it("replaces a cleared title after redo", async () => {
+  open();
+  const title = await screen.findByLabelText("Slide title");
+  act(() => title.focus());
+  window.getSelection()!.selectAllChildren(title);
+  fireEvent.keyDown(title, { key: "Backspace" });
+  fireEvent.keyDown(title, { key: "z", ctrlKey: true });
+  fireEvent.keyDown(title, { key: "y", ctrlKey: true });
+  fireEvent(
+    title,
+    new InputEvent("beforeinput", {
+      inputType: "insertText",
+      data: "Energy",
+      cancelable: true,
+      bubbles: true,
+    }),
+  );
+  expect(title.textContent).toBe("Energy");
+});
+
 it("counts physical PowerPoint slides for a local edit before saving", async () => {
   open();
-  await screen.findByRole("button", { name: "Edit slide body" });
-  click("Edit slide body");
-  const input = screen.getByLabelText("Slide body");
+  const input = await screen.findByRole("textbox", { name: "Slide body" });
   input.textContent = Array.from({ length: 30 }, (_, i) => "- Checkpoint " + i).join("\n");
   fireEvent.input(input);
-  click("Done");
-  expect(await screen.findByText(/PPTX page 1 of 2/)).toBeVisible();
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(await screen.findByText(/PPTX page 2 of 2/)).toBeVisible();
   click("Export");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByText("2 slides")).toBeVisible();
@@ -918,7 +1048,10 @@ it("pages through a readable original slide without opening editors", async () =
   expect(screen.getByText(/PPTX page 2 of/)).toBeVisible();
   click("Previous page");
   click("Revert");
-  expect(screen.getByRole("button", { name: "Edit slide title" })).toBeEnabled();
+  expect(screen.getByRole("textbox", { name: "Slide title" })).toHaveAttribute(
+    "contenteditable",
+    "true",
+  );
   expect(saved).toHaveLength(0);
 });
 

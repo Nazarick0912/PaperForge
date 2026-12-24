@@ -79,6 +79,8 @@ export type SlideParagraph = {
   inlines: TextInlineNode[];
   /** The same text as it wraps in this area. */
   lines: TextInlineNode[][];
+  /** UTF-16 offsets in the field. Paragraph separators count once, soft wraps never count. */
+  lineStarts: number[];
   y: number;
   indent: number;
   gapAfter: number;
@@ -217,6 +219,7 @@ function flow(block: FittedBlock, start: Position, pages: SlideTextArea[][]): Po
   const capacityFrom = (top: number) => Math.floor((BOTTOM - top + 0.01) / lineHeight);
   let { page, y } = start;
   let area: SlideTextArea | undefined;
+  let offset = 0;
   for (const { lines, list, indent, ...paragraph } of block.paragraphs) {
     let line = 0;
     while (line < lines.length) {
@@ -241,6 +244,12 @@ function flow(block: FittedBlock, start: Position, pages: SlideTextArea[][]): Po
         ...paragraph,
         inlines: unwrapText(shown),
         lines: shown.map(({ inlines }) => inlines),
+        lineStarts: shown.map(({ inlines, typedBreak }) => {
+          const start = offset;
+          for (const run of inlines) offset += run.text.length;
+          if (typedBreak) offset++;
+          return start;
+        }),
         y,
         indent: item ? indent : 0,
         list: item && {
@@ -254,6 +263,7 @@ function flow(block: FittedBlock, start: Position, pages: SlideTextArea[][]): Po
       line += shown.length;
     }
     y += paragraph.gapAfter;
+    offset = paragraph.heading ? 0 : offset + 1;
   }
   return { page, y };
 }
