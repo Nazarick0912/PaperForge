@@ -1,6 +1,7 @@
 import {
   letters,
   questionLabel,
+  sectionStarts,
   type Assessment,
   type ExamQuestionItem,
   type InlineNode,
@@ -89,10 +90,11 @@ export function inspectAssessmentMath(assessment: Assessment) {
         }
       }
     }
+    const starts = sectionStarts(assessment);
     assessment.sections.forEach((section, index) => {
       const location = `Section ${letters(index)}`;
       field(section.id, `${location}, instructions`, section.instructions);
-      section.items.forEach((node, i) => item(node, i, 0, location));
+      section.items.forEach((node, i) => item(node, starts[index]! + i, 0, location));
     });
   } else {
     assessment.questions.forEach((question, index) => {

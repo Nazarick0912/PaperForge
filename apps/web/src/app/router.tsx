@@ -8,6 +8,7 @@ import { isApiClientError } from "../lib/api/errors";
 import { Shell } from "./shell/Shell";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import "katex/dist/katex.min.css";
+import "../styles/paper-font.css";
 
 // Tag import failures here so recovery does not depend on a browser's error wording.
 function lazy(load: () => Promise<{ default: ComponentType }>) {

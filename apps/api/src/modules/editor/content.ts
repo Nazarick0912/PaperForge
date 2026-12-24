@@ -1,4 +1,9 @@
-import type { InlineNode, PortableContent } from "@paperforge/shared";
+import {
+  inlineSegments,
+  type InlineNode,
+  type PortableContent,
+  type QuizFillInBlankPrompt,
+} from "@paperforge/shared";
 export function escapeText(value: string) {
   return value
     .replaceAll("&", "&amp;")
@@ -7,17 +12,34 @@ export function escapeText(value: string) {
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
 }
-export function contentRenderer(math: (latex: string, display: boolean) => string) {
-  function inline(nodes: InlineNode[]) {
-    return nodes
-      .map((n) => {
-        if (n.type === "inlineMath") return math(n.latex, false);
-        let html = escapeText(n.text).replace(/\r\n?|\n/g, "<br>");
-        if (n.marks?.includes("bold")) html = "<strong>" + html + "</strong>";
-        if (n.marks?.includes("italic")) html = "<em>" + html + "</em>";
-        return html;
+type Run = InlineNode | { type: "blank"; html: (code: boolean) => string };
+export function contentRenderer(
+  math: (latex: string, display: boolean) => string,
+  openCode: (length: number) => string,
+) {
+  function format(run: Run, text: string, code: boolean) {
+    if (run.type === "inlineMath") return math(run.latex, false);
+    if (run.type === "blank") return run.html(code);
+    let html = escapeText(text).replace(/\r\n?|\n/g, "<br>");
+    if (run.marks?.includes("bold")) html = "<strong>" + html + "</strong>";
+    if (run.marks?.includes("italic")) html = "<em>" + html + "</em>";
+    return html;
+  }
+  function inline(runs: Run[]) {
+    // The blank counts as text, so code can continue on both sides of it.
+    const text = (run: Run) =>
+      run.type === "text" ? run.text : run.type === "blank" ? "____" : undefined;
+    return inlineSegments(runs, text)
+      .map(({ code, pieces }) => {
+        const shown = pieces.filter((piece) => !piece.marker);
+        const html = shown.map(({ run, text }) => format(run, text, code)).join("");
+        if (!code) return html;
+        return openCode(shown.reduce((n, { text }) => n + text.length, 0)) + html + "</code>";
       })
       .join("");
+  }
+  function sentence({ before, after }: QuizFillInBlankPrompt, html: (code: boolean) => string) {
+    return "<p>" + inline([...before, { type: "blank", html }, ...after]) + "</p>";
   }
   function render(content?: PortableContent) {
     return (
@@ -39,5 +61,5 @@ export function contentRenderer(math: (latex: string, display: boolean) => strin
         .join("") ?? ""
     );
   }
-  return { inline, render };
+  return { render, sentence };
 }

@@ -1,0 +1,27 @@
+/* Imported from TypeScript, because Tailwind breaks package paths in the files it imports. */
+
+/* KaTeX's text face draws curly quotes for " and '. Leave those two characters to the next font. */
+@font-face {
+  font-family: "PaperForge Paper";
+  src: url("katex/dist/fonts/KaTeX_Main-Regular.woff2") format("woff2");
+  unicode-range: U+0-21, U+23-26, U+28-10FFFF;
+}
+@font-face {
+  font-family: "PaperForge Paper";
+  font-weight: 700;
+  src: url("katex/dist/fonts/KaTeX_Main-Bold.woff2") format("woff2");
+  unicode-range: U+0-21, U+23-26, U+28-10FFFF;
+}
+@font-face {
+  font-family: "PaperForge Paper";
+  font-style: italic;
+  src: url("katex/dist/fonts/KaTeX_Main-Italic.woff2") format("woff2");
+  unicode-range: U+0-21, U+23-26, U+28-10FFFF;
+}
+@font-face {
+  font-family: "PaperForge Paper";
+  font-style: italic;
+  font-weight: 700;
+  src: url("katex/dist/fonts/KaTeX_Main-BoldItalic.woff2") format("woff2");
+  unicode-range: U+0-21, U+23-26, U+28-10FFFF;
+}

@@ -175,7 +175,8 @@ export function createAssessmentRoutes(
   routes.post("/:id/preview", async (c) => {
     const result = AssessmentPreviewRequestSchema.safeParse(await c.req.json().catch(() => null));
     if (!result.success || !matches(result.data.assessment, c.req.param("id"))) return invalid(c);
-    return c.json({ html: printHtml(result.data.assessment, result.data.view) });
+    const { assessment, view, courseCode } = result.data;
+    return c.json({ html: printHtml(assessment, view, undefined, undefined, courseCode) });
   });
   routes.post("/:id/export/pdf", async (c) => {
     const result = PdfExportRequestSchema.safeParse(await c.req.json().catch(() => null));
@@ -192,7 +193,8 @@ export function createAssessmentRoutes(
         p &&
         (p.runningChrome.showContinuationMarker ||
           (view === "questionPaper" && p.includeCoverPage && p.runningChrome.showCoverPageCount));
-      const layout = (count?: number) => printHtml(a, view, math, count);
+      const courseCode = repository.courseCode(a.id);
+      const layout = (count?: number) => printHtml(a, view, math, count, courseCode);
       const data = await pdf(layout(), privateDir, needsCount ? layout : undefined);
       attachment(c, exportFilename(a.title, result.data.view));
       c.header("Content-Type", "application/pdf");

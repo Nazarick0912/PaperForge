@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { generateAssessmentWithRepair } from "./assessment-repair.js";
+import { generationBudgetMs } from "./operation.js";
 import { configuredModel } from "./openai-compatible-client.js";
 import type { StructuredModelClient } from "./structured-model.js";
 import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
@@ -108,12 +109,14 @@ export function createEducationalExamServiceRuntime(
 
   if (resolved.provider === "openai-compatible") {
     const model = options.client ?? configuredModel(options.env);
+    const sharedMs = generationBudgetMs(options.env.AI_TIMEOUT_MS);
     return {
       provider: model.provider,
       safeConfig: resolved.safeSnapshot,
       generation: {
         async generateExam(input, options) {
           const plan = buildGeminiExamPrompt(input, { leaves: 64, sections: 16, nodes: 200 });
+          const deadline = performance.now() + sharedMs;
           return generateAssessmentWithRepair({
             kind: "exam",
             generate: (repair) =>
@@ -123,6 +126,7 @@ export function createEducationalExamServiceRuntime(
                 userText: plan.contents,
                 jsonSchema: buildGeminiExamResponseSchema(),
                 maxTextBytes: 256 * 1024,
+                remainingMs: deadline - performance.now(),
                 signal: options?.signal,
               }),
             convert: ({ text }) => convertGeminiExamResponse(text, plan, randomUUID),

@@ -101,9 +101,30 @@ describe("quiz draft generation workflow", () => {
       expect(question.marksHundredths).toBe(200);
     }
 
+    expect(quiz.questions.map((question) => question.difficulty)).toEqual([
+      "medium",
+      "easy",
+      "hard",
+      "medium",
+      "easy",
+      "hard",
+    ]);
+
     expect(JSON.stringify(quiz.questions)).toContain("Stacks and Queues");
     expect(JSON.stringify(quiz.questions)).not.toContain("Binary Search Trees");
 
+    expect(local.repositories.assessments.get(quiz.id)).toStrictEqual(quiz);
+  });
+
+  it("saves separate short answer marks", async () => {
+    const generateQuizDraft = createQuizDraftGenerator({
+      sources: local.repositories.sources,
+      assessments: local.repositories.assessments,
+    });
+    const quiz = await generateQuizDraft({ ...config, shortAnswerMarksHundredths: 450 });
+    expect(quiz.questions.map((question) => question.marksHundredths)).toEqual([
+      200, 200, 200, 200, 450, 450,
+    ]);
     expect(local.repositories.assessments.get(quiz.id)).toStrictEqual(quiz);
   });
 

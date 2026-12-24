@@ -334,7 +334,10 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
         );
         expect(generated.status).toBe(201);
         const { assessment } = GenerateExamAssessmentResponseSchema.parse(await generated.json());
-        expect(assessment.presentationProfile).toEqual(presentationProfile);
+        expect(assessment.presentationProfile).toEqual({
+          ...presentationProfile,
+          continuousNumbering: true,
+        });
         if (notation === "fraction-total")
           expect(assessment.sections[0]?.items).toMatchObject([
             {

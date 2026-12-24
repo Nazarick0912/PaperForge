@@ -422,6 +422,117 @@ it.each([
   }
 });
 
+it("saves 20-mark questions as parts whose marks add up", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  const leaf = (marksHundredths: number, difficulty: "easy" | "medium" | "hard") => ({
+    id: randomUUID(),
+    kind: "question" as const,
+    marksHundredths,
+    difficulty,
+  });
+  const plan = {
+    ...repairPlan(),
+    sections: [
+      {
+        id: randomUUID(),
+        title: "Section A",
+        answeringPolicy: { mode: "all" as const },
+        items: Array.from({ length: 8 }, (_, n) => leaf(500, n % 2 ? "medium" : "easy")),
+      },
+      {
+        id: randomUUID(),
+        title: "Section B",
+        answeringPolicy: { mode: "all" as const },
+        items: Array.from({ length: 3 }, () => ({
+          id: randomUUID(),
+          kind: "group" as const,
+          children: [leaf(600, "medium"), leaf(700, "medium"), leaf(700, "hard")],
+        })),
+      },
+    ],
+  };
+  const working = "Step. ".repeat(500);
+  respond = (res, call) => {
+    const { blueprint } = JSON.parse(call.messages[1]!.content);
+    expect(blueprint.sections[1].items[0]).toMatchObject({
+      kind: "group",
+      children: [{ answerWords: 60 }, { answerWords: 70 }, { answerWords: 70 }],
+    });
+    answer(
+      res,
+      JSON.stringify({
+        leaves: Array.from({ length: 17 }, (_, n) => ({
+          slot: `q${n + 1}`,
+          question: "Trace the stack for case " + (n + 1) + ".",
+          modelAnswer: working,
+          markingGuidance: "Check each step.",
+          criteria: [],
+          citations: ["e1"],
+        })),
+      }),
+    );
+  };
+  const response = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    requestId: randomUUID(),
+    instructionalReferences: sourceReferences,
+    plan,
+  });
+  expect(response.status).toBe(201);
+  expect(calls).toHaveLength(1);
+  const exam = GenerateExamAssessmentResponseSchema.parse(await response.json()).assessment;
+  for (const item of exam.sections[1]!.items) {
+    if (item.kind !== "group") throw new Error("Expected parts.");
+    expect(item.children).toMatchObject([
+      { kind: "question", marksHundredths: 600, difficulty: "medium" },
+      { kind: "question", marksHundredths: 700, difficulty: "medium" },
+      { kind: "question", marksHundredths: 700, difficulty: "hard" },
+    ]);
+  }
+});
+
+it("does not send another request once the shared budget expires", async () => {
+  await expect(client().generate({ ...request, remainingMs: 0 })).rejects.toMatchObject({
+    reason: "timeout",
+  });
+  expect(calls).toHaveLength(0);
+});
+
+it("lets a long exam use the time of both calls and keeps a valid first answer", async () => {
+  await using harness = setup();
+  const { local } = harness;
+  const other = createServiceFixtures().sources.instructional;
+  other.id = randomUUID();
+  other.segments = other.segments.map((segment) => ({ ...segment, id: randomUUID() }));
+  local.repositories.sources.save(notes);
+  local.repositories.sources.save(other);
+  const runtime = createEducationalExamServiceRuntime({
+    env: parseEnv({
+      AI_PROVIDER: mode,
+      AI_MODEL: modelId,
+      AI_BASE_URL: baseUrl,
+      AI_TIMEOUT_MS: "1000",
+    }),
+    usageLedger: local.usageLedger,
+  });
+  // The first answer takes longer than one call's timeout. The second never arrives.
+  respond = (res) => {
+    if (calls.length === 1) void delay(1300).then(() => answer(res, examAnswer(250, 250)));
+  };
+  const started = performance.now();
+  const exam = await runtime.generation.generateExam({
+    blueprint: repairPlan(),
+    instructionalSources: resolveInstructionalContext(
+      [...sourceReferences, { documentId: other.id, segmentId: other.segments[0]!.id }],
+      local.repositories.sources,
+    ),
+  });
+  expect(performance.now() - started).toBeLessThan(3000);
+  expect(calls).toHaveLength(2);
+  expect(exam.sourceReferences).toEqual(sourceReferences);
+});
+
 it("cancels an exam after the first answer without a repair call", async () => {
   await using harness = setup();
   const { local } = harness;

@@ -26,7 +26,14 @@ export {
 } from "./schemas/assessment.js";
 export { AssessmentSchema, type Assessment } from "./schemas/assessment-union.js";
 export * from "./schemas/assessment-http.js";
-export { assessmentMarks, letters, questionLabel } from "./assessment-display.js";
+export {
+  assessmentMarks,
+  letters,
+  printedCourseCode,
+  questionLabel,
+  sectionStarts,
+} from "./assessment-display.js";
+export { inlineSegments, type InlinePiece, type InlineSegment } from "./inline-code.js";
 export {
   EchoRequestSchema,
   EchoResponseSchema,
@@ -159,6 +166,7 @@ export {
   QuizTrueFalseQuestionSchema,
   calculateQuizAssessmentMarks,
   checkQuizGenerationConformity,
+  quizQuestionMarks,
   replaceQuizQuestion,
   type QuizAssessment,
   type QuizFillInBlankPrompt,

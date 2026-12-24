@@ -131,11 +131,51 @@ describe("AI quiz prompt planning", () => {
     const result = plan(settings);
 
     expect(readContent(result).questionSlots).toStrictEqual([
-      { slot: "q1", kind: "shortAnswer", marksHundredths: MARK_UNITS_PER_MARK },
-      { slot: "q2", kind: "shortAnswer", marksHundredths: MARK_UNITS_PER_MARK },
+      {
+        slot: "q1",
+        kind: "shortAnswer",
+        marksHundredths: MARK_UNITS_PER_MARK,
+        difficulty: "medium",
+      },
+      {
+        slot: "q2",
+        kind: "shortAnswer",
+        marksHundredths: MARK_UNITS_PER_MARK,
+        difficulty: "easy",
+      },
     ]);
 
     expect(readContent(result)).not.toHaveProperty("topicFocus");
+  });
+
+  it("spreads difficulty on Mixed and gives short answers their own marks", () => {
+    const { targetDifficulty: _, ...mixed } = config;
+    const { questionSlots } = readContent(
+      plan({ ...mixed, defaultMarksHundredths: 100, shortAnswerMarksHundredths: 250 }),
+    );
+    expect(questionSlots.map((slot) => slot.difficulty)).toEqual([
+      "medium",
+      "easy",
+      "hard",
+      "medium",
+      "easy",
+      "hard",
+    ]);
+    expect(questionSlots.map((slot) => slot.marksHundredths)).toEqual([
+      100, 100, 100, 100, 250, 250,
+    ]);
+  });
+
+  it("asks for plausible distractors, multi-part short answers and no giveaways", () => {
+    const { systemInstruction } = plan().providerPrompt;
+    for (const rule of [
+      /Base each wrong option on a mistake a student could really make/,
+      /about one creditable point, step or comparison per mark/,
+      /Never give an answer away/,
+      /Count them again in the question's own data and in its answer/,
+      /slot with combinesSources/,
+    ])
+      expect(systemInstruction).toMatch(rule);
   });
 
   it("produces the same prompt and map ordering regardless of count property order", () => {

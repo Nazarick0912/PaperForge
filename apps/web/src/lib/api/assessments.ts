@@ -53,12 +53,17 @@ export const previewAssessment = (
   assessment: Assessment,
   view: PdfExportRequest["view"],
   signal: AbortSignal,
+  courseCode: string,
 ) =>
   apiRequest({
     path: url(assessment.id) + "/preview",
     method: "POST",
     headers: intentHeaders,
-    body: AssessmentPreviewRequestSchema.parse({ assessment, view }),
+    body: AssessmentPreviewRequestSchema.parse({
+      assessment,
+      view,
+      courseCode: courseCode.trim() || undefined,
+    }),
     schema: AssessmentPreviewSchema,
     signal,
     timeoutMs: 15000,

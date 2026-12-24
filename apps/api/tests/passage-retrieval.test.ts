@@ -407,6 +407,31 @@ it("targets strong BM25 matches and shares equally for ties and misses", () => {
   }
 });
 
+it("combines sources in about one quiz question in five, hardest first", () => {
+  const docs = [1, 2, 3].map((n) => save([["Chapter " + n + " explains one idea."]]));
+  const combined = (selected: SourceDocument[], questionCounts: Record<string, number>) => {
+    const refs = whole(...selected);
+    const plan = buildQuizAiPrompt(
+      {
+        config: { title: "Revision", sourceReferences: refs, questionCounts },
+        instructionalSources: resolveInstructionalContext(refs, db.repositories.sources),
+      },
+      limits,
+    );
+    return [...plan.slots.values()]
+      .filter((slot) => slot.combinesSources)
+      .map(({ slot, kind, difficulty }) => [slot, kind, difficulty]);
+  };
+  const mix = { mcq: 4, trueFalse: 2, fillInBlank: 2, shortAnswer: 2 };
+  expect(combined(docs, mix)).toEqual([
+    ["q3", "mcq", "hard"],
+    ["q9", "shortAnswer", "hard"],
+  ]);
+  expect(combined(docs, { mcq: 3 })).toEqual([["q3", "mcq", "hard"]]);
+  expect(combined(docs.slice(1), { trueFalse: 1 })).toHaveLength(1);
+  expect(combined(docs.slice(0, 1), mix)).toEqual([]);
+});
+
 it("keeps each cited line represented if a restored deck has a smaller budget", () => {
   const docs = ["a", "b"].map((c) => save([[c.repeat(800), "last line " + c]]));
   const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);

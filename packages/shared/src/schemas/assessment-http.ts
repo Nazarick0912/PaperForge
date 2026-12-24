@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { AssessmentBaseSchema } from "./assessment.js";
 import { AssessmentSchema } from "./assessment-union.js";
+import { CourseCodeSchema } from "./courses.js";
 import { DocumentMetadataResponseSchema } from "./document-metadata.js";
 
 export const ASSESSMENT_INTENT_HEADER = "X-PaperForge-Intent";
@@ -30,6 +31,7 @@ export const PdfExportRequestSchema = z.strictObject({
 });
 export const AssessmentPreviewRequestSchema = PdfExportRequestSchema.extend({
   assessment: AssessmentSchema,
+  courseCode: CourseCodeSchema.optional(),
 });
 export const AssessmentPreviewSchema = z.strictObject({ html: z.string().min(1) });
 export const MoodleWarningSchema = z.strictObject({

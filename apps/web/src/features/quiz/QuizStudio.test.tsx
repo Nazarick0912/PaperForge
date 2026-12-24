@@ -388,6 +388,57 @@ it("generates from the linked source and retries a failed course assignment with
   expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1);
 });
 
+it("suggests higher marks for short answers, following the default until changed", async () => {
+  const path = "/quizzes/new?source=" + sourceId;
+  const first = mount(path, "short-marks");
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("2");
+  input("Default marks per question", "1.25");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("2.5");
+  first.unmount();
+  const second = mount(path, "short-marks");
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("2.5");
+  input("Marks per short answer", "");
+  expect(screen.getByText(/Enter positive short answer marks/)).toBeVisible();
+  input("Marks per short answer", "4");
+  input("Default marks per question", "1");
+  input("Title", "Route planning");
+  second.unmount();
+  mount(path, "short-marks");
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("4");
+  click("Generate 10 questions");
+  await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
+  expect(body(request("POST", "/api/v1/quizzes/generate")!)).toMatchObject({
+    defaultMarksHundredths: 100,
+    shortAnswerMarksHundredths: 400,
+  });
+});
+
+it("uses the saved default marks for short answers in a legacy quiz draft", async () => {
+  const path = "/quizzes/new?source=" + sourceId;
+  const key = "legacy-quiz-plan";
+  const first = mount(path, key);
+  await screen.findByText("Route planning notes");
+  input("Default marks per question", "1.25");
+  first.unmount();
+  const shortMarksKey = Object.keys(sessionStorage).find(
+    (name) => name.includes(key) && name.endsWith(":shortAnswerMarks"),
+  )!;
+  sessionStorage.removeItem(shortMarksKey);
+
+  mount(path, key);
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("1.25");
+  click("Generate 10 questions");
+  await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
+  expect(body(request("POST", "/api/v1/quizzes/generate")!)).toMatchObject({
+    defaultMarksHundredths: 125,
+    shortAnswerMarksHundredths: 125,
+  });
+});
+
 it("restores composer settings only in the original history entry", async () => {
   const path = "/quizzes/new?source=" + sourceId;
   const first = mount(path, "quiz-plan");
@@ -2155,3 +2206,61 @@ it.each(["local", "external"])(
     expect(question().getByLabelText("Question prompt")).toHaveTextContent("New question");
   },
 );
+
+it("suggests answer lines and header details on export, and adds the lines in one step", async () => {
+  courseCode = "CAT 304";
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  const previews = () => requests("POST", assessmentUrl + "/preview").map(body);
+  expect(previews().at(-1)).toMatchObject({ courseCode: "CAT 304" });
+  expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
+  expect(screen.getByText(/Short-answer questions have no space for answers\./)).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Marking scheme PDF" }));
+  expect(screen.queryByRole("button", { name: "Add answer lines" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Add header details" })).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Question paper PDF" }));
+  const before = previews().length;
+  click("Add answer lines");
+  expect(screen.queryByRole("button", { name: "Add answer lines" })).toBeNull();
+  await waitFor(() => expect(previews().length).toBeGreaterThan(before));
+  expect(previews().at(-1).assessment.presentationProfile.writeInSpace).toBe("ruled");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+  fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
+  expect(screen.queryByRole("button", { name: "Add header details" })).toBeNull();
+  fireEvent.click(screen.getByRole("radio", { name: "Question paper PDF" }));
+  click("Add header details");
+  await waitFor(() => expect(screen.getByLabelText("Institution")).toHaveFocus());
+  expect(screen.getByLabelText("Space for answers")).toHaveValue("ruled");
+  click("Undo");
+  expect(screen.getByLabelText("Space for answers")).toHaveValue("none");
+});
+
+it("does not suggest answer lines without a short-answer question", async () => {
+  draft.questions = [mcq, exact];
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  expect(screen.queryByRole("button", { name: "Add answer lines" })).toBeNull();
+});
+
+it("shows code in the student quiz and leaves accepted answers as written", async () => {
+  draft.questions = [
+    { ...mcq, prompt: content("What closes `<b>`?") },
+    { ...exact, acceptedAnswers: ["`</b>`"] },
+  ];
+  await editor();
+  expect(question().getByLabelText("Question prompt").querySelector("code")).toHaveTextContent(
+    "`<b>`",
+  );
+  click("Try quiz");
+  const code = await screen.findByText("<b>");
+  expect(code.tagName).toBe("CODE");
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Question navigator" })).getByText("2"),
+  );
+  input("Your answer", "wrong");
+  click("Check answer");
+  expect(screen.getByText("`</b>`")).toBeVisible();
+});
