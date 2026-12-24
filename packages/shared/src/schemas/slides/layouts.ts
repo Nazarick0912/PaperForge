@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { SlideContentSchema } from "./content.js";
 import { SlideBaseSchema, enforceSlideSelfAssociation, nonWhitespaceString } from "./internal.js";
+import { hasVisualEvidence, SlideVisualSchema } from "./visual.js";
 
 export const SlideLayoutKindSchema = z.enum([
   "title",
@@ -35,7 +36,16 @@ export type SectionDividerSlide = z.infer<typeof SectionDividerSlideSchema>;
 export const TitleAndContentSlideSchema = SlideBaseSchema.extend({
   layout: z.literal("titleAndContent"),
   body: SlideContentSchema,
-}).superRefine(enforceSlideSelfAssociation);
+  visual: SlideVisualSchema.optional(),
+})
+  .superRefine(enforceSlideSelfAssociation)
+  .refine(
+    ({ visual, sourceReferences }) => !visual || hasVisualEvidence(visual, sourceReferences),
+    {
+      path: ["sourceReferences"],
+      message: "Cite the source segment for the visual on this slide",
+    },
+  );
 
 export type TitleAndContentSlide = z.infer<typeof TitleAndContentSlideSchema>;
 

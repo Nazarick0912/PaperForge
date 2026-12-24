@@ -2,6 +2,14 @@ import type { TextInlineNode } from "./schemas/portable-content.js";
 import type { SlideContent, SlideThemeId } from "./schemas/slides/content.js";
 import type { Slide, SlideColumn, SlideLayoutKind } from "./schemas/slides/layouts.js";
 import { measureText, unwrapText, wrapText, type SlideFont } from "./slide-text.js";
+import {
+  citationLines,
+  visualArea,
+  type MeasureEquation,
+  type VisualArea,
+} from "./slide-visual-area.js";
+import { codeLayout, connection, contain } from "./slide-visual-layout.js";
+import { readEquation } from "./slide-equation.js";
 
 type ThemeFont = { label: SlideFont; family: string };
 const georgia: ThemeFont = { label: "Georgia", family: 'Georgia, "Times New Roman", serif' };
@@ -18,6 +26,7 @@ const slideThemes = {
     background: "#ffffff",
     foreground: "#152346",
     accent: "#4338ca",
+    tint: "#eeedfc",
     divider: "#1d2b53",
     dividerText: "#ffffff",
     heading: georgia,
@@ -28,6 +37,7 @@ const slideThemes = {
     background: "#edf3f4",
     foreground: "#253438",
     accent: "#2d746d",
+    tint: "#d8e8e5",
     divider: "#294640",
     dividerText: "#effaf7",
     heading: arial,
@@ -38,6 +48,7 @@ const slideThemes = {
     background: "#fff2e1",
     foreground: "#492719",
     accent: "#b75035",
+    tint: "#f7e0cd",
     divider: "#67352a",
     dividerText: "#fff4e3",
     heading: georgia,
@@ -48,6 +59,7 @@ const slideThemes = {
     background: "#0b1832",
     foreground: "#edf5ff",
     accent: "#86d7fa",
+    tint: "#1b3353",
     divider: "#142b52",
     dividerText: "#edf5ff",
     heading: trebuchet,
@@ -60,6 +72,7 @@ const slideThemes = {
     background: string;
     foreground: string;
     accent: string;
+    tint: string;
     divider: string;
     dividerText: string;
     heading: ThemeFont;
@@ -96,6 +109,7 @@ export type SlideTextArea = Rect & {
   paragraphs: SlideParagraph[];
 };
 export type SlidePage = {
+  visual?: VisualArea;
   background: string;
   foreground: string;
   accent: string;
@@ -362,7 +376,7 @@ function layoutArtwork(layout: SlideLayoutKind): SlideArtwork[] {
  * Turns one slide into the PowerPoint slides it needs. This is the only place that wraps text,
  * chooses type sizes and positions text boxes.
  */
-function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
+function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquation): SlidePage[] {
   const palette = slideThemes[theme];
   const { heading, body, accent } = palette;
   const divider = slide.layout === "sectionDivider";
@@ -378,10 +392,58 @@ function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
     ? { role: "subtitle", ...frame, paragraphs: [plainText(slide.subtitle, body)] }
     : undefined;
   const pages: SlideTextArea[][] = [[]];
+  let placement: { index: number; area: VisualArea } | undefined;
   if (slide.layout === "titleAndContent") {
     const paragraphs = contentParagraphs(slide.body, body);
     const header = layoutHeader(title, subtitle, pages);
-    layoutBody([{ role: "body", ...BODY, paragraphs }], header, pages);
+    const block: Block = { role: "body", ...BODY, paragraphs };
+    if (!slide.visual) layoutBody([block], header, pages);
+    else {
+      const { visual } = slide;
+      const top = header.end.y + HEADER_GAP;
+      const available = BOTTOM - top;
+      const cited = slide.sourceReferences.length > 0;
+      const check = (rect: Rect) => visualArea(visual, rect, body.label, cited, measure);
+      const candidates: { text: FittedBlock; area: VisualArea }[] = [];
+      for (const width of [BODY.width, 310, LEFT_COLUMN.width]) {
+        const below = width === BODY.width;
+        const text = fit([{ ...block, width }], available - (below ? 180 : 0), {
+          largest: 24,
+          preferred: 24,
+          smallest: 18,
+        });
+        if (text.spare < 0) continue;
+        const fitted = text.blocks[0]!;
+        const y = below ? top + blockHeight(fitted) + 16 : top;
+        const area = check({
+          x: below ? BODY.x : BODY.x + width + 32,
+          width: below ? BODY.width : BODY.width - width - 32,
+          y,
+          height: BOTTOM - y,
+        });
+        if (area.error) continue;
+        candidates.push({ text: fitted, area });
+      }
+      // Prefer readable type, then the largest available rectangle.
+      const best = candidates.sort(
+        (a, b) =>
+          b.area.size - a.area.size ||
+          b.area.width * b.area.height - a.area.width * a.area.height ||
+          b.text.pointSize - a.text.pointSize,
+      )[0];
+      if (best) {
+        const start = { page: header.end.page, y: top };
+        endBoxAt(start, pages);
+        flow(best.text, start, pages);
+        endBoxAt({ ...start, y: best.area.y > top ? best.area.y - 8 : BOTTOM }, pages);
+        placement = { index: start.page, area: best.area };
+      } else {
+        layoutBody([block], header, pages);
+        const area = check({ ...BODY, y: CONTINUED_TOP, height: BOTTOM - CONTINUED_TOP });
+        placement = { index: pages.length, area };
+        pages.push([]);
+      }
+    }
   } else if (slide.layout === "twoColumn") {
     const left = columnParagraphs(slide.leftColumn, body);
     const right = columnParagraphs(slide.rightColumn, body);
@@ -394,6 +456,7 @@ function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
 
   const continued = pages.length > 1 ? [continuationArea(titleText, heading)] : [];
   return pages.map((areas, index) => ({
+    ...(placement?.index === index ? { visual: placement.area } : {}),
     background: divider ? palette.divider : palette.background,
     foreground: divider ? palette.dividerText : palette.foreground,
     accent,
@@ -408,12 +471,15 @@ function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
 }
 
 /** Lays out a whole deck. `number` is the PowerPoint slide number of the first page. */
-function layoutDeck({ sections, theme }: { sections: { slides: Slide[] }[]; theme: SlideThemeId }) {
+function layoutDeck(
+  { sections, theme }: { sections: { slides: Slide[] }[]; theme: SlideThemeId },
+  measure?: MeasureEquation,
+) {
   let number = 1;
   return sections
     .flatMap(({ slides }) => slides)
     .map((slide) => {
-      const pages = layoutSlide(slide, theme);
+      const pages = layoutSlide(slide, theme, measure);
       const first = number;
       number += pages.length;
       return { slide, pages, number: first };
@@ -435,6 +501,11 @@ function layoutFooter(theme: SlideThemeId, text = "") {
 }
 
 export const slidePresentation = {
+  codeLayout,
+  connection,
+  contain,
+  readEquation,
+  citationLines,
   width: WIDTH,
   height: HEIGHT,
   themes: slideThemes,

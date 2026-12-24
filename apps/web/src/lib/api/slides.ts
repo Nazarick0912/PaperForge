@@ -66,12 +66,20 @@ export function getSlideGenerationOptions(signal: AbortSignal) {
   });
 }
 
-export function requestSlideOutline(config: SlideGenerationConfig, signal: AbortSignal) {
+function geminiConsent(mode?: SlideAiMode) {
+  return mode && mode !== "openai-compatible" ? { mode, sendExtractedText: true } : undefined;
+}
+
+export function requestSlideOutline(
+  config: SlideGenerationConfig,
+  signal: AbortSignal,
+  mode?: SlideAiMode,
+) {
   return apiRequest({
     path: "/api/v1/slides/generate-outline",
     method: "POST",
     headers: SLIDE_AUTHORING_HEADERS,
-    body: config,
+    body: geminiConsent(mode) ? { ...geminiConsent(mode), config } : config,
     schema: SlideOutlineSchema,
     signal,
     timeoutMs: OUTLINE_TIMEOUT_MS,
@@ -85,12 +93,13 @@ export function requestGeneratedDeck(
   theme: SlideThemeId,
   sourceReferences: readonly SourceReference[],
   signal: AbortSignal,
+  mode?: SlideAiMode,
 ) {
   return apiRequest({
     path: "/api/v1/slides/generate-deck",
     method: "POST",
     headers: SLIDE_AUTHORING_HEADERS,
-    body: { outline, otherSlides, theme, sourceReferences },
+    body: { outline, otherSlides, theme, sourceReferences, ...geminiConsent(mode) },
     schema: SlideDeckSchema,
     signal,
     timeoutMs: COMPATIBLE_MODEL_TIMEOUT_MS,

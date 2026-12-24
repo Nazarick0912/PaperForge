@@ -7,7 +7,11 @@ import {
   type SlideLayoutKind,
   type SlideTextArea,
   type SlideThemeId,
+  type SourceDocument,
 } from "@paperforge/shared";
+import type { SlideDeckRepository } from "./persistence-routes.js";
+import { addSlideVisual } from "./pptx-visual.js";
+import { equationTree } from "./slide-equation.js";
 import PptxGenJS from "pptxgenjs";
 import { finishPackage, type PackageStyle, type PlaceholderStyle } from "./pptx-package.js";
 
@@ -188,7 +192,11 @@ function textRuns({ paragraphs, pointSize }: SlideTextArea): TextRun[] {
   });
 }
 
-export async function exportSlideDeck(deck: SlideDeck): Promise<ArrayBuffer> {
+export class VisualExportError extends Error {}
+export async function exportSlideDeck(
+  deck: SlideDeck,
+  sources?: Pick<SlideDeckRepository, "readFigure" | "readSource">,
+): Promise<ArrayBuffer> {
   const theme = slidePresentation.themes[deck.theme];
   const presentation = new PowerPoint();
   presentation.layout = "LAYOUT_WIDE";
@@ -198,7 +206,9 @@ export async function exportSlideDeck(deck: SlideDeck): Promise<ArrayBuffer> {
   const layouts = defineLayouts(presentation, deck.theme);
   const footer = slidePresentation.footer(deck.theme, deck.footer);
 
-  for (const { slide: source, pages } of slidePresentation.layoutDeck(deck)) {
+  const visuals = new Map<number, ReturnType<typeof addSlideVisual>>();
+  const documents = new Map<string, SourceDocument>();
+  for (const { slide: source, pages, number } of slidePresentation.layoutDeck(deck, equationTree)) {
     const { text: color } = schemeColors(source.layout);
     for (const [index, page] of pages.entries()) {
       const slide = presentation.addSlide({ masterName: layoutNames[source.layout] });
@@ -228,12 +238,55 @@ export async function exportSlideDeck(deck: SlideDeck): Promise<ArrayBuffer> {
         });
       }
       if (index === 0 && source.speakerNotes) slide.addNotes(xmlText(source.speakerNotes));
+      if (page.visual) {
+        const { visual, citation, error, size } = page.visual;
+        const fail = (reason: string): never => {
+          throw new VisualExportError(`Slide “${source.title}”. ${reason}`);
+        };
+        if (error) fail(error);
+        const image = visual.kind === "figure" ? sources?.readFigure(visual) : undefined;
+        if (visual.kind === "figure" && !image)
+          fail("The figure is unavailable. Replace or remove it before exporting.");
+        if (citation) {
+          for (const { documentId } of source.sourceReferences) {
+            if (documents.has(documentId)) continue;
+            const document = sources?.readSource(documentId);
+            if (document) documents.set(documentId, document);
+          }
+          const lines =
+            slidePresentation.citationLines(
+              source.sourceReferences,
+              [...documents.values()],
+              citation.width,
+              theme.body.label,
+            ) ?? fail("A cited source is unavailable.");
+          if (lines.length > 2)
+            fail("The citations need more space. Reduce the number of sources.");
+          slide.addText(xmlText(lines.join("\n")), {
+            ...position(citation),
+            objectName: "Sources",
+            fontFace: theme.body.label,
+            fontSize: 12,
+            color: rgb(theme.foreground),
+            margin: 0,
+            align: "center",
+            valign: "top",
+            paraSpaceAfter: 0,
+            wrap: false,
+          });
+        }
+        visuals.set(
+          number + index,
+          addSlideVisual(slide, visual, page.visual, image, deck.theme, size),
+        );
+      }
     }
   }
 
   const file = await presentation.write({ outputType: "arraybuffer" });
   if (!(file instanceof ArrayBuffer)) throw new TypeError("Expected PPTX bytes");
   return finishPackage(file, {
+    visuals,
     colors: {
       dk1: rgb(theme.foreground),
       lt1: rgb(theme.background),

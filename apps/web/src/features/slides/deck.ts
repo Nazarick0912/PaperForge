@@ -56,9 +56,15 @@ export const plain = (rich: string) =>
 export const literal = (text: string) => serialiseRichText([{ text }]);
 
 export function outlinePreview(row: SlideOutlineSlide): Slide {
-  const { summary = "", layout = "titleAndContent", ...base } = row;
+  const { summary = "", layout = "titleAndContent", visualSuggestion, ...base } = row;
   const content = (text: string) => richTextToSlideContent(literal(text));
-  if (layout === "titleAndContent") return { ...base, layout, body: content(summary) };
+  if (layout === "titleAndContent")
+    return {
+      ...base,
+      layout,
+      body: content(summary),
+      ...(visualSuggestion?.kind === "figure" && { visual: visualSuggestion }),
+    };
   if (layout === "twoColumn") {
     const lines = summary.split("\n");
     const split = Math.ceil(lines.length / 2);

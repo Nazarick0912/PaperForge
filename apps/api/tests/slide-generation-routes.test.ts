@@ -720,3 +720,65 @@ it("retains the single funded attempt on invalid output and refuses a retry", as
   expect(fetcher).toHaveBeenCalledOnce();
   expect(slideUsage()).toMatchObject([{ accountingState: "measured" }]);
 });
+
+it("plans and writes visuals with explicit Gemini consent and preserves them during rewriting", async () => {
+  const diagram = {
+    structure: "process",
+    labels: ["cache", "retrieval"],
+    links: [{ from: 0, to: 1 }],
+  };
+  const transport = vi
+    .fn<GeminiSlideTransport>()
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        sections: [
+          {
+            title: "Caching",
+            slides: [
+              {
+                title: "Reading",
+                layout: "titleAndContent",
+                summary: "Follow the stored values",
+                refs: [1],
+                visual: { kind: "diagram", description: "Retrieving values" },
+              },
+            ],
+          },
+        ],
+      }),
+    )
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        slides: [{ id: 1, points: [first], notes: "Discuss storage", refs: [1], visual: diagram }],
+      }),
+    )
+    .mockResolvedValueOnce(JSON.stringify({ slides: [contentSlide] }))
+    .mockResolvedValueOnce(JSON.stringify({ slides: [{ ...comparison, id: 1, refs: [1] }] }));
+  const { send, config } = setup(undefined, true, transport);
+  const path = "/api/v1/slides/generate-outline";
+  const selected = { ...config, targetSlideCount: 1 };
+  expect((await send(path, { config: selected, mode: "free-tier" })).status).toBe(400);
+  expect(transport).not.toHaveBeenCalled();
+  const outline = SlideOutlineSchema.parse(
+    await (await send(path, { config: selected, ...consent })).json(),
+  );
+  expect(outline.sections[0]!.slides[0]!.visualSuggestion?.kind).toBe("diagram");
+  const deck = SlideDeckSchema.parse(
+    await (
+      await send(deckPath, {
+        outline,
+        sourceReferences: config.sourceReferences,
+        theme: "academic-clean",
+        ...consent,
+      })
+    ).json(),
+  );
+  const slide = deck.sections[0]!.slides[0]!;
+  expect(slide).toMatchObject({ visual: diagram });
+  const revise = (instructions: string) =>
+    send(deckPath, { ...consent, selected: [slide], instructions });
+  expect(await (await revise("Clarify")).json()).toMatchObject([
+    { visual: diagram, sourceReferences: slide.sourceReferences },
+  ]);
+  expect((await revise("Compare")).status).toBe(502);
+});

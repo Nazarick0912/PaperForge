@@ -15,6 +15,8 @@ import {
   ExamGenerationModeSchema,
   SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
+  slideFigures,
+  type SlideFigure,
   SourceDocumentSchema,
   SourceListSchema,
   sourceReferenceResolves,
@@ -358,7 +360,7 @@ function slideDeckReferencesSource(deck: SlideDeck, lowerSourceId: string): bool
 }
 
 export class SlideSourceUnavailableError extends Error {
-  constructor(level: "deck" | "section" | "slide", missing: "document" | "segment") {
+  constructor(level: "deck" | "section" | "slide", missing: "document" | "segment" | "figure") {
     super(
       `A source ${missing} referenced by this ${level} is no longer available. Regenerate the draft using sources from the Source library.`,
     );
@@ -368,8 +370,23 @@ export class SlideSourceUnavailableError extends Error {
 
 function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof sourceRepository>) {
   const decks = documentRepository(database, "slide_decks", SlideDeckSchema);
+  function readFigure(figure: SlideFigure) {
+    const { documentId, segmentId } = figure.citation;
+    const document = sources.get(documentId.toLowerCase())?.document;
+    if (!document) return;
+    const match = slideFigures(document).find(
+      ({ asset, citation }) =>
+        asset.id.toLowerCase() === figure.assetId.toLowerCase() &&
+        citation.segmentId.toLowerCase() === segmentId.toLowerCase(),
+    );
+    if (!match) return;
+    const image = sources.readVisualAsset(document.id, match.asset.id);
+    if (image.kind === "ok") return image;
+  }
   return {
     get: decks.get,
+    readFigure,
+    readSource: (id: string) => sources.get(id.toLowerCase())?.document,
     updateMetadata: decks.updateMetadata,
     delete(id: string) {
       return (
@@ -421,7 +438,15 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
         validate(deck.sourceReferences, "deck");
         for (const section of deck.sections) {
           validate(section.sourceReferences, "section");
-          for (const slide of section.slides) validate(slide.sourceReferences, "slide");
+          for (const slide of section.slides) {
+            validate(slide.sourceReferences, "slide");
+            if (
+              slide.layout === "titleAndContent" &&
+              slide.visual?.kind === "figure" &&
+              !readFigure(slide.visual)
+            )
+              throw new SlideSourceUnavailableError("slide", "figure");
+          }
         }
         decks.save(deck, metadata);
         database.exec("COMMIT");
@@ -1243,6 +1268,30 @@ function sourceRepository(
     get,
     getVisualAssets,
     getVisualAsset,
+    readVisualAsset(sourceId: string, assetId: string) {
+      const document = get(sourceId.toLowerCase())?.document;
+      const asset = document?.ingestion?.visualAssets.find(
+        (item) => item.id.toLowerCase() === assetId.toLowerCase(),
+      );
+      if (!document || !asset) return { kind: "not-found" } as const;
+      const mapping = getVisualAsset(document.id, asset.id);
+      if (!mapping) return { kind: "not-found" } as const;
+      const { mimeType, byteLength } = asset;
+      if (mimeType !== "image/png" && mimeType !== "image/jpeg")
+        return { kind: "integrity-error" } as const;
+      try {
+        const result = readExactVisualFile?.(
+          mapping.storageKey,
+          byteLength,
+          DEC002_NATIVE_PDF_LIMITS.maxVisualAssetBytes,
+        );
+        if (!result?.ok) return { kind: "integrity-error" } as const;
+        verifyVisualAssetBytesAgainstDescriptor(result.bytes, asset);
+        return { kind: "ok", bytes: result.bytes, mimeType } as const;
+      } catch {
+        return { kind: "integrity-error" } as const;
+      }
+    },
     countReferences(id: string) {
       if (!select.get(id))
         return {

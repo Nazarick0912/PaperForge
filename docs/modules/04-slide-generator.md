@@ -14,8 +14,8 @@ Module 4 helps educators turn instructional source materials into structured, cl
 ## 3. User Workflow
 
 1. **Select / Upload Source Material**: The educator supplies text-based `PDF`, `DOCX`, or `PPTX` instructional documents through the shared `SourceDocument` ingestion pipeline.
-2. **Generate from evidence**. Choose the complete document or specific segments. Review any extraction gaps. Gemini plans the sections and writes the slides together.
-3. **Review the outline**. The browser saves the validated deck locally and derives an editable outline from the current snapshot. Review section titles and summaries without another provider request.
+2. **Generate from evidence**. Choose the complete document or specific segments. Review any extraction gaps. The planner proposes sections, slide titles, summaries and supporting visuals.
+3. **Review the outline**. Edit each row before writing the deck. Choose a different visual or **No visual** to keep the slide text-only.
 4. **Preview Presentation**: The educator views a browser presentation preview rendered directly from the saved structured slide representation.
 5. **Edit or Selectively Regenerate**: The educator manually edits slide text or triggers AI regeneration on **selected slides or sections** of the PaperForge-created deck; all unselected slides remain untouched.
 6. **Review & Export PPTX**: After educator review, Module 4 exports the saved slide representation to a `.pptx` file for classroom delivery and optional customization in PowerPoint or compatible tools.
@@ -92,9 +92,15 @@ The studio writes up to 12 slides per batch, with at most two batches in progres
 
 New decks can have up to 100 slides. Older decks above the limit can still open, save, and export. The limit counts editable slides. Long text can still produce continuation pages in PowerPoint. In the editor, refine cited slides, keep or revert a proposal, save the deck, and export PowerPoint.
 
+### Teaching visuals
+
+A content slide can hold one [visual](../architecture/decisions/0015-slide-visuals.md). During outline review, check the figure thumbnail or edit the description of a table, diagram, code excerpt or formula. Changing a suggestion rewrites only that slide. If the writer cannot verify a visual after correction, the editor lists the affected slide numbers and keeps their text.
+
+Use **Add visual** or **Edit visual** in the editor. Rewriting keeps the visual and its citations. Switching to another layout warns before removing it. The preview and export share the page layout and source credits. PowerPoint embeds verified source images, native tables, editable diagram shapes, monospaced code and Office equations. Check permission to share each source image before distributing the deck. Missing images, unsupported maths or content that cannot fit legibly block export and identify the slide.
+
 ### Provider selection and diagnostics
 
-Direct Gemini generation requires both the shared Gemini provider and a matching Slides mode. Slide flags alone cannot override mock mode. Shared configuration currently couples Gemini selection to examination authorization. Do not enable examination generation just to use Slides. Coordinate live settings with the foundation lead. The funded transport reserves against the existing ledger. A full deck or revision can exceed its run limit before dispatch. Keep the cap in place.
+A configured Gemini slide transport can also plan and write reviewed outlines with explicit permission to send the selected text. Gemini requests run one at a time. Startup does not install that transport from flags alone. Direct Gemini generation requires both the shared Gemini provider and a matching Slides mode. Slide flags alone cannot override mock mode. Shared configuration currently couples Gemini selection to examination authorization. Do not enable examination generation just to use Slides. Coordinate live settings with the foundation lead. The funded transport reserves against the existing ledger. A full deck or revision can exceed its run limit before dispatch. Keep the cap in place.
 
 - Use a billing-disabled project in [Google AI Studio](https://aistudio.google.com/projects). Set `GEMINI_API_KEY` and `PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED=true` in `apps/api/.env`, keep the funded Slides flag off, and restart the API. The app cannot verify billing status from the key. Use material appropriate for [Google's unpaid-service terms](https://aistudio.google.com/docs/terms#data-use-unpaid). The free-tier transport uses [Gemini 3.5 Flash-Lite](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite) with no paid fallback. Vision extraction has separate settings.
 - One request covers the whole deck when it fits. The server measures serialized evidence locally, targets 240,000 bytes per batch, and prefers heading, page, slide and paragraph boundaries. Long prose can split across batches. Structured observations stay intact. Free-tier generation supports up to 24 sequential batches, 60 slides per batch, and 100 slides per deck. A revision can select up to 60 slides.

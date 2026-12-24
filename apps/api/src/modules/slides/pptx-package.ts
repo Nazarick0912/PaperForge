@@ -12,6 +12,7 @@ export type PlaceholderStyle = {
   bullet?: boolean;
 };
 export type PackageStyle = {
+  visuals?: Map<number, (xml: string) => string>;
   /** Theme colour slots, such as `dk1` or `accent1`, to six-digit RGB. */
   colors: Record<string, string>;
   /** Placeholder styles by layout name, then by shape name. */
@@ -110,7 +111,7 @@ function finishNotesMaster(xml: string) {
 /** Completes the parts of a PptxGenJS 4.0.1 file that its options cannot express. */
 export async function finishPackage(
   file: ArrayBuffer,
-  { colors, layouts }: PackageStyle,
+  { colors, layouts, visuals }: PackageStyle,
 ): Promise<ArrayBuffer> {
   const archive = await JSZip.loadAsync(file);
   const edit = async (path: RegExp, finish: (xml: string) => string) => {
@@ -119,6 +120,10 @@ export async function finishPackage(
     }
   };
   await edit(/^ppt\/slides\/slide\d+\.xml$/, finishSlide);
+  for (const [number, finish] of visuals ?? []) {
+    const path = `ppt/slides/slide${number}.xml`;
+    archive.file(path, finish(await archive.file(path)!.async("string")));
+  }
   await edit(/^ppt\/slideLayouts\/slideLayout\d+\.xml$/, (xml) => finishLayout(xml, layouts));
   await edit(/^ppt\/slideMasters\/slideMaster\d+\.xml$/, linkFooters);
   await edit(/^ppt\/theme\/theme\d+\.xml$/, (xml) => finishTheme(xml, colors));

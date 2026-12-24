@@ -1,9 +1,21 @@
+import { VisualDialog, withVisual } from "./VisualDialog";
+import { measureEquation } from "../../components/studio/VisualPreview";
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useParams, useSearchParams } from "react-router";
-import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ImagePlus,
+  Copy,
+  Ellipsis,
+  NotebookText,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { MAX_DECK_SLIDES, slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
 import {
+  Button,
   ConfirmDialog,
   EditorBar,
   useEditorBack,
@@ -38,6 +50,10 @@ function Studio({ id }: { id: string }) {
   const { key, state } = useLocation();
   const selected = params.get("slide"),
     field = params.get("field");
+  const [missingVisuals, clearMissing] = useState<string>(() =>
+    typeof state?.missingVisuals === "string" ? state.missingVisuals : "",
+  );
+  const [editingVisual, setEditingVisual] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
@@ -66,7 +82,10 @@ function Studio({ id }: { id: string }) {
   const numbers = useMemo(() => {
     if (!deck) return;
     const slides = positions(deck.sections).map((row) => previewSlide(row.slide));
-    const laidOut = slidePresentation.layoutDeck({ sections: [{ slides }], theme: deck.theme });
+    const laidOut = slidePresentation.layoutDeck(
+      { sections: [{ slides }], theme: deck.theme },
+      measureEquation,
+    );
     return new Map(laidOut.map(({ slide, number }) => [slide.id, number]));
   }, [deck]);
   const original = row?.slide;
@@ -220,9 +239,21 @@ function Studio({ id }: { id: string }) {
     );
   };
   const locked = busy || !!value;
+  const hasVisual = slide.layout === "titleAndContent" && !!slide.visual;
   const full = rows.length >= MAX_DECK_SLIDES;
   return (
     <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
+      {missingVisuals && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center justify-between gap-2 bg-ed-surface px-4 py-1 text-sm text-ed-warn"
+        >
+          <span>Visuals could not be verified on slides {missingVisuals}. The text was kept.</span>
+          <Button compact variant="ghost" onClick={() => clearMissing("")}>
+            Dismiss
+          </Button>
+        </div>
+      )}
       <EditorBar
         doc={deck}
         onStatus={(status) =>
@@ -326,13 +357,26 @@ function Studio({ id }: { id: string }) {
           current={slide.layout}
           onChoose={(kind) => {
             if (
-              (kind === "title" || kind === "sectionDivider") &&
-              (slide.layout === "twoColumn" || slide.layout === "titleAndContent")
+              (hasVisual && kind !== slide.layout) ||
+              ((kind === "title" || kind === "sectionDivider") &&
+                (slide.layout === "twoColumn" || slide.layout === "titleAndContent"))
             )
               setLayout(kind);
             else updateSlide((current) => changeLayout(current, kind));
           }}
         />
+        {slide.layout === "titleAndContent" && (
+          <Button
+            variant="ghost"
+            className="max-lg:w-11 max-lg:p-0"
+            title={hasVisual ? "Edit visual" : "Add visual"}
+            aria-label={hasVisual ? "Edit visual" : "Add visual"}
+            onClick={() => setEditingVisual(true)}
+          >
+            <ImagePlus />
+            <span className="max-lg:hidden">{hasVisual ? "Edit visual" : "Add visual"}</span>
+          </Button>
+        )}
         <Themes
           slide={previewSlide(slide)}
           theme={deck.theme}
@@ -442,17 +486,43 @@ function Studio({ id }: { id: string }) {
           </div>
         </div>
       </div>
+      {editingVisual && slide.layout === "titleAndContent" && (
+        <VisualDialog
+          slide={slide}
+          deck={deck}
+          close={() => setEditingVisual(false)}
+          apply={(visual) => {
+            updateSlide((current) =>
+              current.layout === "titleAndContent" ? withVisual(current, visual) : current,
+            );
+            setEditingVisual(false);
+          }}
+        />
+      )}
       {layout && (
         <ConfirmDialog
           open
           title="Change layout?"
           confirmLabel="Change layout"
           onClose={() => setLayout(undefined)}
-          onConfirm={() => updateSlide((current) => changeLayout(current, layout))}
+          onConfirm={() =>
+            updateSlide((current) =>
+              changeLayout(
+                current.layout === "titleAndContent" ? withVisual(current) : current,
+                layout,
+              ),
+            )
+          }
         >
           This removes{" "}
-          {slide.layout === "twoColumn" ? "both columns and their headings" : "the slide body"}. The
-          title, subtitle and notes stay. You can undo this change.
+          {slide.layout === "twoColumn"
+            ? "both columns and their headings"
+            : layout === "twoColumn"
+              ? "the visual"
+              : hasVisual
+                ? "the slide body and visual"
+                : "the slide body"}
+          . The title, subtitle and notes stay. You can undo this change.
         </ConfirmDialog>
       )}
       {exporting && <DeckExport deck={deck} save={editor.save} close={() => setExporting(false)} />}

@@ -61,3 +61,19 @@ export {
   type SlideSectionReplacementIssueCode,
   type SlideSectionReplacementResult,
 } from "./validation.js";
+export {
+  SlideDiagramSchema,
+  SlideCodeSchema,
+  SlideFigureSchema,
+  SlideMathsSchema,
+  SlideTableSchema,
+  SlideVisualSchema,
+  SlideVisualSuggestionSchema,
+  type SlideDiagram,
+  type SlideCode,
+  type SlideFigure,
+  type SlideMaths,
+  type SlideTable,
+  type SlideVisual,
+  type SlideVisualSuggestion,
+} from "./visual.js";

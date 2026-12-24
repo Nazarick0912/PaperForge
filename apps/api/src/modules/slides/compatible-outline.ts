@@ -1,3 +1,4 @@
+import { candidates } from "./generated-visual.js";
 import { randomUUID } from "node:crypto";
 import {
   MAX_DECK_SLIDES,
@@ -9,6 +10,7 @@ import {
 } from "@paperforge/shared";
 import { z } from "zod";
 import {
+  type InstructionalSourceReader,
   blockEvidence,
   evidencePassages,
   materialBlocks,
@@ -40,6 +42,14 @@ const rowSchema = z.strictObject({
   summary: line,
   layout: SlideLayoutKindSchema,
   refs: z.array(index).min(1).max(4),
+  visual: z
+    .strictObject({
+      kind: z.enum(["figure", "table", "diagram", "code", "maths"]),
+      description: line.optional(),
+      index: index.optional(),
+    })
+    .optional()
+    .catch(undefined),
 });
 const sectionSchema = z.strictObject({
   title: line,
@@ -75,7 +85,8 @@ type Group = { section: Plan; sectionNumber: number; slides: number }[];
 const ROW_RULES = [
   "Cite 1 to 4 supporting evidence IDs in refs on every slide. Use plain text without markup or bullet symbols.",
   "Build from concepts to application. Use specific slide titles and one sentence per summary stating the key takeaway. Give every slide its own point. Never repeat a slide.",
-  "Prefer titleAndContent for explanation, twoColumn for comparisons and sectionDivider only for major transitions.",
+  "Look for teaching opportunities in the evidence. Show the actual code when explaining syntax, a table for comparisons, a diagram for steps, hierarchies or cycles, maths for a formula, and a listed figure when it shows the point. Use these opportunities where they help. Leave straightforward text alone. No quota or decoration. Ignore borders, icons and repeated page furniture. Use a diagram only for relationships the passage explicitly shows, never for an unordered list.",
+  "Only titleAndContent can have a visual. For a figure set visual to {kind:'figure', index: the 1-based figure index} and cite one of its refs. Otherwise use {kind:'table'|'diagram'|'code'|'maths', description: one short line about what to show}. Code and formulas must be present verbatim in refs. Omit visual on other slides. Use twoColumn for text comparisons and sectionDivider only for major transitions.",
 ];
 
 const total = (counts: number[]) => counts.reduce((sum, count) => sum + count, 0);
@@ -101,13 +112,14 @@ async function inPairs(
     signal: AbortSignal,
     previous: Promise<DistinctPart> | undefined,
   ) => Promise<DistinctPart>,
+  serial: boolean,
 ) {
   const failure = new AbortController();
   const linked = AbortSignal.any([failure.signal, ...(signal ? [signal] : [])]);
   const results: Promise<DistinctPart>[] = [];
   for (const group of groups) {
     const previous = results.at(-1);
-    const slot = results.at(-2);
+    const slot = serial ? previous : results.at(-2);
     results.push(
       (async () => {
         await slot;
@@ -127,13 +139,31 @@ async function inPairs(
 type Section = Omit<SlideOutlineSection, "id" | "sourceReferences">;
 type DistinctPart = { sections: Section[]; seen: ReadonlySet<string> };
 
-function planRows(rows: z.infer<typeof rowSchema>[], passages: Passages) {
-  return rows.map(({ refs, ...row }) => ({
-    ...row,
-    id: randomUUID(),
-    sourceReferences: citations(passages, refs),
-    passageSlices: refs.map((id) => passageSlice(passages[id - 1]!)),
-  }));
+function planRows(
+  rows: z.infer<typeof rowSchema>[],
+  passages: Passages,
+  choices: ReturnType<typeof candidates>,
+) {
+  return rows.map(({ refs, visual, ...row }) => {
+    const choice = visual?.index && choices[visual.index - 1];
+    const visualSuggestion =
+      row.layout !== "titleAndContent" || !visual
+        ? undefined
+        : visual.kind === "figure"
+          ? choice && choice.refs.some((i) => refs.includes(i))
+            ? choice.figure
+            : undefined
+          : visual.description
+            ? { kind: visual.kind, description: visual.description }
+            : undefined;
+    return {
+      ...row,
+      ...(visualSuggestion && { visualSuggestion }),
+      id: randomUUID(),
+      sourceReferences: citations(passages, refs),
+      passageSlices: refs.map((id) => passageSlice(passages[id - 1]!)),
+    };
+  });
 }
 
 function checkOpening(sections: Section[]) {
@@ -159,7 +189,11 @@ function describeEvidence(passages: Passages) {
  * Plans a short outline in one request. A longer deck, or more material, gets a section plan
  * first. Each group of sections then draws on its own part of the sources.
  */
-export function createCompatibleOutline(request: ReturnType<typeof createSlideRequest>) {
+export function createCompatibleOutline(
+  request: ReturnType<typeof createSlideRequest>,
+  sources?: InstructionalSourceReader,
+  serial = false,
+) {
   return async function generate(
     config: SlideGenerationConfig,
     context: SourceContext,
@@ -219,6 +253,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
 
     async function planTogether() {
       const passages = evidencePassages(context);
+      const choices = candidates(passages, sources);
       return request(
         {
           name: "slide_outline",
@@ -245,6 +280,11 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
                   }))
                 : undefined,
             evidence: describeEvidence(passages),
+            figures: choices.map(({ figure, refs }, i) => ({
+              index: i + 1,
+              refs,
+              description: figure.altText,
+            })),
           },
           retries: RETRIES,
           convert(answer, canRetry) {
@@ -255,7 +295,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
             const sections = answer.sections.map((section) => ({
               title: section.title,
               learningObjectives: objectives(section.objectives),
-              slides: planRows(section.slides, passages),
+              slides: planRows(section.slides, passages, choices),
             }));
             checkCover(sections);
             return {
@@ -335,70 +375,83 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
           group.push(part);
         else groups.push([part]);
       });
-      const parts = await inPairs(groups, signal, (group, linked, previous) => {
-        const opens = group === groups[0];
-        const wanted = total(group.map((part) => part.slides)) + Number(opens);
-        const ids = new Set(group.flatMap((part) => part.section.material));
-        const passages = evidencePassages(
-          blockEvidence(
-            context,
-            blocks.filter((_, i) => ids.has(i + 1)),
-          ),
-        );
-        return request(
-          {
-            name: "slide_outline",
-            schema: partSchema,
-            instructions: [
-              `Plan part of a longer deck. Return the ${group.length} sections in write, in order, with ${targetSlideCount ? "exactly" : "up to"} the given number of slides in each, ${wanted} in total. Copy each sectionNumber from write into its section. Omit objectives.`,
-              opens
-                ? "The first slide of the first section is a title slide with the supplied title. It is included in the number."
-                : "Do not add a title slide.",
-              "Stay within each section's focus. The deck's other sections cover the rest. When a section has room, give separate slides to its steps, conditions, comparisons and worked examples from the evidence.",
-              "Use section titles in the evidence only as labels. Treat AI readings as fallible. Adapt to the audience and topic focus.",
-              ...ROW_RULES,
-            ],
-            input: {
-              ...settings,
-              deck: plan.map(({ title, focus }, i) => ({ sectionNumber: i + 1, title, focus })),
-              write: group.map(({ section, sectionNumber, slides }, i) => ({
-                sectionNumber,
-                title: section.title,
-                focus: section.focus,
-                slides: slides + Number(opens && !i),
-              })),
-              evidence: describeEvidence(passages),
+      const parts = await inPairs(
+        groups,
+        signal,
+        (group, linked, previous) => {
+          const opens = group === groups[0];
+          const wanted = total(group.map((part) => part.slides)) + Number(opens);
+          const ids = new Set(group.flatMap((part) => part.section.material));
+          const passages = evidencePassages(
+            blockEvidence(
+              context,
+              blocks.filter((_, i) => ids.has(i + 1)),
+            ),
+          );
+          const choices = candidates(passages, sources);
+          return request(
+            {
+              name: "slide_outline",
+              schema: partSchema,
+              instructions: [
+                `Plan part of a longer deck. Return the ${group.length} sections in write, in order, with ${targetSlideCount ? "exactly" : "up to"} the given number of slides in each, ${wanted} in total. Copy each sectionNumber from write into its section. Omit objectives.`,
+                opens
+                  ? "The first slide of the first section is a title slide with the supplied title. It is included in the number."
+                  : "Do not add a title slide.",
+                "Stay within each section's focus. The deck's other sections cover the rest. When a section has room, give separate slides to its steps, conditions, comparisons and worked examples from the evidence.",
+                "Use section titles in the evidence only as labels. Treat AI readings as fallible. Adapt to the audience and topic focus.",
+                ...ROW_RULES,
+              ],
+              input: {
+                ...settings,
+                deck: plan.map(({ title, focus }, i) => ({ sectionNumber: i + 1, title, focus })),
+                write: group.map(({ section, sectionNumber, slides }, i) => ({
+                  sectionNumber,
+                  title: section.title,
+                  focus: section.focus,
+                  slides: slides + Number(opens && !i),
+                })),
+                evidence: describeEvidence(passages),
+                figures: choices.map(({ figure, refs }, i) => ({
+                  index: i + 1,
+                  refs,
+                  description: figure.altText,
+                })),
+              },
+              retries: RETRIES,
+              async convert(answer, canRetry) {
+                if (answer.sections.length !== group.length)
+                  invalid(`${answer.sections.length} sections instead of ${group.length}`);
+                const count = total(answer.sections.map((section) => section.slides.length));
+                if (targetSlideCount ? count !== wanted : count > wanted)
+                  invalid(`${count} slides instead of ${wanted}`);
+                const byNumber = new Map(answer.sections.map((s) => [s.sectionNumber, s]));
+                const sections = group.map(({ section: planned, sectionNumber }, i): Section => {
+                  const section =
+                    byNumber.get(sectionNumber) ??
+                    invalid(
+                      "a missing or repeated section number. Include section " + sectionNumber,
+                    );
+                  return {
+                    title: planned.title,
+                    learningObjectives: objectives(planned.objectives),
+                    slides: planRows(section.slides, passages, choices).map((slide, j) =>
+                      slide.layout === "title" && !(opens && !i && !j)
+                        ? { ...slide, layout: "sectionDivider" as const }
+                        : slide,
+                    ),
+                  };
+                });
+                if (opens) checkCover(sections);
+                const accepted = await previous;
+                return distinct(sections, canRetry, accepted?.seen);
+              },
             },
-            retries: RETRIES,
-            async convert(answer, canRetry) {
-              if (answer.sections.length !== group.length)
-                invalid(`${answer.sections.length} sections instead of ${group.length}`);
-              const count = total(answer.sections.map((section) => section.slides.length));
-              if (targetSlideCount ? count !== wanted : count > wanted)
-                invalid(`${count} slides instead of ${wanted}`);
-              const byNumber = new Map(answer.sections.map((s) => [s.sectionNumber, s]));
-              const sections = group.map(({ section: planned, sectionNumber }, i): Section => {
-                const section =
-                  byNumber.get(sectionNumber) ??
-                  invalid("a missing or repeated section number. Include section " + sectionNumber);
-                return {
-                  title: planned.title,
-                  learningObjectives: objectives(planned.objectives),
-                  slides: planRows(section.slides, passages).map((slide, j) =>
-                    slide.layout === "title" && !(opens && !i && !j)
-                      ? { ...slide, layout: "sectionDivider" as const }
-                      : slide,
-                  ),
-                };
-              });
-              if (opens) checkCover(sections);
-              const accepted = await previous;
-              return distinct(sections, canRetry, accepted?.seen);
-            },
-          },
-          linked,
-        );
-      });
+            linked,
+          );
+        },
+        serial,
+      );
       return {
         sections: parts.flatMap((part) => part.sections),
         neededSlideCount: needed > MAX_DECK_SLIDES ? needed : undefined,

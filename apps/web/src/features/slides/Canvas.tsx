@@ -12,6 +12,7 @@ import { EditableText, scale, type TextTools } from "./EditableText";
 import type { SlideDoc } from "../../lib/workspace";
 import { previewSlide } from "./deck";
 import { SlidePreview } from "../../components/studio/SlidePreview";
+import { measureEquation } from "../../components/studio/VisualPreview";
 
 const labels = {
   title: "Slide title",
@@ -149,7 +150,7 @@ export function Canvas({
   const toolbar = useRef<HTMLDivElement>(null);
   const values = fields(slide);
   const preview = previewSlide(slide);
-  const pages = slidePresentation.layout(preview, theme);
+  const pages = slidePresentation.layout(preview, theme, measureEquation);
   const boxes = targets(pages, values);
   const index =
     typeof position === "number"

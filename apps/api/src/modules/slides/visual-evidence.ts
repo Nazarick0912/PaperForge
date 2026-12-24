@@ -1,0 +1,36 @@
+import type { SlideVisual } from "@paperforge/shared";
+import type { Evidence } from "./slide-evidence.js";
+import { measurementSupport } from "./slide-precision.js";
+
+export function visualMeasurementsSupported(
+  visual: SlideVisual,
+  cited: { data: Partial<Evidence["data"]> }[],
+) {
+  if (!cited.length) return false;
+  const supported = measurementSupport(cited, true);
+  switch (visual.kind) {
+    case "figure":
+      return supported(visual.altText);
+    case "maths":
+      return supported(visual.block.latex);
+    case "code":
+      return supported(visual.block.text);
+    case "diagram":
+      return visual.labels.every(supported);
+    case "table": {
+      const units = visual.header.map((label) => /\(([%\p{L}°µ/²³]+)\)\s*$/u.exec(label)?.[1]);
+      return (
+        visual.header.every(supported) &&
+        visual.rows.every((row) =>
+          row.every((cell, i) => {
+            // Compare a bare value with the unit the lecturer will see above it.
+            const unit = units[i];
+            return unit && /^(?:≈\s*)?[-+−]?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?$/u.test(cell.trim())
+              ? supported(cell + " " + unit)
+              : supported(cell);
+          }),
+        )
+      );
+    }
+  }
+}

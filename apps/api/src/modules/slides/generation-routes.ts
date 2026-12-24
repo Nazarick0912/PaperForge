@@ -21,7 +21,10 @@ import {
 } from "../../services/ai/evidence.js";
 import { createSlideGeneration } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
-import { createCompatibleSlideGeneration } from "./compatible-generation.js";
+import {
+  createCompatibleSlideGeneration,
+  createGeminiSlideGeneration,
+} from "./compatible-generation.js";
 import { generationDeadlineMs } from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import { createGeminiDeckGenerator } from "./gemini-deck.js";
@@ -40,6 +43,10 @@ export interface SlideAuthoringDependencies {
 // The studio waits 610 seconds. A long outline takes several model calls.
 const OUTLINE_DEADLINE_MS = 600_000;
 
+const geminiConsent = z.strictObject({
+  mode: z.enum(["funded", "free-tier"]),
+  sendExtractedText: z.literal(true),
+});
 const buildDeckRequest = z.strictObject({
   outline: SlideOutlineSchema,
   otherSlides: z.string().max(400).array().max(MAX_DECK_SLIDES).optional(),
@@ -78,7 +85,7 @@ export function createSlideGenerationRoutes(
   const generation =
     suppliedGeneration ??
     createSlideGeneration(
-      compatible ? createCompatibleSlideGeneration(model) : undefined,
+      compatible ? createCompatibleSlideGeneration(model, sources) : undefined,
       config.AI_EVIDENCE_CHARACTERS,
     );
   const enabled =
@@ -88,6 +95,22 @@ export function createSlideGenerationRoutes(
         ? config.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED
         : config.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED));
   const ai = enabled && transport && createGeminiDeckGenerator(transport, sources);
+  const gemini =
+    !compatible &&
+    enabled &&
+    transport &&
+    createSlideGeneration(
+      createGeminiSlideGeneration(transport, sources),
+      config.AI_EVIDENCE_CHARACTERS,
+    );
+  function consentedGeneration(mode: "funded" | "free-tier") {
+    if (!gemini || mode !== (freeTier ? "free-tier" : "funded"))
+      throw new ServiceError(
+        "PROVIDER_UNAVAILABLE",
+        "Slide generation settings changed. Reload and check the selected provider.",
+      );
+    return gemini;
+  }
   const refineWording = enabled && suppliedRefiner;
   const hosts = new Set([`${config.HOST}:${config.PORT}`]);
   if (config.NODE_ENV === "development") hosts.add("127.0.0.1:5173");
@@ -279,9 +302,15 @@ export function createSlideGenerationRoutes(
     "/generate-outline",
     limit,
     handle(
-      SlideGenerationConfigSchema,
-      (input, signal, c) => generateOutline(generation, input, signal, c),
-      false,
+      z.union([
+        SlideGenerationConfigSchema,
+        geminiConsent.extend({ config: SlideGenerationConfigSchema }),
+      ]),
+      (input, signal, c) =>
+        "mode" in input
+          ? generateOutline(consentedGeneration(input.mode), input.config, signal, c)
+          : generateOutline(generation, input, signal, c),
+      "deck",
       OUTLINE_DEADLINE_MS,
     ),
   );
@@ -291,6 +320,7 @@ export function createSlideGenerationRoutes(
     handle(
       z.union([
         buildDeckRequest,
+        buildDeckRequest.extend(geminiConsent.shape),
         z.strictObject({
           mode: z.enum(["free-tier", "funded", "openai-compatible"]),
           config: SlideGenerationConfigSchema,
@@ -306,6 +336,7 @@ export function createSlideGenerationRoutes(
       ]),
       async (input, signal) => {
         if (!("mode" in input)) return generateDeck(generation, input, signal);
+        if ("outline" in input) return generateDeck(consentedGeneration(input.mode), input, signal);
         if (
           !ai ||
           input.mode !== (compatible ? "openai-compatible" : freeTier ? "free-tier" : "funded")

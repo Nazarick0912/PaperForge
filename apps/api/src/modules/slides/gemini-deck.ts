@@ -66,7 +66,7 @@ const responseJsonSchema = {
   },
 };
 
-/** The deck has no pictures yet, so the text must not point at one. */
+/** Text-only slides must stand on their own. */
 export const TEXT_ONLY =
   "The slides contain text only. Never refer to a figure, diagram, chart, table or image as if the class can see it. Notes may mention one from the source only when the evidence gives its page or slide number, and must name that number.";
 
@@ -137,6 +137,11 @@ function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
       : [...new Set(cited.map((entry) => entry.citation))].join("\n"),
     subtitle: previous?.layout === row.layout ? previous.subtitle : undefined,
   };
+  const visual = previous?.layout === "titleAndContent" ? previous.visual : undefined;
+  if (visual) {
+    if (row.layout !== "titleAndContent") invalid("a layout that cannot keep the visual");
+    base.sourceReferences = previous!.sourceReferences;
+  }
   const points = previous ? [...row.points] : [...new Set(row.points)];
   const right = previous ? [...(row.right ?? [])] : [...new Set(row.right)];
   if (row.example && !points.includes(row.example) && !right.includes(row.example)) {
@@ -157,6 +162,7 @@ function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
     ? {
         ...base,
         layout: row.layout,
+        ...(visual && { visual }),
         body: bullets(points, previous?.layout === row.layout ? previous.body : undefined),
       }
     : { ...base, layout: row.layout, subtitle: points.join("\n") };
