@@ -254,10 +254,11 @@
   font: 400 12.5px/1 var(--font-sans);
   container-type: inline-size;
 }
+/* Stay above a focused exam field, which has z-index 2. */
 .ed-item-strip:has(.ed-item-pill[data-phase="review"]) {
   position: sticky;
   bottom: 8px;
-  z-index: 1;
+  z-index: 3;
 }
 /* The strip floats over question text during review, so Sources needs its own surface. */
 .ed-item-strip:has(.ed-item-pill[data-phase="review"]) .ed-citation {

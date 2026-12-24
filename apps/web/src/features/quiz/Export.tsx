@@ -13,6 +13,22 @@ import { errorMessage, getWorkspace, toCanonical, type QuizDoc } from "../../lib
 type Format = PdfExportRequest["view"] | "moodle";
 type Preview = { html: string } | MoodlePreflight;
 
+type WarningGroup = { message: string; blocking: boolean; questions: number[] };
+function groupWarnings(warnings: MoodlePreflight["warnings"], doc: QuizAssessment) {
+  const groups = new Map<string, WarningGroup>();
+  for (const { message, questionId, blocking } of warnings) {
+    const index = doc.questions.findIndex(
+      (question) => question.id.toLowerCase() === questionId?.toLowerCase(),
+    );
+    const text = index < 0 ? message : message.replace(/^Q\d+ · /u, "");
+    const key = JSON.stringify([text, blocking, index < 0]);
+    const group = groups.get(key) ?? { message: text, blocking, questions: [] };
+    if (index >= 0 && !group.questions.includes(index)) group.questions.push(index);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
 export function QuizExport({
   doc,
   dirty,
@@ -149,32 +165,35 @@ export function QuizExport({
             <p className="font-semibold text-ed-warn">Fix these issues before exporting.</p>
           )}
           <ul className="mt-2 grid gap-2">
-            {warnings.map(({ message, questionId, blocking }, index) => {
-              const number = local.value.questions.findIndex(
-                (question) => question.id.toLowerCase() === questionId?.toLowerCase(),
-              );
-              const detail = number >= 0 ? message.replace(/^Q\d+ · /u, "") : message;
-              const text = blocking ? "Error: " + detail : detail;
-              return (
-                <li key={index}>
-                  {number >= 0 ? (
-                    <a
-                      href={"?q=" + encodeURIComponent(local.value.questions[number]!.id)}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        close();
-                        jump(local.value.questions[number]!.id);
-                      }}
-                      className="underline underline-offset-2"
-                    >
-                      Question {number + 1}: {text}
-                    </a>
-                  ) : (
-                    text
-                  )}
-                </li>
-              );
-            })}
+            {groupWarnings(warnings, local.value).map(({ message, blocking, questions }, index) => (
+              <li key={index}>
+                {blocking && "Error: "}
+                {message}
+                {questions.length > 0 && (
+                  <span className="mt-0.5 flex flex-wrap items-center gap-x-1 text-ed-ink-2">
+                    {questions.length === 1 ? "Question" : "Questions"}
+                    {questions.map((number) => {
+                      const { id } = local.value.questions[number]!;
+                      return (
+                        <a
+                          key={id}
+                          href={"?q=" + encodeURIComponent(id)}
+                          aria-label={"Go to question " + (number + 1)}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            close();
+                            jump(id);
+                          }}
+                          className="grid min-h-6 min-w-6 place-items-center font-medium text-ed-accent underline underline-offset-2 max-sm:min-h-11 max-sm:min-w-11"
+                        >
+                          {number + 1}
+                        </a>
+                      );
+                    })}
+                  </span>
+                )}
+              </li>
+            ))}
           </ul>
           {!blocking && (
             <Checkbox
