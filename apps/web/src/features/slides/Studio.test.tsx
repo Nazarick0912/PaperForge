@@ -272,9 +272,9 @@ it("keeps outline edits visible and attaches the waiting source back in deck set
   ]);
   open("/slides/new");
   await uploads.start();
+  click("Continue in background");
   await uploads.finish(0);
   await uploads.waitForJob(1);
-  click("Continue in background");
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
   await waitFor(() => expect(button("Draft 8 slides")).toBeEnabled());
   click("Draft 8 slides");
