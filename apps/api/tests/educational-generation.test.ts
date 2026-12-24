@@ -630,18 +630,13 @@ describe("PF-05.3-R1 acceptance regressions", () => {
     expect(QuizAssessmentSchema.safeParse(duplicate).success).toBe(false);
   });
 
-  it("OBS-53-04 rejects a passage without a suitable word", async () => {
+  it("OBS-53-04 rejects a passage without a suitable word", () => {
     const source = structuredClone(notes);
     source.id = "05310000-0000-4000-8000-000000000004";
     source.segments[0]!.text = "… — !!!";
     local.repositories.sources.save(source);
     const selection = { documentId: source.id, segmentId: source.segments[0]!.id };
-    await expect(
-      createQuizGeneration().generateQuiz({
-        config: { ...quizConfig, sourceReferences: [selection] },
-        instructionalSources: resolve(selection),
-      }),
-    ).rejects.toMatchObject({ code: "SOURCE_UNUSABLE" });
+    expect(() => resolve(selection)).toThrow(expect.objectContaining({ code: "SOURCE_UNUSABLE" }));
   });
 
   it("OBS-53-05 aggregates current group and leaf references while preserving root citations", async () => {

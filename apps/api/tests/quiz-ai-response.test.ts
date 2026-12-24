@@ -17,10 +17,7 @@ import {
   QuizAiProviderResponseSchema,
   type QuizAiProviderResponse,
 } from "../src/modules/quiz/quiz-ai-response.js";
-import {
-  MAX_GENERATION_TEXT_SEGMENTS,
-  resolveInstructionalContext,
-} from "../src/services/ai/evidence.js";
+import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 
 const fixtures = createServiceFixtures();
@@ -739,17 +736,18 @@ describe("AI quiz provider-facing JSON Schema", () => {
     expect(converted.questions[4]).not.toHaveProperty("answer.guidance");
   });
 
+  it("checks long citation lists against issued aliases during conversion", () => {
+    const response = changedQuestion(0, {
+      citations: Array.from({ length: 33 }, (_, i) => "e" + (i + 1)),
+    });
+    expect(QuizAiProviderResponseSchema.safeParse(response).success).toBe(true);
+    expect(() => convertQuizAiResponse(response, makePlan())).toThrow(/unknown or repeated/);
+  });
   // The provider schema deliberately omits these bounds and semantic refinements.
   it.each([
     { name: "an empty question array", response: { questions: [] } },
     { name: "an undersized MCQ option list", response: changedQuestion(0, { options: ["Stack"] }) },
     { name: "an empty citation list", response: changedQuestion(0, { citations: [] }) },
-    {
-      name: "an oversized citation list",
-      response: changedQuestion(0, {
-        citations: Array.from({ length: MAX_GENERATION_TEXT_SEGMENTS + 1 }, (_, i) => `e${i + 1}`),
-      }),
-    },
     { name: "an invalid slot alias", response: changedQuestion(0, { slot: "slot-1" }) },
     {
       name: "an invalid citation alias",

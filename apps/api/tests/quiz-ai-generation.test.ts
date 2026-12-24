@@ -20,10 +20,7 @@ import {
   MAX_QUIZ_AI_RESPONSE_BYTES,
   type QuizAiProviderResponse,
 } from "../src/modules/quiz/quiz-ai-response.js";
-import {
-  MAX_GENERATION_TEXT_LENGTH,
-  resolveInstructionalContext,
-} from "../src/services/ai/evidence.js";
+import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createQuizGeneration } from "../src/services/ai/quiz-generation.js";
 import { ServiceError } from "../src/services/errors.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
@@ -244,10 +241,10 @@ describe("offline AI quiz generation adapter", () => {
     expect(prompt.contents).toContain(notes.segments[1]!.text);
   });
 
-  it("admits native text from a partial source without leaking excluded evidence or storage keys", async () => {
+  it("admits mixed readings from a partial source without leaking excluded evidence or storage keys", async () => {
     const source = persistEnrichedSource(local);
     const saved = local.repositories.sources.get(source.id);
-    const reference = { documentId: source.id, segmentId: source.segments[0]!.id };
+    const references = source.segments.map((s) => ({ documentId: source.id, segmentId: s.id }));
     const settings: QuizGenerationConfig = {
       ...config,
       sourceReferences: [{ documentId: source.id }],
@@ -267,12 +264,18 @@ describe("offline AI quiz generation adapter", () => {
     });
 
     const quiz = await makeDraftGenerator(provider)(settings);
-    expect(quiz.sourceReferences).toEqual([reference]);
-    expect(quiz.questions[0]?.sourceReferences).toEqual([reference]);
+    expect(quiz.sourceReferences).toEqual(references);
+    expect(quiz.questions[0]?.sourceReferences).toEqual(references);
 
     const prompt = provider.mock.calls[0]![0];
     expect(JSON.parse(prompt.contents)).toMatchObject({
-      instructionalEvidence: [{ id: "e1", text: source.segments[0]!.text }],
+      instructionalEvidence: [
+        {
+          id: "e1",
+          reading: "partly AI-read",
+          text: source.segments[0]!.text + "\nQ1\nQ1 ≈ 73\nQ1 was exactly 73.",
+        },
+      ],
     });
     const wire = JSON.stringify(prompt);
     expect(saved?.originalFileKey).toBeTruthy();
@@ -282,7 +285,6 @@ describe("offline AI quiz generation adapter", () => {
       source.fileName,
       saved!.originalFileKey!,
       "Visual estimate",
-      "exactly 73",
       "Running header",
       "Synthetic interpretation",
       "Synthetic test original",
@@ -306,7 +308,7 @@ describe("offline AI quiz generation adapter", () => {
     await expect(makeDraftGenerator(provider)(settings)).rejects.toMatchObject({
       code: "INVALID_OUTPUT",
     });
-    expect(provider).toHaveBeenCalledTimes(2);
+    expect(provider).toHaveBeenCalledTimes(3);
   });
 
   it.each([
@@ -327,14 +329,17 @@ describe("offline AI quiz generation adapter", () => {
       name: "oversized object",
       response: changedQuestion(0, { explanation: "x".repeat(MAX_QUIZ_AI_RESPONSE_BYTES + 1) }),
     },
-  ])("rejects $name without retry or deterministic fallback", async ({ response }) => {
-    const provider = vi.fn<QuizAiProvider>().mockResolvedValue(response);
+  ])(
+    "rejects $name after one repair attempt without deterministic fallback",
+    async ({ response }) => {
+      const provider = vi.fn<QuizAiProvider>().mockResolvedValue(response);
 
-    await expect(makeDraftGenerator(provider)(config)).rejects.toMatchObject({
-      code: "INVALID_OUTPUT",
-    });
-    expect(provider).toHaveBeenCalledTimes(1);
-  });
+      await expect(makeDraftGenerator(provider)(config)).rejects.toMatchObject({
+        code: "INVALID_OUTPUT",
+      });
+      expect(provider).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("preserves a typed provider failure without retry or fallback", async () => {
     const failure = new ServiceError("PROVIDER_UNAVAILABLE", "Synthetic provider unavailable.");
@@ -409,19 +414,22 @@ describe("offline AI quiz generation adapter", () => {
     expect(provider).not.toHaveBeenCalled();
   });
 
-  it("rejects over-limit native evidence before dispatch", async () => {
+  it("dispatches a long document as bounded passages", async () => {
     const source = {
       ...notes,
       id: randomUUID(),
-      segments: [{ id: randomUUID(), text: "a".repeat(MAX_GENERATION_TEXT_LENGTH + 1) }],
+      segments: [{ id: randomUUID(), text: "a".repeat(24_000 + 1) }],
     };
     local.repositories.sources.save(source);
-    const provider = vi.fn<QuizAiProvider>();
-
-    await expect(
-      makeDraftGenerator(provider)({ ...config, sourceReferences: [{ documentId: source.id }] }),
-    ).rejects.toMatchObject({ code: "SOURCE_UNUSABLE" });
-    expect(provider).not.toHaveBeenCalled();
+    const provider = vi.fn<QuizAiProvider>().mockResolvedValue(providerResponse());
+    const quiz = await makeDraftGenerator(provider)({
+      ...config,
+      sourceReferences: [{ documentId: source.id }],
+    });
+    expect(quiz.sourceReferences).toEqual([
+      { documentId: source.id, segmentId: source.segments[0]!.id },
+    ]);
+    expect(provider).toHaveBeenCalledOnce();
   });
 
   it.each([

@@ -1,3 +1,4 @@
+import { generationDeadlineMs } from "./services/ai/operation.js";
 import { createEducationalExamServiceRuntime } from "./services/ai/exam-runtime.js";
 import type { AppEnv } from "./config/env.js";
 import { createIngestionRuntime, type LocalPersistence } from "./ingestion-runtime.js";
@@ -34,6 +35,7 @@ export function createAiRuntime(
 ) {
   const timeoutMs = env.AI_TIMEOUT_MS ?? 120000;
   const routeTimeoutMs = timeoutMs + 5000;
+  const generationTimeoutMs = generationDeadlineMs(timeoutMs);
   const client =
     env.AI_PROVIDER === "openai-compatible" || env.PAPERFORGE_VISION_MODE === "openai-compatible"
       ? configuredModel(env, shutdown)
@@ -111,7 +113,7 @@ export function createAiRuntime(
     generation: model
       ? {
           mode: model.provider,
-          timeoutMs: routeTimeoutMs,
+          timeoutMs: generationTimeoutMs,
           adapter: createEducationalExamServiceRuntime({
             env,
             usageLedger: local.usageLedger,
@@ -124,10 +126,10 @@ export function createAiRuntime(
     rewriteModel: model,
     sources,
     assessments,
-    timeoutMs: model ? routeTimeoutMs : undefined,
+    timeoutMs: model ? generationTimeoutMs : undefined,
     adapter: model
       ? createQuizAiGeneration({
-          limits: { maxQuestions: MAX_QUIZ_QUESTIONS, maxPromptBytes: 256 * 1024 },
+          limits: { maxQuestions: MAX_QUIZ_QUESTIONS, maxPromptBytes: 4 * 1024 * 1024 },
           provider: async (prompt, options) =>
             (
               await model.generate({

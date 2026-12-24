@@ -29,10 +29,7 @@ import {
 import { EducationalExamExpenditureGuard } from "../src/services/ai/exam-accounting.js";
 import { BlueprintExtractionExpenditureGuard } from "../src/services/ai/blueprint-accounting.js";
 import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
-import {
-  prepareNativeTextContext,
-  resolveInstructionalContext,
-} from "../src/services/ai/evidence.js";
+import { preparePilotEvidence, resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import {
   buildGeminiExamPrompt,
   GEMINI_EXAM_PROMPT_VERSION,
@@ -457,7 +454,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           (wireReq.body.generationConfig as Record<string, unknown>).responseJsonSchema,
         ).toBeDefined();
 
-        // Authoritative evidence isolation: only admitted native text left the local boundary
+        // Authoritative evidence isolation: only admitted passage text left the local boundary
         const contentsPartText = (
           wireReq.body.contents as Array<{ readonly parts: Array<{ readonly text: string }> }>
         )[0]!.parts[0]!.text;
@@ -467,13 +464,16 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             readonly text: string;
           }>;
         };
-        expect(parsedPromptPayload.instructionalEvidence).toStrictEqual([
-          { id: "e1", text: enriched.segments[0]!.text },
+        expect(parsedPromptPayload.instructionalEvidence).toMatchObject([
+          {
+            id: "e1",
+            reading: "partly AI-read",
+            text: enriched.segments[0]!.text + "\nQ1\nQ1 ≈ 73\nQ1 was exactly 73.",
+          },
         ]);
         const rawWire = JSON.stringify(wireReq.body);
         for (const excluded of [
           "Visual estimate",
-          "exactly 73",
           "Unresolved equation",
           "Running header",
           "Synthetic interpretation",
@@ -5182,7 +5182,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
   describe("PF-06.4C.2 — Targeted safety regressions (outbound validation, atomic source re-verification, failed interim accounting + late settlement, cross-operation exclusion)", () => {
     function buildAuthorizedOutboundRequest(blueprint: ExamBlueprint, abortSignal: AbortSignal) {
-      const admittedContext = prepareNativeTextContext(
+      const admittedContext = preparePilotEvidence(
         resolveInstructionalContext(
           [firstRef],
           local.repositories.sources,

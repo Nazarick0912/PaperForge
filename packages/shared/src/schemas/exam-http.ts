@@ -900,8 +900,8 @@ const ExamPlanSchema = ExamBlueprintSchema.refine((plan) => {
 
 const generationFields = {
   instructionalReferences: SourceReferenceListSchema.refine(
-    (references) => references.length >= 1 && references.length <= 32,
-    "Select between 1 and 32 instructional source references.",
+    (references) => references.length >= 1,
+    "Select at least one instructional source.",
   ),
   externalProviderAcknowledged: z.boolean().optional(),
   requestId: UuidV4Schema.optional(),
@@ -964,8 +964,8 @@ export type GenerateExamAssessmentRequest = z.infer<typeof GenerateExamAssessmen
 export const RecoverGeneratedExamRequestSchema = z.strictObject({
   blueprintId: UuidV4Schema,
   instructionalReferences: SourceReferenceListSchema.refine(
-    (references) => references.length >= 1 && references.length <= 32,
-    "Select between 1 and 32 instructional source references.",
+    (references) => references.length >= 1,
+    "Select at least one instructional source.",
   ),
   requestId: UuidV4Schema,
 });

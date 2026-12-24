@@ -60,7 +60,7 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Implemented, review pending**: Local accounts, session authentication, and per-user record ownership. See [ADR-0011](./docs/architecture/decisions/0011-local-accounts-and-ownership.md).
 
-**Implemented, review pending**. SQLite v16 stores derived source readiness, overviews, and searchable passages. [ADR-0012](./docs/architecture/decisions/0012-source-understanding.md) covers rebuilds, ownership, and consent for AI overviews. Keep citations tied to the immutable source.
+**Implemented, review pending**. SQLite v16 stores derived source readiness, overviews, and searchable passages. [ADR-0012](./docs/architecture/decisions/0012-source-understanding.md) covers rebuilds, ownership, and consent for AI overviews. Keep citations tied to the immutable source. Treat generation references as a scope. Use the issued passage packer for instructional evidence, including AI readings. Never impose a line count on the selection. Keep the Gemini exam pilot's separate wire and authorization checks.
 
 ## 4. Architecture Rules
 

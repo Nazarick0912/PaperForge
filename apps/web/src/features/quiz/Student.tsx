@@ -11,7 +11,7 @@ import {
 import { count as describeCount } from "../../components/studio/documents";
 import { formatMarks, quizMarks, type QuizDoc, type QuizQuestionDoc } from "../../lib/workspace";
 import { answer, correct, modelResponse, score, response, type Attempt } from "./scoring";
-import { Citation } from "./Citation";
+import { Citation } from "../../components/studio/Citation";
 import { useAttempt } from "./useAttempt";
 import { labels, letter } from "./questions";
 

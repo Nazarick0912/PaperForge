@@ -12,8 +12,6 @@ import type { SourceContext } from "../source-context.js";
 import type { RegenerateExamLeafInput } from "./index.js";
 import { textParagraphs } from "./operation.js";
 
-export const MAX_EXAM_DRAFT_BYTES = 512 * 1024;
-
 /** Keep application-owned IDs, section policies and ordered hierarchy in one construction path. */
 export function buildExamSections(
   blueprint: ExamBlueprint,

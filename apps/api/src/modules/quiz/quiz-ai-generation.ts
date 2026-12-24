@@ -1,3 +1,5 @@
+import { generateAssessmentWithRepair } from "../../services/ai/assessment-repair.js";
+import { missedSources } from "../../services/ai/passage-packing.js";
 import type { QuizGenerationService } from "../../services/ai/index.js";
 import { checkGenerationCancellation, invokeGeneration } from "../../services/ai/operation.js";
 import type { ServiceCallOptions } from "../../services/errors.js";
@@ -30,23 +32,27 @@ export function createQuizAiGeneration({
 
       const plan = buildQuizAiPrompt(input, promptLimits);
 
-      const response = await invokeGeneration(
-        (providerOptions) =>
-          provider(
-            {
-              systemInstruction: plan.providerPrompt.systemInstruction,
-              contents: plan.providerPrompt.contents,
-            },
-            providerOptions,
+      const evidence = [...plan.evidence.values()];
+      return generateAssessmentWithRepair({
+        kind: "quiz",
+        generate: (repair) =>
+          invokeGeneration(
+            (providerOptions) =>
+              provider(
+                {
+                  systemInstruction: plan.providerPrompt.systemInstruction + repair,
+                  contents: plan.providerPrompt.contents,
+                },
+                providerOptions,
+              ),
+            signal,
+            "The quiz provider failed.",
           ),
+        convert: (answer) => convertQuizAiResponse(answer, plan),
+        missedSources: (quiz) =>
+          missedSources(evidence, quiz.questions.length, quiz.sourceReferences),
         signal,
-        "The quiz provider failed.",
-      );
-
-      const quiz = convertQuizAiResponse(response, plan);
-      checkGenerationCancellation(signal);
-
-      return quiz;
+      });
     },
   };
 }

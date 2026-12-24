@@ -9,35 +9,28 @@ import {
 import { z } from "zod";
 import { ServiceError } from "../errors.js";
 import { uniqueEvidenceReferences } from "./evidence.js";
-import { buildExamSections, MAX_EXAM_DRAFT_BYTES } from "./exam-generation-rules.js";
+import { buildExamSections } from "./exam-generation-rules.js";
 import { type buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
-import { checkGenerationOutputSize, textParagraphs } from "./operation.js";
+import { checkAssessmentSize, textParagraphs } from "./operation.js";
 
-const question = z.string().trim().min(1).max(1_200);
-const answer = z.string().trim().min(1).max(2_000);
-const guidance = z.string().trim().min(1).max(1_200);
-function responseSchema(plan: ExamPrompt) {
-  return z.strictObject({
-    leaves: z
-      .array(
-        z.strictObject({
-          slot: z.string().refine((slot) => plan.slots.has(slot)),
-          question,
-          modelAnswer: answer,
-          markingGuidance: guidance,
-          criteria: z
-            .array(z.strictObject({ description: guidance, marksHundredths: MarkUnitsSchema }))
-            .max(6),
-          citations: z
-            .array(z.string().refine((id) => plan.references.has(id)))
-            .min(1)
-            .max(plan.references.size),
-        }),
-      )
-      .min(1)
-      .max(plan.slots.size),
-  });
-}
+const question = z.string().trim().min(1, "Text is required.").max(1_200);
+const answer = z.string().trim().min(1, "Text is required.").max(2_000);
+const responseSchema = z.strictObject({
+  leaves: z
+    .array(
+      z.strictObject({
+        slot: z.string(),
+        question,
+        modelAnswer: answer,
+        markingGuidance: question,
+        criteria: z
+          .array(z.strictObject({ description: question, marksHundredths: MarkUnitsSchema }))
+          .max(6),
+        citations: z.array(z.string()).min(1),
+      }),
+    )
+    .min(1),
+});
 
 export const GEMINI_EXAM_SCHEMA_VERSION = "exam-leaves-v1";
 export const MAX_GEMINI_EXAM_RESPONSE_BYTES = 64 * 1024;
@@ -91,11 +84,17 @@ export function convertGeminiExamResponse(
   } catch {
     throw new ServiceError("INVALID_OUTPUT", "The model returned invalid examination JSON.");
   }
-  const payload = responseSchema(plan).safeParse(json);
+  const payload = responseSchema.safeParse(json);
   if (!payload.success) {
+    const [issue] = payload.error.issues;
+    const detail = issue?.code === "unrecognized_keys" ? "Remove extra fields." : issue?.message;
     throw new ServiceError(
       "INVALID_OUTPUT",
       "The model returned examination content outside the response schema.",
+      {
+        repairInstruction:
+          `The answer failed schema validation at ${issue?.path.join(".") || "the root object"}. ${detail ?? ""}`.trimEnd(),
+      },
     );
   }
   const bySlotId = new Map<string, (typeof payload.data.leaves)[number]>();
@@ -105,12 +104,23 @@ export function convertGeminiExamResponse(
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The model returned an unknown or repeated examination slot.",
+        {
+          repairInstruction:
+            slotId !== undefined
+              ? `Slot ${leaf.slot} is repeated.`
+              : /^q[1-9]\d{0,3}$/u.test(leaf.slot)
+                ? `Slot ${leaf.slot} is unknown. Use a supplied slot.`
+                : "Use a supplied slot. The response has an unknown slot.",
+        },
       );
     }
     bySlotId.set(slotId, leaf);
   }
   if (bySlotId.size !== plan.slots.size) {
-    throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.");
+    const missing = [...plan.slots].filter(([, id]) => !bySlotId.has(id)).map(([alias]) => alias);
+    throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.", {
+      repairInstruction: `Include the missing examination slots: ${missing.join(", ")}.`,
+    });
   }
 
   const id = allocateId();
@@ -118,17 +128,24 @@ export function convertGeminiExamResponse(
   const sections = buildExamSections(plan.blueprint, allocateId, (slot) => {
     const leaf = bySlotId.get(slot.id)!;
     const admitted = new Set<string>();
-    const sourceReferences = leaf.citations.map((citation) => {
-      const reference = plan.references.get(citation);
-      if (!reference || admitted.has(citation)) {
-        throw new ServiceError(
-          "INVALID_OUTPUT",
-          "The model returned an unknown or repeated evidence citation.",
-        );
-      }
-      admitted.add(citation);
-      return reference;
-    });
+    const sourceReferences = uniqueEvidenceReferences(
+      leaf.citations.flatMap((citation) => {
+        const reference = plan.references.get(citation);
+        if (!reference || admitted.has(citation)) {
+          throw new ServiceError(
+            "INVALID_OUTPUT",
+            "The model returned an unknown or repeated evidence citation.",
+            {
+              repairInstruction: reference
+                ? `Slot ${leaf.slot} repeats evidence alias ${citation}.`
+                : `Slot ${leaf.slot} cites unknown evidence${/^e[1-9]\d{0,3}$/u.test(citation) ? ` alias ${citation}` : ""}.`,
+            },
+          );
+        }
+        admitted.add(citation);
+        return reference;
+      }),
+    );
     references.push(...sourceReferences);
     const modelAnswer = textParagraphs(leaf.modelAnswer);
     const guidance = textParagraphs(leaf.markingGuidance);
@@ -145,15 +162,17 @@ export function convertGeminiExamResponse(
               marksHundredths: criterion.marksHundredths,
             })),
           };
-    if (
-      marking.mode === "criteria" &&
-      marking.criteria.reduce((sum, item) => sum + BigInt(item.marksHundredths), 0n) !==
-        BigInt(slot.marksHundredths)
-    ) {
-      throw new ServiceError(
-        "INVALID_OUTPUT",
-        "The marking criteria do not add up to the confirmed marks.",
-      );
+    if (marking.mode === "criteria") {
+      const total = marking.criteria.reduce((sum, item) => sum + BigInt(item.marksHundredths), 0n);
+      if (total !== BigInt(slot.marksHundredths)) {
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The marking criteria do not add up to the confirmed marks.",
+          {
+            repairInstruction: `Slot ${leaf.slot} has criteria totaling ${total} hundredths of a mark. It requires ${slot.marksHundredths} hundredths. Correct the marks.`,
+          },
+        );
+      }
     }
     return {
       kind: "question",
@@ -181,6 +200,6 @@ export function convertGeminiExamResponse(
       "The generated examination failed validation against the blueprint or exam format.",
     );
   }
-  checkGenerationOutputSize(exam.data, MAX_EXAM_DRAFT_BYTES, "The generated exam");
+  checkAssessmentSize(exam.data, "The generated exam");
   return exam.data;
 }

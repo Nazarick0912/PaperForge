@@ -1,11 +1,14 @@
 import { UploadDialog } from "./Upload";
-import { useExcerpts, ExcerptPicker, type ExcerptState } from "./ExcerptPicker";
+import { useScope, ScopePicker, type ScopeState } from "./ScopePicker";
 import { useEntryState } from "./entry";
 import { useState, useMemo, useLayoutEffect, useRef, useId, type ReactNode } from "react";
 import { ChevronLeft, Library, Plus, X } from "lucide-react";
 import { useSearchParams, useLocation, useNavigate } from "react-router";
 import { sourceTitle, canUseForTeaching, useLibrary } from "../../lib/workspace";
-import { count, suggestTitle } from "./documents";
+import { sourceStatus, contentLabel } from "./sourceStatus";
+import { selectionLabel } from "./scope";
+import { Checkbox } from "./Controls";
+import { suggestTitle } from "./documents";
 import type { Doc, Source } from "../../lib/workspace";
 import { Button, IconButton, TextField, PageHeader, FormatBadge } from "./Controls";
 import { AddCourse } from "./AddCourse";
@@ -27,7 +30,7 @@ export function useSourceDetails(kind: Doc["kind"], template?: Source) {
   return {
     sources,
     selected,
-    excerpts: useExcerpts(selected),
+    scope: useScope(selected),
     setIds,
     title: name ?? suggestTitle(kind, template ?? selected[0], workspace.docs),
     courseCode: course ?? selected[0]?.courseCode ?? "",
@@ -128,16 +131,28 @@ export function Details({
     </section>
   );
 }
+export function ScopeConfirmation({ scope }: { scope: ScopeState }) {
+  return (
+    scope.confirmation && (
+      <Checkbox
+        className="text-sm"
+        label="Use the available material despite these gaps"
+        checked={scope.confirmation.checked}
+        onChange={(event) => scope.confirmation?.set(event.target.checked)}
+      />
+    )
+  );
+}
 export function SourceField({
   excludeId,
-  excerpts,
+  scope,
   selected,
   onChange,
   children,
 }: {
   excludeId?: string;
   selected: Source[];
-  excerpts: ExcerptState;
+  scope: ScopeState;
   onChange: (ids: string[]) => void;
   children?: ReactNode;
 }) {
@@ -160,7 +175,7 @@ export function SourceField({
       {selected.length ? (
         <ul className="divide-y divide-ed-line rounded-ed-control border border-ed-line bg-ed-surface">
           {selected.map((s) => {
-            const doc = excerpts.documents.find((d) => d.documentId === s.id);
+            const doc = scope.documents.find((d) => d.documentId === s.id);
             return (
               <li key={s.id} className="flex items-center gap-3 py-2 pr-1 pl-3">
                 <FormatBadge format={s.format} />
@@ -170,24 +185,27 @@ export function SourceField({
                     className="text-[13px] text-ed-ink-2"
                     items={[
                       s.courseCode,
-                      doc && doc.selected.size !== doc.items.length
-                        ? "Using " + doc.selected.size + " of " + doc.items.length + " excerpts"
-                        : count(doc?.items.length ?? s.segmentCount, "excerpt"),
+                      contentLabel(doc?.contentSummary ?? s.contentSummary),
+                      sourceStatus(s),
                     ]}
                   />
-                  {doc &&
-                    (doc.items.length ? (
-                      <button
-                        className="py-1 text-sm font-medium text-ed-accent hover:underline"
-                        onClick={() => setPicking(s)}
-                      >
-                        Choose excerpts
-                      </button>
-                    ) : (
-                      <p className="text-sm text-ed-warn">No native text available.</p>
-                    ))}
-                  {s.status === "partial" && (
-                    <p className="text-[13px] text-ed-warn">Check the extracted text.</p>
+                  {doc && (
+                    <>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-4 text-sm">
+                        <span>{selectionLabel(doc, doc.selected)}</span>
+                        <button
+                          className="py-1 font-medium text-ed-accent hover:underline"
+                          onClick={() => setPicking(s)}
+                        >
+                          Choose parts
+                        </button>
+                      </div>
+                      {!!doc.gaps.length && (
+                        <p className="text-[13px] text-ed-warn">
+                          Some material could not be read. {doc.gaps.join(" · ")}
+                        </p>
+                      )}
+                    </>
                   )}
                 </div>
                 <IconButton
@@ -210,14 +228,15 @@ export function SourceField({
         </button>
       )}
       {picking && (
-        <ExcerptPicker
-          excerpts={excerpts}
+        <ScopePicker
+          scope={scope}
           documentId={picking.id}
           title={sourceTitle(picking)}
           onClose={() => setPicking(undefined)}
         />
       )}
-      {excerpts.retry && <Button onClick={excerpts.retry}>Reload excerpts</Button>}
+      <ScopeConfirmation scope={scope} />
+      {scope.retry && <Button onClick={scope.retry}>Reload sources</Button>}
       {children}
       {uploading && (
         <UploadDialog

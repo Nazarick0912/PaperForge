@@ -49,7 +49,10 @@ export function SourceDetails({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [departure, setDeparture] = useState<(() => void) | null>(null);
-  const canCreate = useMemo(() => detail && canCreateFrom(detail.source), [detail]);
+  const canCreate = useMemo(
+    () => detail && canCreateFrom(detail.source, detail.readiness),
+    [detail],
+  );
   const dirty =
     mode === "metadata" &&
     (title.trim() !== sourceTitle(source) ||

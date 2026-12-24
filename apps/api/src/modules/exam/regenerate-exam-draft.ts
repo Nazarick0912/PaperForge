@@ -8,22 +8,22 @@ import {
 } from "@paperforge/shared";
 import {
   admittedReferenceValidator,
-  prepareNativeTextContext,
+  prepareEvidence,
   resolveInstructionalContext,
   uniqueEvidenceReferences,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
 import {
   createExamLeafRegenerationTask,
-  MAX_EXAM_DRAFT_BYTES,
   readExamRegenerationTarget,
   type ExamLeafRegenerationAdapter,
 } from "../../services/ai/exam-generation-rules.js";
 import type { RegenerateExamLeafInput } from "../../services/ai/index.js";
+import { questionQuery } from "../../services/ai/question-rewrite.js";
 import { createMockExamLeafRegeneration } from "../../services/ai/mock-exam.js";
 import {
   checkGenerationCancellation,
-  checkGenerationOutputSize,
+  checkAssessmentSize,
   invokeGeneration,
 } from "../../services/ai/operation.js";
 import { ServiceError, type ServiceCallOptions } from "../../services/errors.js";
@@ -53,12 +53,13 @@ export function createExamDraftRegenerator(
     if (input.instruction !== undefined && typeof input.instruction !== "string") {
       throw new ServiceError("INVALID_INPUT", "The regeneration instruction must be text.");
     }
-    const instructionalSources = prepareNativeTextContext(
+    const instructionalSources = prepareEvidence(
       resolveInstructionalContext(
         input.instructionalReferences,
         sources,
         blueprint?.structuralSourceReferences,
       ),
+      { query: questionQuery(target) + " " + (input.instruction ?? "") },
     );
     const validateReferences = admittedReferenceValidator(instructionalSources);
     const output = await invokeGeneration(
@@ -110,7 +111,7 @@ export function createExamDraftRegenerator(
         "The revised examination failed canonical validation.",
       );
     }
-    checkGenerationOutputSize(updated.data, MAX_EXAM_DRAFT_BYTES, "The revised exam");
+    checkAssessmentSize(updated.data, "The revised exam");
     checkGenerationCancellation(signal);
     return updated.data;
   };

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { generateAssessmentWithRepair } from "./assessment-repair.js";
 import { configuredModel } from "./openai-compatible-client.js";
 import type { StructuredModelClient } from "./structured-model.js";
 import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
@@ -27,6 +28,7 @@ import {
   verifyEducationalRequestAgainstAuthorization,
   type LiveEducationalExamAuthorization,
 } from "./exam-authorization.js";
+import { missedSources } from "./passage-packing.js";
 import type { InstructionalSourceReader } from "./evidence.js";
 import {
   createGuardedHydrogenExamTransport,
@@ -112,15 +114,22 @@ export function createEducationalExamServiceRuntime(
       generation: {
         async generateExam(input, options) {
           const plan = buildGeminiExamPrompt(input, { leaves: 64, sections: 16, nodes: 200 });
-          const result = await model.generate({
-            schemaName: "exam",
-            systemInstruction: plan.systemInstruction,
-            userText: plan.contents,
-            jsonSchema: buildGeminiExamResponseSchema(),
-            maxTextBytes: 256 * 1024,
+          return generateAssessmentWithRepair({
+            kind: "exam",
+            generate: (repair) =>
+              model.generate({
+                schemaName: "exam",
+                systemInstruction: plan.systemInstruction + repair,
+                userText: plan.contents,
+                jsonSchema: buildGeminiExamResponseSchema(),
+                maxTextBytes: 256 * 1024,
+                signal: options?.signal,
+              }),
+            convert: ({ text }) => convertGeminiExamResponse(text, plan, randomUUID),
+            missedSources: (exam) =>
+              missedSources(plan.passages, plan.slots.size, exam.sourceReferences),
             signal: options?.signal,
           });
-          return convertGeminiExamResponse(result.text, plan, randomUUID);
         },
       },
     };

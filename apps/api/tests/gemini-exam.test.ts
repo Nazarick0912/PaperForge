@@ -330,7 +330,7 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     expectCounts(1);
   });
 
-  it("exposes only the admitted native evidence of a whole enriched document", async () => {
+  it("exposes compact passage evidence of a whole enriched document", async () => {
     const source = persistEnrichedSource(local);
     const transport = vi.fn<GeminiExamTransport>(async () => reply());
     const draft = await createExamDraftGenerator(
@@ -340,13 +340,16 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     const request = JSON.parse(transport.mock.calls[0]![0].contents) as {
       instructionalEvidence: unknown;
     };
-    expect(request.instructionalEvidence).toStrictEqual([
-      { id: "e1", text: source.segments[0]!.text },
+    expect(request.instructionalEvidence).toMatchObject([
+      {
+        id: "e1",
+        reading: "partly AI-read",
+        text: source.segments[0]!.text + "\nQ1\nQ1 ≈ 73\nQ1 was exactly 73.",
+      },
     ]);
     const wire = JSON.stringify(transport.mock.calls[0]?.[0]);
     for (const excluded of [
       "Visual estimate",
-      "exactly 73",
       "Unresolved equation",
       "Running header",
       "Synthetic interpretation",
@@ -355,9 +358,9 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
       "image/png",
     ])
       expect(wire).not.toContain(excluded);
-    expect(draft.sourceReferences).toEqual([
-      { documentId: source.id, segmentId: source.segments[0]!.id },
-    ]);
+    expect(draft.sourceReferences).toEqual(
+      source.segments.map((s) => ({ documentId: source.id, segmentId: s.id })),
+    );
   });
 
   it("preserves the first saved exam if a later conversion produces the same assessment ID", async () => {
@@ -384,7 +387,7 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     expectCounts(1);
   });
 
-  it("rejects amended evidence and oversized serialized input before dispatch", async () => {
+  it("rejects amended evidence and packs long text under the serialized limit", async () => {
     const transport = vi.fn<GeminiExamTransport>(async () => reply());
     const adapter = createGeminiExamGeneration({ transport });
     const context = resolveInstructionalContext([first], local.repositories.sources);
@@ -399,6 +402,7 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_INPUT" });
     const source = structuredClone(notes);
+    expect(transport).not.toHaveBeenCalled();
     source.id = idFor(61);
     source.segments[0]!.text = "界".repeat(11_000);
     local.repositories.sources.save(source);
@@ -410,9 +414,12 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
         blueprint: blueprint(),
         instructionalReferences: [{ ...first, documentId: source.id }],
       }),
-    ).rejects.toMatchObject({ code: "INVALID_INPUT", message: expect.stringContaining("32 KiB") });
-    expect(transport).not.toHaveBeenCalled();
-    expectCounts(0);
+    ).resolves.toMatchObject({ kind: "exam" });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(Buffer.byteLength(JSON.stringify(transport.mock.calls[0]![0]))).toBeLessThanOrEqual(
+      32 * 1024,
+    );
+    expectCounts(1);
   });
 
   it("rejects a blueprint over the provisional leaf limit before dispatch", async () => {

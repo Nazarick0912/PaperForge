@@ -94,7 +94,7 @@ export function QuizComposer() {
   const defaultMarksHundredths = readMarks(marks);
   const config = QuizGenerationConfigSchema.safeParse({
     title: title.trim(),
-    sourceReferences: details.excerpts.references,
+    sourceReferences: details.scope.references,
     questionCounts: Object.fromEntries(
       kinds.filter((kind) => counts[kind] > 0).map((kind) => [kind, counts[kind]]),
     ),
@@ -107,8 +107,8 @@ export function QuizComposer() {
     ? "Use a course code of up to 32 characters."
     : !selected.length
       ? "Choose at least one source."
-      : details.excerpts.problem
-        ? details.excerpts.problem
+      : details.scope.problem
+        ? details.scope.problem
         : !title.trim()
           ? "Give your quiz a title."
           : !total
@@ -250,7 +250,7 @@ export function QuizComposer() {
             </button>
           </p>
         )}
-        <SourceField excerpts={details.excerpts} selected={selected} onChange={setIds} />
+        <SourceField scope={details.scope} selected={selected} onChange={setIds} />
         <Details kind="Quiz" details={details} disabled={!!creation}>
           <TextField
             label="Topic focus"

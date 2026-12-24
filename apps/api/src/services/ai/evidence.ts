@@ -5,6 +5,14 @@ import {
   type SourceReference,
 } from "@paperforge/shared";
 import type { createRepositories } from "../../infrastructure/database/repositories.js";
+import { DEFAULT_EVIDENCE_CHARACTERS } from "../../config/env.js";
+import {
+  packPassages,
+  scopedPassages,
+  type Candidate,
+  type EvidencePassage,
+  type PackOptions,
+} from "./passage-packing.js";
 import { ServiceError } from "../errors.js";
 import {
   resolveSourceContext,
@@ -12,26 +20,26 @@ import {
   type SourceContext,
 } from "../source-context.js";
 
-export const MAX_GENERATION_TEXT_LENGTH = 24_000;
-export const MAX_GENERATION_TEXT_SEGMENTS = 32;
+type Sources = ReturnType<typeof createRepositories>["sources"];
+export type InstructionalSourceReader = Pick<Sources, "get"> &
+  Partial<Pick<Sources, "rankPassages">>;
 
-export type InstructionalSourceReader = Pick<
-  ReturnType<typeof createRepositories>["sources"],
-  "get"
->;
+export class UnusableSelection extends ServiceError {
+  constructor(name: string) {
+    super("SOURCE_UNUSABLE", "Choose a different part of " + name + " or upload a clearer copy.");
+  }
+}
 
 interface IssuedContextRecord {
   readonly context: SourceContext;
-  /**
-   * Canonical authoritative original instructional selection attested by `resolveInstructionalContext`
-   * (lowercase UUIDs, first-occurrence deduplicated, preserving exact order, whole-document vs
-   * segment-level scope, and any excluded references before native-text projection).
-   */
   readonly originalSelection: readonly SourceReference[];
+  readonly candidates: Candidate[][];
+  readonly gaps: string[];
+  readonly rank?: Sources["rankPassages"];
+  readonly packed?: boolean;
 }
 
-// Only the persisted resolver and this module's native-text projection can issue evidence.
-// The private copy never shares nested data with the issued object or an adapter.
+// Only the persisted resolver and its narrowing projection can issue evidence.
 const issuedContexts = new WeakMap<SourceContext, IssuedContextRecord>();
 
 function normalizeCanonicalReference(reference: SourceReference): SourceReference {
@@ -65,13 +73,32 @@ export function canonicalizeInstructionalSelection(
 
 function issueContext(
   context: SourceContext,
-  originalSelection: readonly SourceReference[],
+  record: Omit<IssuedContextRecord, "context">,
 ): SourceContext {
-  issuedContexts.set(context, {
-    context: structuredClone(context),
-    originalSelection: structuredClone(originalSelection),
-  });
+  issuedContexts.set(context, { ...record, context: structuredClone(context) });
   return context;
+}
+
+function requireIssued(context: SourceContext) {
+  const trusted = issuedContexts.get(context);
+  if (!trusted || !isDeepStrictEqual(trusted.context, context)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Use an intact instructional context issued from persisted sources.",
+    );
+  }
+  return trusted;
+}
+
+export function requireGapConfirmation(context: SourceContext, accepted: boolean) {
+  const { gaps } = requireIssued(context);
+  if (!accepted && gaps.length)
+    throw new ServiceError(
+      "SOURCE_UNUSABLE",
+      "Some material could not be read in " +
+        gaps.join(", ") +
+        ". Confirm use of the available material or choose other parts.",
+    );
 }
 
 /**
@@ -79,14 +106,7 @@ function issueContext(
  * (or projected) `SourceContext`. Rejects caller-constructed, cloned, or mutated contexts.
  */
 export function getAuthoritativeOriginalSelection(context: SourceContext): SourceReference[] {
-  const trusted = issuedContexts.get(context);
-  if (trusted === undefined || !isDeepStrictEqual(trusted.context, context)) {
-    throw new ServiceError(
-      "INVALID_INPUT",
-      "Use an intact instructional context issued from persisted sources.",
-    );
-  }
-  return structuredClone(trusted.originalSelection) as SourceReference[];
+  return structuredClone(requireIssued(context).originalSelection) as SourceReference[];
 }
 
 function requireNonStructuralSources(
@@ -130,24 +150,40 @@ export function resolveInstructionalContext(
       cause,
     });
   }
+  const empty = documents.find((d) => d.status === "unusable");
+  if (empty) throw new UnusableSelection(empty.fileName);
   const resolved = resolveSourceContext(selection.data, documents);
   if (!resolved.ok) {
     throw new ServiceError("SOURCE_UNUSABLE", "The instructional selection could not be resolved.");
   }
+  const gaps: string[] = [];
+  const byId = new Map(documents.map((document) => [document.id, document]));
+  const candidates = resolved.context.sources.map((source, i) => {
+    const document = byId.get(source.document.id)!;
+    const scope = scopedPassages(document, source, i + 1);
+    if (!scope.candidates.length) throw new UnusableSelection(document.fileName);
+    if (scope.gaps.length) gaps.push(document.fileName + " (" + scope.gaps.join(", ") + ")");
+    return scope.candidates;
+  });
   return issueContext(
-    resolved.context,
-    canonicalizeInstructionalSelection(resolved.context.requestedReferences),
+    { ...resolved.context, hasPartialSources: gaps.length > 0 },
+    {
+      originalSelection: canonicalizeInstructionalSelection(resolved.context.requestedReferences),
+      candidates,
+      gaps,
+      rank: sources.rankPassages?.bind(sources),
+    },
   );
 }
 
 function requireInstructionalSelection(
   references: readonly SourceReference[],
-  context: SourceContext,
+  original: readonly SourceReference[],
 ): void {
-  const requested = new Set(context.requestedReferences.map(referenceKey));
+  const requested = new Set(original.map(referenceKey));
   if (
     requested.size !== references.length ||
-    !references.every((ref) => requested.has(referenceKey(ref)))
+    !references.every((ref) => requested.delete(referenceKey(ref)))
   ) {
     throw new ServiceError(
       "INVALID_INPUT",
@@ -187,12 +223,22 @@ export function admittedReferenceValidator(
   };
 }
 
-export function nativeTextPassages(context: SourceContext) {
-  return context.sources.flatMap((source) =>
-    source.selectedSegments.map((segment) => ({
-      text: segment.text,
-      reference: { documentId: source.document.id, segmentId: segment.id },
-    })),
+export function evidencePassages(context: SourceContext): EvidencePassage[] {
+  const record = requireIssued(context);
+  if (!record.packed) throw new ServiceError("INVALID_INPUT", "Prepare evidence before using it.");
+  return structuredClone(
+    record.candidates
+      .flat()
+      .map(({ ordinal, source, sectionIndex, section, location, origin, text, references }) => ({
+        ordinal,
+        source,
+        sectionIndex,
+        section,
+        location,
+        origin,
+        text,
+        references,
+      })),
   );
 }
 
@@ -207,142 +253,127 @@ export function uniqueEvidenceReferences(
   return [...unique.values()];
 }
 
-function nativeTextIds(context: ResolvedSourceEntry["structuredContext"]) {
-  return (
-    context &&
-    new Set(
-      context.segmentEvidence
-        .filter((evidence) => evidence.kind === "text" && evidence.origin === "native")
-        .map((evidence) => evidence.segmentId.toLowerCase()),
-    )
-  );
-}
-
-/** Rewrites can use partial excerpts. A missing explicit selection is distinct from no usable text. */
 export function rewriteEvidence(
   sources: InstructionalSourceReader,
   defaults: readonly SourceReference[],
   selectedSourceIds?: readonly string[],
+  query = "",
+  budget = DEFAULT_EVIDENCE_CHARACTERS,
 ): string[] | undefined {
-  const selection: readonly SourceReference[] =
-    selectedSourceIds?.map((documentId) => ({ documentId })) ?? defaults;
-  const scopes = new Map<string, Set<string>>();
-  for (const ref of selection) {
-    const id = ref.documentId.toLowerCase();
-    const scope = scopes.get(id) ?? new Set<string>();
-    scope.add(ref.segmentId?.toLowerCase() ?? "");
-    scopes.set(id, scope);
+  const requested = selectedSourceIds?.map((documentId) => ({ documentId })) ?? defaults;
+  const available = new Set<string>();
+  for (const id of new Set(requested.map((r) => r.documentId.toLowerCase()))) {
+    const source = sources.get(id);
+    if (!source && selectedSourceIds) return;
+    if (source && source.document.status !== "unusable") available.add(id);
   }
-  const excerpts: string[] = [];
-  let remaining = MAX_GENERATION_TEXT_LENGTH;
-  for (const [id, scope] of scopes) {
-    if (!selectedSourceIds && (!remaining || excerpts.length >= MAX_GENERATION_TEXT_SEGMENTS))
-      break;
-    const doc = sources.get(id)?.document;
-    if (!doc && selectedSourceIds) return undefined;
-    if (!doc || (doc.status !== "ready" && doc.status !== "partial")) continue;
-    const native = nativeTextIds(doc.ingestion);
-    for (const segment of doc.segments) {
-      if (!remaining || excerpts.length >= MAX_GENERATION_TEXT_SEGMENTS) break;
-      const key = segment.id.toLowerCase();
-      if ((!scope.has("") && !scope.has(key)) || (native && !native.has(key))) continue;
-      const text = segment.text
-        .trim()
-        .slice(0, remaining)
-        .replace(/[\uD800-\uDBFF]$/, "");
-      if (text) {
-        excerpts.push(text);
-        remaining -= text.length;
-      }
-    }
+  const selection = uniqueEvidenceReferences(
+    requested.filter((ref) => available.has(ref.documentId.toLowerCase())),
+  );
+  if (!selection.length) return [];
+  try {
+    const context = prepareEvidence(resolveInstructionalContext(selection, sources), {
+      query,
+      focus: false,
+      budget,
+    });
+    return evidencePassages(context).map(
+      (p) => (p.origin === "native" ? "" : "[AI-read] ") + p.text,
+    );
+  } catch (error) {
+    if (error instanceof UnusableSelection) return [];
+    throw error;
   }
-  return excerpts;
 }
 
-/**
- * Prepare resolved context for the native-text capability. Bounds count whole segments
- * and UTF-16 code units of verbatim text. An over-limit selection is rejected in full.
- */
-export function prepareNativeTextContext(
+export function preparePilotEvidence(
   context: SourceContext,
-  options: {
+  options: { structuralReferences?: readonly SourceReference[] } = {},
+) {
+  // Reserve space for the bounded blueprint, schema and instructions under the 32 KiB limit.
+  return prepareEvidence(context, { ...options, maxWireBytes: 21 * 1024 });
+}
+
+export function prepareEvidence(
+  context: SourceContext,
+  options: PackOptions & {
     readonly selection?: readonly SourceReference[];
     readonly structuralReferences?: readonly SourceReference[];
   } = {},
 ): SourceContext {
-  const trusted = issuedContexts.get(context);
-  if (trusted === undefined || !isDeepStrictEqual(trusted.context, context)) {
-    throw new ServiceError(
-      "INVALID_INPUT",
-      "Use an intact instructional context issued from persisted sources.",
-    );
-  }
+  const trusted = requireIssued(context);
   if (options.selection !== undefined) {
-    requireInstructionalSelection(options.selection, trusted.context);
+    requireInstructionalSelection(options.selection, trusted.originalSelection);
   }
   if (options.structuralReferences !== undefined) {
     requireNonStructuralSources(
-      new Set(trusted.context.sources.map((source) => source.document.id.toLowerCase())),
+      new Set(trusted.originalSelection.map((ref) => ref.documentId.toLowerCase())),
       options.structuralReferences,
     );
   }
+  if (trusted.packed && !options.maxWireBytes) return context;
+  const scores = new Map<string, Map<number, number>>();
+  if (options.query && trusted.rank) {
+    const ids = trusted.context.sources.map((s) => s.document.id);
+    const scoped = trusted.context.sources.some((s) => s.selectionScope !== "document")
+      ? trusted.candidates.flatMap((group, i) =>
+          group.map(({ ordinal, text }) => ({ sourceId: ids[i]!, ordinal, text })),
+        )
+      : undefined;
+    for (const { sourceId, ordinal, score } of trusted.rank(ids, options.query, scoped)) {
+      const id = sourceId.toLowerCase();
+      const ranks = scores.get(id) ?? new Map();
+      ranks.set(ordinal, score);
+      scores.set(id, ranks);
+    }
+  }
+  const groups = packPassages(
+    trusted.candidates,
+    scores,
+    options.budget ?? DEFAULT_EVIDENCE_CHARACTERS,
+    options,
+  );
   const sources: ResolvedSourceEntry[] = [];
   const requestedReferences: SourceReference[] = [];
-  let textLength = 0;
-  let segmentCount = 0;
-
-  for (const source of trusted.context.sources) {
-    const native = nativeTextIds(source.structuredContext);
-    const selectedSegments = source.selectedSegments.filter(
-      (segment) => native === undefined || native.has(segment.id.toLowerCase()),
-    );
-    if (selectedSegments.length === 0) {
-      continue;
-    }
-
-    segmentCount += selectedSegments.length;
-    for (const segment of selectedSegments) {
-      textLength += segment.text.length;
-    }
-    if (segmentCount > MAX_GENERATION_TEXT_SEGMENTS || textLength > MAX_GENERATION_TEXT_LENGTH) {
-      throw new ServiceError(
-        "SOURCE_UNUSABLE",
-        `Select at most ${MAX_GENERATION_TEXT_SEGMENTS} native text segments totaling at most ${MAX_GENERATION_TEXT_LENGTH} UTF-16 code units.`,
-      );
-    }
-
+  const candidates: Candidate[][] = [];
+  for (const [index, group] of groups.entries()) {
+    if (!group.length) continue;
+    const source = trusted.context.sources[index]!;
     const documentId = source.document.id;
-    const coversWholeDocument =
-      source.selectionScope === "document" &&
-      selectedSegments.length === source.selectedSegments.length;
-    if (coversWholeDocument) {
-      requestedReferences.push({ documentId });
-    } else {
-      for (const segment of selectedSegments) {
-        requestedReferences.push({ documentId, segmentId: segment.id });
-      }
+    const texts = new Map<string, string>();
+    for (const passage of group) {
+      for (const { id, text } of passage.parts)
+        texts.set(id, texts.has(id) ? texts.get(id) + "\n" + text : text);
     }
+    const selectedSegments = source.selectedSegments.flatMap((segment) => {
+      const text = texts.get(segment.id);
+      return text === undefined ? [] : [{ ...structuredClone(segment), text }];
+    });
+    const complete =
+      source.selectionScope === "document" &&
+      group.length === trusted.candidates[index]!.length &&
+      group.every((p, i) => p.text === trusted.candidates[index]![i]!.text) &&
+      selectedSegments.length === source.selectedSegments.length;
+    if (complete) requestedReferences.push({ documentId });
+    else
+      for (const segment of selectedSegments)
+        requestedReferences.push({ documentId, segmentId: segment.id });
     sources.push({
       document: { ...source.document },
-      selectedSegments: structuredClone(selectedSegments),
-      selectionScope: coversWholeDocument ? "document" : "segments",
+      selectedSegments,
+      selectionScope: complete ? "document" : "segments",
       warnings: [],
     });
+    candidates.push(group);
   }
-
-  if (sources.length === 0) {
-    throw new ServiceError("SOURCE_UNUSABLE", "Select at least one usable native text segment.");
-  }
-
-  // Propagate the resolver-attested original selection through native-text projection so
-  // downstream authorization boundaries enforce the exact original selection without leaking
-  // excluded references or metadata into the projected external provider context.
+  if (!sources.length) throw new UnusableSelection(trusted.context.sources[0]!.document.fileName);
   return issueContext(
+    { requestedReferences, sources, hasPartialSources: trusted.context.hasPartialSources },
     {
-      requestedReferences,
-      sources,
-      hasPartialSources: sources.some((source) => source.document.status === "partial"),
+      candidates,
+      originalSelection: trusted.originalSelection,
+      gaps: trusted.gaps,
+      packed: true,
     },
-    trusted.originalSelection,
   );
 }

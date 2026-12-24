@@ -22,7 +22,7 @@ import {
   type QuizQuestionDoc,
 } from "../../lib/workspace";
 import { AnswerFields, type Change } from "./AnswerFields";
-import { Citation } from "./Citation";
+import { Citation } from "../../components/studio/Citation";
 import { asType, discardedAnswerFields, kinds, labels, readMarks, savedQuiz } from "./questions";
 
 type Props = {

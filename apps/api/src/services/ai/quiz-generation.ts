@@ -10,14 +10,15 @@ import {
 import { ServiceError } from "../errors.js";
 import {
   admittedReferenceValidator,
-  nativeTextPassages,
-  prepareNativeTextContext,
+  evidencePassages,
+  prepareEvidence,
   uniqueEvidenceReferences,
 } from "./evidence.js";
+import { interleavePassages } from "./passage-packing.js";
 import type { QuizGenerationService } from "./index.js";
 import {
   checkGenerationCancellation,
-  checkGenerationOutputSize,
+  checkAssessmentSize,
   invokeGeneration,
   textExcerpt,
   textParagraphs,
@@ -25,7 +26,6 @@ import {
 
 type QuizGeneration = Pick<QuizGenerationService, "generateQuiz">;
 export const MAX_QUIZ_QUESTIONS = 64;
-const MAX_QUIZ_BYTES = 256 * 1024;
 const MATCHING = { caseSensitive: false, trimWhitespace: true };
 
 function promptWord(passage: string) {
@@ -44,7 +44,7 @@ function promptWord(passage: string) {
     const omitted = tail.length < before.length;
     const lead = `${omitted ? "…" : ""}${tail.trim()}`;
     const excerpt = `${omitted ? "…" : ""}${textExcerpt(text.slice(before.length - tail.length), omitted ? 239 : 240)}`;
-    return { answerWord: word[0], cue: lead ? `follows “${lead}”` : "opens the excerpt", excerpt };
+    return { answerWord: word[0], cue: lead ? `follows “${lead}”` : "opens the passage", excerpt };
   }
   throw new ServiceError(
     "SOURCE_UNUSABLE",
@@ -55,7 +55,7 @@ function promptWord(passage: string) {
 function createMockQuizGeneration(allocateId: () => string = randomUUID): QuizGeneration {
   return {
     async generateQuiz({ config, instructionalSources }) {
-      const passages = nativeTextPassages(instructionalSources);
+      const passages = interleavePassages(evidencePassages(instructionalSources));
       const questions: QuizQuestion[] = [];
       for (const kind of QuizQuestionKindSchema.options) {
         const count = config.questionCounts[kind] ?? 0;
@@ -72,7 +72,7 @@ function createMockQuizGeneration(allocateId: () => string = randomUUID): QuizGe
             ...(config.targetDifficulty === undefined
               ? {}
               : { difficulty: config.targetDifficulty }),
-            sourceReferences: [passage.reference],
+            sourceReferences: passage.references,
             explanation: textParagraphs(`The word that ${cue} is “${answerWord}”.`),
           };
           switch (kind) {
@@ -129,15 +129,15 @@ function createMockQuizGeneration(allocateId: () => string = randomUUID): QuizGe
                   : {
                       ...base,
                       kind,
-                      prompt: textParagraphs("Summarize the excerpt in one sentence.", excerpt),
+                      prompt: textParagraphs("Summarize the passage in one sentence.", excerpt),
                       explanation: textParagraphs(
-                        "Compare the summary with the points in the cited excerpt.",
+                        "Compare the summary with the points in the cited passage.",
                       ),
                       answer: {
                         mode: "modelAnswer",
                         modelAnswer: context,
                         guidance: textParagraphs(
-                          "Credit a brief summary that accurately reflects the excerpt.",
+                          "Credit a brief summary that accurately reflects the passage.",
                         ),
                       },
                     },
@@ -179,8 +179,9 @@ export function createQuizGeneration(
           `Request at most ${MAX_QUIZ_QUESTIONS} quiz questions.`,
         );
       }
-      const instructionalSources = prepareNativeTextContext(input.instructionalSources, {
+      const instructionalSources = prepareEvidence(input.instructionalSources, {
         selection: config.data.sourceReferences,
+        query: config.data.topicFocus,
       });
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
@@ -198,7 +199,7 @@ export function createQuizGeneration(
           "The generated quiz failed canonical validation or configuration conformity.",
         );
       }
-      checkGenerationOutputSize(quiz.data, MAX_QUIZ_BYTES, "The generated quiz");
+      checkAssessmentSize(quiz.data, "The generated quiz");
       validateReferences(quiz.data.sourceReferences);
       for (const question of quiz.data.questions) {
         validateReferences(question.sourceReferences, true);

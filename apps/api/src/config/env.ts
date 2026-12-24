@@ -15,6 +15,7 @@ export const DEV_ACCOUNT_DEFAULTS = {
 export const VISION_MODES = ["native-only", "mock", "live", "openai-compatible"] as const;
 export type VisionMode = (typeof VISION_MODES)[number];
 
+export const DEFAULT_EVIDENCE_CHARACTERS = 60_000;
 export const AI_PROVIDERS = ["mock", "gemini", "openai-compatible"] as const;
 export type AiProvider = (typeof AI_PROVIDERS)[number];
 
@@ -195,6 +196,10 @@ const envSchema = z
         .regex(/^[1-8]$/, "Expected a concurrency of 1 through 8")
         .transform(Number)
         .optional(),
+    ),
+    AI_EVIDENCE_CHARACTERS: z.preprocess(
+      emptyToUndefined,
+      z.string().regex(/^\d+$/).transform(Number).pipe(z.int().min(1_500).max(200_000)).optional(),
     ),
     AI_TIMEOUT_MS: z.preprocess(
       emptyToUndefined,

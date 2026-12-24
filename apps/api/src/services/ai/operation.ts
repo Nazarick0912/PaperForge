@@ -1,4 +1,10 @@
+import type { Assessment } from "@paperforge/shared";
 import { ServiceError, type ServiceCallOptions } from "../errors.js";
+
+// The studio waits 310 seconds for a request, including any second model call.
+export function generationDeadlineMs(timeoutMs = 120_000) {
+  return Math.min(2 * timeoutMs + 5000, 305_000);
+}
 
 export function checkGenerationCancellation(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -22,6 +28,17 @@ export async function invokeGeneration<T>(
     if (cause instanceof ServiceError) throw cause;
     throw new ServiceError("INTERNAL_ERROR", failureMessage, { cause });
   }
+}
+
+// Expanded citations repeat across questions. Reserve half the editor's 16 MiB limit for edits.
+export function checkAssessmentSize(value: Assessment, label: string) {
+  const contentBytes = (value.kind === "quiz" ? 256 : 512) * 1024;
+  checkGenerationOutputSize(value, 8 * 1024 * 1024, label);
+  const content = JSON.stringify(value, (key, item: unknown) =>
+    key === "sourceReferences" ? [] : item,
+  );
+  if (Buffer.byteLength(content) > contentBytes)
+    throw new ServiceError("INVALID_OUTPUT", label + " exceeds the content limit.");
 }
 
 export function checkGenerationOutputSize(value: unknown, maxBytes: number, label: string): void {

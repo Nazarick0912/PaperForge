@@ -41,6 +41,17 @@ export const SlideOutlineSlideSchema = z.strictObject({
     "Planned slide summary must contain non-whitespace content",
   ).optional(),
   layout: SlideLayoutKindSchema.optional(),
+  passageSlices: z
+    .array(
+      z.strictObject({
+        documentId: UuidV4Schema,
+        ordinal: z.int().nonnegative(),
+        length: z.int().positive(),
+      }),
+    )
+    .min(1)
+    .max(4)
+    .optional(),
   sourceReferences: SourceReferenceListSchema,
 });
 

@@ -15,11 +15,13 @@ import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import { SLIDE_INTENT_HEADER, SLIDE_INTENT_VALUE } from "./persistence-routes.js";
 import {
   resolveInstructionalContext,
+  prepareEvidence,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
-import { createSlideGeneration } from "../../services/ai/slide-generation.js";
+import { createSlideGeneration, outlineEvidence } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { createCompatibleSlideGeneration } from "./compatible-generation.js";
+import { generationDeadlineMs } from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import { createGeminiDeckGenerator } from "./gemini-deck.js";
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
@@ -82,7 +84,7 @@ export function createSlideGenerationRoutes(
   const hosts = new Set([`${config.HOST}:${config.PORT}`]);
   if (config.NODE_ENV === "development") hosts.add("127.0.0.1:5173");
   const limit = bodyLimit({
-    maxSize: 256 * 1024,
+    maxSize: 1536 * 1024,
     onError: (c) =>
       createErrorResponse(
         c,
@@ -94,7 +96,7 @@ export function createSlideGenerationRoutes(
 
   function handle<T, R extends object>(
     schema: z.ZodType<T>,
-    generate: (data: T, signal: AbortSignal) => Promise<R>,
+    generate: (data: T, signal: AbortSignal, c: Context) => Promise<R>,
     external: boolean | "deck" = false,
   ) {
     return async (c: Context) => {
@@ -125,16 +127,32 @@ export function createSlideGenerationRoutes(
           "Check the slide settings and selected sources.",
         );
       }
-      const live =
-        (compatible && external !== true) ||
-        (external === "deck" &&
-          typeof parsed.data === "object" &&
-          parsed.data !== null &&
-          "mode" in parsed.data);
+      const directDeck =
+        external === "deck" &&
+        typeof parsed.data === "object" &&
+        parsed.data !== null &&
+        "mode" in parsed.data;
+      const live = (compatible && external !== true) || directDeck;
       if (live && origin !== `http://${host}`)
         return createErrorResponse(c, 403, "HTTP_ERROR", "Open the slide generator in PaperForge.");
       try {
-        return c.json(await generate(parsed.data, c.req.raw.signal));
+        const signal = c.req.raw.signal;
+        if (!compatible || external === true || directDeck)
+          return c.json(await generate(parsed.data, signal, c));
+        const deadline = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(generationDeadlineMs(config.AI_TIMEOUT_MS)),
+        ]);
+        try {
+          return c.json(await generate(parsed.data, deadline, c));
+        } catch (error) {
+          if (
+            deadline.aborted ||
+            !(error instanceof ServiceError && error.code === "INVALID_OUTPUT")
+          )
+            throw error;
+          return c.json(await generate(parsed.data, deadline, c));
+        }
       } catch (error) {
         if (!(error instanceof ServiceError)) throw error;
         if (compatible && error.code === "PROVIDER_UNAVAILABLE")
@@ -183,11 +201,28 @@ export function createSlideGenerationRoutes(
   type SlideService = ReturnType<typeof createSlideGeneration>;
   type OutlineRequest = z.infer<typeof SlideGenerationConfigSchema>;
   type DeckRequest = z.infer<typeof buildDeckRequest>;
-  const generateOutline = (service: SlideService, input: OutlineRequest, signal: AbortSignal) =>
+  const generateOutline = (
+    service: SlideService,
+    input: OutlineRequest,
+    signal: AbortSignal,
+    c: Context,
+  ) =>
     service.generateSlideOutline(
       {
         config: input,
-        instructionalSources: resolveInstructionalContext(input.sourceReferences, sources),
+        instructionalSources: prepareEvidence(
+          resolveInstructionalContext(input.sourceReferences, sources),
+          {
+            query: input.topicFocus ?? input.learningObjectives?.join(" "),
+            focus: !!input.topicFocus,
+            budget: config.AI_EVIDENCE_CHARACTERS,
+            onCoverage: (rows) =>
+              c.header(
+                "X-PaperForge-Coverage",
+                JSON.stringify(rows.map((r) => [r.covered, r.selected])),
+              ),
+          },
+        ),
       },
       { signal },
     );
@@ -197,7 +232,10 @@ export function createSlideGenerationRoutes(
       {
         outline: input.outline,
         theme: input.theme,
-        instructionalSources: context,
+        instructionalSources: prepareEvidence(context, {
+          ...outlineEvidence(input.outline),
+          budget: config.AI_EVIDENCE_CHARACTERS,
+        }),
       },
       { signal },
     );
@@ -245,8 +283,8 @@ export function createSlideGenerationRoutes(
   routes.post(
     "/generate-outline",
     limit,
-    handle(SlideGenerationConfigSchema, (input, signal) =>
-      generateOutline(generation, input, signal),
+    handle(SlideGenerationConfigSchema, (input, signal, c) =>
+      generateOutline(generation, input, signal, c),
     ),
   );
   routes.post(

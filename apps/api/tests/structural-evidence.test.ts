@@ -8,10 +8,7 @@ import {
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
-import {
-  prepareNativeTextContext,
-  resolveInstructionalContext,
-} from "../src/services/ai/evidence.js";
+import { prepareEvidence, resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import {
   resolveStructuralContext,
   prepareStructuralEvidence,
@@ -62,7 +59,7 @@ describe("structural source authority", () => {
     const generic = resolveSourceContext(refs, [doc]);
     if (!generic.ok) throw new Error("Invalid fixture");
     const issued = resolve();
-    expect(() => prepareNativeTextContext(issued)).toThrow();
+    expect(() => prepareEvidence(issued)).toThrow();
     const instructional = resolveInstructionalContext(refs, reader);
     const prepared = prepareStructuralEvidence(issued);
     prepared.entries[0]!.segment.text = "changed";
@@ -71,7 +68,7 @@ describe("structural source authority", () => {
     for (const ctx of [
       generic.context,
       instructional,
-      prepareNativeTextContext(instructional),
+      prepareEvidence(instructional),
       structuredClone(resolve()),
       issued,
     ]) {
@@ -216,19 +213,19 @@ describe("structural preparation budgets", () => {
     doc.warnings.push({ code: "OTHER_LIMITATION", message: "x".repeat(MAX_STRUCTURAL_BYTES) });
     expect(setup(doc).prepare).toThrow(expect.objectContaining({ code: "SOURCE_UNUSABLE" }));
   });
-  it("keeps the 32-segment and 24,000-unit instructional boundaries independent", () => {
+  it("packs instructional sources independently of structural limits", () => {
     const example = examples.find((e) => e.key === "S11")!;
     expect(setup(example.source).prepare().entryCount).toBe(44);
     for (const source of [example.source, paper(["x".repeat(24001)])]) {
       const { refs, reader } = setup(source);
-      expect(() => prepareNativeTextContext(resolveInstructionalContext(refs, reader))).toThrow(
-        expect.objectContaining({ code: "SOURCE_UNUSABLE" }),
-      );
+      expect(
+        prepareEvidence(resolveInstructionalContext(refs, reader)).sources[0]!.selectedSegments
+          .length,
+      ).toBeGreaterThan(0);
     }
     const { refs, reader } = setup(paper(Array<string>(32).fill("x".repeat(750))));
     expect(
-      prepareNativeTextContext(resolveInstructionalContext(refs, reader)).sources[0]!
-        .selectedSegments,
+      prepareEvidence(resolveInstructionalContext(refs, reader)).sources[0]!.selectedSegments,
     ).toHaveLength(32);
   });
 });

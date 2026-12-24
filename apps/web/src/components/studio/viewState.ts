@@ -8,7 +8,7 @@ export function validView(name: string, value: unknown, initial: unknown) {
   switch (name) {
     case "scroll":
       return record(value) && Number.isFinite(value.top) && Number.isFinite(value.left);
-    case "excerpts":
+    case "scope":
       return record(value) && Object.values(value).every(lines);
     case "ids":
     case "excluded":

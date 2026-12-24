@@ -91,7 +91,11 @@ export function createCompatibleBlueprintController(
       const deadline = AbortSignal.timeout(timeoutMs);
       const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
       try {
-        const pending = extract([{ documentId }], { guidance, signal });
+        const pending = extract([{ documentId }], {
+          guidance,
+          signal,
+          allowSupplementalEvidence: true,
+        });
         active = pending;
         const candidate = await pending;
         const result: ExamBlueprintExtractionResponse = {

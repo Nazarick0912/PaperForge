@@ -23,6 +23,7 @@ import {
 import { exportFilename } from "@paperforge/shared";
 import { Link, useLocation } from "react-router";
 import { AddCourse } from "./AddCourse";
+import { contentLabel, sourceStatus } from "./sourceStatus";
 import { count, moduleIcons } from "./documents";
 import {
   refreshForExport,
@@ -239,8 +240,8 @@ export function SourcePicker({
                   className="text-[13px] text-ed-ink-2"
                   items={[
                     source.courseCode,
-                    count(source.segmentCount, "excerpt"),
-                    source.status === "partial" && "Check source",
+                    contentLabel(source.contentSummary),
+                    sourceStatus(source),
                   ]}
                 />
               </span>

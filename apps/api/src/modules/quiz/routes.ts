@@ -9,11 +9,7 @@ import {
   registerQuestionRewrite,
   type RewriteDependencies,
 } from "../../routes/question-rewrite.js";
-import {
-  MAX_GENERATION_TEXT_LENGTH,
-  MAX_GENERATION_TEXT_SEGMENTS,
-  type InstructionalSourceReader,
-} from "../../services/ai/evidence.js";
+import { UnusableSelection, type InstructionalSourceReader } from "../../services/ai/evidence.js";
 import type { QuizGenerationService } from "../../services/ai/index.js";
 import { ServiceError } from "../../services/errors.js";
 import {
@@ -22,7 +18,7 @@ import {
   type QuizDraftAssessmentsWriter,
 } from "./generate-quiz-draft.js";
 
-const MAX_QUIZ_REQUEST_BYTES = 16 * 1024;
+const MAX_QUIZ_REQUEST_BYTES = 512 * 1024;
 const QUIZ_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_CONCURRENT_QUIZ_REQUESTS = 4;
 const CANCELLED_MESSAGE = "Quiz generation was cancelled or exceeded its time limit.";
@@ -112,7 +108,10 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
 
       const parsed = QuizGenerationConfigSchema.safeParse(body.data);
 
-      if (!parsed.success) {
+      if (
+        !parsed.success ||
+        Buffer.byteLength(JSON.stringify({ ...parsed.data, sourceReferences: [] })) > 16 * 1024
+      ) {
         return createErrorResponse(
           c,
           400,
@@ -121,7 +120,15 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
         );
       }
 
-      const quiz = await generateQuizDraft(parsed.data, { signal });
+      const quiz = await generateQuizDraft(parsed.data, {
+        signal,
+        budget: config.AI_EVIDENCE_CHARACTERS,
+        onCoverage: (rows) =>
+          c.header(
+            "X-PaperForge-Coverage",
+            JSON.stringify(rows.map((r) => [r.covered, r.selected])),
+          ),
+      });
 
       if (signal.aborted) {
         return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
@@ -149,11 +156,21 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
               c,
               422,
               "HTTP_ERROR",
-              `Select saved sources containing usable native text, with at most ${MAX_GENERATION_TEXT_SEGMENTS} segments and ${MAX_GENERATION_TEXT_LENGTH.toLocaleString("en-US")} UTF-16 code units.`,
+              error instanceof UnusableSelection
+                ? error.message
+                : "Choose a readable source or upload a clearer copy.",
             );
 
           case "CANCELLED":
             return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
+
+          case "INVALID_OUTPUT":
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The AI returned an invalid quiz. Generate the quiz again.",
+            );
 
           case "PROVIDER_UNAVAILABLE":
             return createErrorResponse(

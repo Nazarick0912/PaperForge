@@ -18,7 +18,6 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence, runAsOwner } from "../src/infrastructure/database/index.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
-import { MAX_GENERATION_TEXT_LENGTH } from "../src/services/ai/evidence.js";
 import { textParagraphs } from "../src/services/ai/operation.js";
 import {
   StructuredModelError,
@@ -427,7 +426,7 @@ it("bounds default evidence, tolerates stale references and replaces defaults wi
   const other = {
     ...source,
     id: randomUUID(),
-    segments: [{ id: randomUUID(), text: "x".repeat(30000) }],
+    segments: [{ id: randomUUID(), text: "x".repeat(90000) }],
   };
   mcq.sourceReferences = [{ documentId: randomUUID() }, { documentId: other.id }];
   asOwner(() => {
@@ -440,7 +439,7 @@ it("bounds default evidence, tolerates stale references and replaces defaults wi
   asOwner(() => assessments.save(quiz));
   expect((await post()).status).toBe(200);
   expect(generate.mock.calls.map(([r]) => JSON.parse(r.userText).untrustedData.evidence)).toEqual([
-    ["x".repeat(MAX_GENERATION_TEXT_LENGTH)],
+    Array<string>(40).fill("x".repeat(1500)),
     ["Solve for x.", "Unselected text"],
     [],
   ]);
@@ -554,4 +553,16 @@ it.each(["disconnect", "deadline"])("propagates %s to the active model request",
   const response = await post(undefined, undefined, { signal: controller.signal });
   expect(response.status).toBe(408);
   expect(generate).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a draft's selected lines even if a legacy question references the whole source", async () => {
+  const generate = vi.fn(async (r: StructuredModelRequest) => successful(r));
+  const { post, quiz, mcq, source, asOwner, assessments } = workspace(generate);
+  quiz.sourceReferences = mcq.sourceReferences;
+  mcq.sourceReferences = [{ documentId: source.id }];
+  asOwner(() => assessments.save(quiz));
+  expect((await post()).status).toBe(200);
+  expect(JSON.parse(generate.mock.calls[0]![0].userText).untrustedData.evidence).toEqual([
+    "Solve for x.",
+  ]);
 });

@@ -1,7 +1,6 @@
 import { moduleIcons } from "./documents";
-import type { SourceDocument } from "@paperforge/shared";
+import type { SourceDocument, SourceRetrieval } from "@paperforge/shared";
 import { Link, useNavigate } from "react-router";
-import { maxCharacters, nativeExcerpts } from "./excerpts";
 
 const actions = [
   { label: "Create exam", path: "/exams/new", Icon: moduleIcons.exam },
@@ -9,10 +8,9 @@ const actions = [
   { label: "Create slides", path: "/slides/new", Icon: moduleIcons.slides },
 ];
 
-export function canCreateFrom(source: SourceDocument) {
+export function canCreateFrom(source: SourceDocument, readiness?: SourceRetrieval["readiness"]) {
   return (
-    source.status !== "unusable" &&
-    nativeExcerpts(source).some(({ text }) => text.length <= maxCharacters)
+    source.status !== "unusable" && readiness?.state !== "unusable" && source.segments.length > 0
   );
 }
 

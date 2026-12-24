@@ -8,16 +8,15 @@ import {
   type QuizTextMatchingPolicy,
 } from "@paperforge/shared";
 import { z } from "zod";
+import { uniqueEvidenceReferences } from "../../services/ai/evidence.js";
 import {
-  MAX_GENERATION_TEXT_SEGMENTS,
-  uniqueEvidenceReferences,
-} from "../../services/ai/evidence.js";
-import { checkGenerationOutputSize, textParagraphs } from "../../services/ai/operation.js";
+  checkAssessmentSize,
+  checkGenerationOutputSize,
+  textParagraphs,
+} from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import type { QuizAiPromptPlan } from "./quiz-ai-prompt.js";
 
-// Local converter ceiling matches the current canonical quiz service size limit.
-// A future shared transport may impose a smaller provider-response limit.
 export const MAX_QUIZ_AI_RESPONSE_BYTES = 256 * 1024;
 
 const MATCHING_POLICY: QuizTextMatchingPolicy = {
@@ -25,17 +24,15 @@ const MATCHING_POLICY: QuizTextMatchingPolicy = {
   trimWhitespace: true,
 };
 
-const nonemptyText = z.string().refine((value) => value.trim().length > 0);
+const nonemptyText = z.string().refine((value) => value.trim().length > 0, "Text is required.");
+const shortSlotAlias = /^q[1-9]\d{0,3}$/u;
 
 const acceptedAnswers = z.array(nonemptyText).min(1);
 
 const questionFields = {
   slot: z.string().regex(/^q[1-9][0-9]*$/u),
   explanation: nonemptyText,
-  citations: z
-    .array(z.string().regex(/^e[1-9][0-9]*$/u))
-    .min(1)
-    .max(MAX_GENERATION_TEXT_SEGMENTS),
+  citations: z.array(z.string()).min(1),
 };
 
 const mcqSchema = z
@@ -84,7 +81,10 @@ const fillInBlankSchema = z.strictObject({
       before: z.string(),
       after: z.string(),
     })
-    .refine(({ before, after }) => before.trim().length > 0 || after.trim().length > 0),
+    .refine(
+      ({ before, after }) => before.trim().length > 0 || after.trim().length > 0,
+      "Text is required.",
+    ),
   acceptedAnswers,
 });
 
@@ -105,12 +105,18 @@ const shortAnswerSchema = z.strictObject({
   ]),
 });
 
-const providerQuestionSchema = z.discriminatedUnion("kind", [
-  mcqSchema,
-  trueFalseSchema,
-  fillInBlankSchema,
-  shortAnswerSchema,
-]);
+const providerQuestionSchema = z
+  .discriminatedUnion("kind", [mcqSchema, trueFalseSchema, fillInBlankSchema, shortAnswerSchema])
+  .superRefine((question, ctx) => {
+    if (question.citations.some((alias) => !/^e[1-9]\d*$/u.test(alias))) {
+      const slot = shortSlotAlias.test(question.slot) ? `Slot ${question.slot}` : "A quiz slot";
+      ctx.addIssue({
+        code: "custom",
+        path: ["citations"],
+        message: `${slot} cites unknown evidence.`,
+      });
+    }
+  });
 
 export const QuizAiProviderResponseSchema = z.strictObject({
   questions: z.array(providerQuestionSchema).min(1),
@@ -182,9 +188,15 @@ function parseProviderResponse(response: unknown): QuizAiProviderResponse {
     const parsed = QuizAiProviderResponseSchema.safeParse(data);
 
     if (!parsed.success) {
+      const [issue] = parsed.error.issues;
+      const detail = issue?.code === "unrecognized_keys" ? "Remove extra fields." : issue?.message;
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The quiz provider response does not match the response schema.",
+        {
+          repairInstruction:
+            `The answer failed schema validation at ${issue?.path.join(".") || "the root object"}. ${detail ?? ""}`.trimEnd(),
+        },
       );
     }
 
@@ -218,6 +230,13 @@ export function convertQuizAiResponse(
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The quiz provider returned an unknown or repeated question slot.",
+        {
+          repairInstruction: slot
+            ? `Slot ${question.slot} is repeated.`
+            : shortSlotAlias.test(question.slot)
+              ? `Slot ${question.slot} is unknown. Use a supplied slot.`
+              : "Use a supplied slot. The response has an unknown slot.",
+        },
       );
     }
 
@@ -225,6 +244,9 @@ export function convertQuizAiResponse(
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The quiz provider returned a question kind inconsistent with its slot.",
+        {
+          repairInstruction: `Slot ${question.slot} has kind ${question.kind}. It requires kind ${slot.kind}.`,
+        },
       );
     }
 
@@ -232,7 +254,14 @@ export function convertQuizAiResponse(
   }
 
   if (bySlot.size !== plan.slots.size) {
-    throw new ServiceError("INVALID_OUTPUT", "The quiz provider omitted a required question slot.");
+    const missing = [...plan.slots.keys()].filter((slot) => !bySlot.has(slot));
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "The quiz provider omitted a required question slot.",
+      {
+        repairInstruction: `Include the missing quiz slots: ${missing.join(", ")}.`,
+      },
+    );
   }
 
   const questions: QuizQuestion[] = [];
@@ -242,20 +271,27 @@ export function convertQuizAiResponse(
 
     const seenAliases = new Set<string>();
 
-    const sourceReferences = question.citations.map((alias) => {
-      const evidence = plan.evidence.get(alias);
+    const sourceReferences = uniqueEvidenceReferences(
+      question.citations.flatMap((alias) => {
+        const evidence = plan.evidence.get(alias);
 
-      if (!evidence || seenAliases.has(alias)) {
-        throw new ServiceError(
-          "INVALID_OUTPUT",
-          "The quiz provider returned an unknown or repeated evidence citation.",
-        );
-      }
+        if (!evidence || seenAliases.has(alias)) {
+          throw new ServiceError(
+            "INVALID_OUTPUT",
+            "The quiz provider returned an unknown or repeated evidence citation.",
+            {
+              repairInstruction: evidence
+                ? `Slot ${slotId} repeats evidence alias ${alias}.`
+                : `Slot ${slotId} cites unknown evidence${/^e[1-9]\d{0,3}$/u.test(alias) ? ` alias ${alias}` : ""}.`,
+            },
+          );
+        }
 
-      seenAliases.add(alias);
+        seenAliases.add(alias);
 
-      return evidence.reference;
-    });
+        return evidence.references;
+      }),
+    );
 
     const base = {
       id: allocateId(),
@@ -351,7 +387,7 @@ export function convertQuizAiResponse(
     );
   }
 
-  checkGenerationOutputSize(quiz.data, MAX_QUIZ_AI_RESPONSE_BYTES, "The generated quiz");
+  checkAssessmentSize(quiz.data, "The generated quiz");
 
   return quiz.data;
 }

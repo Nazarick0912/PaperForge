@@ -268,14 +268,14 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(2);
 });
 
-it("returns a restored outline to settings when removing a source widens the excerpt selection", async () => {
+it("returns a restored outline to settings when a selected source disappears", async () => {
   const other = id();
   const documents = [documentId, other].map((sourceId, index) => ({
     id: sourceId,
     fileName: "Source " + (index + 1) + ".pdf",
     format: "pdf",
     status: "ready",
-    segments: Array.from({ length: 40 }, () => ({ id: id(), text: "An excerpt" })),
+    segments: Array.from({ length: 40 }, () => ({ id: id(), text: "A passage" })),
     warnings: [],
   }));
   let available = documents;
@@ -297,21 +297,19 @@ it("returns a restored outline to settings when removing a source widens the exc
   const path = "/slides/new?source=" + documentId + "&source=" + other;
   const key = id();
   const page = open(path, key);
-  await screen.findAllByText("Using 16 of 40 excerpts");
+  await screen.findAllByText("Whole document");
   click("Draft 8 slides");
   await screen.findByText("Edit outline");
   expect(request("generate-outline").sourceReferences).toEqual(
-    documents.flatMap((doc) =>
-      doc.segments.slice(0, 16).map(({ id }) => ({ documentId: doc.id, segmentId: id })),
-    ),
+    documents.map((doc) => ({ documentId: doc.id })),
   );
   page.unmount();
   available = documents.slice(0, 1);
   await reload();
   open(path, key);
-  await screen.findByText("Using 32 of 40 excerpts");
+  await screen.findByText("Whole document");
   expect(
-    screen.getByText("Source excerpts or settings changed. Draft a new outline."),
+    screen.getByText("Source selection or settings changed. Draft a new outline."),
   ).toBeVisible();
   expect(screen.queryByRole("button", { name: "Create slides" })).toBeNull();
   expect(calls("generate-deck")).toHaveLength(0);
@@ -419,13 +417,13 @@ it("counts physical PowerPoint slides for a local edit before saving", async () 
   expect(saved).toHaveLength(0);
 });
 
-it("hides wording for long excerpts and saves before attempting a download", async () => {
+it("offers wording for long sources and saves before attempting a download", async () => {
   evidence = "a".repeat(1601);
   open();
   await screen.findByRole("button", { name: "Rewrite" });
   click("Rewrite");
   await waitFor(() => expect(calls("sources/" + documentId)).toHaveLength(1));
-  expect(screen.queryByText("Improve wording")).toBeNull();
+  expect(await screen.findByText("Improve wording")).toBeVisible();
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   fill("Speaker notes", "Check\u0001this");
   click("Export");
@@ -817,4 +815,38 @@ it("stops a clean export when another tab changed the deck", async () => {
   expect(screen.getByText("PaperForge-New-deck.pptx")).toBeVisible();
   expect(saved).toEqual([]);
   expect(calls("/export.pptx")).toHaveLength(0);
+});
+
+it("allows confirmation of missing pages after restoring the outline", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    const response = await fallback(url, init);
+    if (url !== "/api/v1/sources/" + documentId) return response;
+    return Response.json({
+      ...(await response.json()),
+      readiness: {
+        state: "needs-check",
+        reasons: [
+          {
+            code: "missing",
+            severity: "gap",
+            message: "Missing page.",
+            location: { unit: "page", numbers: [2] },
+          },
+        ],
+      },
+    });
+  });
+  const path = "/slides/new?source=" + documentId;
+  const key = id();
+  const page = open(path, key);
+  const checkbox = () => screen.findByRole("checkbox", { name: /Use the available material/ });
+  fireEvent.click(await checkbox());
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  page.unmount();
+  open(path, key);
+  expect(await screen.findByRole("button", { name: "Create slides" })).toBeDisabled();
+  fireEvent.click(await checkbox());
+  expect(button("Create slides")).toBeEnabled();
 });

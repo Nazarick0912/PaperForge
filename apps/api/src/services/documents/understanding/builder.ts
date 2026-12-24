@@ -253,10 +253,24 @@ function boundedTitle(title: string) {
 }
 
 const ignored = new Set(
-  "the and for this from that with are you your can have has was were will which what when where how into all not one each other using use used also any more its these they their there than about between following example page slide chapter cont http https www com".split(
-    " ",
-  ),
+  [
+    "the and for this from that with are you your can have has was were will which what when where how into all not one each other using use used also any more its these they their there than about between following example page slide chapter cont http https www com",
+    "a an of in on at to by is it or as be been being but if so then who why do does did had may must should would could we our he she his her them those through over under out up down such some both no nor only while without",
+    "dan atau yang di ke dari daripada pada dalam dengan untuk kepada oleh bagi tentang antara ialah adalah ini itu juga tidak akan telah sebagai supaya jika apabila kerana tetapi serta seperti secara boleh lebih ada satu semua saya kita anda mereka ia sesuatu tersebut merupakan",
+  ]
+    .join(" ")
+    .split(" "),
 );
+
+export function topicWords(text: string) {
+  const words =
+    text
+      .slice(0, 2048)
+      .toLowerCase()
+      .match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
+  return [...new Set(words.filter((word) => !ignored.has(word)))].slice(0, 32);
+}
+
 function terms(text: string, limit: number) {
   const counts = new Map<string, { term: string; count: number }>();
   for (const [term] of text.matchAll(/\p{L}[\p{L}\p{M}\d-]{1,39}/gu)) {
@@ -300,6 +314,8 @@ export function buildSourceUnderstanding(document: SourceDocument) {
   const summary = pageOrSlideCount(document);
   const groups = linesByLocation(document, summary?.count ?? 0);
   const passages: Passage[] = [];
+  // Keep the exact chunk boundaries in memory for projecting a partial selection.
+  const parts: { id: string; text: string; at?: number; origin: "native" | "ai" }[][] = [];
   const sections: Section[] = [];
   const usableVisualAssets = new Set<string>();
   let section: Section | undefined;
@@ -341,10 +357,12 @@ export function buildSourceUnderstanding(document: SourceDocument) {
             origin,
           };
           passages.push(passage);
+          parts.push([]);
         }
         if (passage.origin !== origin) passage.origin = "mixed";
         if (!passage.kinds.includes(kind)) passage.kinds.push(kind);
         passage.segmentIds.push(line.id);
+        parts[parts.length - 1]!.push({ id: line.id, text, at: line.at, origin });
         extend(passage, units[format], line.at);
         const addition = (passage.text ? "\n" : "") + text;
         passage.text += addition;
@@ -373,6 +391,7 @@ export function buildSourceUnderstanding(document: SourceDocument) {
   };
   return {
     passages,
+    parts,
     overview,
     readiness: readiness(document, new Set(groups.keys()), usableVisualAssets),
     contentSummary:

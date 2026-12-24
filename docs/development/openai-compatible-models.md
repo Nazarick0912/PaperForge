@@ -28,6 +28,8 @@ Use the server's model ID and API base URL, without `/chat/completions`. PaperFo
 
 PaperForge tries `json_schema`, then `json_object`, then omits the response format. It moves to the next format only after HTTP 400 or 422 and remembers the successful format for subsequent calls in the same server process. PaperForge validates the returned data locally. Provider and validation errors never fall back to mock generation.
 
+Each exam or quiz generation uses at most two model answers. Requests rejected during response format negotiation do not count as answers. If the first answer fails local conversion, PaperForge asks the model to correct it once. If a valid first answer misses selected sources, PaperForge can ask for a revision to improve coverage.
+
 `AI_TIMEOUT_MS` defaults to 120,000 milliseconds and accepts 1,000 through 300,000. The browser allows 310 seconds for a single compatible model operation and 30 minutes for deck generation or revision, which can make multiple calls. The compatible visual reader has a 15-minute deadline per upload and reserves the last 15 seconds for saving. Native-only and Gemini uploads keep their five-minute deadline. The separate 60-second extraction worker limit still applies.
 
 ### Visual reading

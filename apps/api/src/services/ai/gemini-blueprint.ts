@@ -575,7 +575,7 @@ export function createGeminiBlueprintExtractor({
 export function createCompatibleBlueprintExtractor(
   client: StructuredModelClient,
 ): ExamBlueprintExtractor {
-  return createVerifiedBlueprintExtractor(false, randomUUID, async (plan, signal) => {
+  return createVerifiedBlueprintExtractor(true, randomUUID, async (plan, signal) => {
     const result = await client.generate({
       schemaName: "blueprint",
       systemInstruction: plan.systemInstruction,

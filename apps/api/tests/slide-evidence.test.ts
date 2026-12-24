@@ -79,7 +79,10 @@ function fixture(point = "North: 12.50 kg, recovery 7.00% and South ≈8.30% fro
     segments: segmentEvidence.map((item) => ({
       id: item.segmentId,
       locator: { kind: "pdf-page", pageNumber: 1 },
-      text: item.kind === "text" ? "Label reads 4.00 kg" : projectSourceSegmentText(item),
+      text:
+        item.kind === "text"
+          ? "Label reads 4.00 kg \uFFFD\uE000\uE000"
+          : projectSourceSegmentText(item),
     })),
     warnings: [{ code: "UNREADABLE_CONTENT", message: "Internal diagnostic" }],
     ingestion: {

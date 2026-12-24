@@ -51,7 +51,7 @@ const document: SourceDocument = {
   status: "partial",
   segments: Array.from({ length: 12 }, (_, i) => ({
     id: crypto.randomUUID(),
-    text: "Excerpt " + (i + 1),
+    text: "Part " + (i + 1),
     locator: { kind: "pdf-page", pageNumber: i + 1 },
   })),
   warnings: [
@@ -191,8 +191,8 @@ it("keeps the elapsed clock out of progress announcements", () => {
 it("loads all pages, filters the library, and respects deep links to extracted content", async () => {
   open("/sources?open=" + sourceId + "&page=11");
   expect(await screen.findByRole("dialog", { name: "Teaching notes" })).toBeVisible();
-  expect(await screen.findByText("Excerpt 11")).toBeVisible();
-  expect(screen.queryByText("Excerpt 1")).toBeNull();
+  expect(await screen.findByText("Part 11")).toBeVisible();
+  expect(screen.queryByText("Part 1")).toBeNull();
   fireEvent.click(screen.getByText("Reading warnings (1)"));
   expect(await screen.findByText("The figure could not be read.")).toBeVisible();
   expect(screen.getByRole("link", { name: "Create exam" })).toHaveAttribute(
@@ -207,11 +207,11 @@ it("loads all pages, filters the library, and respects deep links to extracted c
     "href",
     "/slides/new?source=" + sourceId,
   );
-  click("Previous excerpts");
-  expect(screen.getByText("Excerpt 1")).toBeVisible();
+  click("Previous parts");
+  expect(screen.getByText("Part 1")).toBeVisible();
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
-  click("Next excerpts");
-  expect(screen.getByText("Excerpt 11")).toBeVisible();
+  click("Next parts");
+  expect(screen.getByText("Part 11")).toBeVisible();
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
   click("Close");
   expect(screen.getByText("Seminar slides")).toBeVisible();
@@ -250,8 +250,8 @@ it.each(["Previous source", "Next source", "Close", "Create quiz"])(
   },
 );
 
-it("identifies a visual-only source as usable for structure without offering generation", async () => {
-  items[0] = { ...source, generationEligible: false };
+it("offers generation for a source containing only structured visual evidence", async () => {
+  items[0] = { ...source, generationEligible: true, readiness: { state: "ready", reasons: [] } };
   const { ingestion, ...visual } = makeRichHybridSource(sourceId);
   const segmentEvidence = ingestion!.segmentEvidence.filter((entry) => entry.kind !== "text");
   retrieved = SourceDocumentSchema.parse({
@@ -262,9 +262,12 @@ it("identifies a visual-only source as usable for structure without offering gen
     ingestion: { ...ingestion, segmentEvidence },
   });
   open("/sources?open=" + sourceId);
-  expect(await screen.findByText(/may still provide the exam structure/)).toBeVisible();
-  expect(screen.getByRole("button", { name: /Teaching notes.*No selectable text/ })).toBeVisible();
-  expect(screen.queryByRole("link", { name: /^Create / })).toBeNull();
+  expect(await screen.findByRole("link", { name: "Create quiz" })).toHaveAttribute(
+    "href",
+    "/quizzes/new?source=" + sourceId,
+  );
+  expect(screen.getByRole("button", { name: /Teaching notes.*Ready/ })).toBeVisible();
+  expect(screen.getAllByRole("link", { name: /^Create / })).toHaveLength(3);
 });
 
 it.each(["pdf", "docx"] as const)(
@@ -305,7 +308,7 @@ it.each(["pdf", "docx"] as const)(
     patch = () => unavailable("The source is busy.");
     removal = () => unavailable("The quiz Midterm still uses this source.");
     open("/sources?open=" + sourceId);
-    await screen.findByText("Excerpt 1");
+    await screen.findByText("Part 1");
     click("Edit title and course");
     edit("Title", "Revised notes");
     fireEvent.change(within(screen.getByRole("dialog")).getByLabelText("Course"), {

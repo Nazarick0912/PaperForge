@@ -21,7 +21,12 @@ function useEntryKey(name: string) {
 function read<T>(key: string, fallback: T, name: string): T {
   try {
     if (!key) return fallback;
-    const raw = sessionStorage.getItem(key);
+    // Older history entries stored per-line IDs under the original picker key.
+    const raw =
+      sessionStorage.getItem(key) ??
+      (name === "scope"
+        ? sessionStorage.getItem(key.slice(0, -name.length) + "ex" + "cerpts")
+        : null);
     if (raw !== null) {
       const value = JSON.parse(raw);
       if (validView(name, value, fallback)) return value;

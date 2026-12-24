@@ -9,10 +9,10 @@ import {
   TextField,
 } from "../../components/studio";
 import { sourceTitle, useLibrary, type Source } from "../../lib/workspace";
-import { count } from "../../components/studio/documents";
+
 import { SourceDetails } from "./SourceDetails";
 import { UploadDialog } from "../../components/studio/Upload";
-import { sourceStatus } from "../../components/studio/sourceStatus";
+import { contentLabel, sourceStatus } from "../../components/studio/sourceStatus";
 
 const columns = "grid-cols-[minmax(0,1fr)_140px_100px_135px_90px] gap-x-4";
 
@@ -53,7 +53,7 @@ function SourceRow({
         </span>
         <span className="mt-2 flex flex-wrap gap-x-2 pl-[60px] text-[13px] text-ed-ink-2 min-[1200px]:contents">
           <span>{source.courseCode || "No course"}</span>
-          <span>{count(source.segmentCount, "excerpt")}</span>
+          <span>{contentLabel(source.contentSummary) ?? "Whole document"}</span>
           <span
             className={
               "inline-flex items-center gap-1.5 " + (status === "Ready" ? "" : "text-ed-warn")

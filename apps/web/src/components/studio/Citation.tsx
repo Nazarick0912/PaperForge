@@ -1,21 +1,21 @@
 import { useEffect, useState } from "react";
 import { BookOpen } from "lucide-react";
-import type { SourceLocator, SourceReference, SourceRetrieval } from "@paperforge/shared";
-import { Button, Popover } from "../../components/studio";
+import type { SourceReference, SourceRetrieval } from "@paperforge/shared";
+import { Button } from "./Controls";
+import { Popover } from "./Overlays";
+import { sourcePosition, locationLabel, locationUnit } from "./scope";
 import { requestSource } from "../../lib/api/sources";
 import { errorMessage, sourceTitle, useLibrary } from "../../lib/workspace";
 
-function location(locator?: SourceLocator) {
-  switch (locator?.kind) {
-    case "pdf-page":
-      return "Page " + locator.pageNumber;
-    case "pptx-slide":
-      return "Slide " + locator.slideNumber;
-    case "docx-paragraph":
-      return "Paragraph " + locator.paragraphNumber;
-    default:
-      return "Location unavailable";
-  }
+function citationLocation(source: SourceRetrieval["source"], refs: SourceReference[]) {
+  if (refs.some((ref) => !ref.segmentId)) return "Whole document";
+  const selected = new Set(refs.map((r) => r.segmentId?.toLowerCase()));
+  const places = source.segments.flatMap((s, i) => {
+    if (!selected.has(s.id.toLowerCase())) return [];
+    const at = sourcePosition(source, i);
+    return at === undefined ? [] : [at];
+  });
+  return locationLabel(locationUnit(source.format), places) || "Location unavailable";
 }
 
 function CitationDetail({ references }: { references: SourceReference[] }) {
@@ -42,23 +42,20 @@ function CitationDetail({ references }: { references: SourceReference[] }) {
   const ids = [...new Set(references.map(({ documentId }) => documentId.toLowerCase()))];
   return (
     <ul className="grid max-h-[45dvh] gap-3 overflow-auto text-sm wrap-anywhere">
-      {references.map(({ documentId, segmentId }) => {
-        const id = documentId.toLowerCase();
-        const item = items[ids.indexOf(id)];
+      {ids.map((id, index) => {
+        const item = items[index];
         const summary = sources.find((source) => source.id.toLowerCase() === id);
         const source = item && "result" in item ? item.result.source : undefined;
-        const segment = source?.segments.find(
-          ({ id }) => id.toLowerCase() === segmentId?.toLowerCase(),
-        );
+        const refs = references.filter((ref) => ref.documentId.toLowerCase() === id);
         return (
-          <li key={documentId + ":" + (segmentId ?? "")}>
+          <li key={id}>
             <p className="font-medium">
               {summary ? sourceTitle(summary) : (source?.fileName ?? "Source")}
             </p>
             {item && "error" in item ? (
               <p role="alert">{item.error}</p>
             ) : (
-              segmentId && <p className="text-ed-ink-2">{location(segment?.locator)}</p>
+              source && <p className="text-ed-ink-2">{citationLocation(source, refs)}</p>
             )}
           </li>
         );
@@ -88,7 +85,8 @@ export function Citation({ references }: { references: SourceReference[] }) {
       className="w-72 max-w-[calc(100vw-2rem)]"
       trigger={
         <Button compact variant="ghost" className="text-ed-accent">
-          <BookOpen /> Sources ({references.length})
+          <BookOpen /> Sources (
+          {new Set(references.map((ref) => ref.documentId.toLowerCase())).size})
         </Button>
       }
     >

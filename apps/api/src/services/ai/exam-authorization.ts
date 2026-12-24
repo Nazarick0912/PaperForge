@@ -21,7 +21,8 @@ import type { SourceContext } from "../source-context.js";
 import {
   canonicalizeInstructionalSelection,
   getAuthoritativeOriginalSelection,
-  prepareNativeTextContext,
+  evidencePassages,
+  preparePilotEvidence,
   resolveInstructionalContext,
   type InstructionalSourceReader,
 } from "./evidence.js";
@@ -199,12 +200,13 @@ export function computeBlueprintFingerprintSha256(blueprint: ExamBlueprint): str
 }
 
 /**
- * Computes a deterministic canonical SHA-256 fingerprint over the authoritative admitted native-text
+ * Computes a deterministic canonical SHA-256 fingerprint over the authoritative admitted passage
  * evidence snapshot (exact document IDs, status, scope, segment IDs, verbatim segment text, and
  * locators in exact order).
  */
 export function computeAdmittedEvidenceFingerprintSha256(admittedContext: SourceContext): string {
   const canonicalPayload = {
+    passages: evidencePassages(admittedContext).map(({ ordinal: _ordinal, ...passage }) => passage),
     requestedReferences: admittedContext.requestedReferences.map(normalizeReference),
     hasPartialSources: admittedContext.hasPartialSources,
     sources: admittedContext.sources.map((entry) => ({
@@ -407,7 +409,7 @@ export function createSingleUseHydrogenExamPilotAuthorization(
   const blueprint = blueprintParsed.data;
   const normalizedRefs = normalizeInstructionalReferences(input.instructionalReferences);
 
-  const admittedContext = prepareNativeTextContext(
+  const admittedContext = preparePilotEvidence(
     resolveInstructionalContext(
       normalizedRefs,
       input.sources,
@@ -503,8 +505,8 @@ export function verifyEducationalRequestAgainstAuthorization(params: {
     );
   }
 
-  // 2. Validate the authoritative admitted native-text evidence projection fingerprint.
-  const incomingAdmitted = prepareNativeTextContext(params.incomingContext, {
+  // 2. Validate the authoritative admitted passage evidence projection fingerprint.
+  const incomingAdmitted = preparePilotEvidence(params.incomingContext, {
     structuralReferences: blueprint.structuralSourceReferences,
   });
   const incomingEvidenceHash = computeAdmittedEvidenceFingerprintSha256(incomingAdmitted);
@@ -519,7 +521,7 @@ export function verifyEducationalRequestAgainstAuthorization(params: {
   // authorization issuance (or stale caller-held SourceContext objects) cannot authorize dispatch.
   let freshAdmitted: SourceContext;
   try {
-    freshAdmitted = prepareNativeTextContext(
+    freshAdmitted = preparePilotEvidence(
       resolveInstructionalContext(
         authorization.instructionalReferences,
         sources,
@@ -919,7 +921,7 @@ export function revalidatePersistedExamEvidenceForAuthorization(params: {
   const { authorization, sources } = params;
   let freshAdmitted: SourceContext;
   try {
-    freshAdmitted = prepareNativeTextContext(
+    freshAdmitted = preparePilotEvidence(
       resolveInstructionalContext(authorization.instructionalReferences, sources),
     );
   } catch (cause) {
