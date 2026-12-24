@@ -61,18 +61,28 @@ function linesByLocation(document: SourceDocument, count: number) {
           const label = pageNumber.exec(value);
           if (!label) return true;
           if (parts.length === 1) {
-            if (evidence?.origin === "ai" && !label[1]) {
+            if (evidence?.kind === "text" && !label[1]) {
               // A run of numeric choices can include the page number itself.
               numericChoice = [index - 1, index + 1].some((i) => {
                 const other = document.ingestion?.segmentEvidence[i];
                 return (
                   other?.kind === "text" &&
-                  other.origin === "ai" &&
+                  other.origin === evidence.origin &&
+                  position(other.provenance) === at &&
                   other.visualAssetIds?.[0] === evidence.visualAssetIds?.[0] &&
-                  /^[-+]?\d+(?:[.,/]\d+)?$/.test(other.recoveredText?.trim() ?? "")
+                  /^[-+]?\d+(?:[.,/]\d+)?$/.test(
+                    (other.recoveredText ?? document.segments[i]!.text).trim(),
+                  )
                 );
               });
               if (numericChoice) return true;
+              if (
+                [index - 1, index + 1].every((i) => {
+                  const other = document.ingestion?.segmentEvidence[i];
+                  return other?.origin === evidence.origin && position(other.provenance) === at;
+                })
+              )
+                return true;
               if (!bounds)
                 return Number(label[3]) !== at || Boolean(label[2]) !== Boolean(label[4]);
             }

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { checkOutputs } from "./helpers/reading-outputs.js";
 import { createCanvas } from "@napi-rs/canvas";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { parseEnv } from "../src/config/env.js";
@@ -64,7 +65,7 @@ afterAll(() => {
 function pageOf(request: StructuredModelRequest) {
   return Number(/physicalPageNumber: (\d+)/.exec(request.userText)?.[1]);
 }
-function answer(request: StructuredModelRequest) {
+function answer(request: StructuredModelRequest, overrides: Record<string, unknown> = {}) {
   return {
     text: JSON.stringify({
       regionId: /- regionId: (\S+)/.exec(request.userText)?.[1],
@@ -76,6 +77,7 @@ function answer(request: StructuredModelRequest) {
       observableComponents: [],
       observableRelationships: [],
       chartObservations: [],
+      ...overrides,
       optionalInterpretation: null,
       unreadableOrUncertain: [],
       extractionLimitations: [],
@@ -84,7 +86,12 @@ function answer(request: StructuredModelRequest) {
 }
 function run(
   generate: StructuredModelClient["generate"],
-  { controller = new AbortController(), remaining = (): number => 120000, concurrency = 2 } = {},
+  {
+    controller = new AbortController(),
+    remaining = (): number => 120000,
+    concurrency = 2,
+    pdf = extracted,
+  } = {},
 ) {
   const persist = vi.fn(() => []);
   const progress: number[] = [];
@@ -102,7 +109,7 @@ function run(
       if (update.status === "extracting-visuals") progress.push(update.visualProgress!.completed);
     },
     runtime: {
-      extractor: { active: false, extractWithVisualAssets: async () => extracted },
+      extractor: { active: false, extractWithVisualAssets: async () => pdf },
       stagingRootDir,
       usageLedger: local.usageLedger,
       persistWithVisualAssets: persist,
@@ -264,6 +271,72 @@ it("budgets across the document before staging and joins fragmented figures", as
     );
   } finally {
     result.cleanupStaging();
+  }
+}, 20000);
+
+it("separates digital print, invisible OCR and raster overlays across retries and failures", async () => {
+  const hidden = pdfTextOp("Smudged OCR", 15, 100, 10).replace("BT", "BT 3 Tr");
+  const overlay = {
+    ...scan,
+    operations: [...scan.operations, pdfTextOp("Oxbow meanders", 15, 100, 10)],
+  };
+  const digital = {
+    ...scan,
+    operations: [pdfImageOp("Diagram", 10, 10, 55, 40), pdfTextOp("Photosynthesis", 15, 100, 10)],
+  };
+  const content = buildSyntheticPdf([
+    overlay,
+    { ...scan, operations: [...digital.operations, hidden] },
+    overlay,
+    digital,
+    scan,
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    const pages = new Map(pdf.pages?.map((p) => [p.pageNumber, p.textLayer]));
+    expect([1, 2, 3, 4, 5].map((n) => pages.get(n))).toEqual([
+      "scan",
+      "scan",
+      "scan",
+      "digital",
+      "scan",
+    ]);
+    let attempts = 0;
+    const { source } = await run(
+      async (request) => {
+        const page = pageOf(request);
+        if (page === 1 && ++attempts === 1) throw new StructuredModelError("timeout");
+        if (page === 3) throw new StructuredModelError("network");
+        return answer(request, {
+          handwrittenText: [page === 4 ? "Photosynthesis" : "Oxbow meanders."],
+          newlyRecoveredText:
+            page === 5
+              ? []
+              : page === 1
+                ? ["Recovered 1", "Ox-bow", "meanders"]
+                : ["Recovered " + page],
+        });
+      },
+      { pdf },
+    ).result;
+    expect(attempts).toBe(2);
+    const text = checkOutputs(source, "Photosynthesis", ["Smudged", "oxbow", "meanders"]);
+    expect(text).toContain("Recovered 1");
+    expect(text).toContain("Recovered 2");
+    expect(text).toContain("Recovered 4");
+    const { readiness } = buildSourceUnderstanding(source);
+    expect(readiness.state).toBe("needs-check");
+    expect(readiness.reasons).toContainEqual(
+      expect.objectContaining({ code: "scan", location: { unit: "page", numbers: [3] } }),
+    );
+    expect(readiness.reasons).toContainEqual(
+      expect.objectContaining({ code: "handwriting", severity: "gap" }),
+    );
+  } finally {
+    pdf.cleanupStaging();
   }
 }, 20000);
 

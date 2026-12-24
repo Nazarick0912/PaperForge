@@ -9,6 +9,10 @@ import type {
 import {
   DOCX_CONTENT_OMITTED,
   HANDWRITING_OVERLAP,
+  HANDWRITING_REMOVED,
+  SCAN_INCOMPLETE,
+  UNKNOWN_LAYER,
+  QUESTION_ORDER,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
   TABLE_CONTENT_OMITTED,
@@ -44,6 +48,9 @@ export function pageOrSlideCount(document: SourceDocument): SourceContentSummary
 }
 
 const messages = {
+  order: QUESTION_ORDER,
+  scan: SCAN_INCOMPLETE,
+  layer: UNKNOWN_LAYER,
   unread: "Some pages could not be read.",
   visual: "Some images could not be fully read.",
   loss: "Some text could not be read.",
@@ -196,6 +203,9 @@ export function readiness(
     add("tables", position(evidence.provenance));
   }
   for (const { message, locator } of document.warnings) {
+    if (message === QUESTION_ORDER) add("order", position(locator));
+    if (message === SCAN_INCOMPLETE) add("scan", position(locator));
+    if (message === UNKNOWN_LAYER) add("layer", position(locator));
     if (
       document.format === "docx" &&
       (message === DOCX_CONTENT_OMITTED ||
@@ -213,11 +223,15 @@ export function readiness(
     lostTables++;
     add("tables", position(locator));
   }
-  let ambiguousHandwriting = false;
+  let ambiguousHandwriting = issues.has("scan") || issues.has("layer");
+  let removed = false;
   for (const { kind, provenance, limitations } of document.ingestion?.auxiliaryContent ?? []) {
     if (kind !== "handwriting") continue;
+    removed ||= limitations?.includes(HANDWRITING_REMOVED) ?? false;
     ambiguousHandwriting ||= limitations?.includes(HANDWRITING_OVERLAP) ?? false;
-    add("handwriting", position(provenance));
+    const at = position(provenance);
+    if (at !== undefined && issues.get("partial")?.has(at)) ambiguousHandwriting = true;
+    add("handwriting", at);
   }
   if (unit !== "paragraph") {
     for (const warning of document.warnings) {
@@ -243,8 +257,8 @@ export function readiness(
     if (code === "tables")
       message =
         lostTables + (lostTables === 1 ? " table" : " tables") + " could not be fully read.";
-    const overlap = code === "handwriting" && ambiguousHandwriting;
-    if (overlap) message = HANDWRITING_OVERLAP;
+    const overlap = code === "handwriting" && (removed || ambiguousHandwriting);
+    if (overlap) message = removed ? HANDWRITING_REMOVED : HANDWRITING_OVERLAP;
     reasons.push({
       code,
       severity: notes.has(code) && !overlap ? "note" : "gap",

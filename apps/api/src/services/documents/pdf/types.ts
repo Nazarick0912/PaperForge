@@ -103,6 +103,7 @@ export type PageVisualRouting =
   | "blank-page";
 
 export interface PageVisualInputs {
+  readonly invisibleText?: boolean;
   readonly pageNumber: number;
   readonly displayedWidthPt?: number;
   readonly displayedHeightPt?: number;
@@ -170,6 +171,7 @@ export const PlannedNativeFullPageRasterSchema = z.strictObject({
 export type PlannedNativeFullPageRaster = z.infer<typeof PlannedNativeFullPageRasterSchema>;
 
 export const WorkerPlannedPageGeometrySchema = z.strictObject({
+  textLayer: z.enum(["digital", "scan", "unknown"]).optional(),
   pageNumber: z.number().int().positive(),
   displayedWidthPt: z.number().finite().positive(),
   displayedHeightPt: z.number().finite().positive(),

@@ -7,5 +7,12 @@ export const TABLE_CONTENT_OMITTED = "Unsupported table cell content was also om
 export const TABLE_TOO_DEEP = "is nested too deeply and was skipped.";
 export const DOCX_CONTENT_OMITTED = "Some Word content could not be read.";
 export const HANDWRITING_OVERLAP =
-  "Some text could be printed or handwritten. Check it before generating material.";
+  "Some handwriting may still be included. Check the marked pages before generating material.";
+export const HANDWRITING_REMOVED =
+  "Text matching handwriting was left out. Some handwriting may still be included.";
+export const SCAN_INCOMPLETE =
+  "The page could not be read in full. Its text layer was left out because it may include handwriting.";
+export const UNKNOWN_LAYER =
+  "The text layer could not be verified. Check the visual reading for missing print or handwriting.";
+export const QUESTION_ORDER = "The questions may be mixed up. Check their reading order.";
 export const DOCX_HEADING_SUFFIX = "/heading";

@@ -226,6 +226,7 @@ function computeRegionVisualHash(
 }
 
 interface GraphicsState {
+  textMode: number;
   ctm: MutableMatrix6;
   fillRgb: [number, number, number];
   strokeRgb: [number, number, number];
@@ -243,6 +244,7 @@ interface RawImagePlacement {
 }
 
 interface OperatorListInspection {
+  readonly invisibleText: boolean;
   readonly imagePlacements: readonly RawImagePlacement[];
   readonly vectorPrimitives: readonly RawVectorPrimitive[];
   readonly unsupportedVisualOperators: readonly UnsupportedVisualOperatorRecord[];
@@ -279,7 +281,9 @@ export function inspectPdfOperatorList(params: {
   };
 
   const stack: GraphicsState[] = [];
+  let invisibleText = false;
   let state: GraphicsState = {
+    textMode: 0,
     ctm: [...IDENTITY_MATRIX] as MutableMatrix6,
     fillRgb: [0, 0, 0],
     strokeRgb: [0, 0, 0],
@@ -289,6 +293,7 @@ export function inspectPdfOperatorList(params: {
 
   const pushState = (): void => {
     stack.push({
+      textMode: state.textMode,
       ctm: [...state.ctm] as MutableMatrix6,
       fillRgb: [...state.fillRgb] as [number, number, number],
       strokeRgb: [...state.strokeRgb] as [number, number, number],
@@ -311,6 +316,19 @@ export function inspectPdfOperatorList(params: {
     const args = (opList.argsArray[i] ?? []) as unknown[];
 
     switch (fn) {
+      case OPS.setTextRenderingMode:
+        state.textMode = Number(args[0]);
+        break;
+      case OPS.showText:
+      case OPS.showSpacedText:
+      case OPS.nextLineShowText:
+      case OPS.nextLineSetSpacingShowText: {
+        const mode = state.textMode & 3;
+        const fill = mode !== 1 && mode !== 3 && state.fillAlpha > 0;
+        const stroke = (mode === 1 || mode === 2) && state.strokeAlpha > 0;
+        if (!fill && !stroke) invisibleText = true;
+        break;
+      }
       case OPS.save:
         pushState();
         break;
@@ -563,6 +581,7 @@ export function inspectPdfOperatorList(params: {
   }
 
   return {
+    invisibleText,
     imagePlacements,
     vectorPrimitives,
     unsupportedVisualOperators: [...unsupportedCounts.values()],
@@ -1040,6 +1059,7 @@ export async function extractNativePdfDocument(
         });
 
         pageInputs.push({
+          invisibleText: opInspection.invisibleText,
           pageNumber,
           displayedWidthPt: dispW,
           displayedHeightPt: dispH,
@@ -1104,7 +1124,19 @@ export async function extractNativePdfDocument(
       );
       const plan: WorkerVisualRenderPlan = {
         jobId: input.visualRendering.jobId,
-        pages: [...built.renderPages],
+        pages: built.renderPages.map((page) => {
+          const input = pageInputs[page.pageNumber - 1]!;
+          const detection = detections[page.pageNumber - 1]!;
+          return {
+            ...page,
+            textLayer:
+              input.invisibleText || detection.hasFullPageRaster
+                ? "scan"
+                : input.visualInspectionIncomplete || detection.hasFullPageRaster === undefined
+                  ? "unknown"
+                  : "digital",
+          };
+        }),
         targets: [...built.renderTargets].sort(
           (a, b) => priority.get(a.unresolvedVisualId)! - priority.get(b.unresolvedVisualId)!,
         ),
