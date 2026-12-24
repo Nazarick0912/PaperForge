@@ -19,7 +19,7 @@ import {
   type SourceSegmentEvidence,
   type StatedMarkTotal,
 } from "@paperforge/shared";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
@@ -41,6 +41,7 @@ import {
 } from "../src/services/ai/gemini-blueprint-response.js";
 import {
   beginBlueprintExtractionOperation,
+  createCompatibleBlueprintExtractor,
   createGeminiBlueprintExtractor,
   endBlueprintExtractionOperation,
   GEMINI_BLUEPRINT_DEADLINE_MS,
@@ -51,9 +52,13 @@ import {
   type GeminiBlueprintTransportResponse,
 } from "../src/services/ai/gemini-blueprint.js";
 import {
+  MAX_STRUCTURAL_TEXT,
+  MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES,
   prepareSupplementalStructuralEvidence,
   resolveStructuralContext,
 } from "../src/services/ai/structural-evidence.js";
+import { compatibleRequestBytes } from "../src/services/ai/openai-compatible-client.js";
+import type { StructuredModelRequest } from "../src/services/ai/structured-model.js";
 import { extractNativeDocxDocument } from "../src/services/documents/index.js";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
@@ -72,7 +77,13 @@ import {
   leaf3,
 } from "./helpers/blueprint-ai-evaluation.js";
 import { following, incomplete } from "./helpers/blueprint-corrections.js";
-import { compulsory, fixtureId, paper, withTable } from "./helpers/exam-structural-sources.js";
+import {
+  compulsory,
+  fixtureId,
+  paper,
+  withAiText,
+  withTable,
+} from "./helpers/exam-structural-sources.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 
@@ -1154,6 +1165,348 @@ describe("source-to-candidate association and intentional provider errors", () =
         evidenceText: "one from each group",
       }),
     );
+  });
+});
+
+describe("checking model answers against the paper", () => {
+  const e1 = evaluationCorpus.find((item) => item.key === "E1")!;
+  const requests: StructuredModelRequest[] = [];
+  let log: MockInstance<typeof console.warn>;
+
+  beforeEach(() => {
+    requests.length = 0;
+    log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => log.mockRestore());
+
+  function extractWith(
+    kind: string,
+    source: SourceDocument,
+    payload: GeminiBlueprintResponsePayload,
+  ) {
+    const extractor =
+      kind === "gemini"
+        ? createGeminiBlueprintExtractor({
+            transport: async () => makeReply(payload),
+            admitSupplementalEvidence: true,
+          })
+        : createCompatibleBlueprintExtractor({
+            provider: "openai-compatible",
+            modelId: "synthetic",
+            generate: async (request) => {
+              requests.push(request);
+              return { text: JSON.stringify(payload) };
+            },
+          });
+    return createExamBlueprintExtraction(readerFor(source), extractor)(
+      [{ documentId: source.id }],
+      kind === "gemini" ? undefined : { allowSupplementalEvidence: true },
+    );
+  }
+
+  /** E1 with another printed rule, which the answer quotes exactly. */
+  function ruled(rule: string, policy: object) {
+    const payload = structuredClone(e1.response);
+    const section = payload.sections[0]!;
+    section.instructions = rule;
+    Object.assign(section.answeringPolicy!, { excerpt: rule }, policy);
+    return {
+      source: paper(compulsory.map((line) => (line === "Answer all questions." ? rule : line))),
+      payload,
+    };
+  }
+
+  describe.each(["gemini", "openai-compatible"])("from the %s extractor", (kind) => {
+    const allFive = "Answer all five (5) questions.";
+    const anyTwo = "Answer any two (2) questions.";
+    const chooseTwo = { mode: "choose", requiredCount: 2 };
+    it.each<[string, object, string]>([
+      [allFive, { offeredCount: 4 }, "all"],
+      [allFive, {}, "all"],
+      [anyTwo, {}, "?"],
+      ["Answer any two questions.", {}, "?"],
+      ["Answer all four (4) questions.", chooseTwo, "?"],
+      [anyTwo, { mode: "choose", requiredCount: 3 }, "?"],
+      [
+        "Answer any two (2) of the following five (5) questions.",
+        { ...chooseTwo, offeredCount: 4 },
+        "choose2",
+      ],
+      [anyTwo, { evidenceAlias: null, excerpt: null }, "?"],
+      [allFive, { excerpt: "Answer all" }, "all"],
+      ["Read this page (answer any two (2) questions).", {}, "?"],
+    ])("blocks a contradiction of %s with %j", async (rule, policy, expected) => {
+      const { source, payload } = ruled(rule, policy);
+      const candidate = await extractWith(kind, source, payload);
+      expect(summarize(candidate)).toMatchObject({
+        policies: [expected],
+        issues: expect.arrayContaining(["B:INVALID_CHOICE_RULE"]),
+      });
+      expect(candidate.extractionIssues[0]).toMatchObject({
+        targetId: candidate.sections[0]!.id,
+        sourceReference: { segmentId: fixtureId(2) },
+      });
+      if (expected === "?") expect(candidate.sections[0]).not.toHaveProperty("instructions");
+    });
+
+    it.each<[string, object, string[]]>([
+      ["Answer any two (2) questions.", { mode: "choose", requiredCount: 2 }, ["choose2"]],
+      ["Answer four (4) questions.", {}, ["all"]],
+      ["Answer both questions in this section.", { excerpt: "in this section" }, ["all"]],
+    ])("accepts an answer that follows %s", async (rule, policy, policies) => {
+      const { source, payload } = ruled(rule, policy);
+      if (/both/.test(rule)) payload.sections[0]!.items.splice(0, 2);
+      const { issues, ...read } = summarize(await extractWith(kind, source, payload));
+      expect(read.policies).toEqual(policies);
+      expect(issues).not.toContain("B:INVALID_CHOICE_RULE");
+    });
+
+    it("reports a missing question as well as a contradicted rule", async () => {
+      const { source, payload } = ruled(allFive, chooseTwo);
+      const candidate = await extractWith(kind, source, payload);
+      expect(candidate.extractionIssues.map((issue) => issue.message)).toEqual([
+        "Set the answering rule again. The one read for this section is not the printed one.",
+        "Printed question count differs from the recovered section.",
+      ]);
+    });
+
+    it("blocks a contradicted rule that only the AI-read text prints", async () => {
+      const { source, payload } = ruled("Instructions.", { evidenceAlias: "r1", excerpt: anyTwo });
+      const candidate = await extractWith(kind, withAiText(source, [anyTwo]), payload);
+      expect(summarize(candidate)).toMatchObject({
+        policies: ["?"],
+        issues: expect.arrayContaining(["B:INVALID_CHOICE_RULE"]),
+      });
+    });
+
+    it("reviews a rule printed inside a question", async () => {
+      const source = paper([
+        "Section A",
+        "Answer all questions.",
+        "Q1 Discuss the case.",
+        "Answer any two (2) questions.",
+        "(a) Explain [5]",
+        "(b) Compare [5]",
+        "(c) Evaluate [5]",
+        "Q2 Describe [10]",
+      ]);
+      const payload = structuredClone(e1.response);
+      payload.statedTotals = [];
+      payload.sections[0]!.items = [
+        topGroup("Q1", "e3", "Q1", [
+          subLeaf("(a)", "5", ["e5"]),
+          subLeaf("(b)", "5", ["e6"]),
+          subLeaf("(c)", "5", ["e7"]),
+        ]),
+        topLeaf("Q2", "10", "e8", "Q2"),
+      ];
+      const candidate = await extractWith(kind, source, payload);
+      expect(summarize(candidate)).toMatchObject({
+        policies: ["?"],
+        issues: ["B:UNSUPPORTED_OPTIONAL_PATTERN"],
+      });
+      expect(candidate.extractionIssues[0]).toMatchObject({
+        targetId: candidate.sections[0]!.id,
+        sourceReference: { segmentId: fixtureId(4) },
+      });
+    });
+
+    it("checks a rule quoted for every section against the whole paper", async () => {
+      const rule = "Answer all four (4) questions.";
+      const source = paper([
+        rule,
+        "Section A",
+        "Q1 [5]",
+        "Q2 [5]",
+        "Section B",
+        "Q3 [5]",
+        "Q4 [5]",
+      ]);
+      const payload = structuredClone(e1.response);
+      payload.statedTotals = [];
+      const [section] = payload.sections;
+      Object.assign(section!.answeringPolicy!, {
+        offeredCount: 4,
+        evidenceAlias: "e1",
+        excerpt: rule,
+      });
+      payload.sections = [2, 5].map((heading, i) => ({
+        ...structuredClone(section!),
+        title: `Section ${"AB"[i]}`,
+        evidenceAliases: [`e${heading}`],
+        items: [1, 2].map((n) => topLeaf(`Q${i * 2 + n}`, "5", `e${heading + n}`, `Q${i * 2 + n}`)),
+      }));
+      const whole = summarize(await extractWith(kind, source, payload));
+      expect(whole).toMatchObject({ policies: ["all", "all"], issues: [] });
+      payload.sections[1]!.items.pop();
+      const short = summarize(await extractWith(kind, source, payload));
+      expect(short.issues).toEqual(["B:INVALID_CHOICE_RULE"]);
+    });
+
+    it("shows plain notes and logs only the technical words", async () => {
+      const technical = "Provider schema invalid: alias e3, requiredCount.";
+      const plain = "Question 2 (gl_Position, GL_LINES) is hard to read on page 1.";
+      const { source, payload } = ruled("Answer all questions.", {
+        mode: "unsupported",
+        note: technical + " Private wording",
+      });
+      payload.uncertainties = [technical, plain, "GEMINI: r12, field mode."].map(
+        (message, targetItemIndex) => ({
+          category: "missing-marks",
+          severity: "warning",
+          message,
+          targetSectionIndex: 0,
+          targetItemIndex,
+          evidenceAlias: null,
+          excerpt: null,
+        }),
+      );
+      const candidate = await extractWith(kind, source, payload);
+      expect(JSON.stringify(candidate)).not.toMatch(/provider|schema|alias|requiredCount|\be3\b/i);
+      const messages = candidate.extractionIssues.map((issue) => issue.message);
+      expect(messages).toContain("Review an unsupported optional answering arrangement.");
+      expect(messages).toContain("Check the marks here. Some could not be read from the paper.");
+      expect(messages).toContain(plain);
+      const terms = ["Provider", "schema", "alias", "e3", "requiredCount"];
+      expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
+        expect.objectContaining({
+          event: "blueprint-extraction",
+          outcome: "reworded",
+          problems: [
+            { field: "sections.0.answeringPolicy.note", code: "technical-wording", terms },
+            { field: "uncertainties.0.message", code: "technical-wording", terms },
+            {
+              field: "uncertainties.2.message",
+              code: "technical-wording",
+              terms: ["GEMINI", "r12", "field"],
+            },
+          ],
+        }),
+      ]);
+    });
+  });
+
+  it("withholds a mark whose only evidence was rejected", async () => {
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    const [first, second, third] = payload.sections[0]!.items;
+    Object.assign(first!, { labelExcerpt: "Invented label", marksText: "99" });
+    Object.assign(second!, { labelExcerpt: "Invented label", evidenceAliases: ["e4", "e3"] });
+    Object.assign(third!, {
+      labelExcerpt: "Invented label",
+      marksText: "99",
+      evidenceAliases: ["e5", "e4"],
+    });
+    const candidate = await extractWith(
+      "openai-compatible",
+      paper(compulsory.slice(0, 6)),
+      payload,
+    );
+    expect(requests).toHaveLength(2);
+    expect(summarize(candidate).tree).toEqual([[null, 500, null, 1000]]);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "MISSING_MARKS",
+        severity: "blocking",
+        targetId: candidate.sections[0]!.items[0]!.id,
+      }),
+    );
+  });
+
+  it("withholds the marks inside a group whose label was rejected, unless they have their own evidence", async () => {
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    payload.sections[0]!.items = [
+      topGroup("Q1", "e3", "Invented label", [
+        subLeaf("(a)", "99", []),
+        subLeaf("(b)", "99", ["e3"]),
+        subLeaf("(c)", "4", ["e4"]),
+        subGroup("(d)", [], [leaf3("(i)", "99", []), leaf3("(ii)", "3", ["e5"])]),
+      ]),
+    ];
+    const source = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1 (a) State (b) List",
+      "(c) Explain [4]",
+      "(d) (i) Name (ii) Compare [3]",
+    ]);
+    const candidate = await extractWith("openai-compatible", source, payload);
+    expect(summarize(candidate).tree).toEqual([[[null, null, 400, [null, 300]]]]);
+  });
+
+  describe("AI-read text limits", () => {
+    const lines = (count: number, length = 0) =>
+      Array.from({ length: count }, (_, i) => `Q${i + 1} Explain [2]`.padEnd(length, "x"));
+    const native = paper(["Section A", "Answer any two (2) questions."]);
+    const sent = (contents: string) =>
+      JSON.parse(contents) as {
+        evidenceEntries: { uncertainty?: unknown; limitations?: unknown }[];
+        supplementalEvidence: { text: string }[];
+        observedFacts: { unsupportedConstraints: unknown[] };
+      };
+    async function compatibleContents(source: SourceDocument) {
+      await extractWith("openai-compatible", source, makePayload({ sections: [] }));
+      expect(requests.length).toBeGreaterThan(0);
+      for (const request of requests)
+        expect(compatibleRequestBytes("synthetic", request)).toBeLessThanOrEqual(
+          MAX_BLUEPRINT_REQUEST_BYTES,
+        );
+      return sent(requests[0]!.userText);
+    }
+
+    it("sends an OpenAI-compatible server every line of a long scan", async () => {
+      const all = lines(150);
+      const { supplementalEvidence } = await compatibleContents(withAiText(native, all));
+      expect(supplementalEvidence.map(({ text }) => text)).toEqual(all);
+    });
+
+    it("keeps repeated uncertainty without crowding out the scan", async () => {
+      const source = paper(lines(170));
+      const uncertainty = { level: "medium" as const, notes: ["Repeated limitation. ".repeat(20)] };
+      for (const entry of source.ingestion!.segmentEvidence) {
+        entry.uncertainty = uncertainty;
+        entry.limitations = ["A page-wide limitation. ".repeat(20)];
+      }
+      const result = await compatibleContents(withAiText(source, lines(100)));
+      expect(result.supplementalEvidence.length).toBeGreaterThan(64);
+      expect(result.evidenceEntries[0]!.uncertainty).toEqual(uncertainty);
+      expect(result.evidenceEntries[1]!.uncertainty).toEqual({ sameAs: "e1" });
+      expect(result.evidenceEntries[1]!.limitations).toEqual({ sameAs: "e1" });
+    });
+
+    it("keeps an OpenAI-compatible request within the text and size limits", async () => {
+      const long = await compatibleContents(withAiText(native, lines(60, 500)));
+      const used = [...native.segments, ...long.supplementalEvidence];
+      expect(long.supplementalEvidence).toHaveLength(47);
+      expect(used.reduce((sum, { text }) => sum + text.length, 0)).toBeLessThanOrEqual(
+        MAX_STRUCTURAL_TEXT,
+      );
+      requests.length = 0;
+      const many = await compatibleContents(withAiText(native, lines(600)));
+      expect(many.supplementalEvidence.length).toBeGreaterThan(300);
+    });
+
+    it("leaves the Gemini pilot's projection and rule reading unchanged", () => {
+      const project = (source: SourceDocument) =>
+        sent(
+          buildGeminiBlueprintPrompt(
+            {
+              structuralSources: resolveStructuralContext(
+                [{ documentId: source.id }],
+                readerFor(source),
+              ),
+            },
+            { admitSupplementalEvidence: true },
+          ).contents,
+        );
+      const many = project(withAiText(native, lines(150)));
+      expect(many.supplementalEvidence).toHaveLength(MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES);
+      expect(project(withAiText(native, lines(60, 500))).supplementalEvidence).toHaveLength(24);
+      expect(many.observedFacts.unsupportedConstraints).toEqual([
+        { sectionKey: "section a", alias: "e2", excerpt: "Answer any two (2) questions" },
+      ]);
+    });
   });
 });
 

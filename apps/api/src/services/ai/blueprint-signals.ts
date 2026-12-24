@@ -52,13 +52,13 @@ const restatedCount = new RegExp(
 const simpleRule = new RegExp(
   /^(?:answer|attempt|choose|select)\s+(?:(?:any|only)\s+)?/.source +
     String.raw`(?:all(?:\s+${count})?|both|${count}(?:\s+(?:out of|of)\s+(?:the\s+)?(?:following\s+)?${count})?)` +
-    /(?:\s+(?:of\s+)?(?:the\s+)?(?:following\s+)?(?:(?:multiple[\s-]choice\s+)?questions?(?:\s*\(mcqs?\))?|items?))?(?:\s+in (?:this section|all sections))?$/
+    /(?:\s+(?:of\s+)?(?:the\s+)?(?:following\s+)?(?:questions?|items?))?(?:\s+in (?:this section|all sections))?$/
       .source,
   "i",
 );
 
 /** Reads "four (4)" as "4". Numbers that disagree stay as printed, so the rule needs review. */
-export function mergeRestatedCounts(text: string) {
+function mergeRestatedCounts(text: string) {
   return text.replace(
     restatedCount,
     (printed, ten?: string, unit?: string, word?: string, digits?: string) => {
@@ -70,7 +70,29 @@ export function mergeRestatedCounts(text: string) {
     },
   );
 }
-const isSimpleRule = (text: string) => simpleRule.test(mergeRestatedCounts(text));
+
+/** Reads "four (4) multiple choice questions (MCQ)" as "4 questions". */
+function plainRule(text: string) {
+  return mergeRestatedCounts(text)
+    .replace(/\bmultiple[\s-]choice\s+(?=questions?\b)/i, "")
+    .replace(/(\bquestions?)\s*\(mcqs?\)/i, "$1");
+}
+
+/** `count` and `offered` are the number of questions the rule says were printed. */
+export type AnsweringRule =
+  { mode: "all"; count?: number } | { mode: "choose"; requiredCount: number; offered?: number };
+
+/** Reads the text of a policy signal. Returns nothing when its counts make no sense. */
+export function readAnsweringRule(text: string): AnsweringRule | undefined {
+  const tokens = plainRule(text).toLowerCase().split(/\s+/);
+  const counts = tokens
+    .map((token) => numberWords.indexOf(token) + 1 || Number(token))
+    .filter((n) => !Number.isNaN(n));
+  if (!counts.every((n) => Number.isSafeInteger(n) && n > 0)) return;
+  if (tokens.includes("both")) return { mode: "all", count: 2 };
+  if (tokens.includes("all")) return { mode: "all", count: counts[0] };
+  return counts[0] ? { mode: "choose", requiredCount: counts[0], offered: counts[1] } : undefined;
+}
 
 const section = /\b(?:section|part)\s+(?:[a-z]|\d+|[ivx]+)\b/;
 const explicit = /\b(?:question|q)\s*\.?\s*\d{1,6}\b(?:\s*\([a-z]{1,5}\))*/;
@@ -107,7 +129,11 @@ interface Line {
   fraction?: Signal;
 }
 
-function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal> {
+function* scan(
+  { text, entry, indent, joins, fraction }: Line,
+  literalRules: boolean,
+): Generator<Signal> {
+  const isSimpleRule = (rule: string) => simpleRule.test(literalRules ? rule : plainRule(rule));
   const segmentId = entry.segment.id;
   const page =
     entry.segment.locator?.kind === "pdf-page"
@@ -268,6 +294,7 @@ function joins(prior: string, next: string) {
 function* scanEntries(
   entries: StructuralEntry[],
   denominators: ReadonlyMap<number, number>,
+  literalRules: boolean,
 ): Generator<Signal> {
   let prior = -1;
   let pending: Line | undefined;
@@ -276,7 +303,7 @@ function* scanEntries(
   for (const entry of entries) {
     const gap = entry.breakBefore || entry.position !== prior + 1;
     if (gap || entry.rows) {
-      if (pending) yield* scan(pending);
+      if (pending) yield* scan(pending, literalRules);
       pending = undefined;
       if (gap) yield { kind: "gap", text: "", segmentId: entry.segment.id };
     }
@@ -340,21 +367,23 @@ function* scanEntries(
         pending.text = priorText + " " + text;
         continue;
       }
-      if (pending) yield* scan(pending);
+      if (pending) yield* scan(pending, literalRules);
       pending = { text, entry, indent: raw.length - raw.trimStart().length, fraction };
     }
   }
-  if (pending) yield* scan(pending);
+  if (pending) yield* scan(pending, literalRules);
 }
 
 // Resolve decisions needing surrounding signals once for both consumers.
+// `literalRules` leaves "four (4)" unsupported. The Gemini pilot's request depends on that reading.
 export function readSignals(
   entries: StructuralEntry[],
   mode: "local" | "provider" = "local",
+  literalRules = false,
 ): Signal[] {
   // The original scan is authoritative for the provider and for any paper
   // with ordinary allocations. A fraction in a stem may be data or a date.
-  let events = Array.from(scanEntries(entries, new Map()));
+  let events = Array.from(scanEntries(entries, new Map(), literalRules));
   if (
     mode === "local" &&
     !events.some((event) => event.kind === "allocation" || event.kind === "row") &&
@@ -367,7 +396,7 @@ export function readSignals(
         entry.rows ? [] : entry.segment.text.split(/\r?\n/).map((line) => line.trim()),
       ),
     );
-    if (fractions.size) events = Array.from(scanEntries(entries, fractions));
+    if (fractions.size) events = Array.from(scanEntries(entries, fractions, literalRules));
   }
   const headings = new Set(
     events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
@@ -418,4 +447,18 @@ export function readSignals(
     result.push(event);
   }
   return result;
+}
+
+/** The answering rule an adapter quoted, read from the entry it cites. */
+export function readQuotedRule(texts: string[], excerpt: string): AnsweringRule | undefined {
+  const verb = excerpt.search(/\b(?:answer|attempt|choose|select)\s/i);
+  if (verb < 0) return;
+  // Read past the quotation, which may stop before the count. Stop where an outer bracket closes.
+  const text = texts.find((entry) => entry.includes(excerpt)) ?? excerpt;
+  const start = text.indexOf(excerpt) + verb;
+  const rule = text.slice(start, start + 300).match(/^(?:[^()]|\([^()]*\))*/)![0];
+  const [signal] = readSignals([
+    { position: 0, breakBefore: false, segment: { id: "quotation", text: rule } },
+  ]);
+  return signal?.kind === "policy" ? readAnsweringRule(signal.text) : undefined;
 }

@@ -11,7 +11,7 @@ import { ServiceError } from "../errors.js";
 import type { SourceContext } from "../source-context.js";
 import {
   allocationValue,
-  mergeRestatedCounts,
+  readAnsweringRule,
   readSignals,
   sectionKey,
   type Signal,
@@ -32,21 +32,7 @@ interface Node {
 type Section = Omit<ExamBlueprintCandidateSection, "items"> & {
   nodes: Node[];
   policyConflict?: boolean;
-  expectedCount?: number;
 };
-const words = [
-  "zero",
-  "one",
-  "two",
-  "three",
-  "four",
-  "five",
-  "six",
-  "seven",
-  "eight",
-  "nine",
-  "ten",
-];
 const romans = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 
 // The public candidate has no printed question identifiers. Keep the interpreter's
@@ -104,17 +90,11 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
   }
 
   function applyPolicy(part: Section, event: Signal) {
-    const tokens = mergeRestatedCounts(event.text).toLowerCase().split(/\s+/);
-    const counts = tokens
-      .map((token) => (words.includes(token) ? words.indexOf(token) : Number(token)))
-      .filter((n) => !Number.isNaN(n));
-    const requiredCount = counts[0];
-    const all = tokens.includes("all") || tokens.includes("both");
-    const policy = all
-      ? { mode: "all" as const }
-      : requiredCount && Number.isSafeInteger(requiredCount) && requiredCount > 0
-        ? { mode: "choose" as const, requiredCount }
-        : undefined;
+    const rule = readAnsweringRule(event.text);
+    const policy =
+      rule?.mode === "choose"
+        ? { mode: rule.mode, requiredCount: rule.requiredCount }
+        : rule && { mode: rule.mode };
     if (part.policyConflict) return;
     if (
       !policy ||
@@ -133,7 +113,6 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     }
     part.answeringPolicy = policy;
     part.instructions = event.text;
-    part.expectedCount = tokens.includes("both") ? 2 : all ? counts[0] : counts[1];
   }
 
   function label(part: Section, event: Signal, next?: Signal) {
@@ -309,6 +288,7 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
         // Unsupported source clauses are mandatory observations for every adapter.
         break;
       case "policy":
+        // Source observations also check each rule's count, and rules printed inside a question.
         if (!current) paperRule = event;
         else if (!current.nodes.length) applyPolicy(current, event);
         break;
@@ -410,16 +390,10 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     id,
     ...(title ? { title } : {}),
     structuralSourceReferences: [{ documentId: evidence.documentId }],
-    sections: sections.map(({ nodes, policyConflict: _conflict, expectedCount, ...part }) => {
-      if (expectedCount !== undefined && expectedCount !== nodes.length)
-        issues.push({
-          code: "INVALID_CHOICE_RULE",
-          severity: "blocking",
-          targetId: part.id,
-          message: "Printed question count differs from the recovered section.",
-        });
-      return { ...part, items: nodes.map(item) };
-    }),
+    sections: sections.map(({ nodes, policyConflict: _conflict, ...part }) => ({
+      ...part,
+      items: nodes.map(item),
+    })),
     extractionIssues: issues,
   });
   if (!candidate.success)

@@ -1,5 +1,6 @@
 import {
   ExamBlueprintCandidateSchema,
+  ExamBlueprintExtractionIssueCodeSchema,
   parseMarkUnits,
   type ExamAnsweringPolicy,
   type ExamBlueprintCandidate,
@@ -22,6 +23,12 @@ import {
   type ProviderConvertedTopItemMeta,
   type ProviderStatedTotalLink,
 } from "./blueprint-associations.js";
+import {
+  ANSWERING_RULE_MISMATCH,
+  followsRule,
+  QUESTION_COUNT_MISMATCH,
+} from "./blueprint-observations.js";
+import { readQuotedRule } from "./blueprint-signals.js";
 import {
   MAX_BLUEPRINT_CANDIDATE_BYTES,
   type MandatorySupplementalDependency,
@@ -345,6 +352,7 @@ export interface ConvertedBlueprintResult {
   readonly verifiedTotalAnchors: readonly VerifiedTotalAnchor[];
   readonly verifiedEntityAnchorsById: ReadonlyMap<string, VerifiedSourceAnchor>;
   readonly unsupportedExcerpts: readonly BlueprintOutputProblem[];
+  readonly rewordedNotes: readonly BlueprintOutputProblem[];
 }
 
 export type BlueprintConversionPlan = Pick<
@@ -389,6 +397,43 @@ function mapUncertaintyCode(
   }
 }
 
+// Only known technical tokens may reach the server log. A note can contain private paper text.
+const fieldNames = new Set(
+  JSON.stringify(buildGeminiBlueprintResponseSchema()).match(/\b[a-z]+[A-Z]\w*/g),
+);
+const technicalTerm = new RegExp(
+  "\\b(?:" +
+    [
+      ...fieldNames,
+      ...ExamBlueprintExtractionIssueCodeSchema.options,
+      "[er][1-9]\\d{0,5}|alias(?:es)?|schemas?|providers?|gemini|openai|json",
+      "(?:supplemental|omitted)Evidence|evidenceEntries|observedFacts|sourceWarnings|unsupportedConstraints|educatorGuidance",
+      "field(?=\\s+(?:name|mode|kind|items|children|title|instructions|excerpt|basis|severity|category|message|note|sections|uncertainties)\\b)",
+      "(?:sections|items|children)(?=\\[|\\.\\d)",
+    ].join("|") +
+    ")\\b",
+  "gi",
+);
+const PLAIN_FINDINGS: Partial<Record<ExamBlueprintExtractionIssueCode, string>> = {
+  MISSING_MARKS: "Check the marks here. Some could not be read from the paper.",
+  INVALID_MARKS: "Check the marks here. They could not be read clearly.",
+  INVALID_CHOICE_RULE: "Check how many questions students must answer here.",
+  UNSUPPORTED_OPTIONAL_PATTERN: "Review an unsupported optional answering arrangement.",
+  DEPTH_LIMIT_EXCEEDED: "Check how the parts of this question are nested.",
+};
+
+/** The text around a quotation, from the entry the adapter cites for it. */
+function evidenceTexts({ isSupplemental, entry }: BlueprintEvidenceAliasRecord) {
+  return !isSupplemental
+    ? [entry.segment.text]
+    : entry.kind === "recovered-text"
+      ? [entry.recoveredText]
+      : [
+          entry.table.caption ?? "",
+          ...entry.table.cells.map(({ content }) => (content.state === "text" ? content.text : "")),
+        ];
+}
+
 function excerptContainsMarkValue(excerpt: string, expectedUnits: number): boolean {
   const matches = excerpt.matchAll(/(?<![\w.])\d+(?:\.\d{1,2})?(?![\w.])/g);
   for (const match of matches) {
@@ -405,6 +450,8 @@ export interface BlueprintOutputProblem {
   readonly field: string;
   readonly code: string;
   readonly alias?: string;
+  /** Technical words found in a note: aliases and a fixed list, never other wording. */
+  readonly terms?: readonly string[];
 }
 
 export class BlueprintOutputError extends ServiceError {
@@ -489,6 +536,7 @@ export function convertGeminiBlueprintResponse(
   const entityAnchorsById = new Map<string, VerifiedSourceAnchor>();
   const unsupportedExcerpts: BlueprintOutputProblem[] = [];
   const unsupportedTargets = new Set<string>();
+  const rewordedNotes: BlueprintOutputProblem[] = [];
 
   function recordEntityAnchor(
     entityId: string,
@@ -560,6 +608,18 @@ export function convertGeminiBlueprintResponse(
       }
     }
     return resolved;
+  }
+
+  /** Lecturers read these notes, so one that names internals becomes a plain message. */
+  function plainNote(note: string, code: ExamBlueprintExtractionIssueCode, path: AnswerPath) {
+    const terms = note.match(technicalTerm);
+    if (!terms) return note;
+    rewordedNotes.push({
+      field: path.join("."),
+      code: "technical-wording",
+      terms: [...new Set(terms)],
+    });
+    return PLAIN_FINDINGS[code] ?? "Check this part against the paper.";
   }
 
   /** Returns null for an unsupported quotation, so the caller cannot use it as evidence. */
@@ -681,7 +741,11 @@ export function convertGeminiBlueprintResponse(
           code: "UNSUPPORTED_OPTIONAL_PATTERN",
           severity: "blocking",
           targetId: sectionId,
-          message: rawPolicy.note ?? "Review an unsupported optional answering arrangement.",
+          message: plainNote(
+            rawPolicy.note ?? "Review an unsupported optional answering arrangement.",
+            "UNSUPPORTED_OPTIONAL_PATTERN",
+            [...policyPath, "note"],
+          ),
           ...policyEvidence,
         });
       } else if (policyAlias || rawPolicy.excerpt === null) {
@@ -700,13 +764,37 @@ export function convertGeminiBlueprintResponse(
           }
           answeringPolicy = { mode: "choose", requiredCount: rawPolicy.requiredCount };
         }
-        instructions = rawSection.instructions ?? undefined;
-        if (printedCounts.some((count) => count !== null && count !== rawSection.items.length)) {
+        const rule =
+          policyAlias && rawPolicy.excerpt
+            ? readQuotedRule(evidenceTexts(policyAlias), rawPolicy.excerpt)
+            : undefined;
+        if (rule && !followsRule(rule, answeringPolicy, rawSection.items.length)) {
+          answeringPolicy = undefined;
           issues.push({
             code: "INVALID_CHOICE_RULE",
             severity: "blocking",
             targetId: sectionId,
-            message: "Printed question count differs from the recovered section.",
+            message: ANSWERING_RULE_MISMATCH,
+            ...policyEvidence,
+          });
+        } else {
+          instructions = rawSection.instructions ?? undefined;
+          printedCounts.push((rule?.mode === "all" ? rule.count : rule?.offered) ?? null);
+        }
+        // One rule quoted for every section covers the whole paper.
+        const paperWide = payload.sections.every(
+          ({ answeringPolicy: other }) =>
+            other?.evidenceAlias === rawPolicy.evidenceAlias && other.excerpt === rawPolicy.excerpt,
+        );
+        const found = [rawSection.items.length];
+        if (policyAlias && paperWide)
+          found.push(payload.sections.reduce((sum, { items }) => sum + items.length, 0));
+        if (printedCounts.some((count) => count !== null && !found.includes(count))) {
+          issues.push({
+            code: "INVALID_CHOICE_RULE",
+            severity: "blocking",
+            targetId: sectionId,
+            message: QUESTION_COUNT_MISMATCH,
             ...policyEvidence,
           });
         }
@@ -733,18 +821,33 @@ export function convertGeminiBlueprintResponse(
         [...itemPath, "labelExcerpt"],
       );
       const labelExcerpt = labelAlias ? rawItem.labelExcerpt : null;
+      // After a rejected quotation, a mark needs evidence from another entry.
+      const rejectedAlias = labelAlias ? null : rawItem.labelEvidenceAlias;
+      const provenMark = (
+        marksText: string | null,
+        path: AnswerPath,
+        ...aliases: BlueprintEvidenceAliasRecord[]
+      ) => {
+        if (marksText === null) return {};
+        const marksHundredths = parseExactMark(marksText, path);
+        if (rejectedAlias === null) return { marksHundredths };
+        const supported = [...itemAliases, ...aliases].some(
+          (record) =>
+            record.alias !== rejectedAlias &&
+            evidenceTexts(record).some((text) => excerptContainsMarkValue(text, marksHundredths)),
+        );
+        return supported ? { marksHundredths } : {};
+      };
       recordEntityAnchor(itemId, [labelAlias, ...itemAliases]);
 
       if (rawItem.kind === "question") {
         if (rawItem.children.length > 0 || rawItem.statedTotals.length > 0) {
           invalidOutput("Leaf question must not contain child items or stated totals.", itemPath);
         }
-        const marksHundredths =
-          rawItem.marksText !== null ? parseExactMark(rawItem.marksText, itemPath) : undefined;
         const leaf: ExamBlueprintCandidateLeafSlot = {
           id: itemId,
           kind: "question",
-          ...(marksHundredths !== undefined ? { marksHundredths } : {}),
+          ...provenMark(rawItem.marksText, itemPath),
         };
         items.push(leaf);
         itemMetas.push({
@@ -794,12 +897,10 @@ export function convertGeminiBlueprintResponse(
               subPath,
             );
           }
-          const marksHundredths =
-            rawSub.marksText !== null ? parseExactMark(rawSub.marksText, subPath) : undefined;
           const subLeaf: ExamBlueprintCandidateLeafSlot = {
             id: subId,
             kind: "question",
-            ...(marksHundredths !== undefined ? { marksHundredths } : {}),
+            ...provenMark(rawSub.marksText, subPath, ...subAliases),
           };
           children.push(subLeaf);
           continue;
@@ -826,12 +927,10 @@ export function convertGeminiBlueprintResponse(
           recordEntityAnchor(leafId, leafAliases);
           descendantAliases.push(...leafAliases);
           subChildAliases.push(...leafAliases);
-          const marksHundredths =
-            rawLeaf.marksText !== null ? parseExactMark(rawLeaf.marksText, leafPath) : undefined;
           leaves.push({
             id: leafId,
             kind: "question",
-            ...(marksHundredths !== undefined ? { marksHundredths } : {}),
+            ...provenMark(rawLeaf.marksText, leafPath, ...subAliases, ...leafAliases),
           });
         }
         const subGroup: ExamBlueprintCandidateSubGroupSlot = {
@@ -969,11 +1068,12 @@ export function convertGeminiBlueprintResponse(
     const severity: "warning" | "blocking" = ALWAYS_BLOCKING_CATEGORIES.has(uncertainty.category)
       ? "blocking"
       : uncertainty.severity;
+    const code = mapUncertaintyCode(uncertainty.category, severity);
     issues.push({
-      code: mapUncertaintyCode(uncertainty.category, severity),
+      code,
       severity,
       targetId,
-      message: uncertainty.message,
+      message: plainNote(uncertainty.message, code, [...path, "message"]),
       ...(anchor
         ? {
             sourceReference: { documentId, segmentId: anchor.segmentId },
@@ -1083,5 +1183,6 @@ export function convertGeminiBlueprintResponse(
     verifiedTotalAnchors,
     verifiedEntityAnchorsById: entityAnchorsById,
     unsupportedExcerpts,
+    rewordedNotes,
   };
 }

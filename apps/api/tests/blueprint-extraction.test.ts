@@ -523,6 +523,59 @@ describe("structural context regressions", () => {
     const result = await extractText("Section A", rule, questions);
     expect(summarize(result).issues).toContain("B:INVALID_CHOICE_RULE");
   });
+  it.each([
+    "Answer any two (2) questions.",
+    "Answer any two questions.",
+    "Answer all two (2) questions.",
+    "Choose any two (2) items.",
+    "Select two (2) of three.",
+  ])("reviews a rule printed inside a question: %s", async (rule) => {
+    const result = await extractText(
+      ...head,
+      "Q1 Discuss the case.",
+      rule,
+      "(a) Explain [5]",
+      "(b) Compare [5]",
+      "(c) Evaluate [5]",
+      "Q2 Describe [10]",
+    );
+    expect(summarize(result)).toMatchObject({
+      tree: [[[500, 500, 500], 1000]],
+      policies: ["?"],
+      issues: ["B:UNSUPPORTED_OPTIONAL_PATTERN"],
+    });
+    expect(result.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        targetId: result.sections[0]!.id,
+        evidenceText: rule.slice(0, -1),
+      }),
+    );
+  });
+  it("accepts parts that are all compulsory, option prompts and a repeated page header", async () => {
+    const rule = "Answer all two (2) questions.";
+    const result = await extractText(
+      "Section A",
+      rule,
+      "Q1 Discuss the case. Answer all parts.",
+      "Answer all questions.",
+      "(a) Explain [5]",
+      "(b) Select one.",
+      "[5 marks]",
+      rule,
+      "Q2 Describe [10]",
+    );
+    expect(summarize(result)).toMatchObject({ policies: ["all"], issues: [] });
+  });
+  it.each<[string, string[], string[]]>([
+    ["Answer all four (4) questions.", ["all", "all"], []],
+    ["Answer all five (5) questions.", ["all", "all"], ["B:INVALID_CHOICE_RULE"]],
+  ])("checks the paper-wide rule %s against every section", async (rule, policies, issues) => {
+    const result = await extractText(
+      rule,
+      ...["Section A", "Q1 [5] Q2 [5]", "Section B", "Q3 [5] Q4 [5]"],
+    );
+    expect(summarize(result)).toMatchObject({ policies, issues });
+  });
   it("keeps the opening imperative and ignores indirect and quoted question references", async () => {
     const result = await extractText(
       ...head,

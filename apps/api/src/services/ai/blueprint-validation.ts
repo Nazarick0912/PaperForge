@@ -428,8 +428,7 @@ export function validateBlueprintCandidate(
             code: "UNREADABLE_STRUCTURE",
             severity: "blocking",
             targetId: item.id,
-            message:
-              "Verify group structure introduced or modified after verified provider conversion.",
+            message: "Verify group structure introduced or modified after the paper was read.",
             ...pickGroundAnchor(item.id, undefined, section.id),
           });
         }
@@ -471,8 +470,8 @@ export function validateBlueprintCandidate(
                 severity: "blocking",
                 targetId: child.id,
                 message: expectedChildrenChanged
-                  ? "Verify subgroup structure introduced or modified after verified provider conversion."
-                  : "Verify subgroup printed total removed or modified after verified provider conversion.",
+                  ? "Verify subgroup structure introduced or modified after the paper was read."
+                  : "Verify subgroup printed total removed or modified after the paper was read.",
                 ...pickGroundAnchor(
                   child.id,
                   expectedChild?.kind === "group" ? expectedChild.statedTotals : undefined,
@@ -490,7 +489,7 @@ export function validateBlueprintCandidate(
         code: "UNREADABLE_STRUCTURE",
         severity: "blocking",
         targetId: candidate.id,
-        message: "Verify examination structure modified after verified provider conversion.",
+        message: "Verify examination structure modified after the paper was read.",
         ...pickGroundAnchor(candidate.id),
       });
     }

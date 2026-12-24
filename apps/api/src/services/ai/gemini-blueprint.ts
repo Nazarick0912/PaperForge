@@ -46,10 +46,12 @@ import {
   type GeminiExamModelProfile,
   type GeminiExamSupportedModel,
 } from "./gemini-exam.js";
-import type { ExamBlueprintExtractor } from "./index.js";
+import type { ExamBlueprintExtractor, ExtractExamBlueprintInput } from "./index.js";
+import { compatibleRequestBytes } from "./openai-compatible-client.js";
 import { checkGenerationCancellation } from "./operation.js";
 import {
   deepFreeze,
+  MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES,
   prepareStructuralEvidence,
   prepareSupplementalStructuralEvidence,
   type SupplementalStructuralEntry,
@@ -129,8 +131,13 @@ interface ActiveExtractionOperation {
  */
 const extractorPolicies = new WeakMap<
   ExamBlueprintExtractor,
-  { readonly admitSupplementalEvidence: boolean }
+  { readonly admitSupplementalEvidence: boolean; readonly compatible: boolean }
 >();
+
+export function usesCompatibleBlueprintModel(extractor: ExamBlueprintExtractor) {
+  return extractorPolicies.get(extractor)?.compatible === true;
+}
+
 const activeOperations = new WeakMap<SourceContext, ActiveExtractionOperation>();
 const verifiedExtractions = new WeakMap<SourceContext, StoredVerifiedExtraction>();
 
@@ -583,14 +590,15 @@ const COMPATIBLE_RULES = [
   "",
   "For answeringPolicy.mode 'all' or 'unsupported', set requiredCount to null. Put the number of questions printed for that section in offeredCount. For example, 'Answer all four questions' is mode 'all' with offeredCount 4.",
   `Keep each title within ${limits.maxTitleChars} characters, instructions within ${limits.maxInstructionsChars}, message and note within ${limits.maxMessageChars}, excerpt and labelExcerpt within ${limits.maxExcerptChars}, printedLabel within ${limits.maxLabelChars} and marksText within ${limits.maxMarksTextChars}. List at most ${limits.maxAliasesPerEntity} evidenceAliases for one section or item.`,
+  "A sameAs reference repeats the uncertainty or limitations of the named entry. Apply them to this entry too.",
   "Write each message and note for a lecturer. Name the question, section or page. Never mention evidence aliases, field names or this schema in them.",
 ].join("\n");
 
-function logRejectedOutput(
-  attempt: number,
-  outcome: "rejected" | "flagged",
+function logOutput(
+  outcome: "rejected" | "flagged" | "reworded",
   reason: string,
   problems: readonly BlueprintOutputProblem[],
+  attempt?: number,
 ) {
   console.warn(
     JSON.stringify({
@@ -604,37 +612,74 @@ function logRejectedOutput(
   );
 }
 
+const compatibleRequest = ({ systemInstruction, contents }: BlueprintPromptPlan, repair = "") => ({
+  schemaName: "blueprint",
+  systemInstruction: systemInstruction + COMPATIBLE_RULES + repair,
+  userText: contents,
+  jsonSchema: buildGeminiBlueprintResponseSchema(),
+  maxTextBytes: MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+});
+
+// Keep exactly the same evidence and aliases on repair. Budget for the field diagnostics up front.
+const REPAIR_RESERVE = 4096;
+function buildCompatiblePrompt(
+  input: ExtractExamBlueprintInput,
+  admitSupplementalEvidence: boolean,
+  modelId: string,
+) {
+  let compatibleEntryLimit = MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES;
+  for (;;) {
+    const plan = buildGeminiBlueprintPrompt(input, {
+      admitSupplementalEvidence,
+      compatibleEntryLimit,
+    });
+    const bytes = compatibleRequestBytes(modelId, compatibleRequest(plan));
+    if (bytes + REPAIR_RESERVE <= MAX_BLUEPRINT_REQUEST_BYTES) return plan;
+    const entries = plan.admittedSupplementalBySegmentId.size;
+    if (entries === 0) {
+      if (bytes <= MAX_BLUEPRINT_REQUEST_BYTES) return plan;
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "The paper exceeds the blueprint request size limit.",
+      );
+    }
+    compatibleEntryLimit = Math.floor(
+      (entries * (MAX_BLUEPRINT_REQUEST_BYTES - REPAIR_RESERVE)) / bytes,
+    );
+  }
+}
+
 export function createCompatibleBlueprintExtractor(
   client: StructuredModelClient,
 ): ExamBlueprintExtractor {
-  return createVerifiedBlueprintExtractor(true, randomUUID, async (plan, convert, signal) => {
+  const extract: BlueprintDispatch = async (plan, convert, signal) => {
     let attempt = 0;
     return generateAssessmentWithRepair({
       kind: "blueprint",
-      generate: (repair) =>
-        client.generate({
-          schemaName: "blueprint",
-          systemInstruction: plan.systemInstruction + COMPATIBLE_RULES + repair,
-          userText: plan.contents,
-          jsonSchema: buildGeminiBlueprintResponseSchema(),
-          maxTextBytes: MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
-          signal,
-        }),
+      generate: (repair) => {
+        const request = compatibleRequest(plan, repair);
+        if (repair && compatibleRequestBytes(client.modelId, request) > MAX_BLUEPRINT_REQUEST_BYTES)
+          throw new ServiceError(
+            "INVALID_OUTPUT",
+            "The correction exceeds the blueprint request size limit.",
+          );
+        return client.generate({ ...request, signal });
+      },
       convert: ({ text }) => {
         attempt += 1;
         try {
           const result = convert(() => text, { flagUnsupportedExcerpts: attempt > 1 });
           const { unsupportedExcerpts } = result.converted;
           if (unsupportedExcerpts.length)
-            logRejectedOutput(attempt, "flagged", "Unsupported excerpts.", unsupportedExcerpts);
+            logOutput("flagged", "Unsupported excerpts.", unsupportedExcerpts, attempt);
           return result;
         } catch (error) {
           if (error instanceof ServiceError && error.code === "INVALID_OUTPUT")
-            logRejectedOutput(
-              attempt,
+            logOutput(
               "rejected",
               error.message,
               error instanceof BlueprintOutputError ? error.problems : [],
+              attempt,
             );
           throw error;
         }
@@ -642,7 +687,8 @@ export function createCompatibleBlueprintExtractor(
       missedSources: () => [],
       signal,
     });
-  });
+  };
+  return createVerifiedBlueprintExtractor(true, randomUUID, extract, client.modelId);
 }
 
 interface VerifiedConversion {
@@ -650,14 +696,17 @@ interface VerifiedConversion {
   readonly validated: ExamBlueprintCandidate;
 }
 
+type BlueprintDispatch = (
+  plan: BlueprintPromptPlan,
+  convert: (readText: () => string, options?: BlueprintConversionOptions) => VerifiedConversion,
+  signal?: AbortSignal,
+) => Promise<VerifiedConversion>;
+
 function createVerifiedBlueprintExtractor(
   admitSupplementalEvidence: boolean,
   allocateId: () => string,
-  extract: (
-    plan: BlueprintPromptPlan,
-    convert: (readText: () => string, options?: BlueprintConversionOptions) => VerifiedConversion,
-    signal?: AbortSignal,
-  ) => Promise<VerifiedConversion>,
+  extract: BlueprintDispatch,
+  compatibleModelId?: string,
 ): ExamBlueprintExtractor {
   const extractor: ExamBlueprintExtractor = {
     async extractBlueprintCandidate(input, options) {
@@ -684,9 +733,12 @@ function createVerifiedBlueprintExtractor(
 
       const effectiveAdmitSupplemental =
         admitSupplementalEvidence && initialOp?.allowSupplementalEvidence !== false;
-      const plan = buildGeminiBlueprintPrompt(input, {
-        admitSupplementalEvidence: effectiveAdmitSupplemental,
-      });
+      const plan =
+        compatibleModelId === undefined
+          ? buildGeminiBlueprintPrompt(input, {
+              admitSupplementalEvidence: effectiveAdmitSupplemental,
+            })
+          : buildCompatiblePrompt(input, effectiveAdmitSupplemental, compatibleModelId);
       const authPlan = readAuthoritativeBlueprintPlan(plan, input.structuralSources);
       const convert = (
         readText: () => string,
@@ -713,6 +765,8 @@ function createVerifiedBlueprintExtractor(
           allocateId,
           conversionOptions,
         );
+        if (converted.rewordedNotes.length)
+          logOutput("reworded", "Technical wording in notes.", converted.rewordedNotes);
         const freshSupplementalMap = authPlan.admitSupplementalEvidence
           ? loadAdmittedSupplementalMap(
               input.structuralSources,
@@ -786,6 +840,9 @@ function createVerifiedBlueprintExtractor(
     },
   };
 
-  extractorPolicies.set(extractor, Object.freeze({ admitSupplementalEvidence }));
+  extractorPolicies.set(
+    extractor,
+    Object.freeze({ admitSupplementalEvidence, compatible: compatibleModelId !== undefined }),
+  );
   return extractor;
 }
