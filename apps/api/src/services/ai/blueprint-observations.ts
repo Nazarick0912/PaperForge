@@ -1,10 +1,18 @@
 import {
   parseMarkUnits,
+  type ExamAnsweringPolicy,
   type ExamBlueprintCandidate,
   type ExamBlueprintExtractionIssue,
   type StatedMarkTotal,
 } from "@paperforge/shared";
-import { allocationValue, readSignals, sectionKey, type Signal } from "./blueprint-signals.js";
+import {
+  allocationValue,
+  readAnsweringRule,
+  readSignals,
+  sectionKey,
+  type AnsweringRule,
+  type Signal,
+} from "./blueprint-signals.js";
 import type { StructuralEvidence } from "./structural-evidence.js";
 
 type Issue = ExamBlueprintExtractionIssue;
@@ -20,6 +28,8 @@ export interface Observations {
   totals: ObservedTotal[];
   numbers: Map<string | undefined, number[]>;
   constraints: { section?: string; signal: Signal }[];
+  /** Printed answering rules. One without a `rule` cannot be represented in the blueprint. */
+  rules: { section?: string; rule?: AnsweringRule; signal: Signal }[];
   headings: Set<string | undefined>;
 }
 
@@ -49,6 +59,8 @@ export function observeStructuralEvidence(
   const totals: ObservedTotal[] = [];
   const numbers: Observations["numbers"] = new Map();
   const constraints: Observations["constraints"] = [];
+  const rules: Observations["rules"] = [];
+  let started = false;
 
   const registerOnly = !events.some((e) => e.kind === "label" && /\d/.test(e.text));
   const headings = new Set(
@@ -66,8 +78,27 @@ export function observeStructuralEvidence(
         parent = undefined;
         question = undefined;
         previous = undefined;
+        started = false;
       }
       section = key;
+    } else if (event.kind === "policy") {
+      // Inside a multiple-choice question, "Select one" prompts for an option.
+      if (started && /^(?:select|choose)\s+(?:one|1)$/i.test(text)) continue;
+      const rule = readAnsweringRule(text);
+      if (started && rule?.mode === "all") {
+        // A plain compulsory instruction adds nothing. A page may also repeat the opening rule.
+        if (
+          rule.count === undefined ||
+          rules.some(
+            (prior) =>
+              (prior.section === undefined || prior.section === section) &&
+              prior.rule?.mode === "all" &&
+              prior.rule.count === rule.count,
+          )
+        )
+          continue;
+      }
+      rules.push({ section, rule: started ? undefined : rule, signal: event });
     } else if (event.kind === "gap") {
       question = undefined;
       parent = undefined;
@@ -88,6 +119,7 @@ export function observeStructuralEvidence(
     } else if (event.kind === "uncertainNumber" || (event.kind === "row" && !registerOnly)) {
       parent = undefined;
     } else if (event.kind === "label" || (registerOnly && event.kind === "row")) {
+      if (event.kind === "label") started = true;
       if (parent && startsChildren(text, question)) {
         for (const signal of parent.allocations) {
           const units = parseMarkUnits(allocationValue(signal.text));
@@ -157,16 +189,16 @@ export function observeStructuralEvidence(
       });
     }
   }
-  return { issues, totals, numbers, constraints, headings };
+  return { issues, totals, numbers, constraints, rules, headings };
 }
 
 function enforceConstraints(
   candidate: ExamBlueprintCandidate,
-  { constraints, headings }: Observations,
+  { constraints, rules, headings }: Observations,
   report: (issue: Issue) => void,
 ) {
   const documentId = candidate.structuralSourceReferences[0]!.documentId;
-  for (const { section, signal } of constraints) {
+  for (const { section, signal } of [...constraints, ...rules.filter(({ rule }) => !rule)]) {
     const parts = candidate.sections.filter(
       (part) => section === undefined || sectionKey(part.title) === section,
     );
@@ -193,6 +225,86 @@ function enforceConstraints(
   }
 }
 
+export const ANSWERING_RULE_MISMATCH =
+  "Set the answering rule again. The one read for this section is not the printed one.";
+export const QUESTION_COUNT_MISMATCH = "Printed question count differs from the recovered section.";
+
+export function followsRule(
+  rule: AnsweringRule,
+  policy: ExamAnsweringPolicy,
+  itemCount: number,
+): boolean {
+  if (rule.mode === "all") return policy.mode === "all";
+  // "Answer four questions" is compulsory when exactly four were printed.
+  return policy.mode === "all"
+    ? itemCount === rule.requiredCount
+    : policy.requiredCount === rule.requiredCount;
+}
+
+// Printed rules come from the source. An adapter may only apply them, never replace them.
+function enforceRules(
+  candidate: ExamBlueprintCandidate,
+  { rules, headings }: Observations,
+  report: (issue: Issue) => void,
+) {
+  const documentId = candidate.structuralSourceReferences[0]!.documentId;
+  const ruled = new Set(rules.map((r) => r.section));
+  for (const { section, rule, signal } of rules) {
+    if (!rule) continue;
+    const evidence = {
+      sourceReference: { documentId, segmentId: signal.segmentId },
+      ...(signal.excerpt ? { evidenceText: signal.excerpt } : {}),
+    };
+    // A paper-wide rule covers each section without its own.
+    const named = candidate.sections.filter((part) => {
+      const key = sectionKey(part.title);
+      return section === undefined ? key === undefined || !ruled.has(key) : key === section;
+    });
+    const owners =
+      named.length || section === undefined
+        ? named
+        : candidate.sections.filter((part) => !headings.has(sectionKey(part.title)));
+    const shared = section === undefined && rule.mode === "choose" && owners.length > 1;
+    for (const part of owners) {
+      if (
+        !part.answeringPolicy ||
+        (!shared && followsRule(rule, part.answeringPolicy, part.items.length))
+      )
+        continue;
+      delete part.answeringPolicy;
+      delete part.instructions;
+      report({
+        code: "INVALID_CHOICE_RULE",
+        severity: "blocking",
+        targetId: part.id,
+        message: ANSWERING_RULE_MISMATCH,
+        ...evidence,
+      });
+    }
+    const printed = rule.mode === "all" ? rule.count : rule.offered;
+    const counted = section === undefined ? candidate.sections : owners;
+    const targetId = counted.length === 1 ? counted[0]!.id : candidate.id;
+    if (
+      printed !== undefined &&
+      counted.length &&
+      counted.reduce((sum, part) => sum + part.items.length, 0) !== printed &&
+      !candidate.extractionIssues.some(
+        (issue) =>
+          issue.message === QUESTION_COUNT_MISMATCH &&
+          issue.severity === "blocking" &&
+          issue.targetId === targetId,
+      )
+    )
+      report({
+        code: "INVALID_CHOICE_RULE",
+        severity: "blocking",
+        targetId,
+        message: QUESTION_COUNT_MISMATCH,
+        ...evidence,
+      });
+  }
+}
+
 type Owner = { id: string; statedTotals?: StatedMarkTotal[] };
 export function enforceObservations(
   candidate: ExamBlueprintCandidate,
@@ -203,6 +315,7 @@ export function enforceObservations(
 ) {
   observations.issues.forEach(report);
   enforceConstraints(candidate, observations, report);
+  enforceRules(candidate, observations, report);
   const documentId = candidate.structuralSourceReferences[0]!.documentId;
   const expected = new Map<Owner, StatedMarkTotal[]>();
   for (const total of observations.totals) {

@@ -459,6 +459,11 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
       expect(rev3.eligibility.blockers.some((b) => b.code === "OUTDATED_FINDING_DECISION")).toBe(
         true,
       );
+      const blockerMessages = [...rev1.eligibility.blockers, ...rev3.eligibility.blockers].map(
+        (b) => b.message,
+      );
+      expect(blockerMessages).toContainEqual(expect.stringMatching(/^Resolve this finding: /));
+      expect(blockerMessages.join(" ")).not.toMatch(/[A-Z]+_[A-Z]+/);
 
       // Confirmation fails with 422 while outdated decisions remain un-reverified
       const confirmOutdatedRes = await ctx.app.request(

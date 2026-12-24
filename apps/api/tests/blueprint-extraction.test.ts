@@ -500,11 +500,93 @@ describe("structural context regressions", () => {
     },
   );
   it.each([
+    ["Answer ALL three (3) questions.", "all"],
+    ["Answer all THREE(3) multiple choice questions (MCQ).", "all"],
+    ["Answer any two (2) questions.", "choose2"],
+    ["Answer any two (2) of the following three (3) questions.", "choose2"],
+  ])("reads a count restated in brackets in %s", async (rule, policy) => {
+    const result = await extractText("Section A", rule, "Q1 [5] Q2 [5] Q3 [5]");
+    expect(summarize(result)).toMatchObject({ policies: [policy], issues: [] });
+  });
+  it.each([
+    ["Answer any two (3) questions.", "UNSUPPORTED_OPTIONAL_PATTERN"],
+    ["Answer all forty (40) questions.", "INVALID_CHOICE_RULE"],
+    ["Answer all fourty two (42) questions.", "INVALID_CHOICE_RULE"],
+  ])("reviews a count that does not fit in %s", async (rule, issue) => {
+    const result = await extractText("Section A", rule, "Q1 [5] Q2 [5] Q3 [5]");
+    expect(summarize(result).issues).toEqual(["B:" + issue]);
+  });
+  it.each([
     [following, "Q1 [5] Q2 [5] Q3 [5] Q4 [5]"],
     ["Answer any 3 of the following 2 questions", "Q1 [5] Q2 [5]"],
   ])("checks stated counts against the section for %s", async (rule, questions) => {
     const result = await extractText("Section A", rule, questions);
     expect(summarize(result).issues).toContain("B:INVALID_CHOICE_RULE");
+  });
+  it("blocks a nested choice after a sentence in the same entry", async () => {
+    const result = await extractText(
+      ...head,
+      "Q1 Discuss. Answer any two (2) questions.",
+      "(a) Explain [5]",
+      "(b) Compare [5]",
+      "(c) Evaluate [5]",
+      "Q2 Describe [10]",
+    );
+    expect(summarize(result).issues).toContain("B:UNSUPPORTED_OPTIONAL_PATTERN");
+  });
+
+  it.each([
+    "Answer any two (2) questions.",
+    "Answer any two questions.",
+    "Answer all two (2) questions.",
+    "Choose any two (2) items.",
+    "Select two (2) of three.",
+  ])("reviews a rule printed inside a question: %s", async (rule) => {
+    const result = await extractText(
+      ...head,
+      "Q1 Discuss the case.",
+      rule,
+      "(a) Explain [5]",
+      "(b) Compare [5]",
+      "(c) Evaluate [5]",
+      "Q2 Describe [10]",
+    );
+    expect(summarize(result)).toMatchObject({
+      tree: [[[500, 500, 500], 1000]],
+      policies: ["?"],
+      issues: ["B:UNSUPPORTED_OPTIONAL_PATTERN"],
+    });
+    expect(result.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        targetId: result.sections[0]!.id,
+        evidenceText: rule.slice(0, -1),
+      }),
+    );
+  });
+  it("accepts parts that are all compulsory, option prompts and a repeated page header", async () => {
+    const rule = "Answer all two (2) questions.";
+    const result = await extractText(
+      "Section A",
+      rule,
+      "Q1 Discuss the case. Answer all parts.",
+      "Answer all questions.",
+      "(a) Explain [5]",
+      "(b) Select one.",
+      "[5 marks]",
+      rule,
+      "Q2 Describe [10]",
+    );
+    expect(summarize(result)).toMatchObject({ policies: ["all"], issues: [] });
+  });
+  it.each<[string, string[], string[]]>([
+    ["Answer all four (4) questions.", ["all", "all"], []],
+    ["Answer all five (5) questions.", ["all", "all"], ["B:INVALID_CHOICE_RULE"]],
+  ])("checks the paper-wide rule %s against every section", async (rule, policies, issues) => {
+    const result = await extractText(
+      rule,
+      ...["Section A", "Q1 [5] Q2 [5]", "Section B", "Q3 [5] Q4 [5]"],
+    );
+    expect(summarize(result)).toMatchObject({ policies, issues });
   });
   it("keeps the opening imperative and ignores indirect and quoted question references", async () => {
     const result = await extractText(

@@ -20,6 +20,8 @@ export const MAX_STRUCTURAL_ENTRIES = 10_000;
 export const MAX_STRUCTURAL_BYTES = 4 * 1024 * 1024;
 export const MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES = 64;
 export const MAX_SUPPLEMENTAL_STRUCTURAL_TEXT = 12_000;
+/** For OpenAI-compatible servers, whose AI-read text may fill the whole MAX_STRUCTURAL_TEXT. */
+export const MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES = 512;
 export const MAX_SUPPLEMENTAL_TABLE_ROWS = 40;
 export const MAX_SUPPLEMENTAL_TABLE_COLUMNS = 12;
 export const MAX_SUPPLEMENTAL_TABLE_CELLS = 200;
@@ -178,7 +180,14 @@ export function resolveStructuralContext(
   references: readonly SourceReference[],
   sources: InstructionalSourceReader,
   allowSupplementalOnly = false,
+  wideSupplementalEvidence = false,
 ): SourceContext {
+  const maxSupplementalEntries = wideSupplementalEvidence
+    ? MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES
+    : MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES;
+  const maxSupplementalText = wideSupplementalEvidence
+    ? MAX_STRUCTURAL_TEXT
+    : MAX_SUPPLEMENTAL_STRUCTURAL_TEXT;
   const parsed = SourceReferenceListSchema.safeParse(references);
   const reference = parsed.success ? parsed.data[0] : undefined;
   if (
@@ -268,7 +277,7 @@ export function resolveStructuralContext(
       omissions.push({ position, segmentId, kind, origin, provenance });
       const key = evidence.origin + " " + evidence.kind;
       omitted.set(key, (omitted.get(key) ?? 0) + 1);
-      if (supplemental.length < MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES) {
+      if (supplemental.length < maxSupplementalEntries) {
         const sharedMeta = {
           ...(evidence.uncertainty !== undefined ? { uncertainty: evidence.uncertainty } : {}),
           ...(evidence.limitations !== undefined ? { limitations: evidence.limitations } : {}),
@@ -282,7 +291,7 @@ export function resolveStructuralContext(
           evidence.recoveredText !== undefined
         ) {
           const units = evidence.recoveredText.length;
-          if (supplementalTextUnits + units <= MAX_SUPPLEMENTAL_STRUCTURAL_TEXT) {
+          if (supplementalTextUnits + units <= maxSupplementalText) {
             supplementalTextUnits += units;
             supplemental.push({
               position,
@@ -303,7 +312,7 @@ export function resolveStructuralContext(
           evidence.table.cells.length <= MAX_SUPPLEMENTAL_TABLE_CELLS
         ) {
           const units = measureTableTextUnits(evidence.table);
-          if (supplementalTextUnits + units <= MAX_SUPPLEMENTAL_STRUCTURAL_TEXT) {
+          if (supplementalTextUnits + units <= maxSupplementalText) {
             supplementalTextUnits += units;
             supplemental.push({
               position,

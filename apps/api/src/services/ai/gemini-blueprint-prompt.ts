@@ -76,6 +76,8 @@ export type BlueprintEvidenceAliasRecord = AliasResolutionLike &
 
 export interface BuildGeminiBlueprintPromptOptions {
   readonly admitSupplementalEvidence?: boolean;
+  /** The Gemini pilot authorizes its exact request, so the defaults here must not change it. */
+  readonly compatibleEntryLimit?: number;
 }
 
 export interface BlueprintPromptPlan {
@@ -261,12 +263,27 @@ export function buildGeminiBlueprintPrompt(
     );
   }
 
-  const wireSignals = readSignals(evidence.entries, "provider");
+  const { compatibleEntryLimit } = options;
+  const wireSignals = readSignals(evidence.entries, "provider", compatibleEntryLimit === undefined);
   const observations = observeStructuralEvidence(evidence, wireSignals);
   const sourceIndex = buildSourceStructureIndex(evidence, wireSignals);
   const aliases = new Map<string, BlueprintEvidenceAliasRecord>();
   const nativeAliasBySegmentId = new Map<string, string>();
   const admittedSupplementalBySegmentId = new Map<string, SupplementalStructuralEntry>();
+
+  // Scans can repeat a whole page of limitations on every line. Keep a reference to the first copy.
+  const firstOccurrence = new Map<string, string>();
+  function projectNote(
+    alias: string,
+    value: SupplementalStructuralEntry["uncertainty"] | SupplementalStructuralEntry["limitations"],
+  ) {
+    if (!value || compatibleEntryLimit === undefined) return value;
+    const key = JSON.stringify(value);
+    const prior = firstOccurrence.get(key);
+    if (prior) return { sameAs: prior };
+    firstOccurrence.set(key, alias);
+    return value;
+  }
 
   const projectedNativeEntries = evidence.entries.map((entry, index) => {
     const alias = `e${index + 1}`;
@@ -282,12 +299,8 @@ export function buildGeminiBlueprintPrompt(
 
     const location = projectLocation(entry.evidence?.provenance, entry.segment.locator);
     const meta = {
-      ...(entry.evidence?.uncertainty !== undefined
-        ? { uncertainty: entry.evidence.uncertainty }
-        : {}),
-      ...(entry.evidence?.limitations !== undefined
-        ? { limitations: entry.evidence.limitations }
-        : {}),
+      uncertainty: projectNote(alias, entry.evidence?.uncertainty),
+      limitations: projectNote(alias, entry.evidence?.limitations),
       ...(entry.evidence?.extractionLosses !== undefined
         ? { extractionLosses: entry.evidence.extractionLosses }
         : {}),
@@ -331,7 +344,10 @@ export function buildGeminiBlueprintPrompt(
     const candidates = prepareSupplementalStructuralEvidence(input.structuralSources);
     let combinedTextUnits = evidence.textUnits;
     for (const supp of candidates) {
-      if (projectedSupplementalEntries.length >= MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES) {
+      if (
+        projectedSupplementalEntries.length >=
+        (compatibleEntryLimit ?? MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES)
+      ) {
         break;
       }
       if (combinedTextUnits + supp.textUnits > MAX_STRUCTURAL_TEXT) {
@@ -353,8 +369,8 @@ export function buildGeminiBlueprintPrompt(
 
       const location = projectLocation(supp.provenance);
       const meta = {
-        ...(supp.uncertainty !== undefined ? { uncertainty: supp.uncertainty } : {}),
-        ...(supp.limitations !== undefined ? { limitations: supp.limitations } : {}),
+        uncertainty: projectNote(alias, supp.uncertainty),
+        limitations: projectNote(alias, supp.limitations),
         ...(supp.extractionLosses !== undefined ? { extractionLosses: supp.extractionLosses } : {}),
       };
 

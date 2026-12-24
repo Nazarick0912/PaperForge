@@ -40,6 +40,15 @@ const colonQualifier = new RegExp(
   "i",
 );
 const count = /(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)/.source;
+const numberWords =
+  "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(
+    " ",
+  );
+const tens = "twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
+const restatedCount = new RegExp(
+  String.raw`\b(?:(${tens.join("|")}|fourty)(?:[\s-](${numberWords.slice(0, 9).join("|")}))?|(${numberWords.join("|")}))\s*\((\d+)\)`,
+  "gi",
+);
 const simpleRule = new RegExp(
   /^(?:answer|attempt|choose|select)\s+(?:(?:any|only)\s+)?/.source +
     String.raw`(?:all(?:\s+${count})?|both|${count}(?:\s+(?:out of|of)\s+(?:the\s+)?(?:following\s+)?${count})?)` +
@@ -47,6 +56,44 @@ const simpleRule = new RegExp(
       .source,
   "i",
 );
+
+/** Reads "four (4)" as "4". Numbers that disagree stay as printed, so the rule needs review. */
+function mergeRestatedCounts(text: string) {
+  return text.replace(
+    restatedCount,
+    (printed, ten?: string, unit?: string, word?: string, digits?: string) => {
+      const position = (list: string[], value = "") => list.indexOf(value.toLowerCase()) + 1;
+      const value = ten
+        ? (position(tens, ten.replace(/^fourty$/i, "forty")) + 1) * 10 + position(numberWords, unit)
+        : position(numberWords, word);
+      return value === Number(digits) ? digits! : printed;
+    },
+  );
+}
+
+/** Reads "four (4) multiple choice questions (MCQ)" as "4 questions". */
+function plainRule(text: string) {
+  return mergeRestatedCounts(text)
+    .replace(/\bmultiple[\s-]choice\s+(?=questions?\b)/i, "")
+    .replace(/(\bquestions?)\s*\(mcqs?\)/i, "$1");
+}
+
+/** `count` and `offered` are the number of questions the rule says were printed. */
+export type AnsweringRule =
+  { mode: "all"; count?: number } | { mode: "choose"; requiredCount: number; offered?: number };
+
+/** Reads the text of a policy signal. Returns nothing when its counts make no sense. */
+export function readAnsweringRule(text: string): AnsweringRule | undefined {
+  const tokens = plainRule(text).toLowerCase().split(/\s+/);
+  const counts = tokens
+    .map((token) => numberWords.indexOf(token) + 1 || Number(token))
+    .filter((n) => !Number.isNaN(n));
+  if (!counts.every((n) => Number.isSafeInteger(n) && n > 0)) return;
+  if (tokens.includes("both")) return { mode: "all", count: 2 };
+  if (tokens.includes("all")) return { mode: "all", count: counts[0] };
+  return counts[0] ? { mode: "choose", requiredCount: counts[0], offered: counts[1] } : undefined;
+}
+
 const section = /\b(?:section|part)\s+(?:[a-z]|\d+|[ivx]+)\b/;
 const explicit = /\b(?:question|q)\s*\.?\s*\d{1,6}\b(?:\s*\([a-z]{1,5}\))*/;
 const numbered = /(?:^|(?<=\s))\d{1,6}(?:[.)](?=\s|$)|(?:\s*\([a-z]{1,5}\))+)/;
@@ -82,7 +129,11 @@ interface Line {
   fraction?: Signal;
 }
 
-function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal> {
+function* scan(
+  { text, entry, indent, joins, fraction }: Line,
+  literalRules: boolean,
+): Generator<Signal> {
+  const isSimpleRule = (rule: string) => simpleRule.test(literalRules ? rule : plainRule(rule));
   const segmentId = entry.segment.id;
   const page =
     entry.segment.locator?.kind === "pdf-page"
@@ -114,7 +165,7 @@ function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal
     if (match.groups!.policy) {
       // A colon can introduce a qualifier or delimit the following questions.
       // Keep the original characters so joined citations retain their offsets.
-      const qualifier = simpleRule.test(token)
+      const qualifier = isSimpleRule(token)
         ? colonQualifier.exec(visible.slice(scanner.lastIndex))?.[0]
         : undefined;
       if (qualifier) {
@@ -122,7 +173,7 @@ function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal
         token = visible.slice(match.index, scanner.lastIndex).trim();
       }
       const inline = token.search(/\s+q(?:uestion)?\s*\d+\b/i);
-      if (inline > 0 && simpleRule.test(token.slice(0, inline))) {
+      if (inline > 0 && isSimpleRule(token.slice(0, inline))) {
         token = token.slice(0, inline);
         scanner.lastIndex = match.index + inline;
       }
@@ -145,9 +196,12 @@ function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal
     } else if (group.policy) {
       // Consume references in the instruction as a unit, including unsupported qualifiers.
       // A stem verb may instead introduce examples or algorithms. Resume scanning its marks.
+      const rule = isSimpleRule(token);
       const instruction =
-        atBoundary || /[:—–-]$/.test(prefix) || /^(?:instructions?|directions?)\s*:/i.test(prefix);
-      const rule = simpleRule.test(token);
+        atBoundary ||
+        (!literalRules && rule && /[.!?]$/.test(prefix)) ||
+        /[:—–-]$/.test(prefix) ||
+        /^(?:instructions?|directions?)\s*:/i.test(prefix);
       const constrained =
         /\b(?:questions?|sub-?questions?|parts?|groups?|sections?|either|remaining|from each|or more)\b/i.test(
           token,
@@ -243,6 +297,7 @@ function joins(prior: string, next: string) {
 function* scanEntries(
   entries: StructuralEntry[],
   denominators: ReadonlyMap<number, number>,
+  literalRules: boolean,
 ): Generator<Signal> {
   let prior = -1;
   let pending: Line | undefined;
@@ -251,7 +306,7 @@ function* scanEntries(
   for (const entry of entries) {
     const gap = entry.breakBefore || entry.position !== prior + 1;
     if (gap || entry.rows) {
-      if (pending) yield* scan(pending);
+      if (pending) yield* scan(pending, literalRules);
       pending = undefined;
       if (gap) yield { kind: "gap", text: "", segmentId: entry.segment.id };
     }
@@ -315,21 +370,35 @@ function* scanEntries(
         pending.text = priorText + " " + text;
         continue;
       }
-      if (pending) yield* scan(pending);
+      if (pending) yield* scan(pending, literalRules);
       pending = { text, entry, indent: raw.length - raw.trimStart().length, fraction };
     }
   }
-  if (pending) yield* scan(pending);
+  if (pending) yield* scan(pending, literalRules);
+}
+
+/** Read one cited entry without joining it to a neighbour or changing the pilot projection. */
+export function citedSignals(entry: StructuralEntry, denominators: ReadonlyMap<number, number>) {
+  const text = entry.segment.text
+    .replace(/(?<![\w./+-])(\d+(?:\.\d+)?)(?:\s*markah|m)\b/gi, "$1 marks")
+    .replace(/(?:^|\s)\/\s*(\d+(?:\.\d+)?)\s*$/gm, " $1 marks")
+    .replace(
+      /(?<!\b(?:figure|table|see|ref|source|page|chapter|appendix))(?:^|[ \t])\[\s*(\d+(?:\.\d+)?)\s*\]\s*$/gim,
+      " [$1 marks]",
+    );
+  return scanEntries([{ ...entry, segment: { ...entry.segment, text } }], denominators, false);
 }
 
 // Resolve decisions needing surrounding signals once for both consumers.
+// `literalRules` leaves "four (4)" unsupported. The Gemini pilot's request depends on that reading.
 export function readSignals(
   entries: StructuralEntry[],
   mode: "local" | "provider" = "local",
+  literalRules = false,
 ): Signal[] {
   // The original scan is authoritative for the provider and for any paper
   // with ordinary allocations. A fraction in a stem may be data or a date.
-  let events = Array.from(scanEntries(entries, new Map()));
+  let events = Array.from(scanEntries(entries, new Map(), literalRules));
   if (
     mode === "local" &&
     !events.some((event) => event.kind === "allocation" || event.kind === "row") &&
@@ -342,7 +411,7 @@ export function readSignals(
         entry.rows ? [] : entry.segment.text.split(/\r?\n/).map((line) => line.trim()),
       ),
     );
-    if (fractions.size) events = Array.from(scanEntries(entries, fractions));
+    if (fractions.size) events = Array.from(scanEntries(entries, fractions, literalRules));
   }
   const headings = new Set(
     events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
@@ -393,4 +462,18 @@ export function readSignals(
     result.push(event);
   }
   return result;
+}
+
+/** The answering rule an adapter quoted, read from the entry it cites. */
+export function readQuotedRule(texts: string[], excerpt: string): AnsweringRule | undefined {
+  const verb = excerpt.search(/\b(?:answer|attempt|choose|select)\s/i);
+  if (verb < 0) return;
+  // Read past the quotation, which may stop before the count. Stop where an outer bracket closes.
+  const text = texts.find((entry) => entry.includes(excerpt)) ?? excerpt;
+  const start = text.indexOf(excerpt) + verb;
+  const rule = text.slice(start, start + 300).match(/^(?:[^()]|\([^()]*\))*/)![0];
+  const [signal] = readSignals([
+    { position: 0, breakBefore: false, segment: { id: "quotation", text: rule } },
+  ]);
+  return signal?.kind === "policy" ? readAnsweringRule(signal.text) : undefined;
 }

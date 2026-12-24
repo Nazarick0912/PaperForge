@@ -73,6 +73,37 @@ export function withTable(source: SourceDocument, values: string[][]) {
   return SourceDocumentSchema.parse(doc);
 }
 
+/** Adds one AI-read paragraph for each line, as an ingested scan does. */
+export function withAiText(source: SourceDocument, lines: string[]) {
+  const doc = structuredClone(source);
+  const provenance = { kind: "pdf", pageNumber: 1, granularity: "page" } as const;
+  const assetId = fixtureId(9000);
+  doc.ingestion!.visualAssets.push({
+    id: assetId,
+    kind: "rendered-page",
+    provenance,
+    mimeType: "image/png",
+    byteLength: 120,
+    sha256: "b".repeat(64),
+    widthPx: 800,
+    heightPx: 1_100,
+  });
+  lines.forEach((recoveredText, i) => {
+    const evidence: SourceSegmentEvidence = {
+      segmentId: fixtureId(1000 + i),
+      origin: "ai",
+      kind: "text",
+      provenance,
+      visualAssetIds: [assetId],
+      aiProvenance: { provider: "gemini", model: "gemini-4-hydrogen" },
+      recoveredText,
+    };
+    doc.ingestion!.segmentEvidence.push(evidence);
+    doc.segments.push({ id: evidence.segmentId, text: projectSourceSegmentText(evidence) });
+  });
+  return SourceDocumentSchema.parse(doc);
+}
+
 function gap() {
   const doc = paper(
     [

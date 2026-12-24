@@ -148,6 +148,27 @@ function messages(r: StructuredModelRequest) {
   ];
 }
 
+function compatibleRequest(model: string, r: StructuredModelRequest) {
+  const request = { model, stream: false, messages: messages(r) };
+  const formats = [
+    {
+      type: "json_schema",
+      json_schema: { name: r.schemaName, strict: false, schema: r.jsonSchema },
+    },
+    { type: "json_object" },
+    undefined,
+  ];
+  return {
+    count: formats.length,
+    body: (index: number) => JSON.stringify({ ...request, response_format: formats[index] }),
+  };
+}
+
+/** The first format carries the schema twice and is the largest possible request. */
+export function compatibleRequestBytes(model: string, r: StructuredModelRequest) {
+  return Buffer.byteLength(compatibleRequest(model, r).body(0));
+}
+
 export function configuredModel(env: AppEnv, shutdown?: AbortSignal): StructuredModelClient {
   if (!env.AI_BASE_URL || !env.AI_MODEL) throw new Error("Missing AI_BASE_URL or AI_MODEL");
   return createOpenAiCompatibleClient({
@@ -186,16 +207,8 @@ export function createOpenAiCompatibleClient(config: {
         signal.throwIfAborted();
         if (!/^[a-zA-Z0-9_-]{1,64}$/.test(r.schemaName))
           throw new StructuredModelError("invalid-response");
-        const request = { model: config.modelId, stream: false, messages: messages(r) };
-        const formats = [
-          {
-            type: "json_schema",
-            json_schema: { name: r.schemaName, strict: false, schema: r.jsonSchema },
-          },
-          { type: "json_object" },
-          undefined,
-        ];
-        for (let i = preferred; i < formats.length; i++) {
+        const request = compatibleRequest(config.modelId, r);
+        for (let i = preferred; i < request.count; i++) {
           status = undefined;
           const response = await fetch(config.baseUrl + "/chat/completions", {
             method: "POST",
@@ -204,7 +217,7 @@ export function createOpenAiCompatibleClient(config: {
               "Content-Type": "application/json",
               ...(config.apiKey ? { Authorization: "Bearer " + config.apiKey } : {}),
             },
-            body: JSON.stringify({ ...request, response_format: formats[i] }),
+            body: request.body(i),
             signal,
           });
           status = response.status;
@@ -214,7 +227,7 @@ export function createOpenAiCompatibleClient(config: {
             void response.body?.cancel().catch(() => {});
             if (status === 402 && r.schemaName === "visual")
               throw new StructuredModelError("quota", 402);
-            if ((status === 400 || status === 422) && i + 1 < formats.length) continue;
+            if ((status === 400 || status === 422) && i + 1 < request.count) continue;
             throw new StructuredModelError(
               status === 401 || status === 403
                 ? "auth"

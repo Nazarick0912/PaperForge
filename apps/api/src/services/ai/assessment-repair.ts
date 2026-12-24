@@ -8,7 +8,7 @@ export async function generateAssessmentWithRepair<Answer, Assessment>({
   missedSources,
   signal,
 }: {
-  kind: "exam" | "quiz";
+  kind: "exam" | "quiz" | "blueprint";
   generate: (instruction: string) => Promise<Answer>;
   convert: (answer: Answer) => Assessment;
   missedSources: (assessment: Assessment) => number[];
