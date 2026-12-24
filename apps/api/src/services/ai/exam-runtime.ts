@@ -6,7 +6,6 @@ import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import {
   buildGeminiExamResponseSchema,
   convertGeminiExamResponse,
-  ExamCriteriaTotalError,
 } from "./gemini-exam-response.js";
 import {
   resolveEducationalExamRuntimeConfig,
@@ -117,7 +116,7 @@ export function createEducationalExamServiceRuntime(
           const plan = buildGeminiExamPrompt(input, { leaves: 64, sections: 16, nodes: 200 });
           return generateAssessmentWithRepair({
             kind: "exam",
-            generate: (repair, dispatchBudget) =>
+            generate: (repair) =>
               model.generate({
                 schemaName: "exam",
                 systemInstruction: plan.systemInstruction + repair,
@@ -125,17 +124,8 @@ export function createEducationalExamServiceRuntime(
                 jsonSchema: buildGeminiExamResponseSchema(),
                 maxTextBytes: 256 * 1024,
                 signal: options?.signal,
-                dispatchBudget,
               }),
-            convert: ({ text }, previousError) =>
-              convertGeminiExamResponse(
-                text,
-                plan,
-                randomUUID,
-                previousError instanceof ExamCriteriaTotalError
-                  ? previousError.criteriaSlots
-                  : undefined,
-              ),
+            convert: ({ text }) => convertGeminiExamResponse(text, plan, randomUUID),
             missedSources: (exam) =>
               missedSources(plan.passages, plan.slots.size, exam.sourceReferences),
             signal: options?.signal,

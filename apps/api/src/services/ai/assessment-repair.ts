@@ -1,6 +1,5 @@
 import { ServiceError } from "../errors.js";
 import { checkGenerationCancellation } from "./operation.js";
-import type { ProviderDispatchBudget } from "./structured-model.js";
 
 export async function generateAssessmentWithRepair<Answer, Assessment>({
   kind,
@@ -10,15 +9,14 @@ export async function generateAssessmentWithRepair<Answer, Assessment>({
   signal,
 }: {
   kind: "exam" | "quiz";
-  generate: (instruction: string, dispatchBudget: ProviderDispatchBudget) => Promise<Answer>;
-  convert: (answer: Answer, previousError?: ServiceError) => Assessment;
+  generate: (instruction: string) => Promise<Answer>;
+  convert: (answer: Answer) => Assessment;
   missedSources: (assessment: Assessment) => number[];
   signal?: AbortSignal | undefined;
 }): Promise<Assessment> {
-  const dispatchBudget = { remaining: 2 };
   async function request(instruction = "") {
     checkGenerationCancellation(signal);
-    const answer = await generate(instruction, dispatchBudget);
+    const answer = await generate(instruction);
     checkGenerationCancellation(signal);
     return answer;
   }
@@ -29,14 +27,13 @@ export async function generateAssessmentWithRepair<Answer, Assessment>({
     first = convert(answer);
   } catch (error) {
     if (!(error instanceof ServiceError) || error.code !== "INVALID_OUTPUT") throw error;
-    if (dispatchBudget.remaining === 0) throw error;
     const instruction = error.repairInstruction ?? error.message;
     const retry = await request(`\nRevise the full ${kind}. ${instruction}`);
-    return convert(retry, error);
+    return convert(retry);
   }
 
   const missed = missedSources(first);
-  if (!missed.length || dispatchBudget.remaining === 0) return first;
+  if (!missed.length) return first;
   try {
     const retry = convert(
       await request(

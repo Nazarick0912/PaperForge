@@ -349,17 +349,20 @@ const repairPlan = () => ({
   ],
 });
 
-const examAnswer = (firstMarks: number, secondMarks = 300) =>
+const examAnswer = (firstMarks: number | null, secondMarks = 300) =>
   JSON.stringify({
     leaves: [firstMarks, secondMarks].map((marksHundredths, index) => ({
       slot: `q${index + 1}`,
       question: "Define a stack.",
       modelAnswer: "Last in, first out.",
       markingGuidance: "Check the order.",
-      criteria: [
-        { description: "Identify removal order.", marksHundredths },
-        { description: "Identify insertion order.", marksHundredths: 50 },
-      ],
+      criteria:
+        marksHundredths === null
+          ? []
+          : [
+              { description: "Identify removal order.", marksHundredths },
+              { description: "Identify insertion order.", marksHundredths: 50 },
+            ],
       citations: ["e1"],
     })),
   });
@@ -462,18 +465,51 @@ it.each([401, 402, 429, 503])("does not repair exam provider status %s", async (
   expect(calls).toHaveLength(1);
 });
 
-it("limits exam format negotiation to two provider calls", async () => {
+it.each([true, false])(
+  "negotiates exam format on the first request (repair: %s)",
+  async (repair) => {
+    await using harness = setup();
+    const { local, send } = harness;
+    asTestOwner(local, () => local.repositories.sources.save(notes));
+    respond = (res, call) => {
+      if (call.response_format?.type === "json_schema") return void res.writeHead(400).end();
+      if (call.response_format?.type === "json_object") return void res.writeHead(422).end();
+      answer(res, repair && calls.length === 3 ? examAnswer(150, 250) : examAnswer(250, 250));
+    };
+    const response = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+      requestId: randomUUID(),
+      instructionalReferences: sourceReferences,
+      plan: repairPlan(),
+    });
+    expect(response.status).toBe(201);
+    expect(calls.map((call) => call.response_format?.type)).toEqual([
+      "json_schema",
+      "json_object",
+      undefined,
+      ...(repair ? [undefined] : []),
+    ]);
+    if (repair) expect(calls[3]!.messages[0]!.content).toMatch(/q1.*200.*300/u);
+  },
+);
+
+it("accepts descriptive marking in a valid exam repair", async () => {
   await using harness = setup();
   const { local, send } = harness;
   asTestOwner(local, () => local.repositories.sources.save(notes));
-  respond = (res) => res.writeHead(400).end();
+  respond = (res) => answer(res, calls.length === 1 ? examAnswer(150, 250) : examAnswer(null, 250));
   const response = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
     requestId: randomUUID(),
     instructionalReferences: sourceReferences,
     plan: repairPlan(),
   });
-  expect(response.status).toBe(503);
+  expect(response.status).toBe(201);
   expect(calls).toHaveLength(2);
+  expect(calls[1]!.messages[0]!.content).toMatch(/q1.*200.*300/u);
+  const exam = GenerateExamAssessmentResponseSchema.parse(await response.json()).assessment;
+  expect(exam.sections[0]?.items[0]).toMatchObject({
+    marksHundredths: 300,
+    marking: { mode: "descriptive" },
+  });
 });
 
 it.each([true, false])("repairs quiz question type once (valid repair: %s)", async (valid) => {

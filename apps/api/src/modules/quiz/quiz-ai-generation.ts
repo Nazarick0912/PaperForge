@@ -2,7 +2,6 @@ import { generateAssessmentWithRepair } from "../../services/ai/assessment-repai
 import { missedSources } from "../../services/ai/passage-packing.js";
 import type { QuizGenerationService } from "../../services/ai/index.js";
 import { checkGenerationCancellation, invokeGeneration } from "../../services/ai/operation.js";
-import type { ProviderDispatchBudget } from "../../services/ai/structured-model.js";
 import type { ServiceCallOptions } from "../../services/errors.js";
 import {
   buildQuizAiPrompt,
@@ -13,8 +12,7 @@ import { convertQuizAiResponse } from "./quiz-ai-response.js";
 
 export type QuizAiProvider = (
   prompt: QuizAiPromptPlan["providerPrompt"],
-  options: ServiceCallOptions | undefined,
-  dispatchBudget: ProviderDispatchBudget,
+  options?: ServiceCallOptions,
 ) => Promise<unknown>;
 
 /** Offline composition point. Only an explicitly injected provider can dispatch. */
@@ -37,7 +35,7 @@ export function createQuizAiGeneration({
       const evidence = [...plan.evidence.values()];
       return generateAssessmentWithRepair({
         kind: "quiz",
-        generate: (repair, dispatchBudget) =>
+        generate: (repair) =>
           invokeGeneration(
             (providerOptions) =>
               provider(
@@ -46,7 +44,6 @@ export function createQuizAiGeneration({
                   contents: plan.providerPrompt.contents,
                 },
                 providerOptions,
-                dispatchBudget,
               ),
             signal,
             "The quiz provider failed.",

@@ -222,7 +222,7 @@ describe("offline AI quiz generation adapter", () => {
     await makeDraftGenerator(provider)(config);
 
     expect(provider).toHaveBeenCalledTimes(1);
-    expect(provider.mock.calls[0]?.slice(0, 2)).toEqual([expected, undefined]);
+    expect(provider).toHaveBeenCalledWith(expected, undefined);
     const prompt = provider.mock.calls[0]![0];
     expect(Object.keys(prompt).sort()).toEqual(["contents", "systemInstruction"]);
 

@@ -82,26 +82,10 @@ export function buildGeminiExamResponseSchema() {
 
 type ExamPrompt = ReturnType<typeof buildGeminiExamPrompt>;
 
-export class ExamCriteriaTotalError extends ServiceError {
-  constructor(
-    slot: string,
-    given: bigint,
-    required: number,
-    readonly criteriaSlots: ReadonlySet<string>,
-  ) {
-    super("INVALID_OUTPUT", "The marking criteria do not add up to the confirmed marks.", {
-      repairInstruction:
-        `Slot ${slot} has criteria totaling ${given} hundredths of a mark. It requires ${required} hundredths. ` +
-        "Correct the marks and keep the same marking mode for each slot.",
-    });
-  }
-}
-
 export function convertGeminiExamResponse(
   text: string,
   plan: ExamPrompt,
   allocateId: () => string,
-  preserveCriteria?: ReadonlySet<string>,
 ): ExamAssessment {
   let json: unknown;
   try {
@@ -138,17 +122,6 @@ export function convertGeminiExamResponse(
     throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.", {
       repairInstruction: `Include the missing examination slots: ${missing.join(", ")}.`,
     });
-  }
-
-  const criteriaSlots = new Set(
-    payload.data.leaves.filter((leaf) => leaf.criteria.length).map((leaf) => leaf.slot),
-  );
-  if (
-    preserveCriteria &&
-    (criteriaSlots.size !== preserveCriteria.size ||
-      [...criteriaSlots].some((slot) => !preserveCriteria.has(slot)))
-  ) {
-    throw new ServiceError("INVALID_OUTPUT", "The AI changed the marking mode.");
   }
 
   const id = allocateId();
@@ -188,7 +161,13 @@ export function convertGeminiExamResponse(
     if (marking.mode === "criteria") {
       const total = marking.criteria.reduce((sum, item) => sum + BigInt(item.marksHundredths), 0n);
       if (total !== BigInt(slot.marksHundredths)) {
-        throw new ExamCriteriaTotalError(leaf.slot, total, slot.marksHundredths, criteriaSlots);
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The marking criteria do not add up to the confirmed marks.",
+          {
+            repairInstruction: `Slot ${leaf.slot} has criteria totaling ${total} hundredths of a mark. It requires ${slot.marksHundredths} hundredths. Correct the marks.`,
+          },
+        );
       }
     }
     return {

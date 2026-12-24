@@ -196,9 +196,7 @@ export function createOpenAiCompatibleClient(config: {
           { type: "json_object" },
           undefined,
         ];
-        const firstFormat = preferred;
-        for (let i = firstFormat; i < formats.length && r.dispatchBudget?.remaining !== 0; i++) {
-          if (r.dispatchBudget) r.dispatchBudget.remaining -= 1;
+        for (let i = preferred; i < formats.length; i++) {
           status = undefined;
           const response = await fetch(config.baseUrl + "/chat/completions", {
             method: "POST",
@@ -217,12 +215,7 @@ export function createOpenAiCompatibleClient(config: {
             void response.body?.cancel().catch(() => {});
             if (status === 402 && r.schemaName === "visual")
               throw new StructuredModelError("quota", 402);
-            if ((status === 400 || status === 422) && i + 1 < formats.length) {
-              if (r.dispatchBudget?.remaining === 0 && i > firstFormat) {
-                preferred = Math.max(preferred, i + 1);
-              }
-              continue;
-            }
+            if ((status === 400 || status === 422) && i + 1 < formats.length) continue;
             throw new StructuredModelError(
               status === 401 || status === 403
                 ? "auth"
