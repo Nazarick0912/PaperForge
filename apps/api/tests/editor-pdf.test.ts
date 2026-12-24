@@ -16,6 +16,24 @@ const paragraph = (text: string): PortableContent => ({
   blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
 });
 
+it("escapes code without interpreting equations or backticks in either print view", () => {
+  const exam = sampleExam();
+  const leaf = exam.sections[0]!.items[1]!;
+  if (leaf.kind !== "question") throw new Error("Expected a leaf");
+  const code = { type: "codeBlock" as const, text: "<script>\n\t`$\\bad$`\n</script>" };
+  exam.sections[0]!.instructions = { blocks: [code] };
+  leaf.prompt = { blocks: [code] };
+  leaf.marking.modelAnswer = { blocks: [{ ...code, text: "<answer>\n& ]]>" }] };
+  expect(inspectAssessmentMath(exam).warnings).toEqual([]);
+  for (const view of views) {
+    const html = body(printHtml(exam, view));
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("`$\\bad$`");
+    expect(html.includes("&lt;answer&gt;")).toBe(view === "markingScheme");
+  }
+});
+
 it("omits educator labels from exam and quiz print and PDF markup", () => {
   const exam = sampleExam();
   const quiz = sampleQuiz();

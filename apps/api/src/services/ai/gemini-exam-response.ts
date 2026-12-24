@@ -11,7 +11,8 @@ import { ServiceError } from "../errors.js";
 import { uniqueEvidenceReferences } from "./evidence.js";
 import { buildExamSections } from "./exam-generation-rules.js";
 import { type buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
-import { checkAssessmentSize, textParagraphs } from "./operation.js";
+import { generatedContent } from "./generated-content.js";
+import { checkAssessmentSize } from "./operation.js";
 
 const note = z.string().trim().min(1, "Text is required.").max(1_200);
 // Leave room for a high-mark question with its own scenario, and an answer of about 600 words.
@@ -149,8 +150,8 @@ export function convertGeminiExamResponse(
       }),
     );
     references.push(...sourceReferences);
-    const modelAnswer = textParagraphs(leaf.modelAnswer);
-    const guidance = textParagraphs(leaf.markingGuidance);
+    const modelAnswer = generatedContent(leaf.modelAnswer);
+    const guidance = generatedContent(leaf.markingGuidance);
     const marking: ExamLeafQuestion["marking"] =
       leaf.criteria.length === 0
         ? { mode: "descriptive", modelAnswer, guidance }
@@ -160,7 +161,7 @@ export function convertGeminiExamResponse(
             notes: guidance,
             criteria: leaf.criteria.map((criterion) => ({
               id: allocateId(),
-              description: textParagraphs(criterion.description),
+              description: generatedContent(criterion.description),
               marksHundredths: criterion.marksHundredths,
             })),
           };
@@ -183,7 +184,7 @@ export function convertGeminiExamResponse(
       marksHundredths: slot.marksHundredths,
       ...(slot.cognitiveLevel === undefined ? {} : { cognitiveLevel: slot.cognitiveLevel }),
       ...(slot.difficulty === undefined ? {} : { difficulty: slot.difficulty }),
-      prompt: textParagraphs(leaf.question),
+      prompt: generatedContent(leaf.question),
       marking,
       sourceReferences,
     };

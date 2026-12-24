@@ -20,6 +20,7 @@ import {
   type EvidencePassage,
 } from "../../services/ai/passage-packing.js";
 import type { GenerateQuizInput } from "../../services/ai/index.js";
+import { codeInstruction } from "../../services/ai/generated-content.js";
 import { DIFFICULTY_RULE, STATED_COUNT_RULE } from "../../services/ai/question-rules.js";
 import { quizDifficulty } from "../../services/ai/quiz-generation.js";
 import { ServiceError } from "../../services/errors.js";
@@ -54,6 +55,7 @@ export interface QuizAiPromptPlan {
 }
 
 const SYSTEM_INSTRUCTION = [
+  codeInstruction,
   "Draft a reviewable educational quiz that assesses understanding of the supplied instructional evidence.",
   "Generate exactly one question for each question slot, in the given order. Copy each slot and kind exactly, and respect assigned cognitive levels and difficulty.",
   DIFFICULTY_RULE,

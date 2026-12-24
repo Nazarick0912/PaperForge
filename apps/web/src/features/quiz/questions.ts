@@ -1,3 +1,4 @@
+import { parseRichText } from "../../lib/workspace/rich-text";
 import { QuizQuestionKindSchema, parseMarkUnits, type QuizQuestionKind } from "@paperforge/shared";
 import {
   draftDoc,
@@ -17,8 +18,7 @@ export const labels: Record<QuizQuestionKind, string> = {
   shortAnswer: "Short answer",
 };
 export const capitalise = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
-export const letter = (index: number) =>
-  index < 26 ? String.fromCharCode(65 + index) : String(index + 1);
+export { letter } from "../../lib/workspace/choice";
 
 export function move<T>(items: T[], from: number, to: number) {
   const next = [...items];
@@ -31,10 +31,15 @@ export function asType(question: QuizQuestionDoc, kind: QuizQuestionKind): QuizQ
   const { id, prompt, explanation, marksHundredths, difficulty, cognitiveLevel, sourceReferences } =
     question;
   const next = newQuizQuestion(kind);
+  const moveToContext = kind === "fillInBlank" && parseRichText(prompt).some((part) => part.code);
   return {
     ...next,
     id,
-    prompt: kind === "fillInBlank" && isStarterText(prompt, "prompt") ? next.prompt : prompt,
+    ...(moveToContext && { context: prompt }),
+    prompt:
+      moveToContext || (kind === "fillInBlank" && isStarterText(prompt, "prompt"))
+        ? next.prompt
+        : prompt,
     explanation,
     marksHundredths,
     difficulty,

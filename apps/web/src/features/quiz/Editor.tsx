@@ -63,20 +63,27 @@ const fields = new Set([
   "score",
   "rewrite",
 ]);
-const focusable = 'input,button:enabled,[contenteditable="true"]';
+const focusable = 'input,textarea,button:enabled,[contenteditable="true"]';
 function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
   if (!root) return;
   let target: HTMLElement | null = null;
   if (id) {
     const section = document.getElementById("quiz-" + id);
+    const choiceCode = /^choice-(\d+)-code-(\d+)$/.exec(field ?? "");
+    const name = choiceCode ? "choices" : field;
     const selector =
-      field && fields.has(field)
-        ? '[data-quiz-field="' + field + '"]:not([inert] *, .ed-original *)'
+      name && fields.has(name)
+        ? '[data-quiz-field="' + name + '"]:not([inert] *, .ed-original *)'
         : null;
-    const wrapper = selector
-      ? (section?.querySelector<HTMLElement>(selector + "[data-quiz-invalid]") ??
-        section?.querySelector<HTMLElement>(selector))
-      : undefined;
+    let wrapper: HTMLElement | undefined | null;
+    if (selector && choiceCode) {
+      const choice = section?.querySelectorAll(selector).item(Number(choiceCode[1]));
+      wrapper = choice?.querySelectorAll("textarea").item(Number(choiceCode[2]));
+    } else if (selector) {
+      wrapper =
+        section?.querySelector<HTMLElement>(selector + "[data-quiz-invalid]") ??
+        section?.querySelector<HTMLElement>(selector);
+    }
     target =
       field === "rewrite"
         ? (section?.querySelector<HTMLElement>('.ed-item-pill [aria-checked="true"]') ?? section)

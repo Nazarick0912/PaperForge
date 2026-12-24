@@ -16,6 +16,7 @@ type Run = InlineNode | { type: "blank"; html: (code: boolean) => string };
 export function contentRenderer(
   math: (latex: string, display: boolean) => string,
   openCode: (length: number) => string,
+  codeBlock: (text: string) => string,
 ) {
   function format(run: Run, text: string, code: boolean) {
     if (run.type === "inlineMath") return math(run.latex, false);
@@ -45,6 +46,7 @@ export function contentRenderer(
     return (
       content?.blocks
         .map((b) => {
+          if (b.type === "codeBlock") return codeBlock(b.text);
           if (b.type === "blockMath") return math(b.latex, true);
           if (b.type === "paragraph") return "<p>" + inline(b.inlines) + "</p>";
           const tag = b.type === "orderedList" ? "ol" : "ul";

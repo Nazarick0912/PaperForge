@@ -114,6 +114,12 @@ aside{padding:2mm 3mm 2mm 4mm;border-left:2px solid #747b80;background:#f6f7f8}
 .literal-answer{white-space:break-spaces}
 code{display:inline-block;max-width:100%;padding:0 .25em;border-radius:2px;background:#eceef0;font:.88em/1.3 "Courier New","Liberation Mono",monospace;font-weight:inherit;font-style:inherit}
 code.flow{display:inline}
+.listing{margin:2mm 0;white-space:normal;font:10.5pt/1.35 "Courier New","Liberation Mono",monospace;tab-size:4}
+.listing code{display:block;min-height:1lh;background:none;padding:0 0 0 4ch;text-indent:-4ch;font:inherit;white-space:break-spaces;orphans:2;widows:2}
+.listing span{display:inline-block;vertical-align:top;max-width:100%;text-indent:0}
+.listing:not(:has(>:nth-child(7))){break-inside:avoid}
+.listing code:first-child{break-after:avoid}
+.listing code:last-child{break-before:avoid}
 .error{color:#972525}
 .katex-display{margin:2mm 0;white-space:normal}
 .katex{display:inline-block;max-width:100%}
