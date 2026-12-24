@@ -1311,6 +1311,32 @@ describe("checking model answers against the paper", () => {
       });
     });
 
+    it("blocks a nested choice after a sentence in the same entry", async () => {
+      const source = paper([
+        "Section A",
+        "Answer all questions.",
+        "Q1 Discuss. Answer any two (2) questions.",
+        "(a) Explain [5]",
+        "(b) Compare [5]",
+        "(c) Evaluate [5]",
+        "Q2 Describe [10]",
+      ]);
+      const payload = structuredClone(e1.response);
+      payload.statedTotals = [];
+      payload.sections[0]!.items = [
+        topGroup(
+          "Q1",
+          "e3",
+          "Q1",
+          ["(a)", "(b)", "(c)"].map((label, i) => subLeaf(label, "5", ["e" + (4 + i)])),
+        ),
+        topLeaf("Q2", "10", "e7", "Q2"),
+      ];
+      expect(summarize(await extractWith(kind, source, payload)).issues).toContain(
+        "B:UNSUPPORTED_OPTIONAL_PATTERN",
+      );
+    });
+
     it("checks a rule quoted for every section against the whole paper", async () => {
       const rule = "Answer all four (4) questions.";
       const source = paper([
@@ -1336,6 +1362,7 @@ describe("checking model answers against the paper", () => {
         evidenceAliases: [`e${heading}`],
         items: [1, 2].map((n) => topLeaf(`Q${i * 2 + n}`, "5", `e${heading + n}`, `Q${i * 2 + n}`)),
       }));
+      payload.sections[1]!.answeringPolicy!.excerpt = rule.slice(0, -1);
       const whole = summarize(await extractWith(kind, source, payload));
       expect(whole).toMatchObject({ policies: ["all", "all"], issues: [] });
       payload.sections[1]!.items.pop();
@@ -1350,7 +1377,7 @@ describe("checking model answers against the paper", () => {
         mode: "unsupported",
         note: technical + " Private wording",
       });
-      payload.uncertainties = [technical, plain, "GEMINI: r12, field mode."].map(
+      payload.uncertainties = [technical, plain, "GEMINI: r12, field mode. E12834."].map(
         (message, targetItemIndex) => ({
           category: "missing-marks",
           severity: "warning",
@@ -1367,6 +1394,7 @@ describe("checking model answers against the paper", () => {
       expect(messages).toContain("Review an unsupported optional answering arrangement.");
       expect(messages).toContain("Check the marks here. Some could not be read from the paper.");
       expect(messages).toContain(plain);
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/E12834|r12/);
       const terms = ["Provider", "schema", "alias", "e3", "requiredCount"];
       expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
         expect.objectContaining({
@@ -1378,12 +1406,128 @@ describe("checking model answers against the paper", () => {
             {
               field: "uncertainties.2.message",
               code: "technical-wording",
-              terms: ["GEMINI", "r12", "field"],
+              terms: ["GEMINI", "field"],
             },
           ],
         }),
       ]);
     });
+  });
+
+  async function compatiblePaper(lines: string[], items: ReturnType<typeof topLeaf>[]) {
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    payload.sections[0]!.items = items;
+    return extractWith(
+      "openai-compatible",
+      paper(["Section A", "Answer all questions.", ...lines]),
+      payload,
+    );
+  }
+
+  it.each(["5M", "(5 markah)", "/5", "[5]", "[5m]"])(
+    "recognizes the allocation %s after a long stem",
+    async (mark) => {
+      const candidate = await compatiblePaper(
+        ["Q1 Discuss", "More information.", "Further information.", mark],
+        [topLeaf("Q1", "5", "e3", "Q1")],
+      );
+      expect(summarize(candidate)).toMatchObject({ tree: [[500]], issues: [] });
+    },
+  );
+
+  it.each(["Each question carries 5 marks", "(4 x 5 marks)", "5 marks each"])(
+    "applies %s to the section",
+    async (rule) => {
+      const labels = ["Q1", "Q2", "Q3", "Q4"];
+      const candidate = await compatiblePaper(
+        [rule, ...labels.map((label) => label + " Explain")],
+        labels.map((label, i) => topLeaf(label, "5", "e" + (i + 4), label)),
+      );
+      expect(summarize(candidate)).toMatchObject({ tree: [[500, 500, 500, 500]], issues: [] });
+    },
+  );
+
+  it("retains a mark from elsewhere for review but withholds a contradiction", async () => {
+    const candidate = await compatiblePaper(
+      ["Q1 Discuss", "Q2 Explain [5 marks]", "Q3 State [3 marks]"],
+      ["Q1", "Q2", "Q3"].map((label, i) => topLeaf(label, "5", "e" + (i + 3), label)),
+    );
+    expect(summarize(candidate).tree).toEqual([[500, 500, null]]);
+    expect(candidate.extractionIssues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          targetId: candidate.sections[0]!.items[0]!.id,
+          severity: "blocking",
+          message: expect.stringContaining("Check this mark"),
+        }),
+        expect.objectContaining({
+          targetId: candidate.sections[0]!.items[2]!.id,
+          code: "MISSING_MARKS",
+        }),
+      ]),
+    );
+  });
+
+  it("uses a parent citation for a part but never borrows the same occurrence twice", async () => {
+    const candidate = await compatiblePaper(
+      ["Q1 Discuss [5 marks]", "(a) Explain", "(b) State"],
+      [topGroup("Q1", "e3", "Q1", [subLeaf("(a)", "5", ["e4"]), subLeaf("(b)", "5", ["e5"])])],
+    );
+    expect(summarize(candidate).tree).toEqual([[[500, 500]]]);
+    expect(
+      candidate.extractionIssues.filter((issue) => issue.message.startsWith("Check this mark")),
+    ).toHaveLength(1);
+  });
+
+  it("requires review when two questions claim the same allocation in one entry", async () => {
+    const candidate = await compatiblePaper(
+      ["Q1 Discuss [5 marks]\nQ2 State [10 marks]"],
+      ["Q1", "Q2"].map((label) => topLeaf(label, "10", "e3", label)),
+    );
+    expect(summarize(candidate).tree).toEqual([[1000, 1000]]);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        severity: "blocking",
+        message: expect.stringContaining("Check this mark"),
+      }),
+    );
+  });
+
+  it.each(["1.", "2."])("rejects a normalized label reused for %s", async (label) => {
+    const candidate = await compatiblePaper(
+      ["1) State [5 marks]"],
+      [topLeaf("1.", "5", "e3", "1)"), topLeaf(label, "5", "e3", "1. State")],
+    );
+    expect(requests).toHaveLength(2);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        targetId: candidate.sections[0]!.items[1]!.id,
+      }),
+    );
+  });
+
+  it("replaces technical notes and omits unknown aliases from logs", async () => {
+    const payload = structuredClone(e1.response);
+    payload.uncertainties = [
+      "The model returned no result",
+      "response_schema mismatch",
+      "marks_text was empty",
+    ].map((message) => ({
+      message,
+      category: "missing-marks",
+      severity: "warning",
+      targetSectionIndex: 0,
+      targetItemIndex: 0,
+      excerpt: null,
+      evidenceAlias: null,
+    }));
+    const candidate = await extractWith("openai-compatible", paper(compulsory), payload);
+    expect(JSON.stringify(candidate)).not.toMatch(/marks_text|response_schema|model returned/i);
+    payload.sections[0]!.items[0]!.evidenceAliases = ["e12834"];
+    await expect(extractWith("openai-compatible", paper(compulsory), payload)).rejects.toThrow();
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/e12834/i);
   });
 
   it("checks the cited allocation independently of a rejected question label", async () => {
@@ -1487,7 +1631,17 @@ describe("checking model answers against the paper", () => {
         item.children.map(
           (child) => child.kind === "group" && child.statedTotals?.[0]?.marksHundredths,
         ),
-    ).toEqual([700, 700, undefined]);
+    ).toEqual([700, 700, 700]);
+    expect(
+      candidate.extractionIssues.filter((issue) =>
+        issue.message.startsWith("Check this mark against"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        targetId: item.kind === "group" && item.children[2]!.id,
+        severity: "blocking",
+      }),
+    ]);
   });
 
   it("accepts typography changes in a compatible label without a correction", async () => {

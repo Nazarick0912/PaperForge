@@ -523,6 +523,18 @@ describe("structural context regressions", () => {
     const result = await extractText("Section A", rule, questions);
     expect(summarize(result).issues).toContain("B:INVALID_CHOICE_RULE");
   });
+  it("blocks a nested choice after a sentence in the same entry", async () => {
+    const result = await extractText(
+      ...head,
+      "Q1 Discuss. Answer any two (2) questions.",
+      "(a) Explain [5]",
+      "(b) Compare [5]",
+      "(c) Evaluate [5]",
+      "Q2 Describe [10]",
+    );
+    expect(summarize(result).issues).toContain("B:UNSUPPORTED_OPTIONAL_PATTERN");
+  });
+
   it.each([
     "Answer any two (2) questions.",
     "Answer any two questions.",

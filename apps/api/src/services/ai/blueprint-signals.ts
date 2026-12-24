@@ -1,4 +1,3 @@
-import { parseMarkUnits } from "@paperforge/shared";
 import type { StructuralEntry } from "./structural-evidence.js";
 import { confirmedFractions, fractionMark } from "./fraction-marks.js";
 
@@ -197,9 +196,12 @@ function* scan(
     } else if (group.policy) {
       // Consume references in the instruction as a unit, including unsupported qualifiers.
       // A stem verb may instead introduce examples or algorithms. Resume scanning its marks.
-      const instruction =
-        atBoundary || /[:—–-]$/.test(prefix) || /^(?:instructions?|directions?)\s*:/i.test(prefix);
       const rule = isSimpleRule(token);
+      const instruction =
+        atBoundary ||
+        (!literalRules && rule && /[.!?]$/.test(prefix)) ||
+        /[:—–-]$/.test(prefix) ||
+        /^(?:instructions?|directions?)\s*:/i.test(prefix);
       const constrained =
         /\b(?:questions?|sub-?questions?|parts?|groups?|sections?|either|remaining|from each|or more)\b/i.test(
           token,
@@ -375,25 +377,16 @@ function* scanEntries(
   if (pending) yield* scan(pending, literalRules);
 }
 
-/** Keep allocations local to a citation, even when a paper mixes marks and fractions. */
-export function readCitedAllocations(entries: StructuralEntry[]) {
-  const denominators = confirmedFractions(
-    entries.flatMap((entry) =>
-      entry.rows ? [] : entry.segment.text.split(/\r?\n/).map((line) => line.trim()),
-    ),
-  );
-  const allocations = new Map<string, Map<number, number>>();
-  for (const entry of entries) {
-    for (const event of scanEntries([entry], denominators, false)) {
-      const value = event.kind === "allocation" ? allocationValue(event.text) : event.marks;
-      const units = value ? parseMarkUnits(value) : null;
-      if (units === null) continue;
-      const counts = allocations.get(event.segmentId) ?? new Map<number, number>();
-      counts.set(units, (counts.get(units) ?? 0) + 1);
-      allocations.set(event.segmentId, counts);
-    }
-  }
-  return allocations;
+/** Read one cited entry without joining it to a neighbour or changing the pilot projection. */
+export function citedSignals(entry: StructuralEntry, denominators: ReadonlyMap<number, number>) {
+  const text = entry.segment.text
+    .replace(/(?<![\w./+-])(\d+(?:\.\d+)?)(?:\s*markah|m)\b/gi, "$1 marks")
+    .replace(/(?:^|\s)\/\s*(\d+(?:\.\d+)?)\s*$/gm, " $1 marks")
+    .replace(
+      /(?<!\b(?:figure|table|see|ref|source|page|chapter|appendix))(?:^|[ \t])\[\s*(\d+(?:\.\d+)?)\s*\]\s*$/gim,
+      " [$1 marks]",
+    );
+  return scanEntries([{ ...entry, segment: { ...entry.segment, text } }], denominators, false);
 }
 
 // Resolve decisions needing surrounding signals once for both consumers.
