@@ -1234,6 +1234,7 @@ it("keeps code and citations across undo, redo, a rewrite and a warned layout ch
   fireEvent.click(screen.getByRole("menuitem", { name: "Two columns" }));
   expect(screen.getByText(/This removes the visual/)).toBeInTheDocument();
   click("Cancel");
+  fireEvent.keyDown(button("Move Slide title"), { key: "ArrowRight" });
   click("Rewrite");
   click("Add an example");
   await screen.findByText("A shorter path");
@@ -1241,6 +1242,7 @@ it("keeps code and citations across undo, redo, a rewrite and a warned layout ch
   await waitFor(() => expect(saved.length).toBeGreaterThan(0));
   expect(saved.at(-1)!.sections[0]!.slides[0]).toMatchObject({
     title: "A shorter path",
+    boxes: { title: { x: 64 } },
     sourceReferences,
     visual: { kind: "code", block: { type: "codeBlock", text } },
   });
@@ -1605,4 +1607,43 @@ it("invalidates only the changed visual in the finished slides cache", async () 
   delete row.visualSuggestion;
   await run();
   expect(requests).toEqual([["Point 1", "Point 2", "Point 3"], ["Point 2"], ["Point 2"]]);
+});
+
+it("undoes, redoes, duplicates and resets box changes and warns before changing layout", async () => {
+  open();
+  await screen.findByLabelText("Speaker notes");
+  const reset = () => screen.getByRole("menuitem", { name: "Reset layout" });
+  click("Layout");
+  expect(reset()).toBeDisabled();
+  fireEvent.keyDown(reset(), { key: "Escape" });
+  const frame = button("Move Slide body");
+  act(() => frame.focus());
+  fireEvent.keyDown(frame, { key: "ArrowRight" });
+  fireEvent.keyDown(frame, { key: "ArrowUp", shiftKey: true });
+  const moved = frame.parentElement!.style.cssText;
+  click("Undo");
+  expect(frame.parentElement!.style.cssText).not.toBe(moved);
+  click("Redo");
+  expect(frame.parentElement!.style.cssText).toBe(moved);
+  click("Theme");
+  fireEvent.click(screen.getByText("Deep Navy"));
+  expect(button("Move Slide body").parentElement!.style.cssText).toBe(moved);
+  click("Duplicate slide");
+  expect(button("Move Slide body").parentElement!.style.cssText).toBe(moved);
+  click("Layout");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Two columns" }));
+  expect(screen.getByText(/resets the positions/)).toBeVisible();
+  click("Change layout");
+  click("Layout");
+  expect(reset()).toBeDisabled();
+  fireEvent.keyDown(reset(), { key: "Escape" });
+  click("Undo");
+  expect(button("Move Slide body").parentElement!.style.cssText).toBe(moved);
+  click("Layout");
+  fireEvent.click(reset());
+  expect(button("Move Slide body").parentElement!.style.cssText).not.toBe(moved);
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]!.boxes?.body?.x).toBe(64);
+  expect(saved[0]!.sections[0]!.slides[1]!.boxes).toBeUndefined();
 });

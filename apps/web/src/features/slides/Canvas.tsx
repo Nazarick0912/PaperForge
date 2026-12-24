@@ -1,5 +1,6 @@
 import {
   slidePresentation,
+  type SlideBoxRole,
   type SlideTextArea,
   type SlidePage,
   type SlideThemeId,
@@ -10,6 +11,8 @@ import { Bold, Italic, List, ListOrdered } from "lucide-react";
 import { IconButton } from "../../components/studio";
 import { EditableText, scale, type TextTools } from "./EditableText";
 import type { SlideDoc } from "../../lib/workspace";
+import { BoxFrame, Guides, type Drag } from "./BoxFrame";
+import { withBox } from "./boxes";
 import { previewSlide } from "./deck";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
@@ -65,8 +68,8 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
     // On dense pages keep the hints side by side instead of shrinking two rows.
     const shared = both && gap < 46 ? page.get("title") : undefined;
     const space = both && !shared ? gap / 2 : gap;
-    const lineHeight = Math.min(26, space * 0.8);
-    const inset = Math.min(10, (space - lineHeight) / 2);
+    const lineHeight = Math.max(16, Math.min(26, space * 0.8));
+    const inset = Math.max(0, Math.min(10, (space - lineHeight) / 2));
     function add(key: Field, box: Box, y: number) {
       const empty: SlideParagraph = {
         inlines: [],
@@ -80,7 +83,11 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
     }
     if (subtitle) {
       const title = page.get("title")!;
-      add("subtitle", shared ? { ...title, width: title.width / 3 } : title, bottom + inset);
+      add(
+        "subtitle",
+        shared ? { ...title, width: title.width / 3 } : title,
+        Math.min(494 - lineHeight, bottom + inset),
+      );
     }
     for (const side of headings) {
       const column = page.get(`${side}Column`)!;
@@ -91,7 +98,7 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
             width: shared.width / 3,
           }
         : column;
-      add(`${side}Heading`, box, boundary - inset - lineHeight);
+      add(`${side}Heading`, box, Math.max(0, column.paragraphs[0]!.y - 12 - inset - lineHeight));
     }
   }
   return boxes;
@@ -112,7 +119,8 @@ function fields(slide: SlideDoc): Partial<Record<Field, string>> {
 }
 function change(slide: SlideDoc, key: Field, value: string): SlideDoc {
   if (key === "title") return { ...slide, title: value };
-  if (key === "subtitle") return { ...slide, subtitle: value || undefined };
+  if (key === "subtitle")
+    return { ...(value ? slide : withBox(slide, "subtitle")), subtitle: value || undefined };
   if (key === "body") return slide.layout === "titleAndContent" ? { ...slide, body: value } : slide;
   if (slide.layout !== "twoColumn") return slide;
   const side = key.startsWith("left") ? "leftColumn" : "rightColumn";
@@ -138,7 +146,7 @@ export function Canvas({
   theme: SlideThemeId;
   number?: number;
   footer?: string;
-  update: (change: (current: SlideDoc) => SlideDoc, key: Field) => void;
+  update: (change: (current: SlideDoc) => SlideDoc, key?: Field) => void;
   readOnly?: boolean;
   focus?: string;
 }) {
@@ -149,7 +157,10 @@ export function Canvas({
   const tools = useRef<TextTools | null>(null);
   const toolbar = useRef<HTMLDivElement>(null);
   const values = fields(slide);
-  const preview = previewSlide(slide);
+  const [citation, setCitation] = useState("");
+  const [selected, setSelected] = useState<SlideBoxRole>();
+  const [drag, setDrag] = useState<Drag>();
+  const preview = previewSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
   const pages = slidePresentation.layout(preview, theme, measureEquation);
   const boxes = targets(pages, values);
   const index =
@@ -160,6 +171,68 @@ export function Canvas({
           return first && first.lineStarts[0]! <= position.at ? i : match;
         }, 0);
   const page = pages[index]!;
+  const rects = slidePresentation.pageBoxes(page);
+  const active =
+    selected ??
+    (editing === "leftHeading"
+      ? "leftColumn"
+      : editing === "rightHeading"
+        ? "rightColumn"
+        : editing);
+  const current = active && rects[active];
+  const frames = (Object.keys(slidePresentation.boxLimits) as SlideBoxRole[])
+    .filter((role) => rects[role])
+    .map((role) => (
+      <BoxFrame
+        key={role}
+        role={role}
+        boxes={rects}
+        label={role === "visual" ? "Visual" : labels[role]}
+        active={role === active}
+        select={(on) => setSelected(on ? role : undefined)}
+        preview={setDrag}
+        fits={(box) => {
+          if (role !== "visual" || !page.visual) return true;
+          if (
+            page.visual.citation &&
+            box.width < page.visual.width &&
+            (!citation ||
+              slidePresentation.wrapCitation(citation, box.width, page.body.label).length > 2)
+          )
+            return false;
+          return !slidePresentation.visualArea(
+            page.visual.visual,
+            box,
+            page.body.label,
+            !!page.visual.citation,
+            measureEquation,
+          ).error;
+        }}
+        commit={(box) => {
+          setPosition(index);
+          update((current) => {
+            if (current.boxes?.[role]) {
+              const reset = withBox(current, role);
+              const automatic = slidePresentation.layout(
+                previewSlide(reset),
+                theme,
+                measureEquation,
+              )[index];
+              const original = automatic && slidePresentation.pageBoxes(automatic)[role];
+              if (
+                original &&
+                original.x === box.x &&
+                original.y === box.y &&
+                original.width === box.width &&
+                original.height === box.height
+              )
+                return reset;
+            }
+            return withBox(current, role, box);
+          });
+        }}
+      />
+    ));
   const text = (Object.keys(values) as Field[]).map((key) => {
     const box = boxes[index]!.get(key);
     if (!box) return null;
@@ -205,11 +278,18 @@ export function Canvas({
             : {
                 pages,
                 index,
+                onCitation: setCitation,
                 onPage: (next) => {
                   if (editing && !boxes[next]?.has(editing)) setEditing(undefined);
                   setPosition(next);
                 },
-                text,
+                text: (
+                  <>
+                    {frames}
+                    {text}
+                    {drag && <Guides drag={drag} />}
+                  </>
+                ),
               }
         }
       />
@@ -244,6 +324,12 @@ export function Canvas({
         }}
         className="row-start-3 flex h-11 items-center justify-center gap-1 text-sm text-ed-ink-2"
       >
+        <span className="sr-only" aria-live="polite">
+          {selected &&
+            current &&
+            !drag &&
+            `Position ${Math.round(current.x)}, ${Math.round(current.y)}. Width ${Math.round(current.width)}, height ${Math.round(current.height)} points.`}
+        </span>
         {editing === "title" && slide.title === "Untitled" && (
           <span role="status">A title is required. Type to replace “Untitled”.</span>
         )}

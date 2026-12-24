@@ -28,3 +28,119 @@
 .slide-text .font-bold-marker::before {
   font-weight: bold;
 }
+
+.slide-frame {
+  display: none;
+}
+@media (min-width: 640px) {
+  .ed-root .slide-text:focus {
+    outline: none;
+  }
+  .slide-frame {
+    display: block;
+    position: absolute;
+    pointer-events: none;
+    --frame: #2563eb;
+  }
+  .slide-move {
+    position: absolute;
+    inset: 0;
+    pointer-events: auto;
+    cursor: move;
+    touch-action: none;
+  }
+  .slide-frame[data-selected] {
+    z-index: 4;
+    outline: 1.5px solid var(--frame);
+    box-shadow:
+      0 0 0 2px white,
+      inset 0 0 0 1px white;
+  }
+  .slide-frame[data-selected] .slide-move {
+    pointer-events: none;
+  }
+  .slide-frame .edge {
+    position: absolute;
+    pointer-events: auto;
+  }
+  .slide-frame .edge:is(.n, .s) {
+    left: 0;
+    right: 0;
+    height: 12px;
+  }
+  .slide-frame .edge:is(.e, .w) {
+    top: 0;
+    bottom: 0;
+    width: 12px;
+  }
+  .edge.n {
+    top: -6px;
+  }
+  .edge.s {
+    bottom: -6px;
+  }
+  .edge.w {
+    left: -6px;
+  }
+  .edge.e {
+    right: -6px;
+  }
+  .slide-frame .slide-handle {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    position: absolute;
+    pointer-events: auto;
+    touch-action: none;
+    transform: translate(-50%, -50%);
+    left: 50%;
+    top: 50%;
+  }
+  .slide-handle:is(.nw, .n, .ne) {
+    top: 0;
+  }
+  .slide-handle:is(.sw, .s, .se) {
+    top: 100%;
+  }
+  .slide-handle:is(.nw, .w, .sw) {
+    left: 0;
+  }
+  .slide-handle:is(.ne, .e, .se) {
+    left: 100%;
+  }
+  .slide-handle:is(.nw, .se) {
+    cursor: nwse-resize;
+  }
+  .slide-handle:is(.ne, .sw) {
+    cursor: nesw-resize;
+  }
+  .slide-handle:is(.n, .s) {
+    cursor: ns-resize;
+  }
+  .slide-handle:is(.w, .e) {
+    cursor: ew-resize;
+  }
+  .slide-handle::after {
+    content: "";
+    width: 10px;
+    height: 10px;
+    background: white;
+    border: 1.5px solid var(--frame);
+    border-radius: 3px;
+  }
+  .slide-handle:hover::after,
+  .slide-handle:focus-visible::after {
+    background: var(--frame);
+  }
+  .slide-frame button:focus-visible {
+    outline: 2px solid var(--frame);
+    outline-offset: 3px;
+  }
+  .slide-guide {
+    pointer-events: none;
+    position: absolute;
+    z-index: 5;
+    background: #db2777;
+  }
+}

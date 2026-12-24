@@ -1,6 +1,6 @@
 # Slide Deck Domain Contract (`PF-02.6`)
 
-> **Status**. The original `PF-02.6` contract passed independent technical review. [ADR-0015](../architecture/decisions/0015-slide-visuals.md) adds optional visuals to the shared format. Other module owners have yet to review the change. Slide Studio can plan, generate, edit, preview and export visuals. [ADR-0016](../architecture/decisions/0016-slide-boxes.md) records the approved box overrides. The schema still rejects geometry.
+> **Status**. The original `PF-02.6` contract passed independent technical review. [ADR-0015](../architecture/decisions/0015-slide-visuals.md) adds optional visuals to the shared format. Other module owners have yet to review the change. Slide Studio can plan, generate, edit, preview and export visuals. [ADR-0016](../architecture/decisions/0016-slide-boxes.md) records the approved box overrides. Only the existing slide roles can have rectangles.
 
 ## 1. Independent Slide Domain & Two-Stage Authoring Workflow
 
@@ -47,15 +47,15 @@ import {
 
 ### Layout & Slide Schemas (7)
 
-| Exported Schema              | Inferred Type          | Canonical Shape                                                                                                                  |
-| :--------------------------- | :--------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
-| `SlideLayoutKindSchema`      | `SlideLayoutKind`      | `"title" \| "sectionDivider" \| "titleAndContent" \| "twoColumn"`                                                                |
-| `SlideColumnSchema`          | `SlideColumn`          | `{ heading?: NonEmptyString, content: SlideContent }`                                                                            |
-| `TitleSlideSchema`           | `TitleSlide`           | Common slide fields (`id`, `title`, `subtitle?`, `speakerNotes?`, `sourceReferences`, `outlineSlideId?`) + `{ layout: "title" }` |
-| `SectionDividerSlideSchema`  | `SectionDividerSlide`  | Common slide fields + `{ layout: "sectionDivider" }`                                                                             |
-| `TitleAndContentSlideSchema` | `TitleAndContentSlide` | Common slide fields + `{ layout: "titleAndContent", body: SlideContent, visual?: SlideVisual }`                                  |
-| `TwoColumnSlideSchema`       | `TwoColumnSlide`       | Common slide fields + `{ layout: "twoColumn", leftColumn: SlideColumn, rightColumn: SlideColumn }`                               |
-| `SlideSchema`                | `Slide`                | Discriminated union on `layout`: `TitleSlide \| SectionDividerSlide \| TitleAndContentSlide \| TwoColumnSlide`                   |
+| Exported Schema              | Inferred Type          | Canonical Shape                                                                                                                            |
+| :--------------------------- | :--------------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
+| `SlideLayoutKindSchema`      | `SlideLayoutKind`      | `"title" \| "sectionDivider" \| "titleAndContent" \| "twoColumn"`                                                                          |
+| `SlideColumnSchema`          | `SlideColumn`          | `{ heading?: NonEmptyString, content: SlideContent }`                                                                                      |
+| `TitleSlideSchema`           | `TitleSlide`           | Common slide fields (`id`, `title`, `subtitle?`, `speakerNotes?`, `sourceReferences`, `outlineSlideId?`, `boxes?`) + `{ layout: "title" }` |
+| `SectionDividerSlideSchema`  | `SectionDividerSlide`  | Common slide fields + `{ layout: "sectionDivider" }`                                                                                       |
+| `TitleAndContentSlideSchema` | `TitleAndContentSlide` | Common slide fields + `{ layout: "titleAndContent", body: SlideContent, visual?: SlideVisual }`                                            |
+| `TwoColumnSlideSchema`       | `TwoColumnSlide`       | Common slide fields + `{ layout: "twoColumn", leftColumn: SlideColumn, rightColumn: SlideColumn }`                                         |
+| `SlideSchema`                | `Slide`                | Discriminated union on `layout`: `TitleSlide \| SectionDividerSlide \| TitleAndContentSlide \| TwoColumnSlide`                             |
 
 ### Generation Configuration, Outline & Canonical Deck Schemas (6)
 
@@ -137,10 +137,14 @@ Only figures require a segment in the slide or outline row’s `sourceReferences
 
 Both new fields are optional without defaults. Absent fields preserve existing decks, outlines, and drafts. Older strict readers reject documents containing either field.
 
+### 3.2 Slide boxes
+
+All four layouts accept an optional `boxes` map of type `SlideBoxes`. Each key is a `SlideBoxRole` present on that slide. The keys are `title`, `subtitle`, `body`, `leftColumn`, `rightColumn` and `visual`. Store only changed rectangles. Omit an empty map. Each rectangle contains finite `x`, `y`, `width` and `height` values in points from the top left of a 960 × 540 slide. See [ADR-0016](../architecture/decisions/0016-slide-boxes.md) for limits, page breaks and edit behaviour.
+
 ## 4. Semantic Layouts, Aspect Ratio, Controlled Themes & Plain Speaker Notes
 
 - **Four discriminated layouts (`SLIDE-INV-06`)**: `"title"` and `"sectionDivider"` carry `title`, optional `subtitle`, optional `speakerNotes`, `sourceReferences`, and optional `outlineSlideId` (rejecting `body`, `leftColumn`, `rightColumn`); `"titleAndContent"` requires `body: SlideContent` (rejecting columns); `"twoColumn"` requires `leftColumn` and `rightColumn` (`{ heading?, content: SlideContent }`, rejecting `body`). No deck-level slide placement conventions (such as forcing a title slide at index `0`) are imposed.
-- **Explicit `"16:9"` aspect ratio & controlled semantic themes (`SLIDE-INV-07`)**: `SlideDeck` requires explicit `aspectRatio: "16:9"` and one of four semantic `SlideThemeId` identifiers (`"academic-clean"`, `"slate-minimal"`, `"warm-editorial"`, `"deep-navy"`). Concrete color palettes, font stacks, margins, and layout geometry belong to future Module 4 rendering configuration (`DEC-007`), never canonical slide JSON.
+- **Explicit `"16:9"` aspect ratio & controlled semantic themes (`SLIDE-INV-07`)**: `SlideDeck` requires explicit `aspectRatio: "16:9"` and one of four semantic `SlideThemeId` identifiers (`"academic-clean"`, `"slate-minimal"`, `"warm-editorial"`, `"deep-navy"`). Module 4 defines the palettes, fonts and default rectangles. Only the lecturer's box overrides enter slide JSON.
 - **Optional plain-text `speakerNotes` (`SLIDE-INV-07`)**: Plain non-whitespace strings preserving newlines and exact text verbatim (omitted when absent; blank strings rejected). Matches `PptxGenJS`'s plain-string `addNotes(string)` API cleanly.
 
 #### Examples — Minimal Deck, All Four Layouts, Explicit Theme/Aspect Ratio & Multiline Notes (Fixture-Derived)
@@ -337,7 +341,7 @@ Both `replaceSlide` and `replaceSlideSection` retain final `SlideDeckSchema.safe
 | `SLIDE-INV-03` | Ordered, non-empty two-level hierarchy without stored numbering or counts                                             | `SlideOutlineSchema`, `SlideDeckSchema`                                                    |
 | `SLIDE-INV-04` | Meaningful required and supplied optional titles, objectives, summaries, notes, and slide content                     | Shared schemas                                                                             |
 | `SLIDE-INV-05` | Strict math-free `PortableContent` subset (`paragraph`, `unorderedList`, `orderedList` over `TextInlineNode`)         | `SlideContentSchema` & block schemas                                                       |
-| `SLIDE-INV-06` | Valid discriminated semantic layouts without arbitrary geometry                                                       | `SlideSchema` & four layout schemas                                                        |
+| `SLIDE-INV-06` | Valid semantic layouts with bounded overrides for existing roles                                                      | `SlideSchema` & four layout schemas                                                        |
 | `SLIDE-INV-07` | Explicit `"16:9"` aspect ratio, controlled themes, and plain speaker notes                                            | `SlideDeckSchema`, `SlideSchema`                                                           |
 | `SLIDE-INV-08` | Non-empty configuration source references (`min 1`) and explicit canonical reference arrays (`[]` allowed)            | `SlideGenerationConfigSchema`, `SourceReferenceListSchema`                                 |
 | `SLIDE-INV-09` | Consistent unique optional outline associations disjoint from owned deck identities                                   | `SlideSchema`, `SlideSectionSchema`, `SlideDeckSchema`                                     |
@@ -364,7 +368,7 @@ Deterministic non-confidential fixtures live under `packages/shared/tests/fixtur
 
 ## 9. Preview and PowerPoint export
 
-The browser preview and PowerPoint export use the same canonical deck and shared `slidePresentation` layout. Slides without visuals keep the existing text areas, wrapping, and continuation pages. See the [module specification](../modules/04-slide-generator.md) for the current text export path.
+The browser preview and PowerPoint export use the same canonical deck and shared `slidePresentation` layout. Slides without visuals or boxes keep the existing text areas, wrapping, and continuation pages. See the [module specification](../modules/04-slide-generator.md) for the current text export path.
 
 The following links record the original `PF-02.6` design research for PptxGenJS.
 

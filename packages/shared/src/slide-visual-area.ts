@@ -99,6 +99,10 @@ export function citationLines(
     [documents.find((d) => d.id === id)!.fileName, ...locations].join(", "),
   );
   const text = (labels.length > 1 ? "Sources: " : "Source: ") + labels.join("  ·  ");
+  return wrapCitation(text, width, font);
+}
+
+export function wrapCitation(text: string, width: number, font: SlideFont) {
   return wrapText(measureText([{ type: "text", text }], font), 12, width).map((line) =>
     line.inlines.map((i) => i.text).join(""),
   );

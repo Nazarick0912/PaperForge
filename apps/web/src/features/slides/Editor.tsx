@@ -1,3 +1,4 @@
+import { withBox } from "./boxes";
 import { VisualDialog, withVisual } from "./VisualDialog";
 import { measureEquation } from "../../components/studio/VisualPreview";
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
@@ -240,6 +241,7 @@ function Studio({ id }: { id: string }) {
   };
   const locked = busy || !!value;
   const hasVisual = slide.layout === "titleAndContent" && !!slide.visual;
+  const removesContent = layout === "title" || layout === "sectionDivider";
   const full = rows.length >= MAX_DECK_SLIDES;
   return (
     <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
@@ -355,9 +357,19 @@ function Studio({ id }: { id: string }) {
         <span className="mx-1 hidden h-6 w-px bg-ed-line sm:block" />
         <LayoutMenu
           current={slide.layout}
+          reset={
+            slide.boxes
+              ? () =>
+                  updateSlide((current) => {
+                    const next = { ...current };
+                    delete next.boxes;
+                    return next;
+                  })
+              : undefined
+          }
           onChoose={(kind) => {
             if (
-              (hasVisual && kind !== slide.layout) ||
+              ((hasVisual || slide.boxes) && kind !== slide.layout) ||
               ((kind === "title" || kind === "sectionDivider") &&
                 (slide.layout === "twoColumn" || slide.layout === "titleAndContent"))
             )
@@ -493,7 +505,9 @@ function Studio({ id }: { id: string }) {
           close={() => setEditingVisual(false)}
           apply={(visual) => {
             updateSlide((current) =>
-              current.layout === "titleAndContent" ? withVisual(current, visual) : current,
+              current.layout === "titleAndContent"
+                ? withVisual(visual ? current : withBox(current, "visual"), visual)
+                : current,
             );
             setEditingVisual(false);
           }}
@@ -514,15 +528,17 @@ function Studio({ id }: { id: string }) {
             )
           }
         >
-          This removes{" "}
-          {slide.layout === "twoColumn"
-            ? "both columns and their headings"
-            : layout === "twoColumn"
-              ? "the visual"
-              : hasVisual
-                ? "the slide body and visual"
-                : "the slide body"}
-          . The title, subtitle and notes stay. You can undo this change.
+          {slide.boxes && "This resets the positions and sizes of all boxes. "}
+          {removesContent &&
+            slide.layout === "twoColumn" &&
+            "This removes both columns and their headings. "}
+          {removesContent &&
+            slide.layout === "titleAndContent" &&
+            (hasVisual
+              ? "This removes the slide body and visual. "
+              : "This removes the slide body. ")}
+          {!removesContent && hasVisual && "This removes the visual. "}
+          The title, subtitle and notes stay. You can undo this change.
         </ConfirmDialog>
       )}
       {exporting && <DeckExport deck={deck} save={editor.save} close={() => setExporting(false)} />}

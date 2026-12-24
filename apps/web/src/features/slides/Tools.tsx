@@ -7,6 +7,7 @@ import {
   PanelBottom,
   PanelTop,
   Palette,
+  RotateCcw,
   Plus,
   TextCursorInput,
 } from "lucide-react";
@@ -30,10 +31,12 @@ const icons = {
 };
 export function LayoutMenu({
   current,
+  reset,
   full = false,
   onChoose,
 }: {
   current?: Layout;
+  reset?: () => void;
   full?: boolean;
   onChoose: (layout: Layout) => void;
 }) {
@@ -54,15 +57,27 @@ export function LayoutMenu({
         </Button>
       }
       notice={full ? () => `A deck can have up to ${MAX_DECK_SLIDES} slides.` : undefined}
-      items={layoutKeys.map((k) => {
-        const Icon = icons[k];
-        return {
-          label: layouts[k],
-          disabled: full,
-          icon: current === k ? <Check /> : <Icon />,
-          onSelect: () => onChoose(k),
-        };
-      })}
+      items={[
+        ...layoutKeys.map((k) => {
+          const Icon = icons[k];
+          return {
+            label: layouts[k],
+            disabled: full,
+            icon: current === k ? <Check /> : <Icon />,
+            onSelect: () => onChoose(k),
+          };
+        }),
+        ...(current
+          ? [
+              {
+                label: "Reset layout",
+                icon: <RotateCcw />,
+                disabled: !reset,
+                onSelect: () => reset?.(),
+              },
+            ]
+          : []),
+      ]}
     />
   );
 }
