@@ -218,6 +218,7 @@ it("sends the selected sources and exact same plan and request after a lost resp
   change("Section 1 cognitive level", "analyze");
   change("Section 1 difficulty", "hard");
   click("Even out marks");
+  change("Section 1 parts", "0");
   fireEvent.click(screen.getByText("Paper format", { exact: true }));
   change("Preset", "formal-examination");
   click("Generate 3 questions");
@@ -820,6 +821,148 @@ it("previews and saves an exam format through the editor and can undo the saved 
   expect(body(writes()[0]!).presentationProfile.confidentialityLabel).toBe("SULIT");
   click("Undo");
   expect(screen.getByLabelText("Confidentiality label")).toHaveValue("");
+});
+async function sentPlan() {
+  fireEvent.click(screen.getByRole("button", { name: /^Generate \d+ question/ }));
+  await waitFor(() => expect(calls("/exams/generate")).toHaveLength(1));
+  return GenerateExamAssessmentRequestSchema.parse(body(calls("/exams/generate")[0]!)).plan!;
+}
+it("splits 20-mark questions into parts by default and balances difficulty by marks", async () => {
+  await compose();
+  expect(screen.getByLabelText("Section 1 parts")).toHaveValue("0");
+  expect(screen.getByLabelText("Section 2 parts")).toHaveValue("3");
+  expect(screen.getByText("(a) 6 · (b) 7 · (c) 7")).toBeVisible();
+  const [short, long] = (await sentPlan()).sections;
+  expect(short!.items).toHaveLength(8);
+  for (const item of short!.items) {
+    expect(item).toMatchObject({ kind: "question", marksHundredths: 500 });
+    expect(item).not.toMatchObject({ difficulty: "hard" });
+  }
+  expect(long!.items).toHaveLength(3);
+  for (const item of long!.items) {
+    if (item.kind !== "group") throw new Error("Expected parts.");
+    expect(item.children.map((c) => c.kind === "question" && c.marksHundredths)).toEqual([
+      600, 700, 700,
+    ]);
+    for (const child of item.children) expect(child).not.toMatchObject({ difficulty: "easy" });
+  }
+});
+it.each([
+  { fixed: "easy", forbidden: "hard", shortCount: "5", longMarks: "20" },
+  { fixed: "hard", forbidden: "easy", shortCount: "1", longMarks: "24" },
+] as const)(
+  "keeps Balanced questions compatible with fixed difficulty when the 1-mark questions are $fixed",
+  async ({ fixed, forbidden, shortCount, longMarks }) => {
+    await compose();
+    change("Questions in section 1", "2");
+    change("Questions in section 2", "1");
+    change("Marks each in section 2", longMarks);
+    change("Section 2 difficulty", "easy");
+    click("Add section");
+    change("Marks each in section 3", "1");
+    change("Questions in section 3", shortCount);
+    change("Section 3 difficulty", fixed);
+    change("Total marks", "35");
+
+    const [balanced, long, short] = (await sentPlan()).sections;
+    expect(balanced!.items).toHaveLength(2);
+    for (const item of balanced!.items) {
+      expect(item).toMatchObject({ kind: "question", marksHundredths: 500 });
+      expect(item).not.toMatchObject({ difficulty: forbidden });
+    }
+    expect(long!.items[0]).toMatchObject({
+      kind: "group",
+      children: [{ difficulty: "easy" }, { difficulty: "easy" }, { difficulty: "easy" }],
+    });
+    expect(short!.items[0]).toMatchObject({ kind: "question", difficulty: fixed });
+  },
+);
+it("keeps part marks equal to the question through edits, fractions and a single question", async () => {
+  await compose();
+  click("Remove section 1");
+  change("Questions in section 1", "1");
+  change("Section 1 part (a) marks", "2.5");
+  change("Section 1 part (c) marks", "10.25");
+  expect(screen.getByLabelText("Marks each in section 1")).toHaveValue("19.75");
+  change("Section 1 part (b) marks", "");
+  expect(screen.getByText(/Complete each section/)).toBeVisible();
+  change("Section 1 part (b) marks", "7.25");
+  expect(screen.getByLabelText("Marks each in section 1")).toHaveValue("20");
+  change("Section 1 parts", "4");
+  expect(screen.getByText("(a) 5 · (b) 5 · (c) 5 · (d) 5")).toBeVisible();
+  change("Section 1 parts", "0");
+  expect(screen.queryByLabelText("Section 1 part (a) marks")).toBeNull();
+  change("Marks each in section 1", "30");
+  expect(screen.getByLabelText("Section 1 parts")).toHaveValue("0");
+  change("Section 1 parts", "3");
+  change("Marks each in section 1", "7.5");
+  expect(screen.getByText("(a) 2.5 · (b) 2.5 · (c) 2.5")).toBeVisible();
+  change("Section 1 part (a) marks", "1.25");
+  click("Use 6.25 marks");
+  const [item] = (await sentPlan()).sections[0]!.items;
+  expect(item).toMatchObject({
+    kind: "group",
+    children: [{ marksHundredths: 125 }, { marksHundredths: 250 }, { marksHundredths: 250 }],
+  });
+});
+it("preserves uneven totals across questions when retyping a part's original marks", async () => {
+  await compose();
+  click("Remove section 1");
+  change("Questions in section 1", "3");
+  change("Total marks", "100");
+  click("Even out marks");
+  const label = "Section 1 part (a) marks";
+  const original = "11.11";
+  expect(screen.getByLabelText(label)).toHaveValue(original);
+  change(label, "");
+  const generate = screen.getByRole("button", { name: /^Generate \d+ question/ });
+  expect(generate).toBeDisabled();
+  for (let length = 1; length <= original.length; length++) {
+    change(label, original.slice(0, length));
+  }
+  expect(generate).toBeEnabled();
+  expect(screen.getByText(/100 of 100 marks/)).toBeVisible();
+  const plan = await sentPlan();
+  const totals = plan.sections[0]!.items.map((item) =>
+    item.kind === "group"
+      ? item.children.reduce((n, c) => n + (c.kind === "question" ? c.marksHundredths : 0), 0)
+      : 0,
+  );
+  expect(totals).toEqual([3334, 3333, 3333]);
+});
+it("counts parts toward the question limit", async () => {
+  await compose();
+  change("Questions in section 2", "19");
+  change("Total marks", "420");
+  expect(screen.getByText("Choose at most 64 questions, counting each part.")).toBeVisible();
+  change("Section 2 parts", "0");
+  expect(screen.queryByText(/at most 64 questions/)).toBeNull();
+});
+it("opens a plan saved before questions had parts", async () => {
+  const key = uid(),
+    url = "/exams/new?source=" + source;
+  const first = open(url, key);
+  await screen.findByLabelText("Remove Functions.pdf");
+  change("Section 1 name", "Essay");
+  first.unmount();
+  const saved = Object.keys(sessionStorage).find(
+    (name) => name.includes(key) && name.endsWith(":examRows"),
+  )!;
+  const old = { count: 2, extra: 0, choose: null, difficulty: "balanced" };
+  sessionStorage.setItem(
+    saved,
+    JSON.stringify(
+      JSON.stringify([
+        { ...old, title: "Essay", each: "10" },
+        { ...old, title: "Case study", each: "40" },
+      ]),
+    ),
+  );
+  open(url, key);
+  expect(screen.getByLabelText("Section 1 name")).toHaveValue("Essay");
+  expect(screen.getByLabelText("Section 1 parts")).toHaveValue("0");
+  expect(screen.getByLabelText("Section 2 name")).toHaveValue("Case study");
+  expect(screen.getByLabelText("Section 2 parts")).toHaveValue("0");
 });
 it("restores a section plan only for the same history entry", async () => {
   const key = uid(),

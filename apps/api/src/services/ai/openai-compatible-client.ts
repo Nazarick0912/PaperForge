@@ -172,11 +172,10 @@ export function createOpenAiCompatibleClient(config: {
     modelId: config.modelId,
     async generate(r) {
       const started = Date.now();
+      const timeoutMs = Math.min(r.remainingMs ?? config.timeoutMs, r.timeoutMs ?? Infinity);
+      if (timeoutMs <= 0) throw new StructuredModelError("timeout");
       const timeout = new AbortController();
-      const timer = setTimeout(
-        () => timeout.abort(),
-        Math.min(config.timeoutMs, r.timeoutMs ?? Infinity),
-      );
+      const timer = setTimeout(() => timeout.abort(), timeoutMs);
       const signal = AbortSignal.any([
         timeout.signal,
         ...(r.signal ? [r.signal] : []),

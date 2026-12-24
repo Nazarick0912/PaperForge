@@ -1,9 +1,13 @@
 import type { Assessment } from "@paperforge/shared";
 import { ServiceError, type ServiceCallOptions } from "../errors.js";
 
-// The studio waits 310 seconds for a request, including any second model call.
-export function generationDeadlineMs(timeoutMs = 120_000) {
-  return Math.min(2 * timeoutMs + 5000, 305_000);
+export function generationBudgetMs(timeoutMs = 120_000) {
+  return Math.min(2 * timeoutMs, 300_000);
+}
+
+// Leave five seconds for saving and another five before the studio stops waiting.
+export function generationDeadlineMs(timeoutMs?: number) {
+  return generationBudgetMs(timeoutMs) + 5000;
 }
 
 export function checkGenerationCancellation(signal?: AbortSignal): void {

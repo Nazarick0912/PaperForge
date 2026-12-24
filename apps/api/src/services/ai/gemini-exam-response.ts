@@ -13,8 +13,10 @@ import { buildExamSections } from "./exam-generation-rules.js";
 import { type buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import { checkAssessmentSize, textParagraphs } from "./operation.js";
 
-const question = z.string().trim().min(1, "Text is required.").max(1_200);
-const answer = z.string().trim().min(1, "Text is required.").max(2_000);
+const note = z.string().trim().min(1, "Text is required.").max(1_200);
+// Leave room for a high-mark question with its own scenario, and an answer of about 600 words.
+const question = z.string().trim().min(1, "Text is required.").max(4_000);
+const answer = z.string().trim().min(1, "Text is required.").max(8_000);
 const responseSchema = z.strictObject({
   leaves: z
     .array(
@@ -22,9 +24,9 @@ const responseSchema = z.strictObject({
         slot: z.string(),
         question,
         modelAnswer: answer,
-        markingGuidance: question,
+        markingGuidance: note,
         criteria: z
-          .array(z.strictObject({ description: question, marksHundredths: MarkUnitsSchema }))
+          .array(z.strictObject({ description: note, marksHundredths: MarkUnitsSchema }))
           .max(6),
         citations: z.array(z.string()).min(1),
       }),
