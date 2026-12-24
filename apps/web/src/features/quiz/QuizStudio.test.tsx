@@ -896,6 +896,24 @@ it("keeps starter sentences entered into choices and explanations visible and st
   });
 });
 
+it("keeps typed code literal in the quiz and reveals marking code only after checking", async () => {
+  draft.questions = [model];
+  await editor();
+  const text = "\n\t<img src='x'> \n\n`literal` $x$ & ]]> \n";
+  for (const label of ["Question prompt", "Model answer", "Marking guidance"]) {
+    click("Add code block to " + label);
+    fireEvent.change(screen.getByLabelText(label + " code block 1"), { target: { value: text } });
+  }
+  click("Try quiz");
+  expect(await screen.findByText("Lecturer preview")).toBeVisible();
+  const blocks = () => Array.from(document.querySelectorAll("code"), (el) => el.textContent);
+  expect(blocks()).toEqual([text]);
+  input("Your answer", "Student response");
+  click("Check answer");
+  expect(blocks()).toEqual([text, text, text]);
+  expect(document.querySelector("code img")).toBeNull();
+});
+
 it("tries the unsaved draft with case and whitespace matching and excludes model answers from scoring", async () => {
   draft.questions[0] = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
   await editor();

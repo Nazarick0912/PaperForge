@@ -129,6 +129,7 @@ export {
 export { HealthResponseSchema, type HealthResponse } from "./schemas/health.js";
 export {
   BlockMathSchema,
+  CodeBlockSchema,
   ContentBlockSchema,
   InlineMathNodeSchema,
   InlineNodeSchema,
@@ -140,6 +141,7 @@ export {
   TextMarkSchema,
   UnorderedListBlockSchema,
   type BlockMath,
+  type CodeBlock,
   type ContentBlock,
   type InlineMathNode,
   type InlineNode,

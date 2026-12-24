@@ -89,6 +89,21 @@ function quizItem(
 // Code longer than a printed line. An unbreakable box could also be cut at the end of a page.
 const longCode = 72;
 
+// Keep a tag (including its attributes) or a word together when it fits.
+function printCodeBlock(text: string) {
+  const lines = text.split("\n").map((line) => {
+    const tokens = line.match(/<[^<>\n]*>|[^\s<]+|<|\s+/g) ?? [];
+    const html = tokens
+      .map((token) => {
+        const escaped = escapeText(token);
+        return !token.trim() ? escaped : "<span>" + escaped + "</span>";
+      })
+      .join("");
+    return "<code>" + html + "</code>";
+  });
+  return '<pre class="listing">' + lines.join("\n") + "</pre>";
+}
+
 export function printHtml(
   a: Assessment,
   view: PdfExportRequest["view"],
@@ -98,8 +113,10 @@ export function printHtml(
 ) {
   const profile = printProfile(a, view, courseCode);
   const { p, answers, marks, number, pair, label } = profile;
-  const renderer = contentRenderer(math.html, (length) =>
-    length > longCode ? '<code class="flow">' : "<code>",
+  const renderer = contentRenderer(
+    math.html,
+    (length) => (length > longCode ? '<code class="flow">' : "<code>"),
+    printCodeBlock,
   );
   const { render } = renderer;
   let body: string;
@@ -162,7 +179,7 @@ export function printHtml(
         const inlines =
           first?.type === "paragraph"
             ? first.inlines
-            : first && first.type !== "blockMath"
+            : first && "items" in first
               ? first.items[0]?.inlines
               : undefined;
         const opening =
@@ -302,6 +319,10 @@ export async function renderPdf(
             return {math, scale};
           });
           for (const {math, scale} of formulas) if (scale < 1) math.style.zoom = String(scale);
+          // An oversized token needs the line's hanging indent and may span pages.
+          const wrapped = Array.from(document.querySelectorAll(".listing span"))
+            .filter(token => token.offsetHeight > Math.ceil(parseFloat(getComputedStyle(token).lineHeight)));
+          for (const token of wrapped) token.style.display = "inline";
           const long = Array.from(document.querySelectorAll(".stem,.criterion,aside,section:has(>.space)"))
             .filter(node => node.offsetHeight > window.innerHeight);
           for (const node of long) {

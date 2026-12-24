@@ -35,6 +35,34 @@
   [contenteditable="true"] .ed-code {
     padding-inline: 0;
   }
+  .ed-listing,
+  .ed-listing-field textarea {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    background: color-mix(in oklch, currentColor 5%, transparent);
+    border-radius: 4px;
+    padding: 0.55rem 0.75rem;
+    color: inherit;
+    font: 0.94rem/1.45 var(--font-mono);
+    tab-size: 4;
+    white-space: break-spaces;
+    overflow-wrap: anywhere;
+  }
+  .ed-listing-field {
+    display: flex;
+    align-items: flex-start;
+    margin-block: 0.4rem;
+  }
+  .ed-listing-field button {
+    @apply grid size-11 shrink-0 place-items-center text-ed-ink-3 hover:text-ed-danger sm:size-8;
+  }
+  .ed-outline-stem .ed-listing {
+    display: inline;
+    padding: 0;
+    white-space: nowrap;
+    font-size: inherit;
+  }
   .ed-code-mark {
     letter-spacing: -0.25em;
     color: transparent;
@@ -82,11 +110,17 @@
     right: 0;
     bottom: calc(100% + 3px);
   }
+  .ed-add-code {
+    right: 2.25rem;
+  }
   .ed-rich-wrap:focus-within > .ed-insert,
   .ed-rich-wrap:has(.ed-insert[aria-expanded="true"]) > .ed-insert {
     display: flex;
   }
   @media (max-width: 639px) {
+    .ed-add-code {
+      right: 3rem;
+    }
     .ed-insert {
       width: 44px;
       height: 44px;

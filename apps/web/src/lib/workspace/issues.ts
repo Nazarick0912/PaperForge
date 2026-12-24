@@ -1,4 +1,5 @@
 import {
+  CodeBlockSchema,
   MarkUnitsSchema,
   PortableContentSchema,
   QuizFillInBlankPromptSchema,
@@ -42,6 +43,14 @@ function rich(
     return report(field, "still has starter text in the " + label, true);
   }
   if (valid(value)) return;
+  for (const part of parseRichText(value)) {
+    if (!part.code) continue;
+    if (!part.text.trim())
+      return report(field, "has an empty code block. Enter code or remove the block.");
+    const limit = CodeBlockSchema.shape.text.maxLength;
+    if (limit && part.text.length > limit)
+      return report(field, "has a code block longer than " + limit + " characters.");
+  }
   report(
     field,
     !value.trim()

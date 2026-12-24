@@ -8,12 +8,9 @@ import {
   type QuizTextMatchingPolicy,
 } from "@paperforge/shared";
 import { z } from "zod";
+import { generatedContent } from "../../services/ai/generated-content.js";
 import { uniqueEvidenceReferences } from "../../services/ai/evidence.js";
-import {
-  checkAssessmentSize,
-  checkGenerationOutputSize,
-  textParagraphs,
-} from "../../services/ai/operation.js";
+import { checkAssessmentSize, checkGenerationOutputSize } from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import type { QuizAiPromptPlan } from "./quiz-ai-prompt.js";
 
@@ -299,20 +296,20 @@ export function convertQuizAiResponse(
       ...(slot.cognitiveLevel === undefined ? {} : { cognitiveLevel: slot.cognitiveLevel }),
       ...(slot.difficulty === undefined ? {} : { difficulty: slot.difficulty }),
       sourceReferences,
-      explanation: textParagraphs(question.explanation),
+      explanation: generatedContent(question.explanation),
     };
 
     switch (question.kind) {
       case "mcq": {
         const options = question.options.map((text) => ({
           id: allocateId(),
-          content: textParagraphs(text),
+          content: generatedContent(text),
         }));
 
         questions.push({
           ...base,
           kind: "mcq",
-          prompt: textParagraphs(question.prompt),
+          prompt: generatedContent(question.prompt),
           options,
           correctOptionId: options[question.correctOptionIndex]!.id,
         });
@@ -324,7 +321,7 @@ export function convertQuizAiResponse(
         questions.push({
           ...base,
           kind: "trueFalse",
-          prompt: textParagraphs(question.prompt),
+          prompt: generatedContent(question.prompt),
           correctAnswer: question.correctAnswer,
         });
 
@@ -334,7 +331,9 @@ export function convertQuizAiResponse(
         questions.push({
           ...base,
           kind: "fillInBlank",
-          ...(question.context === undefined ? {} : { context: textParagraphs(question.context) }),
+          ...(question.context === undefined
+            ? {}
+            : { context: generatedContent(question.context) }),
           blankSentence: {
             before: blankInlines(question.blankSentence.before),
             after: blankInlines(question.blankSentence.after),
@@ -349,7 +348,7 @@ export function convertQuizAiResponse(
         questions.push({
           ...base,
           kind: "shortAnswer",
-          prompt: textParagraphs(question.prompt),
+          prompt: generatedContent(question.prompt),
           answer:
             question.answer.mode === "exact"
               ? {
@@ -359,10 +358,10 @@ export function convertQuizAiResponse(
                 }
               : {
                   mode: "modelAnswer",
-                  modelAnswer: textParagraphs(question.answer.modelAnswer),
+                  modelAnswer: generatedContent(question.answer.modelAnswer),
                   ...(question.answer.guidance === undefined
                     ? {}
-                    : { guidance: textParagraphs(question.answer.guidance) }),
+                    : { guidance: generatedContent(question.answer.guidance) }),
                 },
         });
 

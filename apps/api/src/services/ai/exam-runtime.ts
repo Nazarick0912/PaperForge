@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { generateAssessmentWithRepair } from "./assessment-repair.js";
 import { configuredModel } from "./openai-compatible-client.js";
 import type { StructuredModelClient } from "./structured-model.js";
+import { codeInstruction } from "./generated-content.js";
 import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import {
   buildGeminiExamResponseSchema,
@@ -119,7 +120,7 @@ export function createEducationalExamServiceRuntime(
             generate: (repair) =>
               model.generate({
                 schemaName: "exam",
-                systemInstruction: plan.systemInstruction + repair,
+                systemInstruction: plan.systemInstruction + "\n" + codeInstruction + repair,
                 userText: plan.contents,
                 jsonSchema: buildGeminiExamResponseSchema(),
                 maxTextBytes: 256 * 1024,

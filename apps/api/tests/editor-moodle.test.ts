@@ -3,6 +3,29 @@ import { expect, it } from "vitest";
 import { moodleXml } from "../src/modules/editor/moodle.js";
 import { sampleQuiz } from "../src/modules/editor/samples.js";
 
+it("round trips literal code through Moodle XML and escaped question and grader HTML", () => {
+  const quiz = sampleQuiz();
+  const short = quiz.questions[3]!;
+  if (short.kind !== "shortAnswer") throw new Error("Expected short answer");
+  const text = "\n\t<script title=\"&\">alert('x')</script>\n\n]]> `$x$`  \n";
+  const content = { blocks: [{ type: "codeBlock" as const, text }] };
+  short.prompt = content;
+  short.answer = { mode: "modelAnswer", modelAnswer: content, guidance: content };
+  short.explanation = content;
+  quiz.questions = [short];
+  const parser = new DOMParser();
+  const xml = parser.parseFromString(moodleXml(quiz), "application/xml");
+  for (const tag of ["questiontext", "graderinfo", "generalfeedback"]) {
+    const html = xml.getElementsByTagName(tag).item(0)!.textContent!;
+    const fragment = parser.parseFromString("<div>" + html + "</div>", "application/xml");
+    expect(fragment.getElementsByTagName("script").length).toBe(0);
+    const codes = Array.from(fragment.getElementsByTagName("code"));
+    expect(codes.map((node) => node.textContent)).toEqual(
+      tag === "graderinfo" ? [text, text] : [text],
+    );
+  }
+});
+
 it("omits educator labels from Moodle XML", () => {
   const quiz = sampleQuiz();
   const xml = moodleXml(quiz);

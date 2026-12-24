@@ -13,6 +13,10 @@ const { render, sentence } = contentRenderer(
     display ? "\\[" + escapeText(latex) + "\\]" : "\\(" + escapeText(latex) + "\\)",
   // Moodle has no PaperForge styles. Keep a tag on one line where it fits.
   () => '<code style="display:inline-block;max-width:100%">',
+  (text) =>
+    '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4"><code>' +
+    escapeText(text) +
+    "</code></pre>",
 );
 const xmlChars = /^[\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]*$/u;
 function supportedCharacters(value: unknown): boolean {

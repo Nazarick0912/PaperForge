@@ -97,6 +97,7 @@ function examples(seed: number) {
   const rich = (): PortableContent => ({
     blocks: [
       ...content().blocks,
+      { type: "codeBlock", text: '\n\t<item value="&">]]> \n\n\t\t$5 `literal` \\c3:abc\n' },
       { type: "blockMath", latex: math().latex },
       { type: "paragraph", inlines: [text(), math(), math(), text()] },
       { type: "unorderedList", items: [{ inlines: [math()] }] },

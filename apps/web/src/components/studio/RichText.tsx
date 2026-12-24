@@ -12,14 +12,19 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import katex from "katex";
-import { Sigma } from "lucide-react";
+import { CodeXml, Sigma, Trash2 } from "lucide-react";
 import { inlineSegments, type InlinePiece } from "@paperforge/shared";
 import { Button, TextArea } from "./Controls";
 import { Popover } from "./Overlays";
 import { decorateCode, showComposition } from "./editableCode";
 
 const richFormat = "application/x-paperforge-richtext";
-import { encode, parseRichText, serialiseRichText } from "../../lib/workspace/rich-text";
+import {
+  codeSections,
+  encode,
+  parseRichText,
+  serialiseRichText,
+} from "../../lib/workspace/rich-text";
 export { parseRichText, serialiseRichText };
 type Part = ReturnType<typeof parseRichText>[number];
 function math(text: string, display: boolean) {
@@ -36,8 +41,15 @@ function math(text: string, display: boolean) {
     return null;
   }
 }
-const plainText = ({ text, display }: Part) => (display === undefined ? text : undefined);
+const plainText = ({ text, display, code }: Part) =>
+  !code && display === undefined ? text : undefined;
 function viewPiece({ run, text, marker }: InlinePiece<Part>, key: number) {
+  if (run.code)
+    return (
+      <code className="ed-listing" key={key}>
+        {run.text}
+      </code>
+    );
   if (marker) return null;
   if (run.display === undefined) {
     const marked = run.italic ? <em>{text}</em> : text;
@@ -320,7 +332,96 @@ export function OriginalQuestion({ children }: { children: ReactNode }) {
   );
 }
 
-export function RichTextField({
+type RichFieldProps = Editable & {
+  multiline?: boolean;
+  equations?: boolean;
+  codeBlocks?: boolean;
+  starterField?: StarterField;
+};
+
+export function RichTextField(props: RichFieldProps) {
+  const { value, label, onChange, equations = true, codeBlocks = equations, starterField } = props;
+  const original = useContext(Original);
+  const root = useRef<HTMLSpanElement>(null);
+  const focus = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (focus.current === null) return;
+    const fields = root.current?.querySelectorAll<HTMLElement>("textarea,[contenteditable=true]");
+    fields?.[Math.min(focus.current, fields.length - 1)]?.focus();
+    focus.current = null;
+  }, [value]);
+  if (original || !codeBlocks) return <ProseField {...props} />;
+  const sections = codeSections(value);
+  let codeNumber = 0;
+  function update(index: number, ...replacement: Part[]) {
+    const updated = [...sections];
+    updated.splice(index, 1, ...replacement);
+    onChange(
+      updated
+        .map((part) => (part.code ? encode(part) : part.text))
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+  function boundary() {
+    root.current?.dispatchEvent(new Event("paperforge:edit-boundary", { bubbles: true }));
+  }
+  return (
+    <span className="block min-w-0" ref={root}>
+      {sections.map((part, index) => {
+        if (part.code) {
+          const name = label + " code block " + ++codeNumber;
+          return (
+            <span key={index} className="ed-listing-field">
+              <textarea
+                aria-label={name}
+                placeholder="Type or paste code"
+                rows={Math.min(16, Math.max(3, part.text.split("\n").length))}
+                value={part.text}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                onChange={(e) => update(index, { code: true, text: e.target.value })}
+              />
+              <button
+                type="button"
+                aria-label={"Remove " + name}
+                title="Remove code block"
+                onClick={() => {
+                  boundary();
+                  focus.current = index;
+                  update(index);
+                }}
+              >
+                <Trash2 size={16} />
+              </button>
+            </span>
+          );
+        }
+        return (
+          <ProseField
+            {...props}
+            key={index}
+            label={index ? label + " after code " + codeNumber : label}
+            placeholder={index ? "Continue writing" : props.placeholder}
+            starterField={sections.length === 1 ? starterField : undefined}
+            value={part.text}
+            onChange={(text) => update(index, { text })}
+            addCode={() => {
+              boundary();
+              const before =
+                sections.length === 1 && isStarterText(value, starterField) ? "" : part.text;
+              focus.current = before ? index + 1 : index;
+              update(index, { text: before }, { code: true, text: "" });
+            }}
+          />
+        );
+      })}
+    </span>
+  );
+}
+
+function ProseField({
   value: input,
   onChange,
   label,
@@ -332,12 +433,8 @@ export function RichTextField({
   multiline = true,
   equations = true,
   starterField,
-}: Editable & {
-  multiline?: boolean;
-  /** Slides turn this off. They show neither equations nor inline code. */
-  equations?: boolean;
-  starterField?: StarterField;
-}) {
+  addCode,
+}: RichFieldProps & { addCode?: () => void }) {
   const starter = isStarterText(input, starterField);
   const root = useRef<HTMLSpanElement>(null);
   const [dock, setDock] = useState<Element | null>(null);
@@ -545,7 +642,9 @@ export function RichTextField({
           const data = e.clipboardData;
           const parts: Part[] =
             equations && data.types?.includes(richFormat)
-              ? parseRichText(data.getData(richFormat))
+              ? parseRichText(data.getData(richFormat)).map((part) =>
+                  part.code ? { text: part.text } : part,
+                )
               : [{ text: data.getData("text/plain").replace(/\r\n?/g, "\n") }];
           const fragment = document.createDocumentFragment();
           for (const part of parts)
@@ -646,6 +745,18 @@ export function RichTextField({
           }
         }}
       />
+      {addCode && (
+        <button
+          type="button"
+          className="ed-insert ed-add-code"
+          aria-label={"Add code block to " + label}
+          title="Add code block"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={addCode}
+        >
+          <CodeXml size={17} />
+        </button>
+      )}
       {equations && (toolbar ? createPortal(action, toolbar) : action)}
       {equation && (
         <Popover

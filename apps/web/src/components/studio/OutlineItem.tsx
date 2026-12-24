@@ -35,24 +35,26 @@ const symbols: Record<string, string> = {
 };
 export function outlineText(value: string) {
   return (
-    inlineSegments(parseRichText(value), ({ display, text }) =>
-      display === undefined ? text : undefined,
+    inlineSegments(parseRichText(value), ({ display, text, code }) =>
+      !code && display === undefined ? text : undefined,
     )
       .flatMap(({ pieces }) => pieces)
-      .map(({ run: { display, text: latex }, text, marker }) =>
-        display === undefined
-          ? marker
-            ? ""
-            : text
-          : latex
-              .replace(/\\(?:begin|end)\{[a-zA-Z]*matrix\}/g, (tag) =>
-                tag.startsWith("\\begin") ? "[" : "]",
-              )
-              .replace(/\\\\/g, "; ")
-              .replace(/&/g, ", ")
-              .replace(/\\(?:d?frac)\{([^{}]*)\}\{([^{}]*)\}/g, "($1)/($2)")
-              .replace(/\\([a-zA-Z]+)/g, (_, name: string) => symbols[name] ?? name)
-              .replace(/[\\{}]/g, ""),
+      .map(({ run: { display, text: latex, code }, text, marker }) =>
+        code
+          ? latex
+          : display === undefined
+            ? marker
+              ? ""
+              : text
+            : latex
+                .replace(/\\(?:begin|end)\{[a-zA-Z]*matrix\}/g, (tag) =>
+                  tag.startsWith("\\begin") ? "[" : "]",
+                )
+                .replace(/\\\\/g, "; ")
+                .replace(/&/g, ", ")
+                .replace(/\\(?:d?frac)\{([^{}]*)\}\{([^{}]*)\}/g, "($1)/($2)")
+                .replace(/\\([a-zA-Z]+)/g, (_, name: string) => symbols[name] ?? name)
+                .replace(/[\\{}]/g, ""),
       )
       .join("")
       .replace(/\s+/g, " ")
@@ -102,8 +104,8 @@ function OutlineStem({ text, topic }: { text: string; topic: string }) {
   const [fit, setFit] = useState<{ cut?: number; useTopic?: boolean }>({});
   const parts = useMemo(
     () =>
-      parseRichText(text.trim()).map(({ text, display }) =>
-        display === undefined ? { text } : { text, display: false },
+      parseRichText(text).map(({ text, display, code }) =>
+        display === undefined ? { text, code } : { text, display: false },
       ),
     [text],
   );

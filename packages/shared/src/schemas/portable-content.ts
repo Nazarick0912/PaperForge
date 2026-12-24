@@ -85,6 +85,18 @@ export const BlockMathSchema = z.strictObject({
 
 export type BlockMath = z.infer<typeof BlockMathSchema>;
 
+export const CodeBlockSchema = z.strictObject({
+  type: z.literal("codeBlock"),
+  text: z
+    .string()
+    .overwrite((text) => text.replace(/\r\n?/g, "\n"))
+    .min(1)
+    .max(8_192)
+    .refine((text) => text.trim().length > 0, "Code must contain non-whitespace text"),
+});
+
+export type CodeBlock = z.infer<typeof CodeBlockSchema>;
+
 export const ListItemSchema = z
   .strictObject({
     inlines: z.array(InlineNodeSchema).min(1, "List item must contain at least one inline node"),
@@ -113,6 +125,7 @@ export type UnorderedListBlock = z.infer<typeof UnorderedListBlockSchema>;
 export const ContentBlockSchema = z.discriminatedUnion("type", [
   ParagraphBlockSchema,
   BlockMathSchema,
+  CodeBlockSchema,
   OrderedListBlockSchema,
   UnorderedListBlockSchema,
 ]);

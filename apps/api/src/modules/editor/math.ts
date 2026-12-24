@@ -50,6 +50,7 @@ export function inspectAssessmentMath(assessment: Assessment) {
 
   function field(questionId: string, location: string, content?: PortableContent) {
     content?.blocks.forEach((block, index) => {
+      if (block.type === "codeBlock") return;
       const position = `${location}, block ${index + 1}`;
       if (block.type === "blockMath") check(questionId, position, block.latex, true);
       else if (block.type === "paragraph") inlines(questionId, position, block.inlines);

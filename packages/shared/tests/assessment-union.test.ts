@@ -619,6 +619,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "projectSourceTableText",
         // PortableContent PF-02.3 (11)
         "BlockMathSchema",
+        "CodeBlockSchema",
         "ContentBlockSchema",
         "InlineMathNodeSchema",
         "InlineNodeSchema",
@@ -729,7 +730,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(297);
+      expect(Object.keys(SharedExports)).toHaveLength(298);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

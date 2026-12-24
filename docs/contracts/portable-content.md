@@ -21,6 +21,7 @@ All schemas and inferred TypeScript types live in `packages/shared/src/schemas/p
 | Exported Schema            | Inferred Type        | Canonical Shape                                | Validation Rules                                                                                           |
 | -------------------------- | -------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `ParagraphBlockSchema`     | `ParagraphBlock`     | `{ type: "paragraph", inlines: InlineNode[] }` | `inlines.length >= 1`; must contain meaningful content (`ASM-INV-03`).                                     |
+| `CodeBlockSchema`          | `CodeBlock`          | `{ type: "codeBlock", text: string }`          | Nonblank, at most 8,192 UTF-16 code units after line ending normalization.                                 |
 | `BlockMathSchema`          | `BlockMath`          | `{ type: "blockMath", latex: string }`         | Non-whitespace `latex` preserved verbatim (`ASM-INV-05`).                                                  |
 | `OrderedListBlockSchema`   | `OrderedListBlock`   | `{ type: "orderedList", items: ListItem[] }`   | `items.length >= 1`; ordinary 1-based list ordering; no custom `start` or numbering styles (`ASM-INV-06`). |
 | `UnorderedListBlockSchema` | `UnorderedListBlock` | `{ type: "unorderedList", items: ListItem[] }` | `items.length >= 1`; flat bullet items; no custom bullet styles (`ASM-INV-06`).                            |
@@ -49,6 +50,10 @@ Text between a pair of backticks is shown as inline code. This is a display rule
 - An unmatched backtick is ordinary text.
 
 Titles and accepted answers are plain strings and stay as written. Slides do not show inline code yet.
+
+### Multiline code
+
+[ADR-0014](../architecture/decisions/0014-assessment-code-blocks.md) adds literal code to exam and quiz content. Normalize CRLF and lone CR to LF. Preserve leading, trailing and blank lines, spaces, tabs and punctuation. Show tabs at four-column stops in monospace. Escape code as text in HTML and Moodle XML. Never interpret markup, backticks, list markers or maths inside the block. The block has no language field. Existing paragraphs and slide content keep their previous meaning.
 
 ## 4. Flat List Scope
 
@@ -104,7 +109,7 @@ Titles and accepted answers are plain strings and stay as written. Slides do not
 
 ## 8. Literal Text vs. Executable HTML
 
-`PortableContent` contains **no HTML node type**. Any string resembling markup inside `TextInlineNode.text` (for example, `"Array<T>"`, `"a < b && c > 0"`, or `"<script>alert(1)</script>"`) is ordinary plain text, **never** executable HTML. `@paperforge/shared` performs no HTML sanitization or rendering; future browser, PDF, and Moodle XML adapters must HTML-escape prose text and guard XML `CDATA` boundaries (`]]>`).
+`PortableContent` contains **no HTML node type**. Any string resembling markup inside `TextInlineNode.text` or `CodeBlock.text` (for example, `"Array<T>"`, `"a < b && c > 0"`, or `"<script>alert(1)</script>"`) is ordinary plain text, **never** executable HTML. `@paperforge/shared` performs no HTML sanitization or rendering; future browser, PDF, and Moodle XML adapters must HTML-escape prose text and guard XML `CDATA` boundaries (`]]>`).
 
 ## 9. Compatibility Investigation Findings & Future Adapter Obligations (`PF-02.3-A`)
 
@@ -119,7 +124,7 @@ The `PF-02.3-A` design investigation reported an isolated external headless comp
 Mandatory guardrails identified for future Module 3 implementation:
 
 1. **Enforce ProseMirror grammar checks**: `ProseMirrorNode.fromJSON(schema, json)` only checks node/mark names; future editor adapters must also invoke `node.check()` and constrain `listItem` to `content: "paragraph"` (since stock `StarterKit` allows `paragraph block*` nested lists).
-2. **Explicit unsupported-content reporting (`ASM-INV-10`)**: Editor and export converters must explicitly reject/report unsupported blocks (`heading`, `codeBlock`, `table`, `image`), unsupported marks (`link`, `strike`, `code`, `underline`), `hardBreak` nodes, nested lists, and non-default `orderedList` attributes (`start !== 1` or `type !== null`) rather than silently dropping or rewriting them.
+2. **Explicit unsupported-content reporting (`ASM-INV-10`)**: Editor and export converters must explicitly reject/report unsupported blocks (`heading`, `table`, `image`), unsupported marks (`link`, `strike`, `code`, `underline`), `hardBreak` nodes, nested lists, and non-default `orderedList` attributes (`start !== 1` or `type !== null`) rather than silently dropping or rewriting them.
 3. **Transient empty editor state**: An empty Tiptap editor (`{ type: "doc", content: [{ type: "paragraph" }] }`) is transient frontend UI state only and must fail save conversion explicitly (`EMPTY_CONTENT`) rather than persisting empty blocks.
 4. **Math rendering diagnostics (`ASM-INV-11`)**: Future KaTeX adapters should probe expressions (`throwOnError: true`) to surface visible educator warnings while rendering graceful fallback output (`throwOnError: false`) instead of crashing.
 

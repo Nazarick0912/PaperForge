@@ -110,6 +110,7 @@ function QuestionFields({
         <div className="min-w-0 flex-1 text-xl" data-quiz-field="prompt">
           <RichTextField
             label="Question prompt"
+            codeBlocks={q.kind !== "fillInBlank"}
             starterField={q.kind === "fillInBlank" ? undefined : "prompt"}
             value={q.prompt}
             placeholder={

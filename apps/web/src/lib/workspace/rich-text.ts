@@ -8,6 +8,7 @@ import type {
 
 export type Part = {
   text: string;
+  code?: boolean;
   literal?: boolean;
   display?: boolean;
   bold?: boolean;
@@ -16,7 +17,7 @@ export type Part = {
 
 // A length-prefixed text run is literal, even if it starts with a list marker
 // or contains a newline. The editor only needs the visible Part.
-type Token = { part: Part; run?: string };
+type Token = { part: Part; run?: string; start?: number };
 
 function tokens(value: string): Token[] {
   const parts: Token[] = [];
@@ -27,7 +28,7 @@ function tokens(value: string): Token[] {
   }
   for (let i = 0; i < value.length;) {
     if (value[i] === "\\") {
-      const run = /^\\(bi|ib|[idtbjl])(\d+):/.exec(value.slice(i));
+      const run = /^\\(bi|ib|[idtbjlc])(\d+):/.exec(value.slice(i));
       if (run) {
         const start = i + run[0].length;
         const end = start + Number(run[2]);
@@ -36,6 +37,9 @@ function tokens(value: string): Token[] {
           const text = value.slice(start, end);
           const part: Part = { text };
           switch (run[1]) {
+            case "c":
+              part.code = true;
+              break;
             case "l":
               part.literal = true;
               break;
@@ -60,7 +64,7 @@ function tokens(value: string): Token[] {
               part.bold = true;
               break;
           }
-          parts.push({ part, run: run[1] });
+          parts.push({ part, run: run[1], start: i });
           i = end;
           continue;
         }
@@ -100,7 +104,8 @@ export function parseRichText(value: string): Part[] {
 function run(kind: string, text: string) {
   return "\\" + kind + text.length + ":" + text;
 }
-export function encode({ text, display, bold, italic, literal }: Part) {
+export function encode({ text, display, bold, italic, literal, code }: Part) {
+  if (code) return run("c", text);
   if (display === undefined) {
     if (bold || italic) return run(bold ? (italic ? "bi" : "b") : "j", text);
     if (literal && text.includes("_")) return run("l", text);
@@ -114,14 +119,33 @@ export function serialiseRichText(parts: readonly Part[]) {
   return parts
     .map((part, i) =>
       part.display === undefined &&
+      !part.code &&
       !part.literal &&
       !part.bold &&
       !part.italic &&
-      (!part.text || (i > 0 && parts[i - 1]?.display === undefined))
+      (!part.text || (i > 0 && !parts[i - 1]?.code && parts[i - 1]?.display === undefined))
         ? run("t", part.text)
         : encode(part),
     )
     .join("");
+}
+
+// Keep prose in its original encoded form while a neighbouring code block is edited.
+export function codeSections(value: string) {
+  if (!value.includes("\\c")) return [{ text: value }];
+  const sections: Part[] = [];
+  let from = 0;
+  for (const { part, start } of tokens(value)) {
+    if (!part.code || start === undefined) continue;
+    const end = start + encode(part).length;
+    if ((start && value[start - 1] !== "\n") || (end < value.length && value[end] !== "\n"))
+      continue;
+    if (start > from) sections.push({ text: value.slice(from, start - 1) });
+    sections.push(part);
+    from = end + 1;
+  }
+  sections.push({ text: value.slice(from) });
+  return sections;
 }
 
 const listPrefix = /^(?:- |1\. )/;
@@ -146,7 +170,8 @@ function renderInlines(nodes: InlineNode[], blank = false) {
 export function contentToRichText(content: PortableContent): string {
   const lines: string[] = [];
   content.blocks.forEach((block, i) => {
-    if (block.type === "blockMath") lines.push(encode({ text: block.latex, display: true }));
+    if (block.type === "codeBlock") lines.push(run("c", block.text));
+    else if (block.type === "blockMath") lines.push(encode({ text: block.latex, display: true }));
     else if (block.type === "paragraph") lines.push(renderInlines(block.inlines));
     else {
       if (content.blocks[i - 1]?.type === block.type) lines.push("");
@@ -212,6 +237,12 @@ export function richTextToContent(text: string, base?: PortableContent): Portabl
     }
     // Mixed display/inline rows must fail validation, never be silently
     // reinterpreted as inline maths.
+    const code = row.find((t) => t.part.code);
+    if (code) {
+      blocks.push({ type: "codeBlock", text: !prefix && row.length === 1 ? code.part.text : "" });
+      continuation = false;
+      continue;
+    }
     const display = row.find((t) => t.part.display === true);
     if (display) {
       blocks.push({
@@ -241,6 +272,7 @@ export function richTextToSlideContent(text: string, base?: SlideContent): Slide
   if (
     content.blocks.some(
       (b) =>
+        b.type === "codeBlock" ||
         b.type === "blockMath" ||
         (b.type === "paragraph" ? [b] : b.items).some((item) =>
           item.inlines.some((n) => n.type !== "text"),
@@ -265,7 +297,7 @@ export function richTextToBlank(
   let target = before;
   for (const token of tokens(text)) {
     const { part, run } = token;
-    if (part.display === true) return null;
+    if (part.code || part.display === true) return null;
     if ((run && run !== "t") || part.display === false || !part.text.includes("____")) {
       target.push(inline(token));
       continue;

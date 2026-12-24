@@ -137,6 +137,29 @@ function content(text: string) {
   };
 }
 
+it("turns only fenced provider content into literal blocks, keeping source and grading data", () => {
+  const plan = makePlan();
+  expect(plan.providerPrompt.systemInstruction).toContain("three backticks");
+  const text = '\n\t<a title="&">\n\n</a>  \n';
+  const fence = "```html\n" + text + "\n```";
+  const quiz = convertQuizAiResponse(
+    changedQuestion(4, {
+      prompt: "Read this.\n" + fence + "\nExplain.",
+      answer: { mode: "modelAnswer", modelAnswer: fence, guidance: fence },
+      explanation: "Keep `inline` and an open fence.\n```\nx",
+    }),
+    plan,
+  );
+  const code = { type: "codeBlock", text };
+  expect(quiz.questions[4]).toMatchObject({
+    prompt: { blocks: [...content("Read this.").blocks, code, ...content("Explain.").blocks] },
+    answer: { modelAnswer: { blocks: [code] }, guidance: { blocks: [code] } },
+    explanation: content("Keep `inline` and an open fence.\n```\nx"),
+    sourceReferences: [first, second],
+  });
+  expect(checkQuizGenerationConformity(quiz, config).conforms).toBe(true);
+});
+
 function changedQuestion(index: number, changes: Record<string, unknown>) {
   return {
     questions: providerResponse().questions.map((question, position) =>

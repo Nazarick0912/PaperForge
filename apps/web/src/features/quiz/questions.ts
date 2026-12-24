@@ -1,3 +1,4 @@
+import { parseRichText } from "../../lib/workspace/rich-text";
 import { QuizQuestionKindSchema, parseMarkUnits, type QuizQuestionKind } from "@paperforge/shared";
 import {
   draftDoc,
@@ -31,10 +32,15 @@ export function asType(question: QuizQuestionDoc, kind: QuizQuestionKind): QuizQ
   const { id, prompt, explanation, marksHundredths, difficulty, cognitiveLevel, sourceReferences } =
     question;
   const next = newQuizQuestion(kind);
+  const moveToContext = kind === "fillInBlank" && parseRichText(prompt).some((part) => part.code);
   return {
     ...next,
     id,
-    prompt: kind === "fillInBlank" && isStarterText(prompt, "prompt") ? next.prompt : prompt,
+    ...(moveToContext && { context: prompt }),
+    prompt:
+      moveToContext || (kind === "fillInBlank" && isStarterText(prompt, "prompt"))
+        ? next.prompt
+        : prompt,
     explanation,
     marksHundredths,
     difficulty,

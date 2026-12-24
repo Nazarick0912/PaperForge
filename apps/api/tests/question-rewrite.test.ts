@@ -18,6 +18,7 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence, runAsOwner } from "../src/infrastructure/database/index.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
+import { questionQuery } from "../src/services/ai/question-rewrite.js";
 import { textParagraphs } from "../src/services/ai/operation.js";
 import {
   StructuredModelError,
@@ -351,6 +352,33 @@ it("repairs invalid JSON once and only applies permitted model edits to an MCQ",
     untrustedData: { evidence: ["Solve for x."] },
   });
   expect(assessments.get(quiz.id)).toEqual(quiz);
+});
+
+it("rewrites literal code, adds a fenced answer and retries from the original after invalid code", async () => {
+  const text = "if (x < 3) {\n\treturn x;\n}";
+  const { post, path, exam, slope, assessments, asOwner } = workspace(async (request) => {
+    const { wording } = JSON.parse(request.userText).untrustedData;
+    expect(wording.promptCode_0).toBe("return 1;");
+    wording.promptCode_0 = text;
+    wording.modelAnswer_1 = request.systemInstruction.includes("invalid or unchanged")
+      ? "Example\n```\n" + text + "\n```"
+      : "```\n  \n```";
+    return { text: JSON.stringify({ wording }) };
+  });
+  slope.prompt = { blocks: [{ type: "codeBlock", text: "return 1;" }] };
+  slope.marking.modelAnswer = textParagraphs("One.");
+  asOwner(() => assessments.save(exam));
+  const response = await post(path(exam.id, slope.id, "exams"));
+  const { originalQuestion, proposedQuestion } = ExamQuestionRewriteResponseSchema.parse(
+    await response.json(),
+  );
+  expect(originalQuestion).toEqual(slope);
+  expect(questionQuery(proposedQuestion)).toBe(text);
+  expect(proposedQuestion.marking.modelAnswer.blocks).toEqual([
+    ...textParagraphs("Example").blocks,
+    { type: "codeBlock", text },
+  ]);
+  expect(proposedQuestion.marksHundredths).toBe(slope.marksHundredths);
 });
 
 it("preserves the exam rubric, marks and equation when a model tries to change structure", async () => {
