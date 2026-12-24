@@ -3,6 +3,7 @@ import {
   useContext,
   type ReactNode,
   type RefObject,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -26,7 +27,7 @@ import { listCourses } from "../../lib/api/courses";
 import { getCurrentUser } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestCapabilities, requestJob, uploadDocument } from "../../lib/api/ingestion";
-import { requestSource } from "../../lib/api/sources";
+import { requestSource, requestSources } from "../../lib/api/sources";
 import {
   errorMessage,
   getWorkspace,
@@ -41,6 +42,9 @@ import { createDraftUploads, type UploadDraft } from "./draftUploads";
 
 const LIMIT_BYTES = 25 * 1024 * 1024;
 const POLL_INTERVAL = 500;
+// Doubling from the poll interval, this waits about 24 seconds for the server to come back.
+const RETRY_LIMIT = 8;
+const MAX_RETRY_DELAY = 4000;
 const stages = {
   upload: "Uploading",
   text: "Reading text and structure",
@@ -66,8 +70,10 @@ type Row = {
   title: string;
   problem?: string;
   // A missing job can clear the polling ID without undoing the server's acceptance.
-  jobStatus?: "accepted" | "failed" | "cancelled";
+  jobStatus?: "unconfirmed" | "accepted" | "failed" | "cancelled";
   jobId?: string;
+  // Sources in the library just before the file was sent.
+  known?: ReadonlySet<string>;
   sourceId?: string;
   progress?: string;
   message?: string;
@@ -79,9 +85,13 @@ type Row = {
 type Run = {
   background: boolean;
   controller: AbortController;
-  stop: boolean;
-  work: { index: number; row: Row }[];
+  // Cancelling still sends requests, so it cannot share the controller above.
+  cancel: AbortController;
+  // Files not started yet. Removing a file here is what stops it from being sent.
+  queue: Row[];
+  started: Set<string>;
 };
+type Active = { key: string; position: number; total: number };
 
 async function uploadAccount(signal: AbortSignal) {
   try {
@@ -116,16 +126,25 @@ function fileSize(bytes: number) {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-function pause(signal: AbortSignal) {
+function isWaiting(row: Row) {
+  return !(row.problem || row.sourceId || row.jobId || row.error || row.message || row.progress);
+}
+function isTransient(error: unknown) {
+  return (
+    isApiClientError(error) &&
+    (error.kind === "network" || error.status === 502 || error.status === 503)
+  );
+}
+function pause(duration: number, ...signals: AbortSignal[]) {
   return new Promise<void>((resolve) => {
     function done() {
       clearTimeout(timer);
-      signal.removeEventListener("abort", done);
+      for (const signal of signals) signal.removeEventListener("abort", done);
       resolve();
     }
-    const timer = setTimeout(done, POLL_INTERVAL);
-    signal.addEventListener("abort", done, { once: true });
-    if (signal.aborted) done();
+    const timer = setTimeout(done, duration);
+    for (const signal of signals) signal.addEventListener("abort", done, { once: true });
+    if (signals.some((signal) => signal.aborted)) done();
   });
 }
 
@@ -207,7 +226,7 @@ function UploadQueue({
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
-  const [active, setActive] = useState<{ index: number; position: number; total: number }>();
+  const [active, setActive] = useState<Active>();
   const [attempted, setAttempted] = useState(false);
   const run = useRef<Run | null>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -229,6 +248,20 @@ function UploadQueue({
     };
   }, [hidden, userId, changedAccount]);
   const activeRow = useRef<HTMLLIElement>(null);
+  const activeKey = active?.key;
+  // A remove button goes away with its file, or when that file starts uploading.
+  const keepFocus = useCallback((button: HTMLButtonElement) => {
+    return () => {
+      if (document.activeElement !== button) return;
+      const buttons = [
+        ...(button.closest("ul")?.querySelectorAll<HTMLElement>("[data-remove]") ?? []),
+      ];
+      const index = buttons.indexOf(button);
+      const next =
+        buttons[index + 1] ?? buttons[index - 1] ?? pickerButton.current ?? dismissButton.current;
+      next?.focus();
+    };
+  }, []);
   const readingId = useId();
   const pickerHint = useId();
   const hybridAvailable = capabilities === "visual";
@@ -264,7 +297,7 @@ function UploadQueue({
   }, [busy]);
   useEffect(() => {
     activeRow.current?.scrollIntoView?.({ block: "nearest" });
-  }, [active, hidden]);
+  }, [activeKey, hidden]);
   useLayoutEffect(() => {
     if (attempted) dismissButton.current?.focus({ preventScroll: true });
   }, [attempted, busy, hidden]);
@@ -279,7 +312,7 @@ function UploadQueue({
     const pending = rows.filter((row) => !row.sourceId);
     const saved = rows.length - pending.length;
     const accepted = pending.filter((row) => row.jobStatus === "accepted").length;
-    const unconfirmed = pending.filter((row) => !row.jobStatus && row.progress).length;
+    const unconfirmed = pending.filter((row) => row.jobStatus === "unconfirmed").length;
     const failed = pending.filter((row) => row.jobStatus === "failed").length;
     const cancelled = pending.filter((row) => row.jobStatus === "cancelled").length;
     const unsent = pending.length - accepted - unconfirmed - failed - cancelled;
@@ -338,45 +371,78 @@ function UploadQueue({
     }
     const current = run.current;
     if (current) {
-      for (const [offset, row] of added.entries()) {
-        if (!row.problem) current.work.push({ index: rows.length + offset, row });
-      }
-      const total = current.work.length;
-      setActive((value) => value && { ...value, total });
+      current.queue.push(...added.filter((row) => !row.problem));
+      recount(current);
     }
     setRows((items) => [...items, ...added]);
   }
-  function update(index: number, patch: Partial<Row>) {
-    setRows((items) => items.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  function remove(key: string) {
+    const current = run.current;
+    // The upload may have started after the button was drawn.
+    if (current?.started.has(key)) return;
+    pendingFiles.current.delete(key);
+    if (current) {
+      current.queue = current.queue.filter((row) => row.key !== key);
+      recount(current);
+    }
+    setRows((items) => items.filter((row) => row.key !== key));
+  }
+  function recount({ started, queue }: Run) {
+    const total = started.size + queue.length;
+    setActive((value) =>
+      value && total ? { ...value, total, position: Math.min(value.position, total) } : undefined,
+    );
+  }
+  function update(key: string, patch: Partial<Row>) {
+    setRows((items) => items.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   }
 
-  async function process(indexes: number[], sendCancel = false) {
+  async function process(items: Row[], sendCancel = false) {
     if (run.current || capabilities === "loading") return;
     const current: Run = {
       background: false,
       controller: new AbortController(),
-      stop: sendCancel,
-      work: indexes.map((index) => ({ index, row: rows[index]! })),
+      cancel: new AbortController(),
+      queue: [...items],
+      started: new Set(),
     };
+    if (sendCancel) current.cancel.abort();
     const { signal } = current.controller;
+    const cancelled = current.cancel.signal;
     run.current = current;
+    for (const { key, jobId, progress } of items) {
+      update(key, {
+        error: undefined,
+        message: undefined,
+        progress: jobId ? progress : undefined,
+      });
+    }
     setBusy(true);
     setAttempted(true);
     setStopping(sendCancel);
 
-    async function stillOwner() {
+    async function checkOwner() {
       const account = await uploadAccount(signal);
-      if (signal.aborted) return false;
-      if (account && account === owner && getWorkspace().userId === owner) return true;
-
+      signal.throwIfAborted();
+      if (account && account === owner && getWorkspace().userId === owner) return;
       setChangedAccount(account ? "switched" : "signed-out");
-      return false;
+      current.controller.abort();
+      signal.throwIfAborted();
     }
     try {
-      for (const [position, { index, row }] of current.work.entries()) {
-        if (!row || row.problem || signal.aborted) continue;
-        setActive({ index, position: position + 1, total: current.work.length });
-        let { jobId, sourceId } = row;
+      while (current.queue.length > 0 && !signal.aborted) {
+        const row = current.queue[0]!;
+        const { key } = row;
+        function start() {
+          current.queue.shift();
+          current.started.add(key);
+        }
+        setActive({
+          key,
+          position: current.started.size + 1,
+          total: current.started.size + current.queue.length,
+        });
+        let { jobId, sourceId, known } = row;
         let cancelling = row.cancelling === true;
         const mode = hybridAvailable && consent ? "hybrid" : "native-only";
         const textOnly = row.jobId || row.sourceId ? row.textOnly : mode === "native-only";
@@ -388,21 +454,45 @@ function UploadQueue({
               : stages.visuals;
         function showStage(stage: Stage, detail?: string) {
           const label = stage === "visuals" ? visualStage : stages[stage];
-          update(index, { progress: detail ? label + ", " + detail : label, message: undefined });
+          update(key, { progress: detail ? label + ", " + detail : label, message: undefined });
         }
-        update(index, { error: undefined, message: undefined });
+        // The server forgets its jobs when it restarts, but it may have saved the document first.
+        async function recoverJob(id: string): Promise<IngestionJob> {
+          // A different account also receives a 404, even for the last file in the queue.
+          await checkOwner();
+          const { sources } = await requestSources(signal);
+          signal.throwIfAborted();
+          // Sources are listed newest first, so anything above the first known one is new.
+          const firstKnown = sources.findIndex((source) => known?.has(source.id));
+          const saved = sources
+            .slice(0, firstKnown < 0 ? undefined : firstKnown)
+            .find((source) => source.fileName === row.name);
+          return saved
+            ? { jobId: id, status: "completed", sourceId: saved.id }
+            : { jobId: id, status: "cancelled" };
+        }
         try {
+          if (jobId || sourceId) start();
           if (!sourceId) {
             if (!jobId) {
-              if (!owner || !(await stillOwner()) || current.stop) break;
-              const file = pendingFiles.current.get(row.key);
+              if (!owner) break;
+              await checkOwner();
+              if (cancelled.aborted) break;
+              const [library, options] = await Promise.all([
+                requestSources(signal),
+                courseId ? listCourses(signal) : [],
+              ]);
+              if (signal.aborted || cancelled.aborted) break;
+              // The file can be removed, and even added again, during these checks.
+              if (current.queue[0] !== row) continue;
+              start();
+              const file = pendingFiles.current.get(key);
               if (!file) throw new Error("Choose the file again.");
-              const target = courseId
-                ? (await listCourses(signal)).find((course) => course.id === courseId)
-                : undefined;
-              if (signal.aborted || current.stop) break;
+              const target = options.find((course) => course.id === courseId);
               if (courseId && !target) setCourseRemoved(true);
+              known = new Set(library.sources.map((source) => source.id));
               showStage("upload");
+              update(key, { jobStatus: "unconfirmed" });
               const accepted = await uploadDocument(file, signal, {
                 owner,
                 mode,
@@ -412,29 +502,54 @@ function UploadQueue({
               signal.throwIfAborted();
               jobId = accepted.jobId;
               showStage("text");
-              update(index, { jobId, jobStatus: "accepted", textOnly });
+              update(key, { jobId, known, jobStatus: "accepted", textOnly });
             }
+            let failures = 0;
             while (!sourceId) {
               signal.throwIfAborted();
-              const cancel = current.stop && !cancelling;
-              const job = await requestJob(jobId, signal, cancel);
+              const cancel = cancelled.aborted && !cancelling;
+              let job: IngestionJob;
+              try {
+                job = await requestJob(jobId, signal, cancel);
+                failures = 0;
+              } catch (error) {
+                signal.throwIfAborted();
+                if (isApiClientError(error) && error.status === 404) {
+                  job = await recoverJob(jobId);
+                } else if (
+                  isTransient(error) &&
+                  failures < RETRY_LIMIT &&
+                  !(cancelled.aborted && (cancel || cancelling))
+                ) {
+                  update(key, { message: "Connection lost. Trying again" });
+                  const delay = Math.min(POLL_INTERVAL * 2 ** failures++, MAX_RETRY_DELAY);
+                  await pause(delay, signal, cancelled);
+                  continue;
+                } else throw error;
+              }
               signal.throwIfAborted();
               if (job.jobId !== jobId) throw new Error("Received status for a different document.");
               if (cancel) {
                 cancelling = true;
-                update(index, { cancelling: true });
+                update(key, { cancelling: true });
               }
               const stage = jobStage[job.status];
               const images = "visualProgress" in job && job.visualProgress;
               if (stage)
                 showStage(stage, images ? `${images.completed} of ${images.total}` : undefined);
-              if (job.status === "cancelling") update(index, { message: "Cancelling" });
+              if (job.status === "cancelling") update(key, { message: "Cancelling" });
+              if (job.status === "cancelled" && !cancelling && !cancelled.aborted) {
+                jobId = undefined;
+                throw new Error(
+                  "PaperForge may have restarted during this upload. The document is not in your library. Upload it again.",
+                );
+              }
               if (job.status === "failed" || job.status === "cancelled") {
                 jobId = undefined;
                 setAnnouncement(
                   row.title + (job.status === "failed" ? " could not be read." : " cancelled."),
                 );
-                update(index, {
+                update(key, {
                   jobStatus: job.status,
                   jobId: undefined,
                   progress: undefined,
@@ -446,12 +561,12 @@ function UploadQueue({
               }
               if (job.status === "completed") {
                 sourceId = job.sourceId;
-                pendingFiles.current.delete(row.key);
+                pendingFiles.current.delete(key);
                 if (getWorkspace().userId === owner) {
                   if (textOnly) rememberTextOnly(sourceId);
                   void reload();
                 }
-                update(index, {
+                update(key, {
                   sourceId,
                   jobId: undefined,
                   progress: undefined,
@@ -460,7 +575,7 @@ function UploadQueue({
                 });
                 break;
               }
-              await pause(signal);
+              await pause(POLL_INTERVAL, signal);
             }
           }
 
@@ -471,7 +586,7 @@ function UploadQueue({
             if (getWorkspace().userId !== owner) break;
             if (eligible && current.background) deliver(row.draft, owner, sourceId);
             setAnnouncement(row.title + " added. " + readinessLabel(readiness) + ".");
-            update(index, {
+            update(key, {
               draft: current.background ? undefined : row.draft,
               result: { readiness, contentSummary },
               eligible,
@@ -480,40 +595,38 @@ function UploadQueue({
           }
         } catch (e) {
           if (signal.aborted) break;
+          if (!current.started.has(key)) {
+            if (current.queue[0] !== row) continue;
+            start();
+          }
           if (!jobId && !sourceId && isApiClientError(e) && e.status === 412) {
-            update(index, { progress: undefined });
+            update(key, { progress: undefined, jobStatus: row.jobStatus });
             setChangedAccount("switched");
             break;
           }
           setAnnouncement(row.title + " needs attention. Open uploads to check it.");
           let error = errorMessage(e);
-          let expired = !sourceId && isApiClientError(e) && e.status === 404;
-          if (
-            isApiClientError(e) &&
-            (e.status === 401 || (e.status === 404 && (sourceId || jobId)))
-          ) {
-            // A different account also receives a 404, even for the last file in the queue.
+          if (isApiClientError(e) && (e.status === 401 || (e.status === 404 && sourceId))) {
             try {
-              if (!(await stillOwner())) break;
+              await checkOwner();
             } catch (checkError) {
               if (signal.aborted) break;
-              expired = false;
               error = errorMessage(checkError);
             }
           }
-          const unknownJob = jobId && !sourceId && !expired;
-          update(index, {
+          const unknownJob = jobId && !sourceId;
+          update(key, {
             message: unknownJob
               ? "Could not check progress"
               : sourceId
                 ? "Could not check saved source"
                 : "Upload failed",
             error,
-            ...(expired ? { jobId: undefined, cancelling: false } : {}),
+            ...(unknownJob ? {} : { jobId: undefined, cancelling: false }),
           });
           if (unknownJob) break;
         }
-        if (current.stop) break;
+        if (cancelled.aborted) break;
       }
     } finally {
       if (run.current === current) {
@@ -527,10 +640,10 @@ function UploadQueue({
 
   function stop() {
     if (!run.current) return;
-    run.current.stop = true;
+    run.current.cancel.abort();
     setStopping(true);
   }
-  const queue = rows.flatMap((row, i) => (!row.sourceId && !row.problem ? [i] : []));
+  const queue = rows.filter((row) => !row.sourceId && !row.problem);
   const finished =
     !busy &&
     !blocked &&
@@ -569,10 +682,10 @@ function UploadQueue({
   }
 
   function attachFinished() {
-    for (const [index, row] of rows.entries()) {
+    for (const row of rows) {
       if (row.eligible && row.sourceId && row.draft) {
         deliver(row.draft, owner, row.sourceId);
-        update(index, { draft: undefined });
+        update(row.key, { draft: undefined });
       }
     }
   }
@@ -865,14 +978,14 @@ function UploadQueue({
         )}
         {rows.length > 0 && (
           <ul aria-label="Upload queue" className="divide-y divide-ed-line border-y border-ed-line">
-            {rows.map((row, i) => {
+            {rows.map((row) => {
               const status = row.result && readinessLabel(row.result.readiness);
               const reason = readinessHint(row.result?.readiness, hybridAvailable && row.textOnly);
               const length = contentLabel(row.result?.contentSummary);
               return (
                 <li
                   key={row.key}
-                  ref={i === active?.index ? activeRow : undefined}
+                  ref={row.key === activeKey ? activeRow : undefined}
                   className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 py-2.5"
                 >
                   {row.format ? (
@@ -889,15 +1002,13 @@ function UploadQueue({
                       </p>
                       <p className="text-xs text-ed-ink-3">{length ?? fileSize(row.size)}</p>
                     </div>
-                    {!busy && !blocked && !row.sourceId && (
+                    {(row.problem || isWaiting(row) || (!busy && !blocked && !row.sourceId)) && (
                       <IconButton
                         compact
+                        data-remove
+                        ref={keepFocus}
                         label={`Remove ${row.title}`}
-                        onClick={() => {
-                          pendingFiles.current.delete(row.key);
-                          pickerButton.current?.focus();
-                          setRows((items) => items.filter((_, index) => index !== i));
-                        }}
+                        onClick={() => remove(row.key)}
                       >
                         <X />
                       </IconButton>
@@ -918,10 +1029,10 @@ function UploadQueue({
                     ) : null}
                   </div>
                   {reason && <p className="col-start-2 mt-1 text-[13px] text-ed-ink-2">{reason}</p>}
-                  {!row.problem && !row.sourceId && !row.error && !row.message && !row.progress && (
+                  {isWaiting(row) && (
                     <p className="col-start-2 mt-1 text-[13px] text-ed-ink-3">Waiting</p>
                   )}
-                  {busy && i === active?.index && row.progress && !row.message && (
+                  {busy && row.key === activeKey && row.progress && !row.message && (
                     <p className="col-start-2 mt-1 flex items-center gap-2 text-[13px] font-medium text-ed-accent">
                       <span className="size-1.5 shrink-0 rounded-full bg-current motion-safe:animate-pulse" />
                       {row.progress}
@@ -937,11 +1048,11 @@ function UploadQueue({
                   )}
                   {!busy && row.jobId && !row.sourceId && (
                     <div className="col-start-2 mt-2 flex flex-wrap gap-2">
-                      <Button compact onClick={() => void process([i])}>
+                      <Button compact onClick={() => void process([row])}>
                         Retry progress
                       </Button>
                       {!row.cancelling && (
-                        <Button compact onClick={() => void process([i], true)}>
+                        <Button compact onClick={() => void process([row], true)}>
                           Cancel this upload
                         </Button>
                       )}
@@ -951,7 +1062,7 @@ function UploadQueue({
                     <Button
                       compact
                       className="col-start-2 mt-2 justify-self-start"
-                      onClick={() => void process([i])}
+                      onClick={() => void process([row])}
                     >
                       Retry source details
                     </Button>

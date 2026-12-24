@@ -18,7 +18,7 @@ import {
   type SourceRetrieval,
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Steps } from "../../components/studio";
@@ -1414,6 +1414,414 @@ it("reopens a hidden queue to cancel, retries the cancelled row and dismisses th
   click("Dismiss");
   expect(screen.queryByText(/document added/)).toBeNull();
   expect(sent).toEqual(["A:first.pdf", "A:first.pdf"]);
+});
+
+function queueUploads() {
+  const sent: string[] = [];
+  const names = new Map<string, string>();
+  const states: Record<string, object> = {};
+  upload = (_, init) => {
+    const { name } = (init?.body as FormData).get("file") as File;
+    const id = crypto.randomUUID();
+    sent.push(name);
+    names.set(id, name);
+    return Response.json({ jobId: id, status: "queued" }, { status: 202 });
+  };
+  job = (id) =>
+    Response.json({ jobId: id, status: "extracting", ...states[names.get(id) ?? "unknown"] });
+  return { sent, states };
+}
+function addFiles(...names: string[]) {
+  fireEvent.change(screen.getByLabelText("Documents"), {
+    target: { files: names.map((name) => new File(["fixture"], name, { lastModified: 1 })) },
+  });
+}
+function row(title: string) {
+  return within(screen.getByText(title).closest("li")!);
+}
+const removeButton = (title: string) => screen.queryByRole("button", { name: "Remove " + title });
+const cancelRequests = () => fetcher.mock.calls.filter(([, init]) => init?.method === "DELETE");
+function holdRequest(path: string) {
+  const fallback = fetcher.getMockImplementation()!;
+  const requested = vi.fn();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === path) {
+      requested();
+      await held;
+    }
+    return fallback(url, init);
+  });
+  return {
+    reached: () => waitFor(() => expect(requested).toHaveBeenCalled()),
+    release: () => act(async () => release()),
+  };
+}
+
+it("removes a waiting file mid-run and keeps results on the right documents", async () => {
+  const { sent, states } = queueUploads();
+  open("/sources?upload=1");
+  await choose("one.pdf", "wrong.pdf", "three.pdf", "notes.txt");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  expect(screen.getByText("Document 1 of 3")).toBeVisible();
+  expect(removeButton("one")).toBeNull();
+  click("Remove notes");
+  expect(screen.getByText("Document 1 of 3")).toBeVisible();
+  click("Remove wrong");
+  expect(screen.queryByText("wrong")).toBeNull();
+  expect(screen.getByText("Document 1 of 2")).toBeVisible();
+  addFiles("late.pdf");
+  expect(screen.getByText("Document 1 of 3")).toBeVisible();
+  expect(row("one").getByText("Reading text and structure")).toBeVisible();
+
+  states["one.pdf"] = { status: "completed", sourceId };
+  await screen.findByText("Document 2 of 3");
+  expect(await row("one").findByText("Needs check")).toBeVisible();
+  expect(await row("three").findByText("Reading text and structure")).toBeVisible();
+  expect(removeButton("one")).toBeNull();
+  expect(removeButton("three")).toBeNull();
+  expect(removeButton("late")).toBeVisible();
+
+  states["three.pdf"] = {
+    status: "failed",
+    failure: { code: "EXTRACTION_FAILED", message: "Could not extract text." },
+  };
+  states["late.pdf"] = { status: "completed", sourceId: lastSource };
+  expect(await row("three").findByText("Could not extract text.")).toBeVisible();
+  expect(await row("late").findByText("Ready")).toBeVisible();
+  expect(row("late").queryByRole("alert")).toBeNull();
+  expect(sent).toEqual(["one.pdf", "three.pdf", "late.pdf"]);
+  expect(cancelRequests()).toEqual([]);
+});
+
+it("shows the count after a removal in the background status bar", async () => {
+  const { states } = queueUploads();
+  open("/sources?upload=1");
+  await choose("one.pdf", "wrong.pdf", "three.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Remove wrong");
+  click("Continue in background");
+  expect(screen.getByRole("button", { name: "Reading 1 of 2 documents" })).toBeVisible();
+  states["one.pdf"] = { status: "completed", sourceId };
+  expect(await screen.findByRole("button", { name: "Reading 2 of 2 documents" })).toBeVisible();
+});
+
+it("adds a removed file again in the same run and sends it once", async () => {
+  const { sent, states } = queueUploads();
+  states["again.pdf"] = { status: "completed", sourceId: lastSource };
+  open("/sources?upload=1");
+  await choose("one.pdf", "again.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Remove again");
+  addFiles("again.pdf");
+  expect(row("again").getByText("Waiting")).toBeVisible();
+  expect(screen.getByText("Document 1 of 2")).toBeVisible();
+  states["one.pdf"] = { status: "completed", sourceId };
+  await screen.findByText(/2 documents added/);
+  expect(sent).toEqual(["one.pdf", "again.pdf"]);
+});
+
+it.each([
+  ["account", "/api/v1/auth/me", false],
+  ["course", "/api/v1/courses", false],
+  ["course", "/api/v1/courses", true],
+])(
+  "does not send a file removed during its %s check (%s, added again: %s)",
+  async (_, path, addAgain) => {
+    const { sent, states } = queueUploads();
+    states["wrong.pdf"] = states["three.pdf"] = { status: "completed", sourceId: lastSource };
+    open("/sources?upload=1&course=CAT+304");
+    await screen.findByRole("option", { name: /CAT 304.*Assessment/ });
+    await choose("wrong.pdf", "three.pdf");
+    const check = holdRequest(path);
+    click("Upload");
+    await check.reached();
+    expect(screen.getByText("Document 1 of 2")).toBeVisible();
+    click("Remove wrong");
+    expect(screen.getByText("Document 1 of 1")).toBeVisible();
+    if (addAgain) addFiles("wrong.pdf");
+    await check.release();
+    await screen.findByText(addAgain ? "2 documents added." : "1 document added.");
+    expect(sent).toEqual(addAgain ? ["three.pdf", "wrong.pdf"] : ["three.pdf"]);
+  },
+);
+
+it("ends the run without an upload when the only file is removed as its turn starts", async () => {
+  const { sent } = queueUploads();
+  open("/sources?upload=1");
+  await choose("wrong.pdf");
+  const check = holdRequest("/api/v1/auth/me");
+  click("Upload");
+  await check.reached();
+  click("Remove wrong");
+  expect(screen.queryByText(/Document \d of/)).toBeNull();
+  await check.release();
+  expect(await screen.findByRole("button", { name: /Drop files here/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
+  expect(sent).toEqual([]);
+});
+
+it("keeps keyboard focus in the dialog when a remove button goes away", async () => {
+  const { states } = queueUploads();
+  open("/sources?upload=1");
+  await choose("one.pdf", "two.pdf", "three.pdf", "four.pdf", "five.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  function removeFocused(title: string) {
+    act(() => removeButton(title)!.focus());
+    click("Remove " + title);
+  }
+  removeFocused("two");
+  expect(removeButton("three")).toHaveFocus();
+  removeFocused("five");
+  expect(removeButton("four")).toHaveFocus();
+
+  // The third file starts, so its own button goes away.
+  act(() => removeButton("three")!.focus());
+  states["one.pdf"] = { status: "completed", sourceId };
+  await waitFor(() => expect(removeButton("three")).toBeNull());
+  expect(removeButton("four")).toHaveFocus();
+  removeFocused("four");
+  expect(screen.getByRole("button", { name: "Add more files" })).toHaveFocus();
+
+  addFiles("six.pdf");
+  states["three.pdf"] = { status: "cancelling" };
+  click("Cancel uploads");
+  removeFocused("six");
+  expect(screen.getByRole("button", { name: "Continue in background" })).toHaveFocus();
+});
+
+function failPolls(failure: () => Response) {
+  let failing = true;
+  const polls = vi.fn();
+  const answer = job;
+  job = (id, method) => {
+    polls(method ?? "GET");
+    return failing ? failure() : answer(id, method);
+  };
+  return { polls, recover: () => (failing = false) };
+}
+const outages: [string, () => Response][] = [
+  ["a 502", () => new Response("Bad Gateway", { status: 502 })],
+  ["a 503", () => new Response(null, { status: 503 })],
+  [
+    "a network failure",
+    () => {
+      throw new TypeError("Failed to fetch");
+    },
+  ],
+];
+// Files are chosen under real timers, because waitFor needs them.
+async function startUpload(...names: string[]) {
+  open("/sources?upload=1");
+  await choose(...names);
+  vi.useFakeTimers();
+  click("Upload");
+  await advance(0);
+}
+const advance = (time: number) => act(async () => vi.advanceTimersByTimeAsync(time));
+
+it.each(outages)("keeps checking progress through %s without uploading again", async (_, fail) => {
+  const { sent, states } = queueUploads();
+  states["one.pdf"] = { status: "completed", sourceId };
+  const { polls, recover } = failPolls(fail);
+  try {
+    await startUpload("one.pdf");
+    expect(row("one").getByText("Connection lost. Trying again")).toBeVisible();
+    await advance(500);
+    await advance(999);
+    expect(polls).toHaveBeenCalledTimes(2);
+    recover();
+    await advance(1);
+    expect(polls).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("1 document added. 1 needs a check.")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(sent).toEqual(["one.pdf"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(outages)("reports %s that lasts and lets a background upload resume", async (_, fail) => {
+  const { sent, states } = queueUploads();
+  states["one.pdf"] = { status: "completed", sourceId };
+  const { polls, recover } = failPolls(fail);
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    click("Continue in background");
+    await advance(23_000);
+    expect(screen.getByRole("button", { name: "Reading 1 of 2 documents" })).toBeVisible();
+    await advance(500);
+    expect(polls).toHaveBeenCalledTimes(9);
+    expect(screen.getByText("Could not check progress. Check uploads.")).toBeVisible();
+    await advance(60_000);
+    expect(polls).toHaveBeenCalledTimes(9);
+    click("Open");
+    expect(row("one").getByRole("alert")).toBeVisible();
+    expect(row("two").getByText("Waiting")).toBeVisible();
+    recover();
+    click("Retry progress");
+    await advance(0);
+    expect(row("one").getByText("Needs check")).toBeVisible();
+    expect(sent).toEqual(["one.pdf"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("recovers a background upload after a short outage", async () => {
+  const { states } = queueUploads();
+  states["one.pdf"] = { status: "completed", sourceId };
+  const { recover } = failPolls(outages[0]![1]);
+  try {
+    await startUpload("one.pdf");
+    click("Continue in background");
+    await advance(500);
+    recover();
+    await advance(1000);
+    expect(screen.getByText("1 document added. 1 needs a check.")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("reports a server error at once", async () => {
+  queueUploads();
+  const { polls } = failPolls(() => new Response(null, { status: 500 }));
+  open("/sources?upload=1");
+  await choose("one.pdf");
+  click("Upload");
+  expect(await screen.findByText("Could not check progress")).toBeVisible();
+  expect(polls).toHaveBeenCalledOnce();
+});
+
+it.each(["reachable", "unreachable"])(
+  "stops retrying as soon as the upload is cancelled with the server %s",
+  async (server) => {
+    const { sent, states } = queueUploads();
+    states["one.pdf"] = { status: "cancelled" };
+    const { polls, recover } = failPolls(outages[0]![1]);
+    try {
+      await startUpload("one.pdf", "two.pdf");
+      await advance(500);
+      expect(polls.mock.calls).toEqual([["GET"], ["GET"]]);
+      if (server === "reachable") recover();
+      click("Cancel uploads");
+      await advance(0);
+      expect(polls.mock.calls).toEqual([["GET"], ["GET"], ["DELETE"]]);
+      expect(
+        screen.getByText(server === "reachable" ? "Cancelled" : "Could not check progress"),
+      ).toBeVisible();
+      await advance(60_000);
+      expect(polls).toHaveBeenCalledTimes(3);
+      expect(sent).toEqual(["one.pdf"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("stops retrying when the upload provider unmounts", async () => {
+  queueUploads();
+  const { polls } = failPolls(outages[0]![1]);
+  try {
+    await startUpload("one.pdf");
+    cleanup();
+    await advance(60_000);
+    expect(polls).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+const lostJob = () => new Response(null, { status: 404 });
+const interrupted = /may have restarted.*not in your library/;
+
+it("clears a job lost to a restart, continues the queue and sends the file again on retry", async () => {
+  // An older document with the same name is not this upload.
+  items = [{ ...source, fileName: "one.pdf" }];
+  const { sent, states } = queueUploads();
+  const answer = job;
+  let jobs = 0;
+  job = (id, method) => (jobs++ === 0 ? lostJob() : answer(id, method));
+  states["two.pdf"] = { status: "completed", sourceId: lastSource };
+  states["one.pdf"] = { status: "completed", sourceId };
+  open("/sources?upload=1");
+  await choose("one.pdf", "two.pdf");
+  click("Upload");
+  expect(await row("one").findByText(interrupted)).toBeVisible();
+  expect(await row("two").findByText("Ready")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Retry progress" })).toBeNull();
+  click("Retry uploads");
+  expect(await row("one").findByText("Needs check")).toBeVisible();
+  expect(sent).toEqual(["one.pdf", "two.pdf", "one.pdf"]);
+});
+
+it("uses the document saved before a restart instead of offering another upload", async () => {
+  const { sent } = queueUploads();
+  job = () => {
+    items = [{ ...source, id: lastSource, fileName: "one.pdf" }, ...items];
+    return lostJob();
+  };
+  open("/sources?upload=1");
+  await choose("one.pdf");
+  click("Upload");
+  expect(await row("one").findByText("Ready")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Create quiz" })).toHaveAttribute(
+    "href",
+    "/quizzes/new?source=" + lastSource,
+  );
+  expect(screen.queryByRole("button", { name: "Retry uploads" })).toBeNull();
+  expect(sent).toEqual(["one.pdf"]);
+});
+
+it("keeps the job when the library cannot be checked after a restart", async () => {
+  const { sent } = queueUploads();
+  const fallback = fetcher.getMockImplementation()!;
+  job = () => {
+    fetcher.mockImplementation(async (url, init) =>
+      url === "/api/v1/sources" ? new Response(null, { status: 500 }) : fallback(url, init),
+    );
+    return lostJob();
+  };
+  open("/sources?upload=1");
+  await choose("one.pdf");
+  click("Upload");
+  expect(await screen.findByText("Could not check progress")).toBeVisible();
+  fetcher.mockImplementation(fallback);
+  job = lostJob;
+  click("Retry progress");
+  expect(await screen.findByText(interrupted)).toBeVisible();
+  expect(sent).toEqual(["one.pdf"]);
+});
+
+it("treats a job lost to a restart as cancelled when the user is cancelling it", async () => {
+  queueUploads();
+  const answer = job;
+  job = (id, method) => (method === "DELETE" ? lostJob() : answer(id, method));
+  open("/sources?upload=1");
+  await choose("one.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Cancel uploads");
+  expect(await screen.findByText("Cancelled")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("explains an upload that the server cancelled while shutting down", async () => {
+  const { states } = queueUploads();
+  states["one.pdf"] = { status: "cancelled" };
+  open("/sources?upload=1");
+  await choose("one.pdf");
+  click("Upload");
+  expect(await screen.findByText(interrupted)).toBeVisible();
+  expect(screen.queryByText("Cancelled")).toBeNull();
 });
 
 it("explains unusable text-only scans in the result, table and details and counts them separately", async () => {
