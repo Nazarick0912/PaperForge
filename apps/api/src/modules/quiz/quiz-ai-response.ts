@@ -24,14 +24,15 @@ const MATCHING_POLICY: QuizTextMatchingPolicy = {
   trimWhitespace: true,
 };
 
-const nonemptyText = z.string().refine((value) => value.trim().length > 0);
+const nonemptyText = z.string().refine((value) => value.trim().length > 0, "Text is required.");
+const shortSlotAlias = /^q[1-9]\d{0,3}$/u;
 
 const acceptedAnswers = z.array(nonemptyText).min(1);
 
 const questionFields = {
   slot: z.string().regex(/^q[1-9][0-9]*$/u),
   explanation: nonemptyText,
-  citations: z.array(z.string().regex(/^e[1-9][0-9]*$/u)).min(1),
+  citations: z.array(z.string()).min(1),
 };
 
 const mcqSchema = z
@@ -80,7 +81,10 @@ const fillInBlankSchema = z.strictObject({
       before: z.string(),
       after: z.string(),
     })
-    .refine(({ before, after }) => before.trim().length > 0 || after.trim().length > 0),
+    .refine(
+      ({ before, after }) => before.trim().length > 0 || after.trim().length > 0,
+      "Text is required.",
+    ),
   acceptedAnswers,
 });
 
@@ -101,12 +105,18 @@ const shortAnswerSchema = z.strictObject({
   ]),
 });
 
-const providerQuestionSchema = z.discriminatedUnion("kind", [
-  mcqSchema,
-  trueFalseSchema,
-  fillInBlankSchema,
-  shortAnswerSchema,
-]);
+const providerQuestionSchema = z
+  .discriminatedUnion("kind", [mcqSchema, trueFalseSchema, fillInBlankSchema, shortAnswerSchema])
+  .superRefine((question, ctx) => {
+    if (question.citations.some((alias) => !/^e[1-9]\d*$/u.test(alias))) {
+      const slot = shortSlotAlias.test(question.slot) ? `Slot ${question.slot}` : "A quiz slot";
+      ctx.addIssue({
+        code: "custom",
+        path: ["citations"],
+        message: `${slot} cites unknown evidence.`,
+      });
+    }
+  });
 
 export const QuizAiProviderResponseSchema = z.strictObject({
   questions: z.array(providerQuestionSchema).min(1),
@@ -220,6 +230,13 @@ export function convertQuizAiResponse(
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The quiz provider returned an unknown or repeated question slot.",
+        {
+          repairInstruction: slot
+            ? `Slot ${question.slot} is repeated.`
+            : shortSlotAlias.test(question.slot)
+              ? `Slot ${question.slot} is unknown. Use a supplied slot.`
+              : "Use a supplied slot. The response has an unknown slot.",
+        },
       );
     }
 
@@ -262,6 +279,11 @@ export function convertQuizAiResponse(
           throw new ServiceError(
             "INVALID_OUTPUT",
             "The quiz provider returned an unknown or repeated evidence citation.",
+            {
+              repairInstruction: evidence
+                ? `Slot ${slotId} repeats evidence alias ${alias}.`
+                : `Slot ${slotId} cites unknown evidence${/^e[1-9]\d{0,3}$/u.test(alias) ? ` alias ${alias}` : ""}.`,
+            },
           );
         }
 

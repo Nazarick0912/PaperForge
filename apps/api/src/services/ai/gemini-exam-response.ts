@@ -13,33 +13,24 @@ import { buildExamSections } from "./exam-generation-rules.js";
 import { type buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import { checkAssessmentSize, textParagraphs } from "./operation.js";
 
-const question = z.string().trim().min(1).max(1_200);
-const answer = z.string().trim().min(1).max(2_000);
-const guidance = z.string().trim().min(1).max(1_200);
-function responseSchema(plan: ExamPrompt) {
-  return z.strictObject({
-    leaves: z
-      .array(
-        z.strictObject({
-          slot: z.string().refine((slot) => plan.slots.has(slot), "Use a supplied slot alias."),
-          question,
-          modelAnswer: answer,
-          markingGuidance: guidance,
-          criteria: z
-            .array(z.strictObject({ description: guidance, marksHundredths: MarkUnitsSchema }))
-            .max(6),
-          citations: z
-            .array(
-              z.string().refine((id) => plan.references.has(id), "Use a supplied evidence alias."),
-            )
-            .min(1)
-            .max(plan.references.size),
-        }),
-      )
-      .min(1)
-      .max(plan.slots.size),
-  });
-}
+const question = z.string().trim().min(1, "Text is required.").max(1_200);
+const answer = z.string().trim().min(1, "Text is required.").max(2_000);
+const responseSchema = z.strictObject({
+  leaves: z
+    .array(
+      z.strictObject({
+        slot: z.string(),
+        question,
+        modelAnswer: answer,
+        markingGuidance: question,
+        criteria: z
+          .array(z.strictObject({ description: question, marksHundredths: MarkUnitsSchema }))
+          .max(6),
+        citations: z.array(z.string()).min(1),
+      }),
+    )
+    .min(1),
+});
 
 export const GEMINI_EXAM_SCHEMA_VERSION = "exam-leaves-v1";
 export const MAX_GEMINI_EXAM_RESPONSE_BYTES = 64 * 1024;
@@ -93,7 +84,7 @@ export function convertGeminiExamResponse(
   } catch {
     throw new ServiceError("INVALID_OUTPUT", "The model returned invalid examination JSON.");
   }
-  const payload = responseSchema(plan).safeParse(json);
+  const payload = responseSchema.safeParse(json);
   if (!payload.success) {
     const [issue] = payload.error.issues;
     const detail = issue?.code === "unrecognized_keys" ? "Remove extra fields." : issue?.message;
@@ -113,6 +104,14 @@ export function convertGeminiExamResponse(
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The model returned an unknown or repeated examination slot.",
+        {
+          repairInstruction:
+            slotId !== undefined
+              ? `Slot ${leaf.slot} is repeated.`
+              : /^q[1-9]\d{0,3}$/u.test(leaf.slot)
+                ? `Slot ${leaf.slot} is unknown. Use a supplied slot.`
+                : "Use a supplied slot. The response has an unknown slot.",
+        },
       );
     }
     bySlotId.set(slotId, leaf);
@@ -136,6 +135,11 @@ export function convertGeminiExamResponse(
           throw new ServiceError(
             "INVALID_OUTPUT",
             "The model returned an unknown or repeated evidence citation.",
+            {
+              repairInstruction: reference
+                ? `Slot ${leaf.slot} repeats evidence alias ${citation}.`
+                : `Slot ${leaf.slot} cites unknown evidence${/^e[1-9]\d{0,3}$/u.test(citation) ? ` alias ${citation}` : ""}.`,
+            },
           );
         }
         admitted.add(citation);
