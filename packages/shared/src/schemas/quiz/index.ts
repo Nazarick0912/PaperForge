@@ -2,6 +2,7 @@ export { QuizAssessmentSchema, type QuizAssessment } from "./assessment.js";
 export {
   QuizGenerationConfigSchema,
   QuizQuestionKindSchema,
+  quizQuestionMarks,
   type QuizGenerationConfig,
   type QuizQuestionKind,
 } from "./config.js";

@@ -211,7 +211,7 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     expect(styled.systemInstruction).toBe(result.systemInstruction);
     const data: unknown = JSON.parse(result.contents);
     expect(data).toMatchObject({
-      promptVersion: "exam-prompt-v1",
+      promptVersion: "exam-prompt-v2",
       blueprint: {
         sections: [
           {
@@ -255,6 +255,52 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
       expect(result.contents).not.toContain(excluded);
     }
     expect(result.slots.get("q2")).toBe(idFor(6));
+  });
+
+  it("scales answer length with marks and shares the pilot's output limit", () => {
+    const instructionalSources = resolveInstructionalContext([first], local.repositories.sources);
+    const words = (marks: number[], limits?: Parameters<typeof buildGeminiExamPrompt>[1]) => {
+      const plan = blueprint();
+      plan.sections = [
+        {
+          id: idFor(2),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: marks.map((marksHundredths, n) => ({
+            kind: "question",
+            id: idFor(10 + n),
+            marksHundredths,
+          })),
+        },
+      ];
+      const { contents } = buildGeminiExamPrompt({ blueprint: plan, instructionalSources }, limits);
+      return JSON.parse(contents).blueprint.sections[0].items.map(
+        (item: { answerWords: number }) => item.answerWords,
+      );
+    };
+    const compatible = { sections: 16, nodes: 200, leaves: 64 };
+    expect(words([50, 100, 500, 750, 2000, 10_000], compatible)).toEqual([
+      20, 20, 50, 75, 200, 600,
+    ]);
+    expect(words([100, 500, 2000])).toEqual([20, 50, 200]);
+    const pilot = words([500, 500, 2000, 2000, 2000, 2000]);
+    expect(pilot).toEqual([33, 33, 133, 133, 133, 133]);
+    expect(pilot.reduce((a: number, b: number) => a + b)).toBeLessThanOrEqual(600);
+  });
+
+  it("asks for work that fits the marks, linked parts and counts that match the answer", () => {
+    const { systemInstruction } = buildGeminiExamPrompt({
+      blueprint: blueprint(),
+      instructionalSources: resolveInstructionalContext([first], local.repositories.sources),
+    });
+    for (const rule of [
+      /Scale the work with marksHundredths/,
+      /about answerWords words/,
+      /children of a group are the parts of one question/,
+      /Count them again in the question's own data and in its answer/,
+      /hard needs several linked steps/,
+    ])
+      expect(systemInstruction).toMatch(rule);
   });
 
   it("assembles a source-cited exam from synthetic JSON and retrieves one atomic insert", async () => {

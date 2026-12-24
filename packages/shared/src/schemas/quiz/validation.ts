@@ -1,6 +1,7 @@
 import { QuizAssessmentSchema, type QuizAssessment } from "./assessment.js";
 import {
   QuizGenerationConfigSchema,
+  quizQuestionMarks,
   type QuizGenerationConfig,
   type QuizQuestionKind,
 } from "./config.js";
@@ -10,7 +11,6 @@ import {
   computeQuizMarksSummaryOrThrow,
   deepClonePlain,
   formatZodPath,
-  getEffectiveDefaultMarksHundredths,
   normalizeUuid,
 } from "./internal.js";
 import { QuizQuestionSchema, type QuizQuestion } from "./questions.js";
@@ -80,7 +80,6 @@ export function checkQuizGenerationConformity(
 
   const allowedCognitiveLevels =
     config.cognitiveLevels !== undefined ? new Set(config.cognitiveLevels) : null;
-  const expectedMarksHundredths = getEffectiveDefaultMarksHundredths(config.defaultMarksHundredths);
 
   for (let index = 0; index < assessment.questions.length; index += 1) {
     const question = assessment.questions[index];
@@ -111,6 +110,7 @@ export function checkQuizGenerationConformity(
       });
     }
 
+    const expectedMarksHundredths = quizQuestionMarks(config, question.kind);
     if (question.marksHundredths !== expectedMarksHundredths) {
       issues.push({
         code: "DEFAULT_MARKS_MISMATCH",

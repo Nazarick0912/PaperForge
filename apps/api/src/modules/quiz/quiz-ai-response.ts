@@ -294,7 +294,7 @@ export function convertQuizAiResponse(
       id: allocateId(),
       marksHundredths: slot.marksHundredths,
       ...(slot.cognitiveLevel === undefined ? {} : { cognitiveLevel: slot.cognitiveLevel }),
-      ...(slot.difficulty === undefined ? {} : { difficulty: slot.difficulty }),
+      difficulty: slot.difficulty,
       sourceReferences,
       explanation: generatedContent(question.explanation),
     };

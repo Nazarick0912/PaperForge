@@ -388,6 +388,57 @@ it("generates from the linked source and retries a failed course assignment with
   expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1);
 });
 
+it("suggests higher marks for short answers, following the default until changed", async () => {
+  const path = "/quizzes/new?source=" + sourceId;
+  const first = mount(path, "short-marks");
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("2");
+  input("Default marks per question", "1.25");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("2.5");
+  first.unmount();
+  const second = mount(path, "short-marks");
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("2.5");
+  input("Marks per short answer", "");
+  expect(screen.getByText(/Enter positive short answer marks/)).toBeVisible();
+  input("Marks per short answer", "4");
+  input("Default marks per question", "1");
+  input("Title", "Route planning");
+  second.unmount();
+  mount(path, "short-marks");
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("4");
+  click("Generate 10 questions");
+  await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
+  expect(body(request("POST", "/api/v1/quizzes/generate")!)).toMatchObject({
+    defaultMarksHundredths: 100,
+    shortAnswerMarksHundredths: 400,
+  });
+});
+
+it("uses the saved default marks for short answers in a legacy quiz draft", async () => {
+  const path = "/quizzes/new?source=" + sourceId;
+  const key = "legacy-quiz-plan";
+  const first = mount(path, key);
+  await screen.findByText("Route planning notes");
+  input("Default marks per question", "1.25");
+  first.unmount();
+  const shortMarksKey = Object.keys(sessionStorage).find(
+    (name) => name.includes(key) && name.endsWith(":shortAnswerMarks"),
+  )!;
+  sessionStorage.removeItem(shortMarksKey);
+
+  mount(path, key);
+  await screen.findByText("Route planning notes");
+  expect(screen.getByLabelText("Marks per short answer")).toHaveValue("1.25");
+  click("Generate 10 questions");
+  await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
+  expect(body(request("POST", "/api/v1/quizzes/generate")!)).toMatchObject({
+    defaultMarksHundredths: 125,
+    shortAnswerMarksHundredths: 125,
+  });
+});
+
 it("restores composer settings only in the original history entry", async () => {
   const path = "/quizzes/new?source=" + sourceId;
   const first = mount(path, "quiz-plan");

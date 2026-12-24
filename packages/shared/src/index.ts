@@ -168,6 +168,7 @@ export {
   QuizTrueFalseQuestionSchema,
   calculateQuizAssessmentMarks,
   checkQuizGenerationConformity,
+  quizQuestionMarks,
   replaceQuizQuestion,
   type QuizAssessment,
   type QuizFillInBlankPrompt,

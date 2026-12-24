@@ -55,12 +55,12 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function makePlan() {
+function makePlan(settings = config) {
   return buildQuizAiPrompt(
     {
-      config,
+      config: settings,
       instructionalSources: resolveInstructionalContext(
-        config.sourceReferences,
+        settings.sourceReferences,
         local.repositories.sources,
       ),
     },
@@ -175,6 +175,23 @@ function expectRejected(response: unknown) {
 }
 
 describe("AI quiz response conversion", () => {
+  it("saves a difficulty for every question on Mixed and the short answer marks", () => {
+    const { targetDifficulty: _, ...mixed } = config;
+    const settings = { ...mixed, defaultMarksHundredths: 100, shortAnswerMarksHundredths: 300 };
+    const quiz = convertQuizAiResponse(providerResponse(), makePlan(settings));
+    expect(quiz.questions.map((question) => question.difficulty)).toEqual([
+      "medium",
+      "easy",
+      "hard",
+      "medium",
+      "easy",
+    ]);
+    expect(quiz.questions.map((question) => question.marksHundredths)).toEqual([
+      100, 100, 100, 300, 300,
+    ]);
+    expect(checkQuizGenerationConformity(quiz, settings).conforms).toBe(true);
+  });
+
   it("converts a valid mixed response in planned order with canonical IDs, marks and citations", () => {
     const plan = makePlan();
     const response = providerResponse();
