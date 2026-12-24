@@ -11,6 +11,7 @@ import {
   TextCursorInput,
 } from "lucide-react";
 import {
+  MAX_DECK_SLIDES,
   slidePresentation,
   SlideThemeIdSchema,
   type Slide,
@@ -29,9 +30,11 @@ const icons = {
 };
 export function LayoutMenu({
   current,
+  full = false,
   onChoose,
 }: {
   current?: Layout;
+  full?: boolean;
   onChoose: (layout: Layout) => void;
 }) {
   const label = current ? "Layout" : "Add slide";
@@ -50,10 +53,12 @@ export function LayoutMenu({
           <ChevronDown className="max-lg:hidden" />
         </Button>
       }
+      notice={full ? () => `A deck can have up to ${MAX_DECK_SLIDES} slides.` : undefined}
       items={layoutKeys.map((k) => {
         const Icon = icons[k];
         return {
           label: layouts[k],
+          disabled: full,
           icon: current === k ? <Check /> : <Icon />,
           onSelect: () => onChoose(k),
         };

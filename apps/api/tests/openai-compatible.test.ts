@@ -1208,7 +1208,7 @@ it("rejects bad counts, malformed output and citations outside selected or plann
   const instructionalSources = resolveInstructionalContext(sourceReferences, sources);
   const draft = () => service.generateSlideOutline({ config: slideConfig, instructionalSources });
   for (const slides of [[cover], [comparison, cover], [cover, { ...comparison, refs: [2] }]]) {
-    generate.mockResolvedValueOnce({
+    generate.mockResolvedValue({
       text: JSON.stringify({ sections: [{ title: "Intro", slides }] }),
     });
     await expect(draft()).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
@@ -1232,7 +1232,7 @@ it("rejects bad counts, malformed output and citations outside selected or plann
     JSON.stringify({ slides: [body, { ...columns, columns: [left, { ...right, heading: " " }] }] }),
     JSON.stringify({ slides: [{ ...columns, id: 1 }, columns] }),
   ]) {
-    generate.mockResolvedValueOnce({ text });
+    generate.mockResolvedValue({ text });
     await expect(build()).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
   }
 });
@@ -1469,7 +1469,7 @@ it("caps the shared repair deadline below the browser timeout", async () => {
   }
 });
 
-it("retries invalid compatible outlines and bodies once each", async () => {
+it("retries invalid compatible outlines and bodies a limited number of times", async () => {
   await using harness = setup();
   asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
   const answers = [{}, outlinePlan, { slides: [body] }, { slides: [body, columns] }];
@@ -1487,7 +1487,7 @@ it("retries invalid compatible outlines and bodies once each", async () => {
   expect(
     (await harness.send("slides/generate-outline", "slide-authoring", slideConfig)).status,
   ).toBe(502);
-  expect(calls).toHaveLength(6);
+  expect(calls).toHaveLength(7);
 });
 
 it.each(["quiz", "exam"])(

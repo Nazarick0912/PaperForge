@@ -1,4 +1,5 @@
 import {
+  MAX_DECK_SLIDES,
   SlideSchema,
   SlideGenerationConfigSchema,
   SlideOutlineSchema,
@@ -18,7 +19,7 @@ import {
   prepareEvidence,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
-import { createSlideGeneration, outlineEvidence } from "../../services/ai/slide-generation.js";
+import { createSlideGeneration } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { createCompatibleSlideGeneration } from "./compatible-generation.js";
 import { generationDeadlineMs } from "../../services/ai/operation.js";
@@ -36,8 +37,12 @@ export interface SlideAuthoringDependencies {
   freeTier?: boolean;
 }
 
+// The studio waits 610 seconds. A long outline takes several model calls.
+const OUTLINE_DEADLINE_MS = 600_000;
+
 const buildDeckRequest = z.strictObject({
   outline: SlideOutlineSchema,
+  otherSlides: z.string().max(400).array().max(MAX_DECK_SLIDES).optional(),
   theme: SlideThemeIdSchema,
   sourceReferences: SourceReferenceListSchema,
 });
@@ -72,7 +77,10 @@ export function createSlideGenerationRoutes(
   const compatible = config.AI_PROVIDER === "openai-compatible";
   const generation =
     suppliedGeneration ??
-    createSlideGeneration(compatible ? createCompatibleSlideGeneration(model) : undefined);
+    createSlideGeneration(
+      compatible ? createCompatibleSlideGeneration(model) : undefined,
+      config.AI_EVIDENCE_CHARACTERS,
+    );
   const enabled =
     compatible ||
     (config.AI_PROVIDER === "gemini" &&
@@ -98,6 +106,7 @@ export function createSlideGenerationRoutes(
     schema: z.ZodType<T>,
     generate: (data: T, signal: AbortSignal, c: Context) => Promise<R>,
     external: boolean | "deck" = false,
+    deadlineMs = generationDeadlineMs(config.AI_TIMEOUT_MS),
   ) {
     return async (c: Context) => {
       c.header("Cache-Control", "no-store");
@@ -139,20 +148,8 @@ export function createSlideGenerationRoutes(
         const signal = c.req.raw.signal;
         if (!compatible || external === true || directDeck)
           return c.json(await generate(parsed.data, signal, c));
-        const deadline = AbortSignal.any([
-          signal,
-          AbortSignal.timeout(generationDeadlineMs(config.AI_TIMEOUT_MS)),
-        ]);
-        try {
-          return c.json(await generate(parsed.data, deadline, c));
-        } catch (error) {
-          if (
-            deadline.aborted ||
-            !(error instanceof ServiceError && error.code === "INVALID_OUTPUT")
-          )
-            throw error;
-          return c.json(await generate(parsed.data, deadline, c));
-        }
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(deadlineMs)]);
+        return c.json(await generate(parsed.data, deadline, c));
       } catch (error) {
         if (!(error instanceof ServiceError)) throw error;
         if (compatible && error.code === "PROVIDER_UNAVAILABLE")
@@ -231,11 +228,9 @@ export function createSlideGenerationRoutes(
     const deck = await service.generateSlideDeck(
       {
         outline: input.outline,
+        otherSlides: input.otherSlides,
         theme: input.theme,
-        instructionalSources: prepareEvidence(context, {
-          ...outlineEvidence(input.outline),
-          budget: config.AI_EVIDENCE_CHARACTERS,
-        }),
+        instructionalSources: context,
       },
       { signal },
     );
@@ -283,8 +278,11 @@ export function createSlideGenerationRoutes(
   routes.post(
     "/generate-outline",
     limit,
-    handle(SlideGenerationConfigSchema, (input, signal, c) =>
-      generateOutline(generation, input, signal, c),
+    handle(
+      SlideGenerationConfigSchema,
+      (input, signal, c) => generateOutline(generation, input, signal, c),
+      false,
+      OUTLINE_DEADLINE_MS,
     ),
   );
   routes.post(

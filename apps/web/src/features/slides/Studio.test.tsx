@@ -14,11 +14,13 @@ import {
   SlideOutlineSchema,
   type SlideDeck,
   type SlideContent,
+  type SlideOutline,
 } from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
 import { Toaster } from "../../components/studio";
 import { UploadProvider } from "../../components/studio/Upload";
 import { mockUploads } from "../../tests/background-uploads";
+import { restoreParts, writeDeck } from "./writeDeck";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -82,6 +84,29 @@ const deck = SlideDeckSchema.parse({
   ],
 });
 const slide = deck.sections[0]!.slides[0]!;
+/** Answers a request for some or all of the slides in an outline. */
+function writeSlides({ outline, theme }: { outline: SlideOutline; theme: SlideDeck["theme"] }) {
+  const sections = outline.sections.map(({ id: outlineSectionId, title, slides }) => ({
+    id: id(),
+    outlineSectionId,
+    title,
+    sourceReferences,
+    slides: slides.map((row) => ({
+      id: id(),
+      outlineSlideId: row.id,
+      title: row.title,
+      sourceReferences: row.sourceReferences,
+      ...(row.layout === "twoColumn"
+        ? {
+            layout: row.layout,
+            leftColumn: { content: body("A") },
+            rightColumn: { content: body("B") },
+          }
+        : { layout: "titleAndContent", body: body(row.summary ?? row.title) }),
+    })),
+  }));
+  return SlideDeckSchema.parse({ ...deck, id: deckId, outlineId: outline.id, theme, sections });
+}
 let saved: SlideDeck[], evidence: string, enabled: boolean, failSave: boolean;
 let generationEligible: boolean | undefined;
 const fetcher = vi.fn<typeof fetch>();
@@ -164,7 +189,7 @@ beforeEach(() => {
           return Response.json(
             "selected" in JSON.parse(String(init?.body))
               ? [{ ...slide, title: "A shorter path" }]
-              : deck,
+              : writeSlides(JSON.parse(String(init?.body))),
           );
         case "slides/refine-wording":
           return Response.json({ summary: "Begin at any vertex." });
@@ -241,8 +266,8 @@ it("saves the approved slide title when a second upload finishes during generati
     }
     return fallback(url, init);
   });
-  await waitFor(() => expect(button("Draft 8 slides")).toBeEnabled());
-  click("Draft 8 slides");
+  await waitFor(() => expect(button("Draft outline")).toBeEnabled());
+  click("Draft outline");
   await screen.findByText("Edit outline");
   fill("Title 1", "How to trace a path");
   click("Create slides");
@@ -276,8 +301,8 @@ it("keeps outline edits visible and attaches the waiting source back in deck set
   await uploads.finish(0);
   await uploads.waitForJob(1);
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
-  await waitFor(() => expect(button("Draft 8 slides")).toBeEnabled());
-  click("Draft 8 slides");
+  await waitFor(() => expect(button("Draft outline")).toBeEnabled());
+  click("Draft outline");
   await screen.findByText("Edit outline");
   fill("Title 1", "How to trace a path");
 
@@ -288,7 +313,7 @@ it("keeps outline edits visible and attaches the waiting source back in deck set
 
   click("Back to deck settings");
   await screen.findByRole("button", { name: "Remove Trees.pdf" });
-  expect(button("Draft 8 slides")).toBeEnabled();
+  expect(button("Draft outline")).toBeEnabled();
 });
 
 it("sends the edited outline and theme and retries only the failed PUT", async () => {
@@ -313,6 +338,7 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   fill("Topic focus", "Graphs");
   fill("Learning objectives", "Describe paths\nCompare graphs");
   click("Warm Editorial");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Automatic/ }));
   click("Draft 8 slides");
   await screen.findByText("Edit outline");
   expect(request("generate-outline")).toMatchObject({
@@ -331,7 +357,9 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   click("Create slides");
   const dialog = screen.getByRole("dialog", { name: "Creating slides" });
   expect(within(dialog).getByText("My title")).toBeVisible();
-  expect(within(dialog).getByRole("status")).toHaveTextContent("Writing slides");
+  await waitFor(() =>
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Writing slides 1–2 of 2"),
+  );
   await act(async () => respond());
   await waitFor(() =>
     expect(within(dialog).getByRole("status")).toHaveTextContent("Saving to Slides"),
@@ -355,8 +383,14 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   });
   click("Try again");
   await screen.findByLabelText("Speaker notes");
-  const withFooter = { ...deck, footer: "CS 201" };
-  expect(saved).toEqual([withFooter, withFooter]);
+  expect(saved[0]).toMatchObject({
+    footer: "CS 201",
+    theme: "warm-editorial",
+    sections: [
+      { slides: [{ layout: "twoColumn" }, { title: "My title", outlineSlideId: planId }] },
+    ],
+  });
+  expect(saved[1]).toEqual(saved[0]);
   expect(calls("generate-deck")).toHaveLength(1);
   expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(2);
 });
@@ -379,7 +413,7 @@ it("offers every undergraduate year and sends the chosen one", async () => {
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
   expect(options()).toEqual(audiences);
   fill("Audience", "Third-year undergraduates");
-  click("Draft 8 slides");
+  click("Draft outline");
   await screen.findByText("Edit outline");
   expect(request("generate-outline").intendedAudience).toBe("Third-year undergraduates");
 });
@@ -409,7 +443,7 @@ it("shows and sends the new name for a remembered final-year audience", async ()
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
   expect(screen.getByLabelText("Audience")).toHaveValue("Fourth-year undergraduates");
   expect(options()).toEqual(audiences);
-  click("Draft 8 slides");
+  click("Draft outline");
   await screen.findByText("Edit outline");
   expect(request("generate-outline").intendedAudience).toBe("Fourth-year undergraduates");
 
@@ -485,11 +519,13 @@ it("returns a restored outline to settings when a selected source disappears", a
   const key = id();
   const page = open(path, key);
   await screen.findAllByText("Whole document");
-  click("Draft 8 slides");
+  click("Draft outline");
   await screen.findByText("Edit outline");
   expect(request("generate-outline").sourceReferences).toEqual(
     documents.map((doc) => ({ documentId: doc.id })),
   );
+  expect(screen.getByRole("note")).toHaveTextContent("No slide cites Source 2");
+  expect(screen.getByRole("note")).not.toHaveTextContent("Source 1");
   page.unmount();
   available = documents.slice(0, 1);
   await reload();
@@ -1114,11 +1150,247 @@ it("allows confirmation of missing pages after restoring the outline", async () 
   const page = open(path, key);
   const checkbox = () => screen.findByRole("checkbox", { name: /Use the available material/ });
   fireEvent.click(await checkbox());
-  click("Draft 8 slides");
+  click("Draft outline");
   await screen.findByText("Edit outline");
   page.unmount();
   open(path, key);
   expect(await screen.findByRole("button", { name: "Create slides" })).toBeDisabled();
   fireEvent.click(await checkbox());
   expect(button("Create slides")).toBeEnabled();
+});
+
+function longOutline(...lengths: number[]): SlideOutline {
+  let n = 0;
+  return {
+    ...outline,
+    sections: lengths.map((length, s) => ({
+      id: id(),
+      title: "Section " + (s + 1),
+      sourceReferences,
+      slides: Array.from({ length }, () => ({
+        id: id(),
+        title: "Point " + (n += 1),
+        summary: "One takeaway",
+        layout: "titleAndContent",
+        sourceReferences,
+      })),
+    })),
+  };
+}
+const written = () =>
+  calls("generate-deck").map(([, init]) =>
+    SlideOutlineSchema.parse(JSON.parse(String(init?.body)).outline).sections.flatMap((section) =>
+      section.slides.map((row) => Number(row.title.replace("Point ", ""))),
+    ),
+  );
+const range = (from: number, to: number) =>
+  Array.from({ length: to - from + 1 }, (_, i) => from + i);
+const titles = (value?: SlideDeck) =>
+  value?.sections.flatMap((section) => section.slides.map((row) => row.title));
+
+/** Drafts the given outline and holds every request for slides until it is answered. */
+async function draftLong(plan: SlideOutline, key = id()) {
+  const fallback = fetcher.getMockImplementation()!;
+  const held: { signal?: AbortSignal | null; answer: (ok?: boolean) => Promise<void> }[] = [];
+  fetcher.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("generate-outline")) return Response.json(plan);
+    if (!String(url).endsWith("generate-deck")) return fallback(url, init);
+    return new Promise<Response>((resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      held.push({
+        signal: init?.signal,
+        answer: (ok = true) =>
+          act(async () => {
+            resolve(ok ? await fallback(url, init) : error("The AI server is busy."));
+          }),
+      });
+    });
+  });
+  const path = "/slides/new?source=" + documentId;
+  const page = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  click("Draft outline");
+  await screen.findByText("Edit outline");
+  return { held, page, reopen: () => open(path, key) };
+}
+const progress = () => within(screen.getByRole("dialog", { name: "Creating slides" }));
+
+it("starts with an automatic length, tells users the limit and accepts an exact number", async () => {
+  const key = id();
+  const path = "/slides/new?source=" + documentId;
+  const page = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  const automatic = () =>
+    screen.getByRole<HTMLInputElement>("checkbox", { name: "Automatic · up to 100 slides" });
+  expect(automatic()).toBeChecked();
+  expect(screen.queryByRole("spinbutton", { name: "Slide count" })).toBeNull();
+  click("Draft outline");
+  expect(await screen.findByText("Edit outline")).toBeVisible();
+  expect(request("generate-outline")).not.toHaveProperty("targetSlideCount");
+
+  click("Back to deck settings");
+  fireEvent.click(automatic());
+  const input = screen.getByRole("spinbutton", { name: "Slide count" });
+  fireEvent.change(input, { target: { value: "250" } });
+  fireEvent.blur(input);
+  fetcher.mockClear();
+  click("Draft 100 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline").targetSlideCount).toBe(100);
+  page.unmount();
+  open(path, key);
+  expect(await screen.findByText("Edit outline")).toBeVisible();
+});
+
+it("opens a draft that was planned with a number before the automatic length existed", async () => {
+  const key = id();
+  const path = "/slides/new?source=" + documentId;
+  const page = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  fireEvent.click(screen.getByRole("checkbox", { name: /Automatic/ }));
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  page.unmount();
+  for (const name of Object.keys(sessionStorage))
+    if (/:(automaticLength|writtenSlides)$/.test(name)) sessionStorage.removeItem(name);
+  open(path, key);
+  expect(await screen.findByText("Edit outline")).toBeVisible();
+  await waitFor(() => expect(button("Create slides")).toBeEnabled());
+});
+
+it("adds outline slides up to 100 and suggests splitting larger sources", async () => {
+  await draftLong({ ...longOutline(50, 49), neededSlideCount: 155 });
+  expect(screen.getByRole("note")).toHaveTextContent(/about 155 slides.*more than one deck/);
+  const add = () => screen.getAllByRole("button", { name: /^Add (slide|section)$/ });
+  fireEvent.click(add()[0]!);
+  expect(screen.getByRole("heading", { name: "100 slides" })).toBeVisible();
+  for (const control of add()) expect(control).toBeDisabled();
+  click("Remove slide 100");
+  for (const control of add()) expect(control).toBeEnabled();
+});
+
+it("writes a long deck in batches by section, two at a time and in order", async () => {
+  const { held } = await draftLong(longOutline(5, 6, 20, 4));
+  click("Create slides");
+  await waitFor(() => expect(held).toHaveLength(2));
+  expect(progress().getByRole("status")).toHaveTextContent("Writing slides 1–21 of 35");
+  expect(written()).toEqual([range(1, 11), range(12, 21)]);
+  const first = request("generate-deck");
+  expect(first.otherSlides).toEqual(range(12, 35).map((n) => "Point " + n));
+  expect(first.sourceReferences).toEqual([{ documentId }]);
+  // The second batch finishes first.
+  await held[1]!.answer();
+  await waitFor(() => expect(held).toHaveLength(3));
+  expect(progress().getByRole("status")).toHaveTextContent("Writing slides 1–11 and 22–31 of 35");
+  await held[2]!.answer();
+  await waitFor(() => expect(held).toHaveLength(4));
+  await held[3]!.answer();
+  expect(progress().getByRole("status")).toHaveTextContent("Writing slides 1–11 of 35");
+  await held[0]!.answer();
+  await screen.findByLabelText("Speaker notes");
+  expect(written()).toEqual([range(1, 11), range(12, 21), range(22, 31), range(32, 35)]);
+  expect(saved).toHaveLength(1);
+  expect(titles(saved[0])).toEqual(range(1, 35).map((n) => "Point " + n));
+  expect(saved[0]!.sections.map((section) => section.slides.length)).toEqual([5, 6, 20, 4]);
+});
+
+it("keeps finished batches after a failure and only requests the missing ones", async () => {
+  const { held } = await draftLong(longOutline(10, 10, 10));
+  click("Create slides");
+  await waitFor(() => expect(held).toHaveLength(2));
+  await held[0]!.answer(false);
+  expect(screen.queryByRole("alert")).toBeNull();
+  await held[1]!.answer();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Slides 1–10 were not written. The AI server is busy. Finished slides are kept.",
+  );
+  expect(held).toHaveLength(2);
+  click("Retry");
+  await waitFor(() => expect(held).toHaveLength(4));
+  await held[2]!.answer();
+  await held[3]!.answer();
+  await screen.findByLabelText("Speaker notes");
+  expect(written()).toEqual([range(1, 10), range(11, 20), range(1, 10), range(21, 30)]);
+  expect(titles(saved[0])).toEqual(range(1, 30).map((n) => "Point " + n));
+});
+
+it("keeps completed slides across a renamed deck, removal, insertion and reorder", async () => {
+  const plan = longOutline(25);
+  plan.title = "Networks (2)";
+  let finished = restoreParts("");
+  const requested: string[] = [];
+  const run = () =>
+    writeDeck({
+      outline: plan,
+      theme: deck.theme,
+      finished,
+      signal: new AbortController().signal,
+      onWriting: () => {},
+      onFinished: () => {},
+      write: async (part) => {
+        if (part.from > 16 && plan.title === "Networks (2)") throw new Error("Busy");
+        requested.push(...part.outline.sections.flatMap((s) => s.slides.map((r) => r.title)));
+        return writeSlides({ outline: part.outline, theme: deck.theme });
+      },
+    });
+  await expect(run()).rejects.toThrow(/Busy/);
+  finished = restoreParts(JSON.stringify([...finished]));
+  requested.length = 0;
+  plan.title = "Networks (3)";
+  const rows = plan.sections[0]!.slides;
+  rows.splice(0, 1);
+  rows.splice(2, 0, { ...rows[0]!, id: id(), title: "New topic" });
+  rows.push(rows.shift()!);
+  const result = await run();
+  expect(requested).toEqual(["New topic", ...range(17, 25).map((n) => "Point " + n)]);
+  expect(result.title).toBe(plan.title);
+  expect(titles(result)).toEqual(rows.map((r) => r.title));
+});
+
+it("stops on cancel and reuses every unchanged slide after a reload", async () => {
+  const { held, page, reopen } = await draftLong(longOutline(10, 10, 10));
+  click("Create slides");
+  await waitFor(() => expect(held).toHaveLength(2));
+  await held[0]!.answer();
+  await waitFor(() => expect(held).toHaveLength(3));
+  await held[1]!.answer();
+  click("Cancel");
+  expect(held[2]!.signal?.aborted).toBe(true);
+  expect(held).toHaveLength(3);
+  expect(saved).toHaveLength(0);
+
+  page.unmount();
+  reopen();
+  await waitFor(() => expect(button("Create slides")).toBeEnabled());
+  fill("Summary 12", "A different takeaway");
+  click("Create slides");
+  await waitFor(() => expect(held).toHaveLength(5));
+  await held[3]!.answer();
+  await held[4]!.answer();
+  await screen.findByLabelText("Speaker notes");
+  expect(written().slice(3)).toEqual([[12], range(21, 30)]);
+  expect(titles(saved[0])).toEqual(range(1, 30).map((n) => "Point " + n));
+});
+
+it.each([
+  [100, true],
+  [130, true],
+  [99, false],
+])("opens a saved deck of %i slides and limits adding more", async (length, full) => {
+  const fallback = fetcher.getMockImplementation()!;
+  const long = writeSlides({ outline: longOutline(length), theme: deck.theme });
+  fetcher.mockImplementation(async (url, init) =>
+    String(url).endsWith("slides/" + deckId) && !init?.method?.match(/PUT/)
+      ? Response.json(long)
+      : fallback(url, init),
+  );
+  open();
+  await screen.findByLabelText("Speaker notes");
+  expect(screen.getByText("1 / " + length)).toBeVisible();
+  const duplicate = screen.getByRole<HTMLButtonElement>("button", { name: "Duplicate slide" });
+  expect(duplicate.disabled).toBe(full);
+  click("Add slide");
+  const item = await screen.findByRole<HTMLButtonElement>("menuitem", { name: "Content" });
+  expect(item.disabled).toBe(full);
+  expect(!!screen.queryByText("A deck can have up to 100 slides.")).toBe(full);
 });
