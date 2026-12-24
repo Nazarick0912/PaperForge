@@ -187,6 +187,25 @@ export function bboxArea(box: SourceNormalizedBoundingBox): number {
   return bboxWidth(box) * bboxHeight(box);
 }
 
+// Sweep vertical strips between image edges and count overlapping spans only once.
+// The extractor bounds the number of image placements per page.
+export function unionArea(boxes: readonly SourceNormalizedBoundingBox[]): number {
+  const edges = [...new Set(boxes.flatMap((b) => [b.x0, b.x1]))].sort((a, b) => a - b);
+  const byTop = [...boxes].sort((a, b) => a.y0 - b.y0);
+  let area = 0;
+  for (let i = 1; i < edges.length; i++) {
+    const left = edges[i - 1]!,
+      right = edges[i]!;
+    let bottom = 0;
+    for (const box of byTop) {
+      if (box.x0 >= right || box.x1 <= left || box.y1 <= bottom) continue;
+      area += (right - left) * (box.y1 - Math.max(bottom, box.y0));
+      bottom = box.y1;
+    }
+  }
+  return area;
+}
+
 export function unionBBox(
   a: SourceNormalizedBoundingBox,
   b: SourceNormalizedBoundingBox,

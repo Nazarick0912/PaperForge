@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { checkOutputs } from "./helpers/reading-outputs.js";
 import { createCanvas } from "@napi-rs/canvas";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { parseEnv } from "../src/config/env.js";
@@ -64,17 +65,19 @@ afterAll(() => {
 function pageOf(request: StructuredModelRequest) {
   return Number(/physicalPageNumber: (\d+)/.exec(request.userText)?.[1]);
 }
-function answer(request: StructuredModelRequest) {
+function answer(request: StructuredModelRequest, overrides: Record<string, unknown> = {}) {
   return {
     text: JSON.stringify({
       regionId: /- regionId: (\S+)/.exec(request.userText)?.[1],
       contentClassification: "document-scan",
       newlyRecoveredText: ["Recovered " + pageOf(request)],
+      handwrittenText: [],
       tables: [],
       mathematicalExpressions: [],
       observableComponents: [],
       observableRelationships: [],
       chartObservations: [],
+      ...overrides,
       optionalInterpretation: null,
       unreadableOrUncertain: [],
       extractionLimitations: [],
@@ -83,7 +86,12 @@ function answer(request: StructuredModelRequest) {
 }
 function run(
   generate: StructuredModelClient["generate"],
-  { controller = new AbortController(), remaining = (): number => 120000, concurrency = 2 } = {},
+  {
+    controller = new AbortController(),
+    remaining = (): number => 120000,
+    concurrency = 2,
+    pdf = extracted,
+  } = {},
 ) {
   const persist = vi.fn(() => []);
   const progress: number[] = [];
@@ -101,7 +109,7 @@ function run(
       if (update.status === "extracting-visuals") progress.push(update.visualProgress!.completed);
     },
     runtime: {
-      extractor: { active: false, extractWithVisualAssets: async () => extracted },
+      extractor: { active: false, extractWithVisualAssets: async () => pdf },
       stagingRootDir,
       usageLedger: local.usageLedger,
       persistWithVisualAssets: persist,
@@ -263,6 +271,206 @@ it("budgets across the document before staging and joins fragmented figures", as
     );
   } finally {
     result.cleanupStaging();
+  }
+}, 20000);
+
+it("distinguishes margin scans, opaque covers and digital backgrounds across retries", async () => {
+  const page = { width: 600, height: 800, images: [picture] };
+  const margin = pdfImageOp("Diagram", 40, 80, 520, 640);
+  const full = pdfImageOp("Diagram", 0, 0, 600, 800);
+  const note = pdfTextOp("Oxbow meanders", 100, 500, 12);
+  const hidden = note.replace("BT", "BT 3 Tr");
+  const content = buildSyntheticPdf([
+    { ...page, operations: [margin, note] },
+    { ...page, operations: [note, pdfTextOp("Concealed OCR", 100, 400, 12), margin] },
+    { ...page, operations: [full, pdfTextOp("Background instruction", 100, 600, 12), note] },
+    {
+      ...page,
+      operations: [
+        pdfImageOp("Diagram", 50, 50, 200, 140),
+        pdfTextOp("Photosynthesis", 100, 500, 12),
+      ],
+    },
+    { ...page, operations: [pdfTextOp("Visible instruction", 100, 600, 12), hidden] },
+    { ...page, operations: [margin, hidden] },
+    {
+      ...page,
+      operations: [
+        pdfTextOp("Outside clipping", 100, 500, 12),
+        "q 40 80 520 100 re W n",
+        margin,
+        "Q",
+      ],
+    },
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    const pages = new Map(pdf.pages?.map((p) => [p.pageNumber, p.textLayer]));
+    expect([1, 2, 3, 4, 5, 6, 7].map((n) => pages.get(n))).toEqual([
+      "mixed",
+      "scan",
+      "mixed",
+      "digital",
+      "mixed",
+      "scan",
+      "mixed",
+    ]);
+    let attempts = 0;
+    const { source } = await run(
+      async (request) => {
+        const page = pageOf(request);
+        if (page === 1 && ++attempts === 1) throw new StructuredModelError("timeout");
+        return answer(request, {
+          handwrittenText: [page === 4 ? "Photosynthesis" : "Oxbow meanders."],
+          newlyRecoveredText:
+            page === 1 ? ["Recovered 1", "Ox-bow", "meanders"] : ["Recovered " + page],
+        });
+      },
+      { pdf },
+    ).result;
+    expect(attempts).toBe(2);
+    const text = checkOutputs(source, "Photosynthesis", ["Concealed", "oxbow", "meanders"]);
+    expect(text).toContain("Recovered 1");
+    expect(text).toContain("Recovered 2");
+    expect(text).toContain("Background instruction");
+    expect(text).toContain("Visible instruction");
+    expect(text).toContain("Outside clipping");
+    const { readiness } = buildSourceUnderstanding(source);
+    expect(readiness.state).toBe("needs-check");
+    expect(readiness.reasons).toContainEqual(
+      expect.objectContaining({
+        code: "handwriting",
+        severity: "gap",
+        message: expect.stringContaining("may still be included"),
+      }),
+    );
+  } finally {
+    pdf.cleanupStaging();
+  }
+}, 20000);
+
+it("checks tiled, partial and transformed scans even with faint or tiny OCR", async () => {
+  const page = { width: 600, height: 800, images: [picture] };
+  const tiles = (count: number) =>
+    Array.from({ length: count }, (_, i) =>
+      pdfImageOp("Diagram", 0, (i * 800) / count, 600, 800 / count),
+    );
+  const note = pdfTextOp("StudentA", 100, 398, 12);
+  const inset = pdfImageOp("Diagram", 0, 0, 600, 400);
+  const content = buildSyntheticPdf([
+    { ...page, operations: [note, ...tiles(2)] },
+    { ...page, operations: [note, ...tiles(16)] },
+    ...[40, 50, 59].map((percent) => ({
+      ...page,
+      operations: [
+        pdfImageOp("Diagram", 0, 0, 600, percent * 8),
+        pdfTextOp("StudentA", 100, 150, 12),
+      ],
+    })),
+    { ...page, rotate: 90, operations: [...tiles(2), note] },
+    { ...page, rotate: 270, cropBox: [30, 30, 570, 770], operations: [inset, note] },
+    { ...page, operations: [inset, "0.999 g", note] },
+    { ...page, operations: [inset, pdfTextOp("StudentA", 100, 150, 0.5)] },
+    // Two separate 5% images hit the mixed threshold, even away from the text.
+    {
+      ...page,
+      operations: [
+        pdfImageOp("Diagram", 0, 0, 150, 160),
+        pdfImageOp("Diagram", 300, 0, 150, 160),
+        note,
+      ],
+    },
+    // A smaller image can still cover the text.
+    { ...page, operations: [note, pdfImageOp("Diagram", 80, 360, 150, 160)] },
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    expect(pdf.pages?.map((p) => p.textLayer)).toEqual([
+      "scan",
+      "scan",
+      ...Array<string>(9).fill("mixed"),
+    ]);
+    expect(pdf.document.segments.filter((s) => s.text.includes("StudentA"))).toHaveLength(11);
+    const { source } = await run(
+      async (request) => answer(request, { handwrittenText: ["StudentA."] }),
+      { pdf },
+    ).result;
+    const text = checkOutputs(source, "Recovered", ["StudentA"]);
+    for (let page = 1; page <= 11; page++) expect(text.split("\n")).toContain("Recovered " + page);
+    expect(buildSourceUnderstanding(source).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: expect.arrayContaining([
+        expect.objectContaining({
+          code: "handwriting",
+          severity: "gap",
+          message: expect.stringContaining("may still be included"),
+        }),
+      ]),
+    });
+  } finally {
+    pdf.cleanupStaging();
+  }
+}, 20000);
+
+it("retains unmarked print with gradients, banners and failed readings", async () => {
+  const content = buildSyntheticPdf([
+    {
+      width: 600,
+      height: 800,
+      shadings: [{ name: "Sh1" }],
+      operations: [
+        "q 0 700 600 100 re W n /Sh1 sh Q",
+        pdfTextOp("Gradient instruction", 100, 500, 12),
+      ],
+    },
+    {
+      ...scan,
+      operations: [
+        pdfImageOp("Diagram", 0, 90, 180, 50),
+        pdfTextOp("Banner instruction", 20, 50, 10),
+      ],
+    },
+    { ...scan, operations: [...scan.operations, pdfTextOp("Background instruction", 15, 80, 10)] },
+    {
+      width: 600,
+      height: 800,
+      images: [picture],
+      operations: [
+        pdfImageOp("Diagram", 20, 40, 120, 160),
+        pdfImageOp("Diagram", 20, 40, 120, 160),
+        pdfImageOp("Diagram", 300, 40, 120, 160),
+        pdfTextOp("Illustrated instruction", 100, 500, 12),
+      ],
+    },
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    const { source } = await run(async (request) => answer(request), { pdf }).result;
+    expect(pdf.pages?.[3]?.textLayer).toBe("digital");
+    const text = checkOutputs(source, "Gradient");
+    expect(text).toContain("Illustrated instruction");
+    expect(text).toContain("Banner instruction");
+    expect(text).toContain("Background instruction");
+    expect(buildSourceUnderstanding(source).readiness).toEqual({ state: "ready", reasons: [] });
+    const failed = await run(
+      async () => {
+        throw new StructuredModelError("network");
+      },
+      { pdf },
+    ).result;
+    expect(checkOutputs(failed.source, "Gradient")).toContain("Background instruction");
+    expect(buildSourceUnderstanding(failed.source).readiness.state).toBe("needs-check");
+  } finally {
+    pdf.cleanupStaging();
   }
 }, 20000);
 

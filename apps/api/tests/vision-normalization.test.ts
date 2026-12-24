@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { checkOutputs } from "./helpers/reading-outputs.js";
 import {
   SOURCE_INGESTION_SCHEMA_VERSION,
   SourceDocumentSchema,
@@ -8,9 +9,14 @@ import {
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
+import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
+import { buildSyntheticPdf, pdfRectOp, pdfTextOp } from "./helpers/synthetic-pdf.js";
+import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
 import {
   COMPATIBLE_PROMPT_VERSION_V2,
+  COMPATIBLE_SYSTEM_INSTRUCTION_V2,
   DECORATION_ONLY,
+  PRODUCTION_SYSTEM_INSTRUCTION_V2,
 } from "../src/services/documents/vision/prompt-v2.js";
 import {
   GEMINI_4_HYDROGEN_MODEL_ID,
@@ -25,6 +31,7 @@ import {
   type VisualExtractionPayloadV2,
 } from "../src/services/index.js";
 
+const digitalPage = [{ pageNumber: 1, textLayer: "digital" }] as const;
 const SAMPLE_SHA = "a".repeat(64);
 const SAMPLE_SHA_2 = "b".repeat(64);
 
@@ -89,6 +96,7 @@ function makeBaseObservation(
     regionId,
     contentClassification: "mixed-visual",
     newlyRecoveredText: [],
+    handwrittenText: [],
     mathematicalExpressions: [],
     tables: [],
     observableComponents: [],
@@ -206,6 +214,623 @@ function buildNativeMixedDoc(): {
   return { doc, jobId, nativeSegmentId, unresolvedId, asset, target };
 }
 
+function readPage(
+  native: string[],
+  reading: Partial<VisualExtractionPayloadV2>,
+  textLayer: "digital" | "scan" | "mixed" = "scan",
+  secondPage: string[] = [],
+) {
+  const { doc, jobId, target } = buildNativeMixedDoc();
+  const provenance = makePageProvenance(1);
+  const asset = makeVisualAsset(provenance);
+  doc.ingestion!.visualAssets = [asset];
+  Object.assign(doc.ingestion!.unresolvedVisuals[0]!, { provenance, visualAssetIds: [asset.id] });
+  if (!native.length) {
+    doc.status = "unusable";
+    doc.warnings.push({ code: "NO_USABLE_TEXT", message: "Scanned page." });
+  }
+  doc.segments = native.map((text) => ({
+    id: randomUUID(),
+    text,
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  }));
+  doc.ingestion!.segmentEvidence = doc.segments.map(({ id }) => ({
+    kind: "text",
+    origin: "native",
+    segmentId: id,
+    provenance,
+  }));
+  for (const text of secondPage) {
+    const id = randomUUID();
+    doc.segments.push({ id, text, locator: { kind: "pdf-page", pageNumber: 2 } });
+    doc.ingestion!.segmentEvidence.push({
+      kind: "text",
+      origin: "native",
+      segmentId: id,
+      provenance: makePageProvenance(2),
+    });
+  }
+  const page = { ...target, visualAsset: asset, expectedProvenance: provenance };
+  const document = normalizeHybridPdfDocument({
+    pdfPages: [{ pageNumber: 1, textLayer }],
+    nativeDocument: doc,
+    jobId,
+    targetResults: [
+      {
+        kind: "observation",
+        target: page,
+        provenance: makeVisionProvenance(page),
+        observation: makeBaseObservation(page.regionId, {
+          contentClassification: "document-scan",
+          ...reading,
+        }),
+      },
+    ],
+  }).document;
+  const understanding = buildSourceUnderstanding(document);
+  return {
+    doc,
+    document,
+    understanding,
+    text: understanding.passages.map((p) => p.text).join("\n"),
+  };
+}
+
+it.each([
+  [["Oxbow meanders."], ["OXBOW meanders"]],
+  [["Oxbow meanders"], ["Ox-", "bow", "mean-", "ders"]],
+  [["Ox-", "bow meanders."], ["Oxbow meanders"]],
+  [["Oxbow meanders"], ["Margin: Oxbow-meanders!"]],
+  [["Margin: Oxbow meanders!"], ["Oxbow meanders"]],
+])("filters split and punctuated copies of %j from every output", (handwrittenText, lines) => {
+  const { document, understanding } = readPage(["Smudged OCR", "oxbow", "meanders"], {
+    handwrittenText,
+    newlyRecoveredText: ["Printed prompt", ...lines],
+  });
+  expect(checkOutputs(document, "Printed", ["oxbow", "meanders", "Smudged"])).toBe(
+    "Printed prompt",
+  );
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [
+      {
+        code: "handwriting",
+        severity: "gap",
+        message: expect.stringContaining("matching handwriting"),
+      },
+    ],
+  });
+});
+
+it("drops the whole marked scan layer even when the OCR does not resemble the handwritten answer", () => {
+  const { document, understanding } = readPage(["Corrupt transcription"], {
+    handwrittenText: ["A different spelling"],
+    newlyRecoveredText: ["Printed prompt"],
+  });
+  checkOutputs(document, "Printed", ["Corrupt", "spelling"]);
+  expect(understanding.readiness).toMatchObject({
+    state: "ready",
+    reasons: [{ code: "handwriting", severity: "note" }],
+  });
+});
+
+it("warns when a scan cannot safely fill a partial reading", () => {
+  const { document, understanding } = readPage(
+    ["Smudged OCR"],
+    {
+      handwrittenText: ["Answer"],
+      newlyRecoveredText: ["Printed prompt"],
+      unreadableOrUncertain: ["Missing line"],
+    },
+    "scan",
+  );
+  checkOutputs(document, "Printed", ["Smudged"]);
+  expect(understanding.readiness.state).toBe("needs-check");
+  expect(understanding.readiness.reasons).toContainEqual(
+    expect.objectContaining({ code: "scan", severity: "gap" }),
+  );
+  expect(JSON.stringify(understanding.readiness)).not.toContain("found and left out");
+});
+
+it("removes only matching mixed-layer lines and warns even without a match", () => {
+  const { document, understanding } = readPage(
+    ["Printed instruction", "Oxbow-", "meanders", "Tail"],
+    {
+      handwrittenText: ["OXBOW meanders."],
+      newlyRecoveredText: ["Tail"],
+    },
+    "mixed",
+  );
+  expect(checkOutputs(document, "Printed", ["Oxbow", "meanders"])).toBe(
+    "Printed instruction\nTail",
+  );
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "handwriting", severity: "gap" }],
+  });
+  const separate = readPage(
+    ["Printed instruction"],
+    { handwrittenText: ["Oxbow"], newlyRecoveredText: ["Tail"] },
+    "mixed",
+  );
+  expect(checkOutputs(separate.document, "Printed")).toContain("instruction");
+  expect(separate.understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ message: expect.stringContaining("may still be included") }],
+  });
+});
+
+it.each(["mixed", "scan", "digital"] as const)(
+  "keeps unmarked %s native print on a partial reading",
+  (layer) => {
+    const { document, understanding } = readPage(
+      ["Printed instruction"],
+      {
+        newlyRecoveredText: ["Tail"],
+        unreadableOrUncertain: ["Unclear detail"],
+      },
+      layer,
+    );
+    expect(checkOutputs(document, "Printed")).toContain("instruction");
+    expect(understanding.readiness).toMatchObject({
+      state: "ready",
+      reasons: [{ code: "partial", severity: "note" }],
+    });
+  },
+);
+
+it.each(["digital", "mixed", "scan"] as const)(
+  "checks native %s lines even when the visual reading does not repeat them",
+  (layer) => {
+    const { document, understanding } = readPage(
+      ["Oxbow-", "meanders"],
+      { handwrittenText: ["OXBOW meanders."], newlyRecoveredText: ["Printed question"] },
+      layer,
+    );
+    const text = checkOutputs(
+      document,
+      "Printed",
+      layer === "digital" ? [] : ["oxbow", "meanders"],
+    );
+    if (layer === "digital") expect(text).toContain("meanders");
+    expect(understanding.readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [
+        {
+          code: "handwriting",
+          severity: "gap",
+          message: expect.stringContaining("may still be included"),
+        },
+      ],
+    });
+  },
+);
+
+it("retains digital questions, terms and numbers copied by hand", () => {
+  const lines = ["17. Define entropy", "Photosynthesis", "12345678"];
+  const { document, understanding } = readPage(
+    lines,
+    { handwrittenText: lines, newlyRecoveredText: lines },
+    "digital",
+  );
+  expect(checkOutputs(document, "Photosynthesis").split("\n")).toEqual(lines);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "handwriting", severity: "gap" }],
+  });
+});
+
+it("removes only matching pieces of a table, figure and chart", () => {
+  const { document, understanding } = readPage([], {
+    handwrittenText: ["Oxbow meanders."],
+    newlyRecoveredText: ["Printed prompt"],
+    tables: [
+      {
+        headers: ["Metric"],
+        caption: "OXBOW meanders",
+        rows: [
+          [{ status: "present", displayText: "Oxbow-\nmeanders" }],
+          [{ status: "present", displayText: "Surviving cell" }],
+        ],
+      },
+    ],
+    observableComponents: [
+      { id: "c1", label: "Oxbow meanders", componentType: "Triangle", approximatedValue: null },
+    ],
+    chartObservations: [
+      {
+        chartType: "bar",
+        title: "Oxbow meanders!",
+        axes: [],
+        seriesLabels: ["Rainfall", "Oxbow meanders"],
+        observableTrends: ["Steady increase"],
+        approximatedValues: [],
+        uncertain: false,
+      },
+    ],
+    extractionLimitations: ["Oxbow meanders"],
+    optionalInterpretation: "Oxbow meanders",
+  });
+  const text = checkOutputs(document, "Printed", ["oxbow", "meanders"]);
+  expect(text).toContain("Rainfall");
+  expect(text).toContain("Surviving cell");
+  expect(text).toContain("Triangle");
+  expect(understanding.readiness.state).toBe("needs-check");
+});
+
+it("keeps native order for partial, reversed and table readings", () => {
+  const lines = [
+    "17. Choose a colour",
+    "A. Red",
+    "B. Green",
+    "18. Choose a shape",
+    "A. Circle",
+    "B. Square",
+  ];
+  for (const native of [
+    lines,
+    ["First instruction", "Next instruction"],
+    ["Column names", "Row one", "Row two"],
+  ]) {
+    const { document } = readPage(native, { newlyRecoveredText: [...native].reverse() });
+    expect(checkOutputs(document, native[0]!.split(" ")[1]!).split("\n")).toEqual(native);
+  }
+  const partial = readPage(lines, { newlyRecoveredText: [lines[3]!, lines[0]!, lines[1]!] });
+  expect(checkOutputs(partial.document, "colour").split("\n")).toEqual(lines);
+});
+
+it.each([
+  [
+    ["17. Choose a planet", "A. Mars", "B. Venus", "18. Choose a star", "A. Sun"],
+    ["C. Jupiter"],
+    3,
+    "planet",
+  ],
+  [["Boil water", "Serve tea"], ["Add tea leaves", "Steep"], 1, "tea"],
+  [["Serve tea"], ["Add tea leaves"], 0, "tea"],
+] as const)("inserts visual lines at the correct anchor in %j", (native, extra, index, term) => {
+  const reading = [...native.slice(0, index), ...extra, ...native.slice(index)];
+  const { document, doc } = readPage([...native], { newlyRecoveredText: reading });
+  expect(checkOutputs(document, term).split("\n")).toEqual(reading);
+  expect(document.segments.filter((s) => doc.segments.some((n) => n.id === s.id))).toEqual(
+    doc.segments,
+  );
+});
+
+it.each([
+  {
+    native: ["7. Stem", "A", "B"],
+    reading: ["7. Stem", "C"],
+    expected: ["7. Stem", "A", "B", "C"],
+    term: "Stem",
+  },
+  {
+    native: ["A", "B", "8. Next"],
+    reading: ["7. Stem", "8. Next"],
+    expected: ["A", "B", "7. Stem", "8. Next"],
+    term: "Next",
+  },
+])("flags skipped choices at the page edge in $native", ({ native, reading, expected, term }) => {
+  const { document, understanding } = readPage(native, { newlyRecoveredText: reading });
+  expect(checkOutputs(document, term).split("\n")).toEqual(expected);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [
+      { code: "order", severity: "gap", message: expect.stringContaining("reading order") },
+    ],
+  });
+});
+
+it.each([
+  { margin: ["1"], secondPage: [] },
+  { margin: ["Repeated footer", "1"], secondPage: ["8. Next", "Repeated footer", "2"] },
+])(
+  "keeps recovered choices ahead of $margin without an order warning",
+  ({ margin, secondPage }) => {
+    const { document, understanding, doc } = readPage(
+      ["7. Stem", ...margin],
+      { newlyRecoveredText: ["7. Stem", "C"] },
+      "digital",
+      secondPage,
+    );
+    const firstFooter = document.segments.findIndex((s) => s.id === doc.segments[1]!.id);
+    const recovered = document.ingestion!.segmentEvidence.findIndex(
+      (e) => e.kind === "text" && e.recoveredText === "C",
+    );
+    expect(recovered).toBeGreaterThan(0);
+    expect(recovered).toBeLessThan(firstFooter);
+    expect(checkOutputs(document, "Stem").split("\n")).toEqual([
+      "7. Stem",
+      "C",
+      ...secondPage.slice(0, 1),
+    ]);
+    expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+  },
+);
+
+it("keeps a recovered line after skipped choices and before the repeated footer", () => {
+  const { document, understanding, doc } = readPage(
+    ["7. Stem", "A", "B", "Repeated footer", "1"],
+    { newlyRecoveredText: ["7. Stem", "C"] },
+    "digital",
+    ["8. Next", "Repeated footer", "2"],
+  );
+  expect(checkOutputs(document, "Stem").split("\n")).toEqual(["7. Stem", "A", "B", "C", "8. Next"]);
+  const footer = document.segments.findIndex((s) => s.id === doc.segments[3]!.id);
+  expect(document.ingestion!.segmentEvidence[footer - 1]).toMatchObject({ recoveredText: "C" });
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "order" }],
+  });
+});
+
+it("ignores a repeated byline before the first native match", () => {
+  const { document, understanding } = readPage(
+    ["Prepared by faculty", "A. Mercury"],
+    { newlyRecoveredText: ["7. Stem", "A. Mercury"] },
+    "digital",
+    ["Prepared by faculty", "8. Next"],
+  );
+  expect(checkOutputs(document, "Stem").split("\n")).toEqual(["7. Stem", "A. Mercury", "8. Next"]);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+});
+
+it("puts a recovered choice after skipped native choices and flags the gap", () => {
+  const stem = "17. Choose a planet";
+  const next = "18. Choose a star";
+  const { document, understanding } = readPage([stem, "A. Mars", "B. Venus", next], {
+    newlyRecoveredText: [stem, "C. Jupiter", next],
+  });
+  expect(checkOutputs(document, "planet").split("\n")).toEqual([
+    stem,
+    "A. Mars",
+    "B. Venus",
+    "C. Jupiter",
+    next,
+  ]);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [
+      { code: "order", severity: "gap", message: expect.stringContaining("reading order") },
+    ],
+  });
+});
+
+it.each(["(17)", "17:", "17)", "Q17", "Question 17"])(
+  "repairs columns starting with %s",
+  (label) => {
+    const left = [label + " Choose a colour", "A. Red", "B. Green"];
+    const right = [label.replace("17", "18") + " Choose a shape", "A. Circle", "B. Square"];
+    const rows = left.flatMap((line, i) => [line, right[i]!]);
+    const reading = [...left, "C. Blue", ...right];
+    const { document, understanding } = readPage(rows, { newlyRecoveredText: reading });
+    expect(checkOutputs(document, "colour").split("\n")).toEqual(reading);
+    expect(understanding.readiness.state).toBe("ready");
+  },
+);
+
+it("only repairs interleaved choices with complete, rising visual evidence", () => {
+  const left = ["17. Choose a colour", "A. Red", "B. Green"];
+  const right = ["18. Choose a shape", "A. Circle", "B. Square"];
+  const rows = left.flatMap((line, i) => [line, right[i]!]);
+  for (const reading of [
+    [...right, ...left],
+    [...left, right[0]!],
+  ]) {
+    const { document, understanding } = readPage(rows, { newlyRecoveredText: reading });
+    expect(checkOutputs(document, "colour").split("\n")).toEqual(rows);
+    expect(understanding.readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "order", severity: "gap" }],
+    });
+  }
+  const repaired = readPage(rows, { newlyRecoveredText: [...left, ...right] });
+  expect(checkOutputs(repaired.document, "colour").split("\n")).toEqual([...left, ...right]);
+});
+
+it("keeps a native numeric choice equal to the page number after suppressing visual echoes", () => {
+  const lines = ["Choose the median", "1", "2", "4", "6"];
+  const { document } = readPage(lines, { newlyRecoveredText: lines });
+  expect(checkOutputs(document, "median").split("\n")).toEqual(lines);
+});
+
+it("uses separate box readings to repair row-major native PDF text in generation", async () => {
+  const left = ["17. Define entropy", "in thermodynamics.", "[3 marks]"];
+  const right = ["18. Define current", "in a conductor.", "[5 marks]"];
+  const rows = left.flatMap((line, i) => [line, right[i]!]);
+  const content = buildSyntheticPdf([
+    {
+      width: 600,
+      height: 800,
+      operations: [
+        ...[30, 320].map((x) =>
+          pdfRectOp({ x, y: 600, width: 250, height: 140, strokeRgb: [0, 0, 0] }),
+        ),
+        ...rows.map((line, i) =>
+          pdfTextOp(line, i % 2 ? 330 : 40, 700 - 30 * Math.floor(i / 2), 12),
+        ),
+      ],
+    },
+  ]);
+  const { document: nativeDocument } = await extractNativePdfDocument({
+    fileName: "boxes.pdf",
+    content,
+  });
+  expect(nativeDocument.segments.map((s) => s.text)).toEqual(rows);
+  const jobId = randomUUID();
+  const ingestion = nativeDocument.ingestion!;
+  expect(ingestion.unresolvedVisuals).toHaveLength(2);
+  const targetResults = ingestion.unresolvedVisuals.map((visual, index) => {
+    const p = visual.provenance;
+    if (p.kind !== "pdf" || !p.regionId) throw new Error("Expected a box");
+    const asset = makeVisualAsset(p);
+    ingestion.visualAssets.push(asset);
+    visual.visualAssetIds = [asset.id];
+    const target = {
+      jobId,
+      prospectiveSourceId: nativeDocument.id,
+      unresolvedVisualId: visual.id,
+      regionId: p.regionId,
+      visualAsset: asset,
+      expectedProvenance: p,
+    };
+    return {
+      kind: "observation" as const,
+      target,
+      provenance: makeVisionProvenance(target),
+      observation: makeBaseObservation(target.regionId, {
+        newlyRecoveredText: index ? right : left,
+        handwrittenText: index ? [left[0]!] : [],
+      }),
+    };
+  });
+  const { document } = normalizeHybridPdfDocument({
+    nativeDocument,
+    pdfPages: digitalPage,
+    jobId,
+    targetResults: targetResults.reverse(),
+  });
+  expect(checkOutputs(document, "entropy").split("\n")).toEqual([...left, ...right]);
+  expect(buildSourceUnderstanding(document).readiness.reasons).toContainEqual(
+    expect.objectContaining({ code: "handwriting", severity: "gap" }),
+  );
+});
+
+it("uses a full-page reading to group interleaved native questions without losing citations", () => {
+  const left = ["17. Define entropy", "in thermodynamics", "A. Disorder", "[3 marks]"];
+  const right = ["18. Define current", "in a conductor", "A. Charge flow", "[5 marks]"];
+  const order = [...left, ...right];
+  const { doc, document, text } = readPage(
+    left.flatMap((line, i) => [line, right[i]!]),
+    { newlyRecoveredText: order },
+  );
+  expect(text.split("\n")).toEqual(order);
+  expect(document.segments.filter((s) => doc.segments.some((n) => n.id === s.id))).toEqual(
+    order.map((line) => doc.segments.find((s) => s.text === line)),
+  );
+});
+
+it("places structured equations at their printed positions between questions", () => {
+  const equations = ["x+2=7", "y-3=6"];
+  const lines = ["17. Solve for x", equations[0]!, "18. Solve for y", equations[1]!];
+  const { text, document } = readPage([], {
+    newlyRecoveredText: lines,
+    mathematicalExpressions: equations.map((displayText) => ({
+      displayText,
+      latex: displayText,
+      isApproximated: false,
+      uncertain: false,
+      notes: null,
+    })),
+  });
+  expect(text.split("\n")).toEqual(lines);
+  expect(document.ingestion!.segmentEvidence.map((e) => e.kind)).toEqual([
+    "text",
+    "equation",
+    "text",
+    "equation",
+  ]);
+});
+
+it("keeps separate numeric choices, even when one equals the page number", () => {
+  const lines = [
+    "17. Select the median",
+    "1",
+    "2",
+    "3",
+    "4",
+    "18. Select the mean",
+    "3",
+    "4",
+    "5",
+    "1",
+  ];
+  expect(readPage([], { newlyRecoveredText: lines }).text.split("\n")).toEqual(lines);
+});
+
+it("keeps printed numeric choices even if all were copied by hand", () => {
+  const choices = ["1", "2", "3", "4", "5"];
+  const lines = ["Choose the median", ...choices];
+  const { document, understanding } = readPage([], {
+    newlyRecoveredText: lines,
+    handwrittenText: choices,
+  });
+  expect(checkOutputs(document, "median").split("\n")).toEqual(lines);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "handwriting", severity: "gap" }],
+  });
+});
+
+it("recognises a handwriting-only page even when the scan has a watermark layer", () => {
+  const { document, understanding } = readPage(["CamScanner"], {
+    handwrittenText: ["Student notes"],
+  });
+  expect(document.segments).toEqual([]);
+  expect(understanding.readiness.reasons.map((r) => r.code)).toEqual(["empty", "handwriting"]);
+});
+
+it("keeps handwriting out of OCR, visual text, equations, tables and downstream evidence", () => {
+  const answer = "Purple rivers flow uphill";
+  const { document, understanding } = readPage(["Name the river", answer], {
+    handwrittenText: [answer],
+    newlyRecoveredText: ["Name the river\n" + answer, "State its length"],
+    tables: [
+      {
+        headers: ["River"],
+        caption: null,
+        rows: [
+          [{ status: "present", displayText: answer }],
+          [{ status: "present", displayText: "Printed data" }],
+        ],
+      },
+    ],
+    mathematicalExpressions: [
+      { displayText: answer, latex: "x=4", isApproximated: false, uncertain: false, notes: null },
+    ],
+    chartObservations: [
+      {
+        chartType: "line",
+        title: answer,
+        axes: [],
+        seriesLabels: [],
+        observableTrends: [],
+        approximatedValues: [],
+        uncertain: false,
+      },
+    ],
+  });
+  const context = resolveSourceContext([{ documentId: document.id }], [document]);
+  expect(context.ok).toBe(true);
+  expect(document.ingestion!.auxiliaryContent[0]!.text).toBe(answer);
+  const visible = JSON.stringify([
+    document.segments,
+    document.ingestion!.segmentEvidence,
+    understanding,
+    context,
+  ]);
+  expect(visible).not.toContain(answer);
+  const packed = JSON.stringify(checkOutputs(document, "Printed", ["uphill"]));
+  expect(packed).not.toContain("uphill");
+  expect(packed).toContain("Printed data");
+  expect(visible).toContain("Printed data");
+  expect(visible).toContain("State its length");
+});
+
+it("keeps ambiguous short or repeated print and tells the lecturer to check it", () => {
+  const label = "Select the correct answer";
+  const { text, understanding } = readPage([], {
+    handwrittenText: ["Yes"],
+    newlyRecoveredText: ["Yes", "No", label, label],
+  });
+  expect(text.split("\n")).toEqual(["Yes", "No", label, label]);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "handwriting", severity: "gap" }],
+  });
+  expect(understanding.readiness.reasons[0]!.message).not.toContain("left out");
+});
+
 describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
   it("preserves exact table display strings, one-based anchors, header/data roles, and resolves clean tables to ready", () => {
     const { doc, jobId, nativeSegmentId, unresolvedId, asset, target } = buildNativeMixedDoc();
@@ -242,6 +867,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -342,6 +968,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -400,6 +1027,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -449,6 +1077,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -527,6 +1156,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -581,6 +1211,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const cleanChart = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -631,6 +1262,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const multiChart = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -760,6 +1392,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: [...digitalPage, { pageNumber: 2, textLayer: "digital" }],
       jobId,
       targetResults: [
         {
@@ -833,6 +1466,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     function result(extractionLimitations: string[], unreadableOrUncertain: string[] = []) {
       return normalizeHybridPdfDocument({
         nativeDocument: doc,
+        pdfPages: digitalPage,
         jobId,
         targetResults: [
           {
@@ -875,6 +1509,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     const recover = (unreadableOrUncertain: string[]) =>
       normalizeHybridPdfDocument({
         nativeDocument: doc,
+        pdfPages: digitalPage,
         jobId,
         targetResults: [
           {
@@ -902,6 +1537,70 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
         explanation: expect.stringMatching(/^Partially read\./),
       },
     ]);
+  });
+
+  it.each([
+    ["Gemini", PRODUCTION_SYSTEM_INSTRUCTION_V2],
+    ["OpenAI-compatible", COMPATIBLE_SYSTEM_INSTRUCTION_V2],
+  ])("asks the %s reader to separate handwriting and finish each question", (_name, prompt) => {
+    expect(prompt).toContain("Put everything written by hand in handwrittenText only");
+    expect(prompt).toContain("Finish each numbered or boxed question before starting the next one");
+  });
+
+  it("keeps handwriting for the lecturer but out of everything generation reads", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+    const read = (newlyRecoveredText: string[]) =>
+      normalizeHybridPdfDocument({
+        nativeDocument: doc,
+        pdfPages: digitalPage,
+        jobId,
+        targetResults: [
+          {
+            kind: "observation",
+            target,
+            provenance: makeVisionProvenance(target),
+            observation: makeBaseObservation(target.regionId, {
+              newlyRecoveredText,
+              handwrittenText: ["The moon melts rivers", " ", "Wrong, see me"],
+            }),
+          },
+        ],
+      }).document;
+    const note = {
+      code: "handwriting",
+      severity: "note",
+      message: "Handwritten notes were found and left out.",
+      location: { unit: "page", numbers: [1] },
+    };
+
+    const marked = read(["4. Name one process that shapes a river."]);
+    expect(marked.status).toBe("ready");
+    expect(marked.ingestion?.auxiliaryContent).toMatchObject([
+      {
+        kind: "handwriting",
+        origin: "ai",
+        text: "The moon melts rivers\nWrong, see me",
+        provenance: target.expectedProvenance,
+        visualAssetIds: [target.visualAsset.id],
+      },
+    ]);
+    const understanding = buildSourceUnderstanding(marked);
+    expect(understanding.readiness).toEqual({ state: "ready", reasons: [note] });
+    const context = resolveSourceContext([{ documentId: marked.id }], [marked]);
+    expect(context.ok).toBe(true);
+    const visible = JSON.stringify([marked.segments, understanding, context]);
+    expect(visible).toContain("Name one process");
+    expect(visible).not.toMatch(/melts|see me/);
+
+    // An image with only handwriting has been read. It must not be reported as a gap.
+    const answers = read([]);
+    expect(answers.ingestion?.unresolvedVisuals[0]?.explanation).toBe(
+      "No reading needed. This image holds only handwriting.",
+    );
+    expect(buildSourceUnderstanding(answers).readiness).toEqual({
+      state: "ready",
+      reasons: [note],
+    });
   });
 
   it("remaps unrelated native warning indices and upgrades full-page unusable scans cleanly when recovered", () => {
@@ -980,6 +1679,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -1031,6 +1731,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       expect(() =>
         normalizeHybridPdfDocument({
           nativeDocument: doc,
+          pdfPages: digitalPage,
           jobId,
           targetResults: [
             {
@@ -1046,6 +1747,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       try {
         normalizeHybridPdfDocument({
           nativeDocument: doc,
+          pdfPages: digitalPage,
           jobId,
           targetResults: [
             {
@@ -1073,6 +1775,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     const runWith = (targetResults: HybridVisualTargetResult[]) =>
       normalizeHybridPdfDocument({
         nativeDocument: doc,
+        pdfPages: digitalPage,
         jobId,
         targetResults,
       });
@@ -1236,6 +1939,27 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     );
     expect(resolvedCtx.ok).toBe(true);
 
+    const handwritten = normalizeHybridPdfDocument({
+      nativeDocument: unusableScan,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: makeBaseObservation("p1-full-page", {
+            contentClassification: "document-scan",
+            handwrittenText: ["Voltage is current times resistance"],
+          }),
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+    expect(handwritten.document.segments).toEqual([]);
+    expect(buildSourceUnderstanding(handwritten.document).readiness).toMatchObject({
+      state: "unusable",
+      reasons: [{ code: "empty" }, { code: "handwriting", severity: "note" }],
+    });
+
     const failedScan = normalizeHybridPdfDocument({
       nativeDocument: unusableScan,
       jobId,
@@ -1261,6 +1985,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {
@@ -1374,6 +2099,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
       return normalizeHybridPdfDocument({
         nativeDocument: doc,
+        pdfPages: digitalPage,
         jobId,
         targetResults: [
           {
@@ -1522,6 +2248,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
 
     const result = normalizeHybridPdfDocument({
       nativeDocument: doc,
+      pdfPages: digitalPage,
       jobId,
       targetResults: [
         {

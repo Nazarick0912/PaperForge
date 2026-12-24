@@ -588,6 +588,62 @@ it("indexes only compact observations, deduplicating recovered text at the same 
   expect(deduped.passages[0]?.segmentIds).toEqual(doc.segments.slice(0, 2).map((s) => s.id));
 });
 
+it("rechecks a saved source with lost table cells without changing the saved copy", () => {
+  using db = new DatabaseSync(":memory:");
+  applyCanonicalUpTo(db, 16);
+  const source = pdf(["Sorting algorithms compare values."]);
+  const table = {
+    kind: "table" as const,
+    segmentId: randomUUID(),
+    origin: "native" as const,
+    provenance: { kind: "pdf" as const, pageNumber: 1, granularity: "page" as const },
+    table: {
+      rowCount: 1,
+      columnCount: 2,
+      cells: [{ state: "text" as const, text: "Merge sort" }, { state: "unreadable" as const }].map(
+        (content, index) => ({
+          row: 1,
+          column: index + 1,
+          rowSpan: 1,
+          columnSpan: 1,
+          role: "data" as const,
+          content,
+        }),
+      ),
+    },
+    extractionLosses: [
+      { reason: "unreadable-content" as const, explanation: "One cell was lost.", warningIndex: 0 },
+    ],
+  };
+  source.status = "partial";
+  source.warnings.push({ code: "UNREADABLE_CONTENT", message: "One cell was lost." });
+  source.segments.push({ id: table.segmentId, text: projectSourceSegmentText(table) });
+  source.ingestion!.segmentEvidence.push(table);
+  const payload = JSON.stringify(SourceDocumentSchema.parse(source));
+  db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(source.id, payload);
+  migrate(db);
+  // The state an earlier version saved.
+  db.exec(
+    `UPDATE source_understanding SET builder_version=6, listing=json_set(listing,'$.readiness',json('{"state":"ready","reasons":[]}'))`,
+  );
+  migrate(db);
+  const { listing } = db.prepare("SELECT listing FROM source_understanding").get() as {
+    listing: string;
+  };
+  expect(JSON.parse(listing).readiness).toEqual({
+    state: "needs-check",
+    reasons: [
+      {
+        code: "tables",
+        severity: "gap",
+        message: "1 table could not be fully read.",
+        location: { unit: "page", numbers: [1] },
+      },
+    ],
+  });
+  expect(db.prepare("SELECT payload FROM source_documents").get()).toEqual({ payload });
+});
+
 it("skips a broken v15 source without rewriting it or losing healthy and repaired sources", () => {
   using db = new DatabaseSync(":memory:");
   applyCanonicalUpTo(db, 15);
