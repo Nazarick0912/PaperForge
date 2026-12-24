@@ -34,6 +34,8 @@ export {
   type TwoColumnSlide,
 } from "./layouts.js";
 export {
+  MAX_DECK_SLIDES,
+  MAX_SLIDES_PER_REQUEST,
   SlideGenerationConfigSchema,
   SlideOutlineSchema,
   SlideOutlineSectionSchema,

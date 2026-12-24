@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
-import type { SlideOutline, SlideOutlineSlide } from "@paperforge/shared";
+import { MAX_DECK_SLIDES, type SlideOutline, type SlideOutlineSlide } from "@paperforge/shared";
 import { Button, IconButton, TextField, TextArea, Select } from "../../components/studio";
 import { layoutKeys, layouts, moveSlide, positions } from "./deck";
 
@@ -23,6 +23,7 @@ export function Outline({
   select: (id: string) => void;
 }) {
   const rows = positions(outline.sections);
+  const full = rows.length >= MAX_DECK_SLIDES;
   function update(recipe: (sections: SlideOutline["sections"]) => void) {
     const next = structuredClone(outline);
     recipe(next.sections);
@@ -162,7 +163,7 @@ export function Outline({
             </ol>
             <Button
               variant="ghost"
-              disabled={rows.length >= 24}
+              disabled={full}
               onClick={() => {
                 const row = newRow();
                 update((sections) => sections[s]!.slides.push(row));
@@ -176,7 +177,7 @@ export function Outline({
         );
       })}
       <Button
-        disabled={rows.length >= 24}
+        disabled={full}
         onClick={() => {
           const row = newRow();
           update((sections) =>

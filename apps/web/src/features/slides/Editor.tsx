@@ -2,7 +2,7 @@ import { DraftConflict, EditorLoadError } from "../../components/studio/DraftCon
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
-import { slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
+import { MAX_DECK_SLIDES, slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
 import {
   ConfirmDialog,
   EditorBar,
@@ -203,6 +203,7 @@ function Studio({ id }: { id: string }) {
     );
   };
   const locked = busy || !!value;
+  const full = rows.length >= MAX_DECK_SLIDES;
   return (
     <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
       <EditorBar
@@ -243,7 +244,7 @@ function Studio({ id }: { id: string }) {
         inert={busy || comparing}
         className="flex shrink-0 flex-wrap items-center justify-center gap-x-1 border-b border-ed-line bg-ed-surface px-2 py-1.5 sm:justify-start sm:gap-x-2 sm:px-4"
       >
-        <LayoutMenu onChoose={(kind) => insert(newSlide(kind))} />
+        <LayoutMenu full={full} onChoose={(kind) => insert(newSlide(kind))} />
         <Menu
           label="Slide actions"
           trigger={
@@ -264,8 +265,13 @@ function Studio({ id }: { id: string }) {
               disabled: index === rows.length - 1,
               onSelect: () => reorder(index, index + 1),
             },
-            { label: "Add section", icon: <Plus />, onSelect: addSection },
-            { label: "Duplicate slide", icon: <Copy />, disabled: locked, onSelect: duplicate },
+            { label: "Add section", icon: <Plus />, disabled: full, onSelect: addSection },
+            {
+              label: "Duplicate slide",
+              icon: <Copy />,
+              disabled: locked || full,
+              onSelect: duplicate,
+            },
             {
               label: "Delete slide",
               icon: <Trash2 />,
@@ -285,7 +291,7 @@ function Studio({ id }: { id: string }) {
         <IconButton
           className="max-sm:hidden"
           label="Duplicate slide"
-          disabled={locked}
+          disabled={locked || full}
           onClick={duplicate}
         >
           <Copy />

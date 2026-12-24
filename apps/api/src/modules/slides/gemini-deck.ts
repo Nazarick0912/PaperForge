@@ -1,6 +1,7 @@
 import { ownerKey } from "../../infrastructure/database/ownership.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  MAX_DECK_SLIDES,
   SlideDeckSchema,
   SlideLayoutKindSchema,
   SlideSchema,
@@ -76,7 +77,7 @@ const systemInstruction = [
   "Summarize in your own words. Use only supplied evidence for facts. Include relevant worked examples in example when supported. Never invent missing, uncertain or omitted material. Cite supporting evidence IDs in refs for every slide.",
   "Use title or sectionDivider sparingly with a short subtitle in points. Prefer titleAndContent with 2–5 brief bullets. Use twoColumn for comparisons with left points, a nonempty right list, and a short leftHeading and rightHeading naming what each column covers. Omit unused fields. No markup or bullet symbols.",
   TEXT_ONLY,
-  "For new slides number id from 1. When slideCount is specified return exactly that many slides for this batch. Otherwise cover each major topic with its own slides (up to 60). Do not repeat cover slides across batches. Include substantive content in every batch.",
+  "For new slides number id from 1. When slideCount is specified return exactly that many slides for this batch. Otherwise cover each major topic with its own slides, up to maxSlides for this batch. Do not repeat cover slides across batches. Include substantive content in every batch.",
   "For revisions return exactly the supplied slide IDs, using only each slide's allowed refs. Change only what the educator requested. Copy unaffected titles, headings, points and layouts exactly. Add examples only when directly supported by that slide's own evidence.",
   "Preserve numerical strings exactly, including signs, trailing zeros, percentages and units. Keep table headings, cell spans, series, categories and axis labels attached to their observations. Never derive measurements from ticks or coordinates, fill empty or unreadable cells, or infer missing relationships.",
   "Partial extraction may omit information. Respect limitations, losses and uncertainty. Prefix approximate values, numbers from AI-recovered prose and uncertain observations with ≈ and describe their basis. Never present these as confirmed. Omit unsupported claims.",
@@ -236,7 +237,7 @@ export function createGeminiDeckGenerator(
   const cache = new Map<string, { expires: number; rows: Row[] }>();
   async function request(
     evidence: Evidence[],
-    settings: { slideCount?: number; [key: string]: unknown },
+    settings: { slideCount?: number; maxSlides?: number; [key: string]: unknown },
     signal: AbortSignal,
     batchCount: number,
     selected?: Slide[],
@@ -283,6 +284,7 @@ export function createGeminiDeckGenerator(
     const rows = parsed.data.slides;
     if (count && count !== rows.length)
       invalid(rows.length + (rows.length === 1 ? " slide" : " slides") + " instead of " + count);
+    if (settings.maxSlides && rows.length > settings.maxSlides) invalid("too many slides");
     if (
       !slides &&
       !rows.some((row) => row.layout === "titleAndContent" || row.layout === "twoColumn")
@@ -358,27 +360,40 @@ export function createGeminiDeckGenerator(
           "Shorten the lesson settings to under 8,000 characters.",
         );
       const batches = evidenceBatches(entries);
+      // A short source can fit in one input window but need two output windows.
       if (
         targetSlideCount &&
-        (targetSlideCount < batches.length || targetSlideCount > 60 * batches.length)
-      )
+        targetSlideCount > 60 &&
+        targetSlideCount <= MAX_DECK_SLIDES &&
+        batches.length === 1 &&
+        batches[0]!.length > 1
+      ) {
+        const first = batches[0]!;
+        batches.push(first.splice(Math.ceil(first.length / 2)));
+      }
+      const most = Math.min(MAX_DECK_SLIDES, 60 * batches.length);
+      if (targetSlideCount && (targetSlideCount < batches.length || targetSlideCount > most))
         throw new ServiceError(
           "INVALID_INPUT",
           "Choose between " +
             batches.length +
             " and " +
-            60 * batches.length +
+            most +
             " slides for this source, or leave the count blank.",
         );
       const sections: SlideSection[] = [];
       for (const [index, evidence] of batches.entries()) {
-        const target = targetSlideCount
-          ? Math.floor(targetSlideCount / batches.length) +
-            Number(index < targetSlideCount % batches.length)
-          : undefined;
+        const total = targetSlideCount ?? most;
+        const share = Math.floor(total / batches.length) + Number(index < total % batches.length);
         const rows = await request(
           evidence,
-          { ...settings, slideCount: target, batch: index + 1, batches: batches.length },
+          {
+            ...settings,
+            slideCount: targetSlideCount ? share : undefined,
+            maxSlides: targetSlideCount ? undefined : share,
+            batch: index + 1,
+            batches: batches.length,
+          },
           signal,
           batches.length,
         );

@@ -95,7 +95,10 @@ export interface GenerateSlideOutlineInput {
 }
 
 export interface GenerateSlideDeckInput {
+  /** The slides to write now. This can be part of a longer deck. */
   readonly outline: SlideOutline;
+  /** Titles of the deck's other slides, so a part does not repeat them. */
+  readonly otherSlides?: readonly string[];
   readonly theme: SlideThemeId;
   readonly instructionalSources: SourceContext;
 }
