@@ -2,6 +2,7 @@ import {
   assessmentMarks,
   DEFAULT_PRESENTATION_PROFILE,
   formatMarkUnits,
+  printedCourseCode,
   questionLabel,
   type Assessment,
   type AssessmentPresentationProfile,
@@ -82,14 +83,19 @@ function notice(p: AssessmentPresentationProfile, count?: number) {
   return `<div class="notice">${primary}${secondary}</div>`;
 }
 
-export function printProfile(a: Assessment, view: PdfExportRequest["view"]) {
+export function printProfile(
+  a: Assessment,
+  view: PdfExportRequest["view"],
+  documentCode?: string | null,
+) {
   const p = a.presentationProfile ?? DEFAULT_PRESENTATION_PROFILE;
   const answers = view === "markingScheme";
   const bilingual = p.languageMode === "bilingual-en-ms";
   const academic = p.numberingStyle === "academic-nested";
   const total = formatMarkUnits(assessmentMarks(a));
   const meta = p.headerMeta ?? {};
-  const runningCode = meta.runningCode ?? meta.courseCode ?? "";
+  const courseCode = printedCourseCode(p, documentCode);
+  const runningCode = meta.runningCode ?? courseCode;
   const confidential = p.confidentialityLabel ?? "";
   const pair = (en: string, ms: string) => en + (bilingual ? ` / <i lang="ms">${ms}</i>` : "");
   function label(key: keyof typeof labels) {
@@ -134,15 +140,19 @@ export function printProfile(a: Assessment, view: PdfExportRequest["view"]) {
       answers || p.writeInSpace === "none"
         ? ""
         : `<div class="candidate"><span>${label("name")}</span><span>${label("id")}</span></div>`;
-    if (!p.includeCoverPage && p.paperStyle === "standard" && !p.headerMeta)
-      return (
-        privacy +
-        `<header class="standard"><div><span>${kind} · ${label("total")}</span><b>[${total}]</b></div>${title}</header>` +
-        candidate
-      );
     const line = (value?: string, cls = "") =>
       value ? `<div class="${cls}">${escapeText(value)}</div>` : "";
-    const course = [meta.courseCode, meta.courseTitle].filter(Boolean).join(" – ");
+    if (
+      !p.includeCoverPage &&
+      p.paperStyle === "standard" &&
+      Object.values(meta).every((detail) => detail === null)
+    )
+      return (
+        privacy +
+        `<header class="standard"><div><span>${kind} · ${label("total")}</span><b>[${total}]</b></div>${line(courseCode, "course")}${title}</header>` +
+        candidate
+      );
+    const course = [courseCode, meta.courseTitle].filter(Boolean).join(" – ");
     const duration = meta.durationLabel ? "Duration : " + meta.durationLabel : "";
     const secondary =
       bilingual && meta.secondaryDurationLabel

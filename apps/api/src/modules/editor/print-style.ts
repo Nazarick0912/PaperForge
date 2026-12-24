@@ -70,7 +70,7 @@ div.privacy{margin-bottom:4mm}
 h1,h2,p,li,ul,ol{margin:0}
 h1{font-size:16pt}
 h2{font-size:14pt;margin:4mm 0 1mm}
-.standard div{display:flex;justify-content:space-between}
+.standard div:first-child{display:flex;justify-content:space-between}
 .standard h1{font-size:21pt;margin:3mm 0;border-bottom:2px solid;padding-bottom:4mm}
 .masthead{padding:3mm 0;text-align:center;border-block:1px solid}
 .masthead>*+h1,.course,.duration,.kind{margin-top:2mm}
@@ -112,6 +112,8 @@ aside{padding:2mm 3mm 2mm 4mm;border-left:2px solid #747b80;background:#f6f7f8}
 .answer-label+p{display:inline;margin-left:2mm}
 .criterion{margin-top:1mm}
 .literal-answer{white-space:break-spaces}
+code{display:inline-block;max-width:100%;padding:0 .25em;border-radius:2px;background:#eceef0;font:.88em/1.3 "Courier New","Liberation Mono",monospace;font-weight:inherit;font-style:inherit}
+code.flow{display:inline}
 .error{color:#972525}
 .katex-display{margin:2mm 0;white-space:normal}
 .katex{display:inline-block;max-width:100%}

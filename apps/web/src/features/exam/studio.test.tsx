@@ -2,6 +2,7 @@ import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { BrowserRouter, MemoryRouter, Routes, Route } from "react-router";
 import {
+  AssessmentPresentationProfileSchema,
   ExamBlueprintCandidateSchema,
   createWorkingDraftFromCandidate,
   GenerateExamAssessmentRequestSchema,
@@ -230,7 +231,7 @@ it("sends the selected sources and exact same plan and request after a lost resp
   expect(request.instructionalReferences).toEqual([{ documentId: source }]);
   expect(request.plan?.presentationProfile).toMatchObject({
     paperStyle: "formal-examination",
-    headerMeta: { courseCode: "MA 301" },
+    continuousNumbering: true,
   });
   expect(request.plan?.sections[0]).toMatchObject({
     answeringPolicy: { mode: "choose", requiredCount: 2 },
@@ -254,7 +255,10 @@ it("retries a blank paper with the same document and item IDs", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByLabelText("Exam title")).toHaveValue("Untitled exam");
   expect(body(writes()[0]!).sections[0].items).toHaveLength(1);
-  expect(body(writes()[0]!).presentationProfile.paperStyle).toBe("objective-test");
+  expect(body(writes()[0]!).presentationProfile).toMatchObject({
+    paperStyle: "objective-test",
+    continuousNumbering: true,
+  });
   expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
 it.each(["offline", "scan with marks table", "lost extraction", "lost exam", "failed draft save"])(
@@ -1407,4 +1411,75 @@ it("stops a clean export when another tab changed the exam", async () => {
   expect(screen.getByText("paperforge-New-exam-questionPaper.pdf")).toBeVisible();
   expect(writes()).toHaveLength(0);
   expect(calls("/export/pdf")).toHaveLength(0);
+});
+
+const twoSections = (continuousNumbering?: boolean) => ({
+  ...exam,
+  ...(continuousNumbering !== undefined && {
+    presentationProfile: AssessmentPresentationProfileSchema.parse({ continuousNumbering }),
+  }),
+  sections: ["Part one", "Part two"].map((title) => ({
+    ...exam.sections[0],
+    id: uid(),
+    title,
+    items: [
+      { ...q, id: uid() },
+      { ...q, id: uid() },
+    ],
+  })),
+});
+it("numbers questions the same way in the paper and the outline", async () => {
+  const saved = twoSections();
+  handle = (path, method) =>
+    path === "/assessments/" + id && method === "GET" ? json(saved) : undefined;
+  open();
+  await screen.findByLabelText("Exam title");
+  const outline = () =>
+    within(screen.getByRole("navigation", { name: "Paper outline" }))
+      .getAllByText(/^\d+\.$/)
+      .map((number) => number.textContent);
+  const paper = () =>
+    screen
+      .getAllByRole("textbox", { name: /^Question \d+$/ })
+      .map((prompt) => prompt.getAttribute("aria-label"));
+  const names = (...numbers: number[]) => numbers.map((n) => `Question ${n}`);
+  expect(outline()).toEqual(["1.", "2.", "1.", "2."]);
+  expect(paper()).toEqual(names(1, 2, 1, 2));
+  click("Paper format");
+  fireEvent.click(screen.getByLabelText("Continue question numbers across sections"));
+  expect(outline()).toEqual(["1.", "2.", "3.", "4."]);
+  expect(paper()).toEqual(names(1, 2, 3, 4));
+  // Actions still use the place in the section, not the printed number.
+  const last = screen.getByRole("textbox", { name: "Question 4" });
+  fireEvent.click(screen.getByRole("button", { name: "Question 3 actions" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  expect(last).toHaveAccessibleName("Question 3");
+  expect(paper()).toEqual(names(1, 2, 3));
+});
+
+it("mentions empty header details on export and opens them without blocking", async () => {
+  handle = (path) =>
+    path === "/assessments"
+      ? json([{ ...summary, course: "MA 301" }])
+      : path === "/assessments/" + id
+        ? json(exam)
+        : undefined;
+  open();
+  await screen.findByLabelText("Exam title");
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(
+    dialog.getByText(/has no institution, academic session, duration, or instructions\./),
+  ).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeEnabled();
+  fireEvent.click(dialog.getByRole("radio", { name: "Marking scheme PDF" }));
+  expect(dialog.getByText(/has no institution, academic session, or duration\./)).toBeVisible();
+  fireEvent.click(dialog.getByRole("button", { name: "Add header details" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(screen.getByLabelText("Institution")).toHaveFocus());
+  expect(screen.getByLabelText("Course code")).toHaveValue("MA 301");
+  for (const field of ["Institution", "Academic session", "Duration", "Instructions"])
+    change(field, "Filled in");
+  click("Export");
+  expect(screen.queryByRole("button", { name: "Add header details" })).toBeNull();
 });
