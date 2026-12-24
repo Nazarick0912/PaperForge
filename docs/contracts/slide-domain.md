@@ -1,6 +1,6 @@
 # Slide Deck Domain Contract (`PF-02.6`)
 
-> **Status**: Implemented in `@paperforge/shared` (`PF-02.6-C`) and independently technically accepted (`PF-02.6-D`: `ACCEPT WITH NON-BLOCKING OBSERVATIONS`, verified at `1,079` passing tests across `25` files, `105` public runtime exports, and all twelve `SLIDE-INV-01`–`SLIDE-INV-12` invariants; documentation-only observations `OBS-P02-015` through `OBS-P02-018` corrected in this specification during `PF-02.6-F` milestone closure without modifying executable code). Module 4 owner review remains pending; this specification does **not** claim unanimous team sign-off or verified hosted CI / remote publication. Defines runtime-independent slide deck domain schemas (`SlideGenerationConfig`, `SlideOutline`, `SlideDeck`, four semantic `Slide` layouts, and math-free `SlideContent`) and three pure deterministic utilities (`checkSlideOutlineConformity`, `replaceSlide`, `replaceSlideSection`) — actual document extraction, AI generation/regeneration services, HTTP routes, browser presentation preview, concrete theme definitions, persistence, and `PptxGenJS` PPTX export remain unimplemented (see [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md), [`SourceDocument` Contract](./source-document.md), and [`PortableContent` Contract](./portable-content.md)).
+> **Status**. The original `PF-02.6` contract passed independent technical review. [ADR-0015](../architecture/decisions/0015-slide-visuals.md) adds optional visuals to the shared format. Other module owners have yet to review the change. Slide Studio can plan, generate, edit, preview and export visuals. [ADR-0016](../architecture/decisions/0016-slide-boxes.md) records the approved box overrides. The schema still rejects geometry.
 
 ## 1. Independent Slide Domain & Two-Stage Authoring Workflow
 
@@ -16,7 +16,7 @@ Module 4 separates three domain concepts supporting a future two-stage outline-f
 
 ## 2. Public Exports and Canonical Field Definitions
 
-All **21** public slide Zod schemas, their **21** inferred TypeScript types, **3** pure deterministic utilities, and **11** utility result/issue/options types live under `packages/shared/src/schemas/slides/` and are exported exclusively through the single public `"@paperforge/shared"` entry point (`packages/shared/src/index.ts`). Internal helpers (`SlideBaseSchema`, UUID/cloning/path helpers) remain strictly unexported. Every object schema uses `z.strictObject` and rejects unknown fields (`SLIDE-INV-12`). No slide-count calculator utility is exported because section and slide counts derive directly from array lengths.
+The slide schemas, inferred types, and three pure utilities live under `packages/shared/src/schemas/slides/`. Import them through `"@paperforge/shared"`. Object schemas reject unknown fields (`SLIDE-INV-12`). Section and slide counts derive from array lengths.
 
 ```ts
 import {
@@ -53,7 +53,7 @@ import {
 | `SlideColumnSchema`          | `SlideColumn`          | `{ heading?: NonEmptyString, content: SlideContent }`                                                                            |
 | `TitleSlideSchema`           | `TitleSlide`           | Common slide fields (`id`, `title`, `subtitle?`, `speakerNotes?`, `sourceReferences`, `outlineSlideId?`) + `{ layout: "title" }` |
 | `SectionDividerSlideSchema`  | `SectionDividerSlide`  | Common slide fields + `{ layout: "sectionDivider" }`                                                                             |
-| `TitleAndContentSlideSchema` | `TitleAndContentSlide` | Common slide fields + `{ layout: "titleAndContent", body: SlideContent }`                                                        |
+| `TitleAndContentSlideSchema` | `TitleAndContentSlide` | Common slide fields + `{ layout: "titleAndContent", body: SlideContent, visual?: SlideVisual }`                                  |
 | `TwoColumnSlideSchema`       | `TwoColumnSlide`       | Common slide fields + `{ layout: "twoColumn", leftColumn: SlideColumn, rightColumn: SlideColumn }`                               |
 | `SlideSchema`                | `Slide`                | Discriminated union on `layout`: `TitleSlide \| SectionDividerSlide \| TitleAndContentSlide \| TwoColumnSlide`                   |
 
@@ -62,7 +62,7 @@ import {
 | Exported Schema               | Inferred Type           | Canonical Shape                                                                                                                                                                                                         |
 | :---------------------------- | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SlideGenerationConfigSchema` | `SlideGenerationConfig` | `{ title: NonEmptyString, sourceReferences: SourceReferenceList (min 1), topicFocus?, intendedAudience?, learningObjectives?: NonEmptyString[] (min 1), targetSlideCount?: PosSafeInt, preferredTheme?: SlideThemeId }` |
-| `SlideOutlineSlideSchema`     | `SlideOutlineSlide`     | `{ id: UUIDv4, title: NonEmptyString, summary?: NonEmptyString, layout?: SlideLayoutKind, sourceReferences: SourceReferenceList }`                                                                                      |
+| `SlideOutlineSlideSchema`     | `SlideOutlineSlide`     | `{ id: UUIDv4, title: NonEmptyString, summary?: NonEmptyString, layout?: SlideLayoutKind, visualSuggestion?: SlideVisualSuggestion, passageSlices?, sourceReferences: SourceReferenceList }`                            |
 | `SlideOutlineSectionSchema`   | `SlideOutlineSection`   | `{ id: UUIDv4, title: NonEmptyString, learningObjectives?: NonEmptyString[] (min 1), sourceReferences: SourceReferenceList, slides: SlideOutlineSlide[] (min 1) }`                                                      |
 | `SlideOutlineSchema`          | `SlideOutline`          | `{ id: UUIDv4, title: NonEmptyString, intendedAudience?: NonEmptyString, neededSlideCount?: PosSafeInt, sourceReferences: SourceReferenceList, sections: SlideOutlineSection[] (min 1) }`                               |
 | `SlideSectionSchema`          | `SlideSection`          | `{ id: UUIDv4, title: NonEmptyString, learningObjectives?: NonEmptyString[] (min 1), sourceReferences: SourceReferenceList, outlineSectionId?: UUIDv4, slides: Slide[] (min 1) }`                                       |
@@ -112,6 +112,30 @@ const content: SlideContent = {
   ],
 };
 ```
+
+### 3.1 Slide visuals
+
+`SlideVisualSchema` validates one optional `visual` beside the required body of a `titleAndContent` slide. The other layouts reject it. A visual never goes inside `SlideContent`. Each schema below exports its inferred type under the same name without `Schema`.
+
+| Schema               | `kind`    | Fields and limits                                                                                                                                                                                                                           |
+| -------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SlideFigureSchema`  | `figure`  | `citation` is a `SourceReference` with both `documentId` and `segmentId` required. `assetId` is a UUID v4 in that document. `altText` allows up to 240 characters.                                                                          |
+| `SlideTableSchema`   | `table`   | `header` contains two to five cells. At least one must contain visible text. `rows` contains one to eight rows of the same width. Body cells may be empty. Each cell allows up to 80 characters. Numeric strings keep their exact spelling. |
+| `SlideDiagramSchema` | `diagram` | `labels` contains two to eight strings of up to 40 characters each. Each directed link in `links` has zero-based `from` and `to` indices into `labels`.                                                                                     |
+| `SlideMathsSchema`   | `maths`   | `block` is one [portable](./portable-content.md) `blockMath` node with up to 512 characters of LaTeX. Structural validity alone does not guarantee conversion to OMML.                                                                      |
+| `SlideCodeSchema`    | `code`    | `block` is a shared `CodeBlock` capped at 1,800 UTF-16 units after newline normalization. At 12 pt it must fit in 840 by 372 points, including padding, blank lines and soft wraps.                                                         |
+
+Diagram `structure` selects one directed path (`process`), a tree with one root (`hierarchy`), or one closed ring (`cycle`). Every label participates. A ring has as many links as labels. The other structures have one fewer link. Dangling, duplicate, and self links fail validation.
+
+`SlideVisualSuggestionSchema` accepts a complete figure reference with alt text or a `kind` of `table`, `diagram`, `code`, or `maths` with a `description` of up to 160 characters. An outline row can omit `layout` or set it to `titleAndContent` when it has a `visualSuggestion`. A retained suggestion calls for that layout when writing the deck. The lecturer can change or remove it first. The suggestion adds no permanent constraint to `checkSlideOutlineConformity`.
+
+Alt text, labels, and descriptions require nonblank single-line strings. Table cells are single-line text. Limits count UTF-16 code units. Place each visual beside or below its text. If it does not fit, move it whole to a continuation page. Never split or clip it or reduce the font below 12 pt. Block export if it still does not fit. Code uses four-column tabs and a four-column hanging indent for soft wraps. Preserve the original text and reject oversize blocks. Generated tables allow at most 1,100 characters across all cells, including the header. The layout measures every row.
+
+An outline suggestion records intent. The finished slide can omit a visual that fails the evidence or layout checks. This does not change the slide’s outline association. Changing the suggestion invalidates only that row in the browser’s finished-slide cache.
+
+Only figures require a segment in the slide or outline row’s `sourceReferences` at schema validation. Lecturers can enter other visuals without references. Generation must cite segments and check the evidence for every kind. The editor sets optional `citationAdded` to `true` only if it added the segment for the figure. Removing the image drops that reference and preserves pre-existing text citations. Deck and section references then reflect the union of slide references. A figure's citation must match a pair there, ignoring UUID case. Show the slide’s references alongside any visual when present. Only the server can verify ownership, asset availability, and support for the content in the cited passages. See [ADR-0015](../architecture/decisions/0015-slide-visuals.md) for these checks and export failures.
+
+Both new fields are optional without defaults. Absent fields preserve existing decks, outlines, and drafts. Older strict readers reject documents containing either field.
 
 ## 4. Semantic Layouts, Aspect Ratio, Controlled Themes & Plain Speaker Notes
 
@@ -338,16 +362,20 @@ Deterministic non-confidential fixtures live under `packages/shared/tests/fixtur
 - **Scenario K**: Invalid single-slide and section replacements exercising all reachable rejection paths without mutating frozen inputs.
 - **Scenario L**: Preview/export compatibility deck (`1` section, `2` slides) testing literal `<tag>` / `a < b` / Unicode / lists / notes alongside rejected math/HTML/table/geometry payloads.
 
-## 9. Shared Preview & Candidate `PptxGenJS` Export Boundaries (Design Evidence Only)
+## 9. Preview and PowerPoint export
 
-Future Module 4 browser preview and PPTX export must consume the **same canonical `SlideDeck`** (`SlideDeck -> browser preview` and `SlideDeck -> PPTX exporter`) rather than maintaining diverging content representations. Concrete color palettes, font stacks, margins, layout bounding boxes, slide masters, and non-blocking text-overflow diagnostics live in future rendering configuration (`DEC-007`), not in `@paperforge/shared`.
+The browser preview and PowerPoint export use the same canonical deck and shared `slidePresentation` layout. Slides without visuals keep the existing text areas, wrapping, and continuation pages. See the [module specification](../modules/04-slide-generator.md) for the current text export path.
 
-Official `PptxGenJS` documentation investigated during `PF-02.6-A` (examining documented capabilities associated with `v4.0.1` — **not** finalized or installed, and live PowerPoint/LibreOffice rendering has **not** been verified; `DEC-007` remains open):
+The following links record the original `PF-02.6` design research for PptxGenJS.
 
 - [PptxGenJS GitHub](https://github.com/gitbrent/PptxGenJS) · [Presentation Options](https://gitbrent.github.io/PptxGenJS/docs/usage-pres-options.html) (`LAYOUT_16x9`) · [Text API](https://gitbrent.github.io/PptxGenJS/docs/api-text.html) (`addText` rich runs, `bold`/`italic`, `bullet`, `{ type: "number" }`) · [Speaker Notes](https://gitbrent.github.io/PptxGenJS/docs/speaker-notes.html) (`addNotes(string)`) · [Masters and Placeholders](https://gitbrent.github.io/PptxGenJS/docs/masters.html) (`defineSlideMaster`) · [Saving](https://gitbrent.github.io/PptxGenJS/docs/usage-saving.html) (`write({ outputType: "nodebuffer" })`).
 
-**Important fidelity boundary (Amendment 3)**: Sharing one canonical `SlideDeck` establishes the architectural basis for semantic consistency, but actual semantic preservation, native PowerPoint editability, speaker-note survival, bullet formatting, and cross-view wrapping/overflow behavior remain future verification obligations under `DEC-007`.
+For visuals, [ADR-0015](../architecture/decisions/0015-slide-visuals.md) specifies visible citations, editable native tables, shapes and equations, and verified source images. Studio and PowerPoint share the page rectangles and theme. Supply the KaTeX measurement callback for maths. Both outputs use the same MathML validation and show source names and locations in a two-line credit with the visual. Missing images, unsupported equations and overflow block download and identify the slide.
 
-## 10. Explicit Exclusions & Deferred Responsibilities
+`slideFigures(document)` returns a verified candidate’s asset descriptor, location, reading and segment citation from the ingestion snapshot. Only figures and charts with direct PNG or JPEG links qualify. Exclude unresolved or auxiliary images, flagged omissions and handwriting, and duplicate images. A page render qualifies only when the entire page is one figure or chart. The server separately verifies ownership and stored bytes on save, image retrieval and export.
+
+`tableLayout` and `diagramLayout` accept a visual and a `VisualRect` in points. They return the measured layout or `undefined` when the visual needs more room at 12 pt. Retry with a whole continuation page before asking the lecturer to shorten it.
+
+## 10. Historical exclusions from PF-02.6
 
 Excluded from `PF-02.6`: actual `PDF`/`DOCX`/`PPTX` extraction (`DEC-002`), OCR, AI outline/deck/regeneration orchestration (`PF-02.7`/Phase 05, `DEC-003`), `/api/v1/slides` HTTP routes, frontend slide editor & browser preview, concrete theme palettes/fonts, `PptxGenJS` installation & `.pptx` export (`DEC-007`), LaTeX/OMML slide math, images/diagrams/charts/tables/video/animations, arbitrary third-party PPTX reconstruction (`DEF-003`), SQLite persistence & transaction atomicity (Phase 03, `DEC-001`), and the canonical `AssessmentSchema` union (`PF-02.8`).

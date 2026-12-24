@@ -171,6 +171,17 @@ export function SlideStrip({
                     next.outlineSlideId !== slide.outlineSlideId
                   )
                     throw new Error("This change does not match the selected slide. Try again.");
+                  if (slide.layout === "titleAndContent" && slide.visual) {
+                    if (next.layout !== "titleAndContent")
+                      throw new Error(
+                        "The rewrite would remove your visual. Try keeping the content layout.",
+                      );
+                    return editableSlide({
+                      ...next,
+                      visual: slide.visual,
+                      sourceReferences: slide.sourceReferences,
+                    });
+                  }
                   return editableSlide(next);
                 }, label);
               }}

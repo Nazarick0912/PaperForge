@@ -20,6 +20,7 @@ import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/wo
 import { Toaster } from "../../components/studio";
 import { UploadProvider } from "../../components/studio/Upload";
 import { mockUploads } from "../../tests/background-uploads";
+import { withVisual } from "./VisualDialog";
 import { restoreParts, writeDeck } from "./writeDeck";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
@@ -1216,6 +1217,107 @@ it("allows confirmation of missing pages after restoring the outline", async () 
   expect(button("Create slides")).toBeEnabled();
 });
 
+it("keeps code and citations across undo, redo, a rewrite and a warned layout change", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  click("Code");
+  const text = "\tif (x < 2) {\n\n  visit();\n}\n";
+  fill("Code", text);
+  click("Insert visual");
+  expect(button("Edit visual")).toBeEnabled();
+  click("Undo");
+  expect(button("Add visual")).toBeEnabled();
+  click("Redo");
+  click("Edit visual");
+  expect(screen.getByLabelText("Code")).toHaveValue(text);
+  click("Cancel");
+  click("Layout");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Two columns" }));
+  expect(screen.getByText(/This removes the visual/)).toBeInTheDocument();
+  click("Cancel");
+  click("Rewrite");
+  click("Add an example");
+  await screen.findByText("A shorter path");
+  click("Keep");
+  await waitFor(() => expect(saved.length).toBeGreaterThan(0));
+  expect(saved.at(-1)!.sections[0]!.slides[0]).toMatchObject({
+    title: "A shorter path",
+    sourceReferences,
+    visual: { kind: "code", block: { type: "codeBlock", text } },
+  });
+});
+it("edits a table, replaces it with a hierarchy and removes the visual", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  expect(button("Insert visual")).toBeDisabled();
+  fill("Header 1", "City");
+  fill("Header 2", "Region");
+  fill("Row 1, column 1", "A");
+  click("Add row");
+  click("Add column");
+  expect(button("Insert visual")).toBeEnabled();
+  click("Remove column 3");
+  click("Remove row 3");
+  click("Insert visual");
+  click("Edit visual");
+  expect(screen.getByLabelText("Row 1, column 1")).toHaveValue("A");
+  click("Diagram");
+  fill("Structure", "hierarchy");
+  fill("Label 1", "Start");
+  fill("Label 2", "Move");
+  fill("Label 3", "End");
+  fill("Parent of label 3", "1");
+  click("Add label");
+  click("Remove label 4");
+  click("Move label 2 down");
+  click("Apply changes");
+  click("Edit visual");
+  expect(screen.getByLabelText("Label 2")).toHaveValue("End");
+  expect(screen.getByLabelText("Parent of label 2")).toHaveValue("2");
+  click("Remove visual");
+  expect(button("Add visual")).toBeEnabled();
+});
+it("explains unsupported formulae before insertion and accepts a fraction", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  click("Maths");
+  fill("LaTeX", "\\hat{x}");
+  expect(screen.getByRole("alert")).toHaveTextContent("accents");
+  expect(button("Insert visual")).toBeDisabled();
+  fill("LaTeX", "\\frac{x}{y}");
+  click("Insert visual");
+  click("Edit visual");
+  expect(screen.getByLabelText("LaTeX")).toHaveValue("\\frac{x}{y}");
+});
+
+it("names the slide and disables download when saved maths fails preflight", async () => {
+  const original = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("slides/" + deckId))
+      return Response.json({
+        ...deck,
+        sections: [
+          {
+            ...deck.sections[0],
+            slides: [
+              {
+                ...slide,
+                visual: { kind: "maths", block: { type: "blockMath", latex: "\\hat{x}" } },
+              },
+            ],
+          },
+        ],
+      });
+    return original(url, init);
+  });
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Export" }));
+  const dialog = await screen.findByRole("dialog", { name: "Export" });
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/Finding a path.*accents/);
+  expect(button("Download")).toBeDisabled();
+  expect(calls("export.pptx")).toHaveLength(0);
+});
+
 function longOutline(...lengths: number[]): SlideOutline {
   let n = 0;
   return {
@@ -1451,3 +1553,177 @@ it.each([
   expect(item.disabled).toBe(full);
   expect(!!screen.queryByText("A deck can have up to 100 slides.")).toBe(full);
 });
+
+it("changes and removes visual suggestions and identifies slides that kept only the text", async () => {
+  const plan = longOutline(2);
+  plan.sections[0]!.slides[0]!.visualSuggestion = {
+    kind: "table",
+    description: "Compare the routes",
+  };
+  const { held } = await draftLong(plan);
+  expect(screen.getByLabelText("Visual description 1")).toHaveValue("Compare the routes");
+  fill("Visual 1", "");
+  expect(screen.queryByLabelText("Visual description 1")).toBeNull();
+  fill("Visual 2", "diagram");
+  fill("Visual description 2", "Trace a path");
+  click("Create slides");
+  await waitFor(() => expect(held).toHaveLength(1));
+  expect(request("generate-deck").outline).toMatchObject({
+    sections: [
+      {
+        slides: [
+          { title: "Point 1" },
+          { visualSuggestion: { kind: "diagram", description: "Trace a path" } },
+        ],
+      },
+    ],
+  });
+  await held[0]!.answer();
+  expect(await screen.findByText(/Visuals could not be verified on slides 2\./)).toBeVisible();
+});
+
+it("invalidates only the changed visual in the finished slides cache", async () => {
+  const outline = longOutline(3);
+  const finished = restoreParts("");
+  const requests: string[][] = [];
+  const run = () =>
+    writeDeck({
+      outline,
+      theme: deck.theme,
+      finished,
+      signal: new AbortController().signal,
+      onWriting: () => {},
+      onFinished: () => {},
+      write: async (part) => {
+        requests.push(part.outline.sections.flatMap((s) => s.slides.map((r) => r.title)));
+        return writeSlides({ outline: part.outline, theme: deck.theme });
+      },
+    });
+  await run();
+  const row = outline.sections[0]!.slides[1]!;
+  row.visualSuggestion = { kind: "code", description: "Show the loop" };
+  await run();
+  delete row.visualSuggestion;
+  await run();
+  expect(requests).toEqual([["Point 1", "Point 2", "Point 3"], ["Point 2"], ["Point 2"]]);
+});
+
+it("preserves a text citation across figure edits and releases a figure-only reference", () => {
+  const slide = {
+    id: slideId,
+    layout: "titleAndContent" as const,
+    title: "Routes",
+    body: "Path",
+    sourceReferences,
+  };
+  const figure = {
+    kind: "figure" as const,
+    citation: { documentId, segmentId },
+    assetId: id(),
+    altText: "Map",
+  };
+  expect(withVisual(withVisual(slide, figure)).sourceReferences).toEqual(sourceReferences);
+  const added = withVisual(slide, { ...figure, citation: { documentId: id(), segmentId: id() } });
+  expect(withVisual(JSON.parse(JSON.stringify(added))).sourceReferences).toEqual(sourceReferences);
+});
+
+it("removes stale section and deck references after a visual change", async () => {
+  const stale = { documentId: id(), segmentId: id() };
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/" + deckId) && init?.method !== "PUT")
+      return Response.json({
+        ...deck,
+        sourceReferences: [...sourceReferences, stale],
+        sections: [{ ...deck.sections[0], sourceReferences: [...sourceReferences, stale] }],
+      });
+    return fallback(url, init);
+  });
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  click("Code");
+  fill("Code", "draw()");
+  click("Insert visual");
+  click("Save");
+  await waitFor(() => expect(saved.length).toBeGreaterThan(0));
+  expect(saved.at(-1)!.sourceReferences).toEqual(sourceReferences);
+  expect(saved.at(-1)!.sections[0]!.sourceReferences).toEqual(sourceReferences);
+});
+
+it.each(["duplicate", "move", "delete", "delete section", "undo removal", "restore from toast"])(
+  "updates slide citations in the same history step on %s",
+  async (action) => {
+    const b = [{ documentId: id(), segmentId: id() }],
+      c = [{ documentId: id(), segmentId: id() }];
+    const second = {
+      ...slide,
+      id: id(),
+      outlineSlideId: undefined,
+      title: "Second",
+      sourceReferences: b,
+    };
+    const third = {
+      ...slide,
+      id: id(),
+      outlineSlideId: undefined,
+      title: "Third",
+      sourceReferences: c,
+    };
+    const firstSection = deck.sections[0]!;
+    const stale = action === "duplicate";
+    const start = {
+      ...deck,
+      sourceReferences: stale ? b : [...sourceReferences, ...b, ...c],
+      sections: [
+        {
+          ...firstSection,
+          slides: [slide, second],
+          sourceReferences: stale ? b : [...sourceReferences, ...b],
+        },
+        { id: id(), title: "Next", slides: [third], sourceReferences: c },
+      ],
+    };
+    const fallback = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, init) =>
+      String(url).endsWith("/" + deckId) && init?.method !== "PUT"
+        ? Response.json(start)
+        : fallback(url, init),
+    );
+    open();
+    if (action === "restore from toast") render(<Toaster />);
+    await screen.findByLabelText("Speaker notes");
+    if (action === "duplicate") click("Duplicate slide");
+    else if (action === "move") {
+      click("Slide 2, Second");
+      fireEvent.keyDown(window, { altKey: true, key: "ArrowDown" });
+    } else {
+      if (action === "delete section") click("Slide 3, Third");
+      click("Delete slide");
+      if (action === "restore from toast") {
+        fill("Speaker notes", "Later edit");
+        fireEvent.click(
+          within(screen.getByText("Slide removed").parentElement!).getByRole("button", {
+            name: "Undo",
+          }),
+        );
+      }
+      if (action === "undo removal") {
+        fireEvent.click(screen.getByTitle("Undo"));
+        fill("Speaker notes", "Restored");
+      }
+    }
+    click("Save");
+    await waitFor(() => expect(saved.length).toBeGreaterThan(0));
+    const result = saved.at(-1)!;
+    const expected =
+      action === "move"
+        ? [sourceReferences, [...c, ...b]]
+        : action === "delete"
+          ? [b, c]
+          : action === "delete section"
+            ? [[...sourceReferences, ...b]]
+            : [[...sourceReferences, ...b], c];
+    expect.soft(result.sections.map((s) => s.sourceReferences)).toEqual(expected);
+    expect(result.sourceReferences).toEqual(expected.flat());
+  },
+);

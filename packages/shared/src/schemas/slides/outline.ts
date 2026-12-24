@@ -3,6 +3,7 @@ import { SourceReferenceListSchema } from "../assessment.js";
 import { SlideThemeIdSchema } from "./content.js";
 import { UuidV4Schema, nonWhitespaceString, normalizeUuid } from "./internal.js";
 import { SlideLayoutKindSchema } from "./layouts.js";
+import { hasVisualEvidence, SlideVisualSuggestionSchema } from "./visual.js";
 
 /** The most slides a new deck can have. Saved decks with more still open. */
 export const MAX_DECK_SLIDES = 100;
@@ -39,26 +40,43 @@ export const SlideGenerationConfigSchema = z
 
 export type SlideGenerationConfig = z.infer<typeof SlideGenerationConfigSchema>;
 
-export const SlideOutlineSlideSchema = z.strictObject({
-  id: UuidV4Schema,
-  title: nonWhitespaceString("Planned slide title must contain non-whitespace content"),
-  summary: nonWhitespaceString(
-    "Planned slide summary must contain non-whitespace content",
-  ).optional(),
-  layout: SlideLayoutKindSchema.optional(),
-  passageSlices: z
-    .array(
-      z.strictObject({
-        documentId: UuidV4Schema,
-        ordinal: z.int().nonnegative(),
-        length: z.int().positive(),
-      }),
-    )
-    .min(1)
-    .max(4)
-    .optional(),
-  sourceReferences: SourceReferenceListSchema,
-});
+export const SlideOutlineSlideSchema = z
+  .strictObject({
+    id: UuidV4Schema,
+    title: nonWhitespaceString("Planned slide title must contain non-whitespace content"),
+    summary: nonWhitespaceString(
+      "Planned slide summary must contain non-whitespace content",
+    ).optional(),
+    layout: SlideLayoutKindSchema.optional(),
+    visualSuggestion: SlideVisualSuggestionSchema.optional(),
+    passageSlices: z
+      .array(
+        z.strictObject({
+          documentId: UuidV4Schema,
+          ordinal: z.int().nonnegative(),
+          length: z.int().positive(),
+        }),
+      )
+      .min(1)
+      .max(4)
+      .optional(),
+    sourceReferences: SourceReferenceListSchema,
+  })
+  .refine(
+    ({ visualSuggestion, layout }) => !visualSuggestion || !layout || layout === "titleAndContent",
+    {
+      path: ["visualSuggestion"],
+      message: "Only title and content slides can have a visual",
+    },
+  )
+  .refine(
+    ({ visualSuggestion, sourceReferences }) =>
+      !visualSuggestion || hasVisualEvidence(visualSuggestion, sourceReferences),
+    {
+      path: ["sourceReferences"],
+      message: "Cite the source segment for the suggested visual on this slide",
+    },
+  );
 
 export type SlideOutlineSlide = z.infer<typeof SlideOutlineSlideSchema>;
 

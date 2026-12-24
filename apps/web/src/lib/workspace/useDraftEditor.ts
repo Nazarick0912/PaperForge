@@ -189,6 +189,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     label: string,
     list: (draft: T) => Item[] | undefined,
     itemId: string,
+    afterChange?: (draft: T) => void,
   ) {
     if (!doc) return;
     const items = list(doc);
@@ -213,6 +214,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     const reviewsBefore = getWorkspace().reviews[id];
     update((draft) => {
       list(draft)?.splice(index, 1);
+      afterChange?.(draft);
     });
     const reviewsAfter = getWorkspace().reviews[id];
     const restoredReviews = Object.fromEntries(
@@ -244,6 +246,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
               removal.position,
             );
             current.splice(at, 0, item);
+            afterChange?.(draft);
           },
           { restoredReviews },
         );

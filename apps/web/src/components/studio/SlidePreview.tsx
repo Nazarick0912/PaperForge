@@ -10,6 +10,7 @@ import {
 import { Fragment, useMemo, useState } from "react";
 
 import { Button } from "./Controls";
+import { VisualPreview, measureEquation } from "./VisualPreview";
 import type { ReactNode } from "react";
 
 const { width, height } = slidePresentation;
@@ -141,7 +142,7 @@ export function SlidePreview({
 }) {
   const supplied = editor?.pages;
   const pages = useMemo(
-    () => supplied ?? slidePresentation.layout(slide, theme),
+    () => supplied ?? slidePresentation.layout(slide, theme, measureEquation),
     [supplied, slide, theme],
   );
   const [current, setCurrent] = useState(0);
@@ -190,6 +191,9 @@ export function SlidePreview({
           </div>
         ))}
       {editor?.text}
+      {page.visual && (
+        <VisualPreview area={page.visual} refs={slide.sourceReferences} theme={theme} />
+      )}
       {number !== undefined && <Footer theme={theme} text={footer} number={number + pageIndex} />}
     </article>
   );

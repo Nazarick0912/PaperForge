@@ -4,7 +4,10 @@ import type { Evidence } from "./slide-evidence.js";
 // coordinates, warning indexes, chart axes or extraction notes as measurements.
 const numberPattern = /(?<![\p{L}\d])[-+−]?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?(?:\s*%)?/gu;
 
-export function measurementSupport(cited: Evidence[], requireMatch = false) {
+export function measurementSupport(
+  cited: { data: Partial<Evidence["data"]> }[],
+  requireMatch = false,
+) {
   if (
     !requireMatch &&
     !cited.some(

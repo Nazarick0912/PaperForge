@@ -16,7 +16,12 @@ import { createErrorResponse } from "../../middleware/errors.js";
 import { readJsonRequest } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import { parseMetadataQuery } from "../../routes/metadata-query.js";
-import { exportSlideDeck, PPTX_MEDIA_TYPE, UnsupportedPptxTextError } from "./pptx-export.js";
+import {
+  exportSlideDeck,
+  PPTX_MEDIA_TYPE,
+  UnsupportedPptxTextError,
+  VisualExportError,
+} from "./pptx-export.js";
 
 export type SlideDeckRepository = ReturnType<
   typeof openLocalPersistence
@@ -65,13 +70,13 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
     if (deck === undefined) return missing(c);
 
     try {
-      const file = await exportSlideDeck(deck);
+      const file = await exportSlideDeck(deck, decks);
       return c.body(file, 200, {
         "Content-Type": PPTX_MEDIA_TYPE,
         "Content-Disposition": `attachment; filename="${exportFilename(deck.title, "pptx")}"`,
       });
     } catch (error) {
-      if (error instanceof UnsupportedPptxTextError) {
+      if (error instanceof UnsupportedPptxTextError || error instanceof VisualExportError) {
         return createErrorResponse(c, 422, "VALIDATION_ERROR", error.message);
       }
       throw error;

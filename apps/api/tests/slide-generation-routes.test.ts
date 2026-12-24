@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { providerTitles } from "../src/modules/slides/provider-titles.js";
 import { createGeminiSlideRefiner } from "../src/modules/slides/gemini-slide-refiner.js";
 import {
   createFreeTierGeminiSlideTransport,
@@ -485,7 +486,7 @@ it("keeps the file-derived title local, removes repeated points and preserves un
       JSON.stringify({ slides: [{ ...contentSlide, title: "An edited title" }, comparison] }),
     );
   const { config, send, app } = setup(undefined, true, transport);
-  const title = "Synthetic cache lesson";
+  const title = "Synthetic Cache_Lesson (2)";
   const result = await send(deckPath, {
     ...consent,
     config: { ...config, title },
@@ -719,4 +720,200 @@ it("retains the single funded attempt on invalid output and refuses a retry", as
   expect(await retry.text()).toContain("one attempt");
   expect(fetcher).toHaveBeenCalledOnce();
   expect(slideUsage()).toMatchObject([{ accountingState: "measured" }]);
+});
+
+it("plans and writes visuals with explicit Gemini consent and preserves them during rewriting", async () => {
+  const diagram = {
+    structure: "process",
+    labels: ["cache", "retrieval"],
+    links: [{ from: 0, to: 1 }],
+  };
+  const transport = vi
+    .fn<GeminiSlideTransport>()
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        sections: [
+          {
+            title: "Caching",
+            slides: [
+              {
+                title: "Reading",
+                layout: "titleAndContent",
+                summary: "Follow the stored values",
+                refs: [1],
+                visual: { kind: "diagram", description: "Retrieving values" },
+              },
+            ],
+          },
+        ],
+      }),
+    )
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        slides: [{ id: 1, points: [first], notes: "Discuss storage", refs: [1], visual: diagram }],
+      }),
+    )
+    .mockResolvedValueOnce(JSON.stringify({ slides: [contentSlide] }))
+    .mockResolvedValueOnce(JSON.stringify({ slides: [{ ...comparison, id: 1, refs: [1] }] }));
+  const { send, config } = setup(undefined, true, transport);
+  const path = "/api/v1/slides/generate-outline";
+  const selected = { ...config, targetSlideCount: 1 };
+  expect((await send(path, { config: selected, mode: "free-tier" })).status).toBe(400);
+  expect(transport).not.toHaveBeenCalled();
+  const outline = SlideOutlineSchema.parse(
+    await (await send(path, { config: selected, ...consent })).json(),
+  );
+  expect(outline.sections[0]!.slides[0]!.visualSuggestion?.kind).toBe("diagram");
+  const deck = SlideDeckSchema.parse(
+    await (
+      await send(deckPath, {
+        outline,
+        sourceReferences: config.sourceReferences,
+        theme: "academic-clean",
+        ...consent,
+      })
+    ).json(),
+  );
+  const slide = deck.sections[0]!.slides[0]!;
+  expect(slide).toMatchObject({ visual: diagram });
+  const revise = (instructions: string) =>
+    send(deckPath, { ...consent, selected: [slide], instructions });
+  expect(await (await revise("Clarify")).json()).toMatchObject([
+    { visual: diagram, sourceReferences: slide.sourceReferences },
+  ]);
+  expect((await revise("Compare")).status).toBe(502);
+});
+
+it("charges only one funded request per action, sizes it and withholds the default file title", async () => {
+  const transport = vi.fn<GeminiSlideTransport>(async ({ contents }) =>
+    JSON.stringify(
+      JSON.parse(contents).slides
+        ? { slides: [{ id: 1, points: [first], notes: "Discuss", refs: [1] }] }
+        : {
+            sections: [
+              {
+                title: "Caching",
+                slides: [
+                  {
+                    layout: "titleAndContent",
+                    title: "Choice",
+                    summary: "Choose an entry",
+                    refs: [1],
+                    visual: { kind: "table", description: "Compare" },
+                  },
+                ],
+              },
+            ],
+          },
+    ),
+  );
+  const { send, config, source } = setup(undefined, false, transport);
+  const title = source.fileName.replace(/\.docx$/, "");
+  const auth = { mode: "funded", sendExtractedText: true };
+  const path = "/api/v1/slides/generate-outline";
+  const outline = SlideOutlineSchema.parse(
+    await (await send(path, { ...auth, config: { ...config, title, targetSlideCount: 1 } })).json(),
+  );
+  outline.sections[0]!.title = title;
+  outline.sections[0]!.slides[0]!.title = title;
+  const body = {
+    ...auth,
+    outline,
+    sourceReferences: config.sourceReferences,
+    theme: "academic-clean",
+  };
+  const deck = SlideDeckSchema.parse(await (await send(deckPath, body)).json());
+  expect(deck.title).toBe(title);
+  expect(deck.sections[0]!.slides[0]).not.toHaveProperty("visual");
+  expect.soft(transport).toHaveBeenCalledTimes(2);
+  for (const [payload] of transport.mock.calls) {
+    expect.soft(payload).toMatchObject({ operation: "deck", slideCount: 1, batchCount: 1 });
+    expect.soft(payload.contents).not.toContain(title);
+  }
+  transport.mockClear();
+  await send(deckPath, { ...body, otherSlides: ["Other"] });
+  await send(path, { ...auth, config: { ...config, title, targetSlideCount: 40 } });
+  expect(transport).not.toHaveBeenCalled();
+});
+
+it("neutralizes cleaned filenames for any selected source without replacing a lecturer title", async () => {
+  const transport = vi.fn<GeminiSlideTransport>(async ({ contents }) =>
+    JSON.stringify(
+      JSON.parse(contents).slides
+        ? { slides: [{ id: 1, points: [first], notes: "Discuss", refs: [1] }] }
+        : {
+            sections: [
+              {
+                title: "Choice",
+                slides: [
+                  {
+                    layout: "titleAndContent",
+                    title: "Choice",
+                    summary: "Choose an entry",
+                    refs: [1],
+                  },
+                ],
+              },
+            ],
+          },
+    ),
+  );
+  const { send, config } = setup(undefined, false, transport);
+  const bytes = buildSimpleDocx(["More cache examples for students."]);
+  const source = extractNativeDocxDocument({
+    fileName: "Private_Second-Lesson.docx",
+    content: bytes,
+  });
+  asTestOwner(local, () => local.persistSourceImport(source, bytes, () => {}));
+  const sourceReferences = [...config.sourceReferences, { documentId: source.id }];
+  const auth = { mode: "funded", sendExtractedText: true };
+  for (const title of [
+    "SYNTHETIC_cache—Lesson (2)",
+    "private Second lesson",
+    "Private.Second-Lesson.DOCX (12)",
+    "New lecturer topic",
+  ]) {
+    transport.mockClear();
+    const outline = SlideOutlineSchema.parse(
+      await (
+        await send("/api/v1/slides/generate-outline", {
+          ...auth,
+          config: { ...config, title, sourceReferences, targetSlideCount: 1 },
+        })
+      ).json(),
+    );
+    outline.sections[0]!.title = "Private Second Lesson (2)";
+    outline.sections[0]!.slides[0]!.title = title;
+    const result = SlideDeckSchema.parse(
+      await (
+        await send(deckPath, { ...auth, outline, sourceReferences, theme: "academic-clean" })
+      ).json(),
+    );
+    expect(result.title).toBe(title);
+    expect(transport).toHaveBeenCalledTimes(2);
+    for (const [payload] of transport.mock.calls) {
+      expect.soft(payload.contents).not.toMatch(/private|synthetic/i);
+      expect
+        .soft(JSON.parse(payload.contents).title)
+        .toBe(title.startsWith("New") ? title : "Slide deck");
+    }
+  }
+});
+
+it("cleans file-derived evidence labels and neighbouring slide titles but preserves numbered sources", () => {
+  const clean = providerTitles(["Example_Chapter2.pdf", "CS1234-SecondTopic-v2.pptx"]);
+  const input = {
+    evidence: [
+      { source: 1, section: "Example Chapter 2 (3)" },
+      { source: "Second topic", section: "Introduction" },
+    ],
+    otherSlides: ["Example-Chapter2.pdf", "Notes on chapter 2"],
+  };
+  expect(JSON.parse(JSON.stringify(input, clean))).toEqual({
+    evidence: [
+      { source: 1, section: "Slide deck" },
+      { source: "Slide deck", section: "Introduction" },
+    ],
+    otherSlides: ["Slide deck", "Notes on chapter 2"],
+  });
 });
