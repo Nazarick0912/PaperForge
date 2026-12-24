@@ -258,7 +258,7 @@ export function QuestionLabels({ current, previous }: { current: Labels; previou
   if (!fields.length) return null;
 
   return (
-    <div className="relative mt-1 text-right font-sans text-[12.5px] leading-snug text-ed-ink-3 print:hidden">
+    <div className="relative mt-1 text-right font-sans text-[12.5px] leading-snug text-ed-ink-3 print:hidden [.ed-original_&]:text-ed-ink-2">
       {fields.map(([field, label]) => {
         const after = capitalize(current[field] ?? "any");
         if (previous && previous[field] !== current[field]) {

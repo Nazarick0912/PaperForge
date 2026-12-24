@@ -259,6 +259,21 @@
   bottom: 8px;
   z-index: 1;
 }
+/* The strip floats over question text during review, so Sources needs its own surface. */
+.ed-item-strip:has(.ed-item-pill[data-phase="review"]) .ed-citation {
+  position: relative;
+  height: 34px;
+  min-height: 0;
+  border-color: var(--color-ed-line-strong);
+  border-radius: 17px;
+  background: var(--color-ed-surface);
+  box-shadow: var(--shadow-ed-paper);
+}
+@media (hover: hover) {
+  .ed-item-strip:has(.ed-item-pill[data-phase="review"]) .ed-citation:hover {
+    background: var(--color-ed-sunken);
+  }
+}
 .ed-item-sources {
   flex: 1;
   min-width: 44px;
@@ -350,7 +365,8 @@
     position: relative;
     min-width: 44px;
   }
-  .ed-item-pill button::after {
+  .ed-item-pill button::after,
+  .ed-item-strip:has(.ed-item-pill[data-phase="review"]) .ed-citation::after {
     content: "";
     position: absolute;
     inset: 50% 0 auto;
