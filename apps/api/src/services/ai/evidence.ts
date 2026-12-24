@@ -14,6 +14,7 @@ import {
   type PackOptions,
 } from "./passage-packing.js";
 import { ServiceError } from "../errors.js";
+import { textExcerpt } from "./operation.js";
 import {
   resolveSourceContext,
   type ResolvedSourceEntry,
@@ -37,6 +38,9 @@ interface IssuedContextRecord {
   readonly gaps: string[];
   readonly rank?: Sources["rankPassages"];
   readonly packed?: boolean;
+  /** The complete selection that packed evidence was sampled from. */
+  readonly full?: SourceContext;
+  readonly budget?: number;
 }
 
 // Only the persisted resolver and its narrowing projection can issue evidence.
@@ -294,11 +298,87 @@ export function preparePilotEvidence(
   return prepareEvidence(context, { ...options, maxWireBytes: 21 * 1024 });
 }
 
+export interface MaterialBlock {
+  source: number;
+  title: string;
+  location?: EvidencePassage["location"];
+  characters: number;
+  opening: string;
+  /** Passage ordinals, both included. */
+  from: number;
+  to: number;
+}
+
+/**
+ * Describes the complete selection behind packed evidence as adjacent blocks of similar size.
+ * Sources that a topic focus ruled out stay out.
+ */
+export function materialBlocks(context: SourceContext, limit = 60) {
+  const packed = requireIssued(context);
+  const { candidates } = requireIssued(packed.full ?? context);
+  const used = new Set(packed.candidates.flat().map((p) => p.source));
+  const passages = candidates.flat().filter((p) => used.has(p.source));
+  const characters = passages.reduce((sum, p) => sum + p.text.length, 0);
+  const sampled = packed.candidates.flat().reduce((sum, p) => sum + p.text.length, 0);
+  const groups: EvidencePassage[][] = [];
+  const target = characters / limit;
+  let size = 0;
+  for (const passage of passages) {
+    const last = groups.at(-1)?.at(-1);
+    const joins =
+      last?.source === passage.source &&
+      size < (last.sectionIndex === passage.sectionIndex ? 2 * target : target);
+    if (!joins) {
+      groups.push([]);
+      size = 0;
+    }
+    groups.at(-1)!.push(passage);
+    size += passage.text.length;
+  }
+  const opening = Math.min(
+    300,
+    Math.floor((packed.budget ?? DEFAULT_EVIDENCE_CHARACTERS) / groups.length),
+  );
+  const blocks = groups.map((group): MaterialBlock => {
+    const first = group[0]!;
+    const last = group.at(-1)!;
+    return {
+      source: first.source,
+      title: [...new Set(group.map((p) => p.section))].join(", ").slice(0, 200),
+      location: first.location && {
+        ...first.location,
+        to: last.location?.to ?? first.location.to,
+      },
+      characters: group.reduce((sum, p) => sum + p.text.length, 0),
+      opening: textExcerpt(first.text, opening),
+      from: first.ordinal,
+      to: last.ordinal,
+    };
+  });
+  return { blocks, characters, complete: sampled >= characters };
+}
+
+/** Packs only the passages of the given blocks, with the whole evidence budget for them. */
+export function blockEvidence(context: SourceContext, blocks: readonly MaterialBlock[]) {
+  const { full, budget } = requireIssued(context);
+  return prepareEvidence(full ?? context, {
+    budget,
+    within: (p) =>
+      blocks.some((b) => b.source === p.source && b.from <= p.ordinal && p.ordinal <= b.to),
+  });
+}
+
+/** The complete authorized selection that packed evidence was sampled from. */
+export function completeSelection(context: SourceContext): SourceContext {
+  return requireIssued(context).full ?? context;
+}
+
 export function prepareEvidence(
   context: SourceContext,
   options: PackOptions & {
     readonly selection?: readonly SourceReference[];
     readonly structuralReferences?: readonly SourceReference[];
+    readonly within?: (passage: EvidencePassage) => boolean;
   } = {},
 ): SourceContext {
   const trusted = requireIssued(context);
@@ -327,10 +407,18 @@ export function prepareEvidence(
       scores.set(id, ranks);
     }
   }
+  const budget = options.budget ?? DEFAULT_EVIDENCE_CHARACTERS;
+  const { within } = options;
+  const entries = trusted.context.sources
+    .map((source, i) => {
+      const all = trusted.candidates[i]!;
+      return { source, all, offered: within ? all.filter(within) : all };
+    })
+    .filter((entry) => entry.offered.length);
   const groups = packPassages(
-    trusted.candidates,
+    entries.map((entry) => entry.offered),
     scores,
-    options.budget ?? DEFAULT_EVIDENCE_CHARACTERS,
+    budget,
     options,
   );
   const sources: ResolvedSourceEntry[] = [];
@@ -338,7 +426,7 @@ export function prepareEvidence(
   const candidates: Candidate[][] = [];
   for (const [index, group] of groups.entries()) {
     if (!group.length) continue;
-    const source = trusted.context.sources[index]!;
+    const { source, all } = entries[index]!;
     const documentId = source.document.id;
     const texts = new Map<string, string>();
     for (const passage of group) {
@@ -351,8 +439,8 @@ export function prepareEvidence(
     });
     const complete =
       source.selectionScope === "document" &&
-      group.length === trusted.candidates[index]!.length &&
-      group.every((p, i) => p.text === trusted.candidates[index]![i]!.text) &&
+      group.length === all.length &&
+      group.every((p, i) => p.text === all[i]!.text) &&
       selectedSegments.length === source.selectedSegments.length;
     if (complete) requestedReferences.push({ documentId });
     else
@@ -374,6 +462,8 @@ export function prepareEvidence(
       originalSelection: trusted.originalSelection,
       gaps: trusted.gaps,
       packed: true,
+      full: trusted.full ?? context,
+      budget,
     },
   );
 }

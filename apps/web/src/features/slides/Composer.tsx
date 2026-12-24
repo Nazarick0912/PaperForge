@@ -1,8 +1,9 @@
 import { GenerationPreview } from "../../components/studio/GenerationPreview";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { CourseField, ScopeConfirmation } from "../../components/studio/Composer";
 import { useLocation, useNavigate } from "react-router";
 import {
+  MAX_DECK_SLIDES,
   SlideDeckSchema,
   SlideOutlineSchema,
   SlideThemeIdSchema,
@@ -13,6 +14,7 @@ import {
 } from "@paperforge/shared";
 import {
   Button,
+  Checkbox,
   Composer,
   Details,
   GenerationProgress,
@@ -30,6 +32,7 @@ import { count } from "../../components/studio/documents";
 import { requestSlideOutline, requestGeneratedDeck, saveSlideDeck } from "../../lib/api/slides";
 import { newDeck, sourceTitle, rememberDoc, toCanonical, useLibrary } from "../../lib/workspace";
 import { outlinePreview, positions } from "./deck";
+import { restoreParts, writeDeck } from "./writeDeck";
 import { Outline } from "./Outline";
 import { ThemePicker } from "./Tools";
 import { SlidePreview } from "../../components/studio/SlidePreview";
@@ -63,7 +66,10 @@ function restoreOutline(raw: string) {
       }
       if (!section.title.trim()) section.title = "Untitled";
     }
-    if (SlideOutlineSchema.safeParse(normalized).success && positions(plan.sections).length <= 24)
+    if (
+      SlideOutlineSchema.safeParse(normalized).success &&
+      positions(plan.sections).length <= MAX_DECK_SLIDES
+    )
       return plan;
   } catch {
     return;
@@ -92,8 +98,15 @@ export function SlidesComposer() {
   const [raw, setRaw] = useEntryState("slideOutline", "");
   const outline = useMemo(() => restoreOutline(fourthYear(raw)), [raw]);
   const [settings, setSettings] = useEntryState("outlineSettings", "");
+  // Drafts from before this setting keep the number they were made with.
+  const [automatic, setAutomatic] = useEntryState(
+    "automaticLength",
+    requested === 8 && !settings.includes('"targetSlideCount":'),
+  );
   const [editing, setEditing] = useEntryState("editing", false);
   const [current, select] = useEntryState("selected", "");
+  const [written, setWritten] = useEntryState("writtenSlides", "");
+  const [writingFrom, setWritingFrom] = useState(1);
   const [pending, setPending] = useEntryState("unsavedDeck", "");
   const deck = useMemo(() => restoreDeck(pending), [pending]);
   const [step, setStep, trigger] = useGenerationTask<"outline" | "deck" | "save">();
@@ -107,7 +120,7 @@ export function SlidesComposer() {
   const config: SlideGenerationConfig = {
     title: title.trim(),
     sourceReferences: details.scope.references,
-    targetSlideCount: requested,
+    targetSlideCount: automatic ? undefined : requested,
     intendedAudience: audience,
     topicFocus: topic.trim() || undefined,
     learningObjectives: goals.length ? goals : undefined,
@@ -126,6 +139,7 @@ export function SlidesComposer() {
     0,
     rows.findIndex((r) => r.slide.id === current),
   );
+  const shown = deck ? positions(deck.sections).length : rows.length || (automatic ? 0 : requested);
   const slide =
     deck?.sections[0]?.slides[0] ??
     outlinePreview(
@@ -172,13 +186,7 @@ export function SlidesComposer() {
               <h2 className="font-semibold">{active ? "Slide " + (index + 1) : "Opening slide"}</h2>
               <Metadata
                 className="text-ed-ink-3"
-                items={[
-                  count(selected.length, "source"),
-                  count(
-                    (deck ? positions(deck.sections).length : rows.length) || requested,
-                    "slide",
-                  ),
-                ]}
+                items={[count(selected.length, "source"), shown > 0 && count(shown, "slide")]}
               />
             </div>
             <SlidePreview
@@ -224,7 +232,9 @@ export function SlidesComposer() {
                   ? "Create slides"
                   : reuse
                     ? "Review outline"
-                    : "Draft " + count(requested, "slide")}
+                    : automatic
+                      ? "Draft outline"
+                      : "Draft " + count(requested, "slide")}
               </Button>
               {!active && (
                 <Button
@@ -256,6 +266,18 @@ export function SlidesComposer() {
         ) : active ? (
           <>
             <h2 className="mb-2 text-xl font-semibold">{count(rows.length, "slide")}</h2>
+            {rows.length >= MAX_DECK_SLIDES && (
+              <p className="text-sm text-ed-ink-2">
+                This is the most a deck can have. Remove a slide to add another.
+              </p>
+            )}
+            {!!active.neededSlideCount && active.neededSlideCount > MAX_DECK_SLIDES && (
+              <p role="note" className="text-sm text-ed-warn">
+                Your sources could fill about {active.neededSlideCount} slides, but a deck can have
+                up to {MAX_DECK_SLIDES}. Some topics are shortened here. Consider splitting the
+                sources into more than one deck.
+              </p>
+            )}
             {details.scope.documents.map(
               (doc) =>
                 doc.gaps.length > 0 && (
@@ -278,14 +300,23 @@ export function SlidesComposer() {
             <SourceField details={details} />
             <Details kind="Slide deck" details={details} disabled={!!step}>
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
-                <span className="font-medium">Slide count</span>
-                <Stepper
-                  label="Slide count"
-                  value={requested}
-                  min={1}
-                  max={24}
-                  onChange={setCount}
-                />
+                <div>
+                  <span className="font-medium">Slide count</span>
+                  <Checkbox
+                    label={`Automatic · up to ${MAX_DECK_SLIDES} slides`}
+                    checked={automatic}
+                    onChange={(e) => setAutomatic(e.target.checked)}
+                  />
+                </div>
+                {!automatic && (
+                  <Stepper
+                    label="Slide count"
+                    value={requested}
+                    min={1}
+                    max={MAX_DECK_SLIDES}
+                    onChange={setCount}
+                  />
+                )}
               </div>
               <Select
                 label="Audience"
@@ -323,7 +354,11 @@ export function SlidesComposer() {
           title="Drafting outline"
           sources={selected.map(sourceTitle)}
           steps={[
-            { id: "outline", label: "Planning " + count(requested, "slide"), state: "active" },
+            {
+              id: "outline",
+              label: "Planning " + (automatic ? "the slides" : count(requested, "slide")),
+              state: "active",
+            },
           ]}
           run={async (signal) => ({
             outline: await requestSlideOutline(config, signal),
@@ -333,6 +368,7 @@ export function SlidesComposer() {
           onComplete={({ outline, signature }) => {
             setRaw(JSON.stringify(outline));
             setSettings(signature);
+            setWritten("");
             select("");
             editOutline(true);
             close();
@@ -349,7 +385,11 @@ export function SlidesComposer() {
             step === "deck"
               ? [
                   { id: "outline", label: "Outline approved", state: "done" },
-                  { id: "deck", label: "Writing slides and speaker notes", state: "active" },
+                  {
+                    id: "deck",
+                    label: "Writing " + count(positions(outline!.sections).length, "slide"),
+                    state: "active",
+                  },
                   { id: "save", label: "Save to Slides", state: "next" },
                 ]
               : undefined
@@ -360,21 +400,38 @@ export function SlidesComposer() {
               <GenerationPreview
                 slides
                 title={config.title}
-                rows={positions(outline.sections).map((row) => row.slide.title)}
+                rows={positions(outline.sections)
+                  .slice(writingFrom - 1)
+                  .map((row) => row.slide.title)}
               />
             )
           }
-          run={async (signal, { saving }) => {
+          run={async (signal, { working, saving }) => {
             let generated = deck;
             if (!generated) {
-              generated = await requestGeneratedDeck(
-                { ...outline!, title: config.title },
+              const plan = { ...outline!, title: config.title };
+              const finished = restoreParts(written);
+              generated = await writeDeck({
+                outline: plan,
                 theme,
-                config.sourceReferences,
+                finished,
+                write: (part) =>
+                  requestGeneratedDeck(
+                    part.outline,
+                    part.otherSlides,
+                    theme,
+                    config.sourceReferences,
+                    signal,
+                  ),
+                onWriting(from, label) {
+                  setWritingFrom(from);
+                  working(label);
+                },
+                onFinished: () => setWritten(JSON.stringify([...finished])),
                 signal,
-              );
-              signal.throwIfAborted();
+              });
               details.setCourse(courseCode.trim());
+              setWritten("");
               setPending(JSON.stringify(generated));
             }
             if (step === "deck") saving("Saving to Slides");

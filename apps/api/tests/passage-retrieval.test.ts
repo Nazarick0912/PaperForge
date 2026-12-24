@@ -299,7 +299,7 @@ it.each([true, false])(
     );
     const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
     const all = evidencePassages(prepareEvidence(scope));
-    const slides = Array.from({ length: 24 }, (_, i) => {
+    const slides = Array.from({ length: 12 }, (_, i) => {
       const cited = all.slice(i * 4, i * 4 + 4);
       return {
         id: randomUUID(),

@@ -836,7 +836,7 @@ describe("deterministic slide generation", () => {
     const instructionalSources = resolve(first, second);
     await expect(
       generator.generateSlideOutline({
-        config: { ...slideConfig, targetSlideCount: 25 },
+        config: { ...slideConfig, targetSlideCount: 101 },
         instructionalSources,
       }),
     ).rejects.toMatchObject({ code: "INVALID_INPUT" });

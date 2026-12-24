@@ -4,6 +4,11 @@ import { SlideThemeIdSchema } from "./content.js";
 import { UuidV4Schema, nonWhitespaceString, normalizeUuid } from "./internal.js";
 import { SlideLayoutKindSchema } from "./layouts.js";
 
+/** The most slides a new deck can have. Saved decks with more still open. */
+export const MAX_DECK_SLIDES = 100;
+/** The most slides one generation request writes. Longer decks use several requests. */
+export const MAX_SLIDES_PER_REQUEST = 12;
+
 export const SlideGenerationConfigSchema = z
   .strictObject({
     title: nonWhitespaceString("Slide presentation title must contain non-whitespace content"),
@@ -102,6 +107,8 @@ export const SlideOutlineSchema = z
       "Intended audience must contain non-whitespace content",
     ).optional(),
     sourceReferences: SourceReferenceListSchema,
+    /** Set when the sources could fill more slides than one deck allows. */
+    neededSlideCount: z.int().positive().optional(),
     sections: z
       .array(SlideOutlineSectionSchema)
       .min(1, "Slide outline must contain at least one section"),

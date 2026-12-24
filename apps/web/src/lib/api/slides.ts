@@ -14,6 +14,9 @@ import {
 import { metadataQuery, apiDownload, apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
 import { ApiClientError } from "./errors";
 
+// A long outline takes several model calls. The server stops after 600 seconds.
+const OUTLINE_TIMEOUT_MS = 610_000;
+
 export type SlideAiMode = "funded" | "free-tier" | "openai-compatible";
 
 function deckPath(id: string) {
@@ -71,12 +74,14 @@ export function requestSlideOutline(config: SlideGenerationConfig, signal: Abort
     body: config,
     schema: SlideOutlineSchema,
     signal,
-    timeoutMs: COMPATIBLE_MODEL_TIMEOUT_MS,
+    timeoutMs: OUTLINE_TIMEOUT_MS,
   });
 }
 
+/** Writes the slides in `outline`, which can be part of a longer deck. */
 export function requestGeneratedDeck(
   outline: SlideOutline,
+  otherSlides: string[],
   theme: SlideThemeId,
   sourceReferences: readonly SourceReference[],
   signal: AbortSignal,
@@ -85,7 +90,7 @@ export function requestGeneratedDeck(
     path: "/api/v1/slides/generate-deck",
     method: "POST",
     headers: SLIDE_AUTHORING_HEADERS,
-    body: { outline, theme, sourceReferences },
+    body: { outline, otherSlides, theme, sourceReferences },
     schema: SlideDeckSchema,
     signal,
     timeoutMs: COMPATIBLE_MODEL_TIMEOUT_MS,
