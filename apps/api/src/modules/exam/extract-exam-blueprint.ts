@@ -15,6 +15,7 @@ import {
   beginBlueprintExtractionOperation,
   endBlueprintExtractionOperation,
   resolveVerifiedExtractionTrust,
+  usesCompatibleBlueprintModel,
 } from "../../services/ai/gemini-blueprint.js";
 import type { ExamBlueprintExtractor } from "../../services/ai/index.js";
 import { inferPresentationProfile } from "../../services/ai/infer-presentation-profile.js";
@@ -87,6 +88,7 @@ export function createExamBlueprintExtraction(
         },
       },
       options?.allowSupplementalEvidence,
+      usesCompatibleBlueprintModel(extractor),
     );
     const initialEvidence = prepareStructuralEvidence(structuralSources);
     const segments = presentationSegments(initialEvidence, ingestion);

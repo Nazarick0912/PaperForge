@@ -1196,10 +1196,11 @@ export function createLiveBlueprintExtractionController(
         }
 
         if (error.code === "INVALID_OUTPUT") {
+          console.warn(`[api] Past-paper structure extraction failed: ${rawMessage}`);
           throw new LiveBlueprintExtractionHttpError(
             422,
             "HTTP_ERROR",
-            `Gemini returned an invalid or truncated blueprint response (${rawMessage}). No partial blueprint was accepted and no automatic retry was performed.`,
+            "Couldn't read this paper's structure. No automatic retry was performed. Set up sections manually.",
           );
         }
 

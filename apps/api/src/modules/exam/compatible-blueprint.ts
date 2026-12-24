@@ -4,7 +4,10 @@ import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
 import { createCompatibleBlueprintExtractor } from "../../services/ai/gemini-blueprint.js";
 import { GEMINI_BLUEPRINT_PROMPT_VERSION } from "../../services/ai/gemini-blueprint-prompt.js";
 import { GEMINI_BLUEPRINT_SCHEMA_VERSION } from "../../services/ai/gemini-blueprint-response.js";
-import type { StructuredModelClient } from "../../services/ai/structured-model.js";
+import {
+  StructuredModelError,
+  type StructuredModelClient,
+} from "../../services/ai/structured-model.js";
 import { ServiceError } from "../../services/errors.js";
 import { createExamBlueprintExtraction } from "./extract-exam-blueprint.js";
 import {
@@ -20,6 +23,36 @@ interface Entry {
   createdAtMs: number;
   saving: boolean;
   savedDraftId?: string;
+}
+
+// Lecturers see these. The technical reason goes to the server log.
+function plainFailure(error: ServiceError, timedOut: boolean) {
+  const manual = " or set up sections manually.";
+  // The browser treats 408 as an unknown outcome. Nothing was staged, so a timeout is a failure.
+  if (timedOut)
+    return new HttpError(503, "HTTP_ERROR", "Reading this paper took too long. Try again" + manual);
+  switch (error.code) {
+    case "CANCELLED":
+      return new HttpError(408, "HTTP_ERROR", "Reading this paper was cancelled.");
+    case "PROVIDER_UNAVAILABLE":
+      return new HttpError(
+        503,
+        "HTTP_ERROR",
+        "The AI service is not available right now. Try again later" + manual,
+      );
+    case "INVALID_OUTPUT":
+      return new HttpError(
+        422,
+        "HTTP_ERROR",
+        "Couldn't read this paper's structure. Try again" + manual,
+      );
+    default:
+      return new HttpError(
+        422,
+        "HTTP_ERROR",
+        "This file can't be used to read a structure. Try another copy of the paper" + manual,
+      );
+  }
 }
 
 export function createCompatibleBlueprintController(
@@ -127,11 +160,13 @@ export function createCompatibleBlueprintController(
         return result;
       } catch (error) {
         if (!(error instanceof ServiceError) || error.code === "INTERNAL_ERROR") throw error;
-        throw new HttpError(
-          error.code === "CANCELLED" ? 408 : error.code === "PROVIDER_UNAVAILABLE" ? 503 : 422,
-          "HTTP_ERROR",
-          error.message,
+        console.warn(
+          `[api] Past-paper structure extraction failed (${error.code}): ${error.message}`,
         );
+        const timedOut =
+          (error instanceof StructuredModelError && error.reason === "timeout") ||
+          (error.code === "CANCELLED" && deadline.aborted && !input.signal?.aborted);
+        throw plainFailure(error, timedOut);
       } finally {
         active = undefined;
       }

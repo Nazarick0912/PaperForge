@@ -620,7 +620,7 @@ export function evaluatePersistedDraftConfirmation(
           category: "review",
           findingKey,
           ...(issue.targetId !== undefined ? { targetId: issue.targetId } : {}),
-          message: `Resolve blocking extraction finding (${issue.code}): ${issue.message}`,
+          message: `Resolve this finding: ${issue.message}`,
         });
       } else if (decision.contextFingerprint !== currentFingerprint) {
         outdatedBlockingCount += 1;
@@ -629,7 +629,7 @@ export function evaluatePersistedDraftConfirmation(
           category: "review",
           findingKey,
           ...(issue.targetId !== undefined ? { targetId: issue.targetId } : {}),
-          message: `Re-verify blocking finding (${issue.code}) because its targeted draft section/question changed after the previous review.`,
+          message: `Check this finding again. Its section or question changed after your review: ${issue.message}`,
         });
       } else {
         resolvedBlockingCount += 1;

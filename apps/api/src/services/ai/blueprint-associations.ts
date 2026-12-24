@@ -579,6 +579,7 @@ export interface AliasResolutionLike {
 
 export interface ProviderStatedTotalLink {
   readonly statedTotal: StatedMarkTotal;
+  readonly allocationChecked?: boolean;
   readonly alias: AliasResolutionLike;
   readonly excerpt: string;
 }
@@ -769,7 +770,7 @@ export function verifyProviderGroupAssociations(
     candidateSectionKeyCounts.set(key, (candidateSectionKeyCounts.get(key) ?? 0) + 1);
   }
 
-  const claimedGroupTotals = new Map<string, { ownerId: string; segmentId: string }>();
+  const claimedGroupTotals = new Map<string, string>();
 
   const blockIssue = (
     targetId: string,
@@ -813,7 +814,7 @@ export function verifyProviderGroupAssociations(
       );
       blockIssue(
         section.id,
-        "Verify section evidence: an alias belongs to a different source section.",
+        "Verify this section. Some of it comes from a different section of the paper.",
         badAlias,
       );
     }
@@ -928,7 +929,7 @@ export function verifyProviderGroupAssociations(
         ) {
           blockIssue(
             item.id,
-            "Verify item association: label evidence alias does not match the claimed question.",
+            "Verify this question. The label cited for it belongs to a different question.",
             item.labelAlias,
             item.labelExcerpt,
           );
@@ -1044,7 +1045,7 @@ export function verifyProviderGroupAssociations(
       ) {
         blockIssue(
           item.id,
-          "Verify group association: label evidence alias does not match the claimed source question.",
+          "Verify this question and its parts. The label cited for it belongs to a different question.",
           item.labelAlias,
           item.labelExcerpt,
         );
@@ -1094,7 +1095,7 @@ export function verifyProviderGroupAssociations(
           continue;
         }
         const priorClaim = claimedGroupTotals.get(totalOccurrenceKey);
-        if (priorClaim && priorClaim.ownerId !== item.id) {
+        if (!totalLink.allocationChecked && priorClaim && priorClaim !== item.id) {
           blockIssue(
             item.id,
             "Verify a printed total duplicated from another question group.",
@@ -1102,14 +1103,14 @@ export function verifyProviderGroupAssociations(
             totalLink.excerpt,
           );
           blockIssue(
-            priorClaim.ownerId,
+            priorClaim,
             "Verify a printed total claimed by multiple question groups.",
             totalLink.alias,
             totalLink.excerpt,
           );
           continue;
         }
-        claimedGroupTotals.set(totalOccurrenceKey, { ownerId: item.id, segmentId: segId });
+        claimedGroupTotals.set(totalOccurrenceKey, item.id);
         acceptedGroupTotals.push(totalLink.statedTotal);
         acceptedGroupTotalLinks.push(totalLink);
       }
@@ -1263,7 +1264,7 @@ export function verifyProviderGroupAssociations(
           } else if (totalLink.alias.isSupplemental) {
             const totalOccurrenceKey = `${segId}::${totalLink.statedTotal.marksHundredths}::${totalLink.statedTotal.basis}`;
             const priorClaim = claimedGroupTotals.get(totalOccurrenceKey);
-            if (priorClaim && priorClaim.ownerId !== subGroup.id) {
+            if (!totalLink.allocationChecked && priorClaim && priorClaim !== subGroup.id) {
               blockIssue(
                 subGroup.id,
                 "Verify a subgroup total duplicated from another group.",
@@ -1272,7 +1273,7 @@ export function verifyProviderGroupAssociations(
               );
               continue;
             }
-            claimedGroupTotals.set(totalOccurrenceKey, { ownerId: subGroup.id, segmentId: segId });
+            claimedGroupTotals.set(totalOccurrenceKey, subGroup.id);
             acceptedSubTotals.push(totalLink.statedTotal);
             acceptedSubTotalLinks.push(totalLink);
           } else {
