@@ -31,7 +31,7 @@ export interface SlideRequest<T, R> {
   input: object;
   /** How often to ask again after an unusable answer. */
   retries: number;
-  convert: (answer: T, canRetry: boolean) => R;
+  convert: (answer: T, canRetry: boolean) => R | Promise<R>;
   /** One optional correction for a valid answer. Keep it if the correction is unusable. */
   suggest?: (answer: T) => string | undefined;
 }
@@ -70,7 +70,7 @@ export function createSlideRequest(model: StructuredModelClient | undefined) {
         }
         const parsed = schema.safeParse(answer);
         if (!parsed.success) invalid("invalid slide content");
-        const result = convert(parsed.data, attempt < retries);
+        const result = await convert(parsed.data, attempt < retries);
         if (attempt >= retries || fallback !== undefined) return result;
         const suggestion = suggest?.(parsed.data);
         if (!suggestion) return result;

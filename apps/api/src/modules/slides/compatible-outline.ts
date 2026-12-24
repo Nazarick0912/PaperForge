@@ -14,6 +14,7 @@ import {
   materialBlocks,
   uniqueEvidenceReferences,
 } from "../../services/ai/evidence.js";
+import { checkGenerationCancellation } from "../../services/ai/operation.js";
 import { describePassage, questionTargets } from "../../services/ai/passage-packing.js";
 import { passageSlice } from "../../services/ai/slide-generation.js";
 import { ServiceError } from "../../services/errors.js";
@@ -69,6 +70,7 @@ const planSchema = z.strictObject({
     .max(MAX_SECTIONS),
 });
 type Plan = z.infer<typeof planSchema>["sections"][number];
+type Group = { section: Plan; sectionNumber: number; slides: number }[];
 
 const ROW_RULES = [
   "Cite 1 to 4 supporting evidence IDs in refs on every slide. Use plain text without markup or bullet symbols.",
@@ -91,31 +93,39 @@ export function shareSlides(needs: number[], slides: number) {
   return shares;
 }
 
-async function inPairs<T, R>(
-  items: T[],
+async function inPairs(
+  groups: Group[],
   signal: AbortSignal | undefined,
-  run: (item: T, signal: AbortSignal) => Promise<R>,
+  run: (
+    group: Group,
+    signal: AbortSignal,
+    previous: Promise<DistinctPart> | undefined,
+  ) => Promise<DistinctPart>,
 ) {
   const failure = new AbortController();
   const linked = AbortSignal.any([failure.signal, ...(signal ? [signal] : [])]);
-  const results: R[] = [];
-  let next = 0;
-  async function work() {
-    while (!linked.aborted && next < items.length) {
-      const i = next++;
-      results[i] = await run(items[i]!, linked);
-    }
+  const results: Promise<DistinctPart>[] = [];
+  for (const group of groups) {
+    const previous = results.at(-1);
+    const slot = results.at(-2);
+    results.push(
+      (async () => {
+        await slot;
+        checkGenerationCancellation(linked);
+        return run(group, linked, previous);
+      })(),
+    );
   }
   try {
-    await Promise.all([work(), work()]);
+    return await Promise.all(results);
   } catch (error) {
     failure.abort();
     throw error;
   }
-  return results;
 }
 
 type Section = Omit<SlideOutlineSection, "id" | "sourceReferences">;
+type DistinctPart = { sections: Section[]; seen: ReadonlySet<string> };
 
 function planRows(rows: z.infer<typeof rowSchema>[], passages: Passages) {
   return rows.map(({ refs, ...row }) => ({
@@ -164,9 +174,11 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
           )
         : undefined;
 
-    // Only accepted parts reserve titles. A failed attempt must not conflict with its correction.
-    let accepted = new Set<string>();
-    function distinct(sections: Section[], canRetry: boolean) {
+    function distinct(
+      sections: Section[],
+      canRetry: boolean,
+      accepted?: ReadonlySet<string>,
+    ): DistinctPart {
       const seen = new Set(accepted);
       let position = 0;
       const repeats: number[] = [];
@@ -175,15 +187,12 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
           ...section,
           slides: section.slides.filter((row) => {
             position++;
-            const heading = normalize(row.title);
-            const pair = JSON.stringify([heading, normalize(row.summary ?? "")]);
-            const content = row.layout === "titleAndContent" || row.layout === "twoColumn";
-            if (seen.has(pair) || (content && seen.has(heading))) {
+            const pair = JSON.stringify([normalize(row.title), normalize(row.summary ?? "")]);
+            if (seen.has(pair)) {
               repeats.push(position);
               return false;
             }
             seen.add(pair);
-            if (content) seen.add(heading);
             return true;
           }),
         }))
@@ -192,15 +201,20 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
         invalid(
           "repeated slides at positions " +
             repeats.join(", ") +
-            ". Give each a distinct title and teaching point, including across parts",
+            ". Give each its own teaching point, including across parts",
         );
       if (repeats.length && targetSlideCount)
         throw new ServiceError(
           "INVALID_OUTPUT",
           "These sources support fewer distinct slides. Try a lower count or Automatic.",
         );
-      accepted = seen;
-      return kept;
+      return { sections: kept, seen };
+    }
+
+    function checkCover(sections: Section[]) {
+      checkOpening(sections);
+      const opening = sections[0]!.slides[0]!;
+      if (opening.layout === "title") opening.title = title;
     }
 
     async function planTogether() {
@@ -243,9 +257,9 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
               learningObjectives: objectives(section.objectives),
               slides: planRows(section.slides, passages),
             }));
-            checkOpening(sections);
+            checkCover(sections);
             return {
-              sections: distinct(sections, canRetry),
+              sections: distinct(sections, canRetry).sections,
               neededSlideCount:
                 answer.neededSlideCount && answer.neededSlideCount > MAX_DECK_SLIDES
                   ? answer.neededSlideCount
@@ -313,7 +327,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
         signal,
       );
       const { sections: plan, needed, shares } = allocation;
-      const groups: { section: Plan; sectionNumber: number; slides: number }[][] = [];
+      const groups: Group[] = [];
       plan.forEach((section, i) => {
         const group = groups.at(-1);
         const part = { section, sectionNumber: i + 1, slides: shares[i]! };
@@ -321,7 +335,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
           group.push(part);
         else groups.push([part]);
       });
-      const parts = await inPairs(groups, signal, async (group, linked) => {
+      const parts = await inPairs(groups, signal, (group, linked, previous) => {
         const opens = group === groups[0];
         const wanted = total(group.map((part) => part.slides)) + Number(opens);
         const ids = new Set(group.flatMap((part) => part.section.material));
@@ -356,7 +370,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
               evidence: describeEvidence(passages),
             },
             retries: RETRIES,
-            convert(answer, canRetry) {
+            async convert(answer, canRetry) {
               if (answer.sections.length !== group.length)
                 invalid(`${answer.sections.length} sections instead of ${group.length}`);
               const count = total(answer.sections.map((section) => section.slides.length));
@@ -377,15 +391,16 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
                   ),
                 };
               });
-              if (opens) checkOpening(sections);
-              return distinct(sections, canRetry);
+              if (opens) checkCover(sections);
+              const accepted = await previous;
+              return distinct(sections, canRetry, accepted?.seen);
             },
           },
           linked,
         );
       });
       return {
-        sections: parts.flat(),
+        sections: parts.flatMap((part) => part.sections),
         neededSlideCount: needed > MAX_DECK_SLIDES ? needed : undefined,
       };
     }
@@ -402,7 +417,6 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
     if (drafted.length === 1 && drafted[0]!.slides.length === 1 && opening.layout === "title")
       opening.layout = "titleAndContent";
     checkOpening(drafted);
-    if (opening.layout === "title") opening.title = title;
     const cite = (items: { sourceReferences: SourceReference[] }[]) =>
       uniqueEvidenceReferences(items.flatMap((item) => item.sourceReferences));
     const sections = drafted.map((section) => ({
