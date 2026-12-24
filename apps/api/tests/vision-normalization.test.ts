@@ -218,6 +218,7 @@ function readPage(
   native: string[],
   reading: Partial<VisualExtractionPayloadV2>,
   textLayer: "digital" | "scan" | "mixed" = "scan",
+  secondPage: string[] = [],
 ) {
   const { doc, jobId, target } = buildNativeMixedDoc();
   const provenance = makePageProvenance(1);
@@ -239,6 +240,16 @@ function readPage(
     segmentId: id,
     provenance,
   }));
+  for (const text of secondPage) {
+    const id = randomUUID();
+    doc.segments.push({ id, text, locator: { kind: "pdf-page", pageNumber: 2 } });
+    doc.ingestion!.segmentEvidence.push({
+      kind: "text",
+      origin: "native",
+      segmentId: id,
+      provenance: makePageProvenance(2),
+    });
+  }
   const page = { ...target, visualAsset: asset, expectedProvenance: provenance };
   const document = normalizeHybridPdfDocument({
     pdfPages: [{ pageNumber: 1, textLayer }],
@@ -484,6 +495,84 @@ it.each([
   expect(document.segments.filter((s) => doc.segments.some((n) => n.id === s.id))).toEqual(
     doc.segments,
   );
+});
+
+it.each([
+  {
+    native: ["7. Stem", "A", "B"],
+    reading: ["7. Stem", "C"],
+    expected: ["7. Stem", "A", "B", "C"],
+    term: "Stem",
+  },
+  {
+    native: ["A", "B", "8. Next"],
+    reading: ["7. Stem", "8. Next"],
+    expected: ["A", "B", "7. Stem", "8. Next"],
+    term: "Next",
+  },
+])("flags skipped choices at the page edge in $native", ({ native, reading, expected, term }) => {
+  const { document, understanding } = readPage(native, { newlyRecoveredText: reading });
+  expect(checkOutputs(document, term).split("\n")).toEqual(expected);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [
+      { code: "order", severity: "gap", message: expect.stringContaining("reading order") },
+    ],
+  });
+});
+
+it.each([
+  { margin: ["1"], secondPage: [] },
+  { margin: ["Repeated footer", "1"], secondPage: ["8. Next", "Repeated footer", "2"] },
+])(
+  "keeps recovered choices ahead of $margin without an order warning",
+  ({ margin, secondPage }) => {
+    const { document, understanding, doc } = readPage(
+      ["7. Stem", ...margin],
+      { newlyRecoveredText: ["7. Stem", "C"] },
+      "digital",
+      secondPage,
+    );
+    const firstFooter = document.segments.findIndex((s) => s.id === doc.segments[1]!.id);
+    const recovered = document.ingestion!.segmentEvidence.findIndex(
+      (e) => e.kind === "text" && e.recoveredText === "C",
+    );
+    expect(recovered).toBeGreaterThan(0);
+    expect(recovered).toBeLessThan(firstFooter);
+    expect(checkOutputs(document, "Stem").split("\n")).toEqual([
+      "7. Stem",
+      "C",
+      ...secondPage.slice(0, 1),
+    ]);
+    expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+  },
+);
+
+it("keeps a recovered line after skipped choices and before the repeated footer", () => {
+  const { document, understanding, doc } = readPage(
+    ["7. Stem", "A", "B", "Repeated footer", "1"],
+    { newlyRecoveredText: ["7. Stem", "C"] },
+    "digital",
+    ["8. Next", "Repeated footer", "2"],
+  );
+  expect(checkOutputs(document, "Stem").split("\n")).toEqual(["7. Stem", "A", "B", "C", "8. Next"]);
+  const footer = document.segments.findIndex((s) => s.id === doc.segments[3]!.id);
+  expect(document.ingestion!.segmentEvidence[footer - 1]).toMatchObject({ recoveredText: "C" });
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "order" }],
+  });
+});
+
+it("ignores a repeated byline before the first native match", () => {
+  const { document, understanding } = readPage(
+    ["Prepared by faculty", "A. Mercury"],
+    { newlyRecoveredText: ["7. Stem", "A. Mercury"] },
+    "digital",
+    ["Prepared by faculty", "8. Next"],
+  );
+  expect(checkOutputs(document, "Stem").split("\n")).toEqual(["7. Stem", "A. Mercury", "8. Next"]);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
 });
 
 it("puts a recovered choice after skipped native choices and flags the gap", () => {

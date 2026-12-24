@@ -153,6 +153,15 @@ function linesByLocation(document: SourceDocument, count: number) {
   return groups;
 }
 
+// Use the same page numbers, repeated margins and numeric choices for
+// reading-order decisions as for search and generation.
+export function bodySegmentIds(document: SourceDocument) {
+  const groups = linesByLocation(document, pageOrSlideCount(document)?.count ?? 0);
+  const ids = new Set<string>();
+  for (const lines of groups.values()) for (const line of lines) ids.add(line.id);
+  return ids;
+}
+
 const paperTitle =
   /^(?:(?:midterm|final)\s+)?(?:test|quiz|paper|exam(?:ination)?)\s+\d+\b|^exam(?:ination)?(?:\s+paper)?$|(?:^|\s)(?:final|midterm)\s+(?:exam(?:ination)?|paper|test)$/iu;
 const paperHeading =

@@ -51,6 +51,7 @@ import {
   PARTIALLY_READ_PREFIX,
 } from "../source-markers.js";
 import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
+import { bodySegmentIds } from "../understanding/builder.js";
 import { excludeHandwriting, handwritingFilter } from "./handwriting.js";
 import { COMPATIBLE_PROMPT_VERSION_V2, DECORATION_ONLY } from "./prompt-v2.js";
 import { z } from "zod";
@@ -224,6 +225,7 @@ function applyReadingOrder(
   evidence: SourceSegmentEvidence[],
   indices: number[],
   readings: readonly VisualReading[],
+  body: ReadonlySet<string>,
 ) {
   const native = indices.filter((i) => evidence[i]!.origin === "native");
   const repair = interleaved(
@@ -292,36 +294,36 @@ function applyReadingOrder(
     );
   // Keep native order unless a complete repair is justified. Only insert new
   // lines next to anchors from their own crop. Echoes remain available as evidence.
-  const first = new Map<VisualReading, number>();
-  const previous = new Map<VisualReading, number>();
   const anchors = new Set(print.map((m) => m.rank));
-  // A partial reading cannot tell us where a new line belongs among
-  // skipped native lines. Keep those lines together before the new one.
   const matched = new Set(print.map((m) => m.index));
-  const gapEnd = new Map<number, number>();
-  const skipped = native.filter((i) => !matched.has(i));
-  for (const [i, m] of print.entries()) {
-    const prev = print[i - 1];
-    if (!prev || prev.reading !== m.reading) first.set(m.reading, m.index);
-    else if (skipped.some((index) => index > prev.index && index < m.index))
-      gapEnd.set(prev.index, m.index);
-  }
+  const skipped = native.filter((i) => !matched.has(i) && body.has(segments[i]!.id)).reverse();
+  let cursor = 0;
   let uncertain = false;
   const before = new Map<number, number[]>();
   const after = new Map<number, number[]>();
   const inserted = new Set<number>();
   for (const m of ordered) {
     if (m.item.origin === "native") {
-      previous.set(m.reading, m.index);
+      cursor++;
       continue;
     }
     if (anchors.has(m.rank)) continue;
-    const preceding = previous.get(m.reading);
-    const end = preceding === undefined ? undefined : gapEnd.get(preceding);
-    const anchor = end ?? preceding ?? first.get(m.reading);
-    if (anchor === undefined) continue;
-    uncertain ||= end !== undefined;
-    const side = preceding === undefined || end !== undefined ? before : after;
+    const previous = print[cursor - 1];
+    const next = print[cursor];
+    const start = previous?.reading === m.reading ? previous.index : undefined;
+    const end = next?.reading === m.reading ? next.index : undefined;
+    if (start === undefined && end === undefined) continue;
+    // Page edges are open gaps. Keep skipped content together, stopping
+    // before any footer and ignoring lines outside this crop.
+    const lastSkipped = skipped.find((i) => {
+      if ((start !== undefined && i <= start) || (end !== undefined && i >= end)) return false;
+      const p = evidence[i]!.provenance;
+      return p.kind === "pdf" && overlaps(p.bounds, m.reading.bounds);
+    });
+    uncertain ||= lastSkipped !== undefined;
+    const useNext = end !== undefined && (start === undefined || lastSkipped !== undefined);
+    const anchor = useNext ? end : (lastSkipped ?? start!);
+    const side = useNext ? before : after;
     const group = side.get(anchor) ?? [];
     group.push(m.index);
     side.set(anchor, group);
@@ -2352,9 +2354,19 @@ export function normalizeHybridDocument(
     indices.push(index);
     indicesByGroup.set(group, indices);
   });
+  const body =
+    nativeDocument.format === "pdf" && readings.size
+      ? bodySegmentIds(nativeDocument)
+      : new Set<string>();
   for (const [group, indices] of indicesByGroup) {
     if (
-      !applyReadingOrder(finalSegments, finalSegmentEvidence, indices, readings.get(group) ?? []) &&
+      !applyReadingOrder(
+        finalSegments,
+        finalSegmentEvidence,
+        indices,
+        readings.get(group) ?? [],
+        body,
+      ) &&
       typeof group === "number"
     )
       finalWarnings.push({
