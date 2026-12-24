@@ -13,6 +13,7 @@ import {
   type SourceSegmentEvidence,
   type SlideVisual,
 } from "@paperforge/shared";
+import { containsFormula, relationshipsSupported } from "../src/modules/slides/visual-grounding.js";
 import { checkedVisual } from "../src/modules/slides/generated-visual.js";
 import { createCompatibleSlideGeneration } from "../src/modules/slides/compatible-generation.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
@@ -603,4 +604,197 @@ it("sends and accepts the original indentation of a multi-segment code excerpt",
     theme: "academic-clean",
   });
   expect(deck.sections[0]!.slides[0]).toMatchObject({ visual: { block: { text: code } } });
+});
+
+function grounded(
+  visual: SlideTable | Extract<SlideVisual, { kind: "diagram" }>,
+  text: string,
+  evidence: ReturnType<typeof slideEvidence> = [],
+) {
+  return relationshipsSupported(
+    visual,
+    [
+      {
+        source: 1,
+        ordinal: 0,
+        sectionIndex: 0,
+        section: "",
+        origin: "native",
+        references: [],
+        text,
+      },
+    ],
+    evidence,
+    ["Colour Mass in g kg Before After"],
+  );
+}
+it("matches numeric cells by both structured column and row, even in a reordered subset", () => {
+  const doc = source();
+  const evidence = slideEvidence(
+    [{ documentId: doc.id }],
+    { get: () => ({ document: doc, originalFileKey: null }) },
+    true,
+  );
+  const grid = [
+    ["Colour", "Before (kg)", "After (kg)"],
+    ["Red", "12", "14"],
+    ["Blue", "18", "21"],
+  ];
+  evidence[0]!.data.table = {
+    rowCount: 3,
+    columnCount: 3,
+    cells: grid.flatMap((row, r) =>
+      row.map((text, c) => ({
+        row: r + 1,
+        column: c + 1,
+        rowSpan: 1,
+        columnSpan: 1,
+        role: r ? ("data" as const) : ("header" as const),
+        content: { state: "text" as const, text },
+      })),
+    ),
+  };
+  const valid = (header: string[], row: string[]) =>
+    grounded({ kind: "table", header, rows: [row] }, grid.flat().join(" "), evidence);
+  expect(valid(["Colour", "After (kg)", "Before (kg)"], ["Red", "14", "12"])).toBe(true);
+  expect.soft(valid(grid[0]!, ["Red", "14", "12"])).toBe(false);
+  expect.soft(valid(["Colour", "Before (kg)"], ["Blue", "21"])).toBe(false);
+  expect.soft(valid(["Colour", "Before (kg)"], ["Blue", "12"])).toBe(false);
+  const words = [
+    ["Colour", "Before", "After"],
+    ["Red", "Hot", "Cold"],
+    ["Blue", "Cold", "Hot"],
+  ];
+  evidence[0]!.data.table.cells.forEach((c) => {
+    c.content = { state: "text", text: words[c.row - 1]![c.column - 1]! };
+  });
+  const compare = (row: string[]) =>
+    grounded({ kind: "table", header: words[0]!, rows: [row] }, words.flat().join(" "), evidence);
+  expect(compare(words[1]!)).toBe(true);
+  expect.soft(compare(["Red", "Cold", "Hot"])).toBe(false);
+  expect.soft(compare(["Hot", "Hot", "Cold"])).toBe(false);
+  expect.soft(compare(["", "Cold", "Hot"])).toBe(false);
+  evidence[0]!.data.table.cells[6]!.content = { state: "empty" };
+  expect.soft(compare(["", "Cold", "Hot"])).toBe(true);
+  expect.soft(compare(["", "Hot", "Cold"])).toBe(false);
+});
+it("ties each measurement to its nearest unambiguous row label and checks units in headings", () => {
+  const match = (text: string, red = "12 kg", blue = "14 kg", header = "Mass") =>
+    grounded(
+      {
+        kind: "table",
+        header: ["Colour", header],
+        rows: [
+          ["Red", red],
+          ["Blue", blue],
+        ],
+      },
+      text,
+    );
+  for (const text of [
+    "Red 12 kg and Blue 14 kg.",
+    "Red weighs 12 kg while Blue weighs 14 kg.",
+    "12 kg Red and 14 kg Blue.",
+  ]) {
+    expect.soft(match(text)).toBe(true);
+    expect.soft(match(text, "14 kg", "12 kg")).toBe(false);
+  }
+  expect.soft(match("Red and Blue weigh 12 kg and 14 kg.")).toBe(false);
+  expect.soft(match("Red 12 kg Blue 14 kg.")).toBe(false);
+  for (const header of ["Mass in g", "Mass [g]", "Mass (g)", "Mass / g"]) {
+    expect.soft(match("Red 12 kg. Blue 14 kg.", undefined, undefined, header)).toBe(false);
+  }
+  expect(match("Red 12 kg. Blue 14 kg.", undefined, undefined, "Mass in kg")).toBe(true);
+});
+it("requires an entire expression including operators and operands", () => {
+  for (const text of [
+    "y=mx+b",
+    "a + y=mx",
+    "y=mx ^ 2",
+    "y=mx_{i}",
+    "y=mx b",
+    "a y=mx",
+    "y=mx \\times b",
+    "q / y=mx",
+    "y=mx(t)",
+    "x_{y=mx}",
+    "y=mx − 2",
+    "y=mx²",
+    "y=mx!",
+    "k \\times y=mx",
+    "a \\cdot y=mx",
+    "y=mx z_2",
+    "y=mx \\alpha",
+  ])
+    expect.soft(containsFormula(text, "y=mx"), text).toBe(false);
+  for (const text of ["Equation: y = mx.", "$y=mx$", "\\[y=mx\\]", "y=mx\nNext topic", "Use y=mx."])
+    expect.soft(containsFormula(text, "y=mx"), text).toBe(true);
+});
+it("keeps a legitimate copy outside the warned page except for sensitive warnings", () => {
+  const doc = source(),
+    ingestion = doc.ingestion!,
+    asset = ingestion.visualAssets[0]!,
+    observation = ingestion.segmentEvidence[0]!;
+  const provenance = { kind: "pdf" as const, pageNumber: 2, granularity: "page" as const };
+  const copy = { ...asset, id: randomUUID(), provenance };
+  ingestion.visualAssets.push(copy);
+  ingestion.segmentEvidence.unshift({
+    ...observation,
+    provenance,
+    segmentId: randomUUID(),
+    visualAssetIds: [copy.id],
+  });
+  for (const message of [
+    "Decorative logo omitted",
+    "Repeated border",
+    "Handwritten answers",
+    "Private content",
+    "Confidential material",
+  ]) {
+    doc.warnings = [
+      { code: "OMITTED_VISUAL_CONTENT", message, locator: { kind: "pdf-page", pageNumber: 2 } },
+    ];
+    expect
+      .soft(
+        slideFigures(doc).map((x) => x.asset.id),
+        message,
+      )
+      .toEqual(/logo|border/.test(message) ? [asset.id] : []);
+  }
+});
+it("prefers explicit chains over incidental mentions and rejects conflicting orders", () => {
+  const chain = (text: string, labels = ["Input", "Process", "Output"], cycle = false) =>
+    grounded(
+      {
+        kind: "diagram",
+        structure: cycle ? "cycle" : "process",
+        labels,
+        links: [{ from: 0, to: 1 }, { from: 1, to: 2 }, ...(cycle ? [{ from: 2, to: 0 }] : [])],
+      },
+      text,
+    );
+  for (const order of [
+    "Input → Process → Output",
+    "Input -> Process -> Output",
+    "1. Input\n2. Process\n3. Output",
+    "- Input\n- Process\n- Output",
+    "Input then Process then Output.",
+    "Output ← Process ← Input",
+  ]) {
+    const text = "Output of the system. " + order;
+    expect.soft(chain(text), order).toBe(true);
+    expect.soft(chain(text, ["Output", "Input", "Process"]), order).toBe(false);
+  }
+  expect.soft(chain("Input → Process → Output. Output → Process → Input.")).toBe(false);
+  expect.soft(chain("Input then Process then Output. Process then Input then Output.")).toBe(false);
+  expect.soft(chain("Output mentioned first\nInput → Process → Output")).toBe(true);
+  expect.soft(chain("Output mentioned first.\n1. Input.\n2. Process.\n3. Output.")).toBe(true);
+  expect.soft(chain("Input → Process → Output\nOutput → Process → Input")).toBe(false);
+  expect
+    .soft(chain("1. Input\n2. Process\n3. Output\n1. Output\n2. Process\n3. Input"))
+    .toBe(false);
+  expect.soft(chain("The Output is shown: Input → Process → Output")).toBe(true);
+  expect
+    .soft(chain("Output. Process → Output → Input → Process", ["Input", "Process", "Output"], true))
+    .toBe(true);
 });
