@@ -684,12 +684,6 @@ describe("source-to-candidate association and intentional provider errors", () =
       },
     ],
     [
-      "all policy with unexpected requiredCount",
-      (p: GeminiBlueprintResponsePayload) => {
-        p.sections[0]!.answeringPolicy!.requiredCount = 2;
-      },
-    ],
-    [
       "out-of-range uncertainty target index",
       (p: GeminiBlueprintResponsePayload) => {
         p.uncertainties.push({
@@ -709,6 +703,66 @@ describe("source-to-candidate association and intentional provider errors", () =
     await expect(runWithPayload(e1.source, payload)).rejects.toMatchObject({
       code: "INVALID_OUTPUT",
     });
+  });
+
+  it.each([
+    { requiredCount: 4, offeredCount: null, issues: [] },
+    { requiredCount: 4, offeredCount: 4, issues: [] },
+    { requiredCount: 3, offeredCount: null, issues: ["B:INVALID_CHOICE_RULE"] },
+    { requiredCount: 4, offeredCount: 5, issues: ["B:INVALID_CHOICE_RULE"] },
+    { requiredCount: 5, offeredCount: 5, issues: ["B:INVALID_CHOICE_RULE"] },
+  ])(
+    "reads 'Answer all four (4) questions' as compulsory with counts $requiredCount and $offeredCount",
+    async ({ requiredCount, offeredCount, issues }) => {
+      const rule = "Answer all four (4) questions.";
+      const source = paper(
+        compulsory.map((line) => (line === "Answer all questions." ? rule : line)),
+      );
+      const payload = structuredClone(e1.response);
+      const section = payload.sections[0]!;
+      section.instructions = rule;
+      Object.assign(section.answeringPolicy!, { requiredCount, offeredCount, excerpt: rule });
+
+      const candidate = await runWithPayload(source, payload);
+
+      expect(candidate.sections[0]).toMatchObject({
+        answeringPolicy: { mode: "all" },
+        instructions: rule,
+      });
+      expect(candidate.sections[0]!.answeringPolicy).not.toHaveProperty("requiredCount");
+      expect(summarize(candidate).issues).toEqual(issues);
+      if (issues.length)
+        expect(candidate.extractionIssues).toEqual([
+          expect.objectContaining({ targetId: candidate.sections[0]!.id, evidenceText: rule }),
+        ]);
+    },
+  );
+
+  it("keeps an unsupported answering rule for review when the answer also gives a count", async () => {
+    const payload = structuredClone(e7.response);
+    payload.sections[0]!.answeringPolicy!.requiredCount = 3;
+    const candidate = await runWithPayload(unsupportedConstraintsPaper, payload);
+    expect(candidate.sections[0]).not.toHaveProperty("answeringPolicy");
+    expect(summarize(candidate).issues).toContain("B:UNSUPPORTED_OPTIONAL_PATTERN");
+  });
+
+  it("keeps the Gemini pilot strict about unsupported excerpts, with one request", async () => {
+    const payload = structuredClone(e1.response);
+    payload.sections[0]!.items[0]!.labelExcerpt = "Question 9";
+    const transport = vi.fn<GeminiBlueprintTransport>(async () => makeReply(payload));
+    await expect(
+      createGeminiBlueprintExtractor({ transport }).extractBlueprintCandidate({
+        structuralSources: resolveStructuralContext(
+          [{ documentId: e1.source.id }],
+          readerFor(e1.source),
+        ),
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_OUTPUT",
+      message: "Provider supplied an evidence excerpt unsupported by the cited entry.",
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(transport.mock.calls[0]![0])).not.toContain("offeredCount 4");
   });
 
   it("blocks wrong source associations, swapped children, unverified assertions, and duplicate group claims", async () => {

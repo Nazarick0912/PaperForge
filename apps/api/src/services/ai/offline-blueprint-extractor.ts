@@ -9,7 +9,13 @@ import {
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
 import type { SourceContext } from "../source-context.js";
-import { allocationValue, readSignals, sectionKey, type Signal } from "./blueprint-signals.js";
+import {
+  allocationValue,
+  mergeRestatedCounts,
+  readSignals,
+  sectionKey,
+  type Signal,
+} from "./blueprint-signals.js";
 import { validateBlueprintCandidate } from "./blueprint-validation.js";
 import type { ExamBlueprintExtractor } from "./index.js";
 import { checkGenerationCancellation } from "./operation.js";
@@ -98,7 +104,7 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
   }
 
   function applyPolicy(part: Section, event: Signal) {
-    const tokens = event.text.toLowerCase().split(/\s+/);
+    const tokens = mergeRestatedCounts(event.text).toLowerCase().split(/\s+/);
     const counts = tokens
       .map((token) => (words.includes(token) ? words.indexOf(token) : Number(token)))
       .filter((n) => !Number.isNaN(n));

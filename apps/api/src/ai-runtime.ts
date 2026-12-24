@@ -34,7 +34,6 @@ export function createAiRuntime(
   },
 ) {
   const timeoutMs = env.AI_TIMEOUT_MS ?? 120000;
-  const routeTimeoutMs = timeoutMs + 5000;
   const generationTimeoutMs = generationDeadlineMs(timeoutMs);
   const client =
     env.AI_PROVIDER === "openai-compatible" || env.PAPERFORGE_VISION_MODE === "openai-compatible"
@@ -108,7 +107,7 @@ export function createAiRuntime(
     blueprintLifecycle,
     liveExamGeneration,
     liveBlueprintExtraction: model
-      ? createCompatibleBlueprintController(model, sources, routeTimeoutMs)
+      ? createCompatibleBlueprintController(model, sources, generationTimeoutMs)
       : geminiBlueprint,
     generation: model
       ? {

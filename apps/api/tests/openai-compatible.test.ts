@@ -28,9 +28,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createAiRuntime } from "../src/ai-runtime.js";
+import { createCompatibleBlueprintController } from "../src/modules/exam/compatible-blueprint.js";
 import { createCompatibleSlideGeneration } from "../src/modules/slides/compatible-generation.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
-import type { StructuredModelClient } from "../src/services/ai/structured-model.js";
+import {
+  StructuredModelError,
+  type StructuredModelClient,
+} from "../src/services/ai/structured-model.js";
 import { createApp } from "../src/app.js";
 import { parseEnv, isSensitiveCredentialEnvKey, sanitizeVisionSecrets } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -761,6 +765,216 @@ it("accepts only standalone plans without structural evidence and replays withou
   );
   expect(await (await generate({ mode, plan })).json()).toEqual({ ...exam, deduplicated: true });
   expect(calls).toHaveLength(1);
+});
+
+const pastPaper = evaluationCorpus.find((f) => f.key === "E9")!;
+type PastPaperAnswer = typeof pastPaper.response;
+const pastPaperAnswer = (change?: (answer: PastPaperAnswer) => void) => {
+  const answer = structuredClone(pastPaper.response);
+  change?.(answer);
+  return JSON.stringify(answer);
+};
+const unreadable = "Couldn't read this paper's structure. Try again or set up sections manually.";
+function extractPastPaper({ local, send }: ReturnType<typeof setup>, source = pastPaper.source) {
+  asTestOwner(local, () => local.repositories.sources.save(source));
+  return send("exams/blueprint-candidates/extract", EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE, {
+    documentId: source.id,
+    requestId: randomUUID(),
+    mode,
+    externalProviderAcknowledged: true,
+  });
+}
+
+it("reads 'Answer all four (4) questions' as a compulsory section in one call", async () => {
+  await using harness = setup();
+  const rule = "Answer all four (4) questions.";
+  const { source, response: reply } = evaluationCorpus.find((f) => f.key === "E1")!;
+  const document = structuredClone(source);
+  document.segments[1]!.text = rule;
+  const answered = structuredClone(reply);
+  answered.sections[0]!.instructions = rule;
+  Object.assign(answered.sections[0]!.answeringPolicy!, { requiredCount: 4, excerpt: rule });
+  respond = (res) => answer(res, JSON.stringify(answered));
+
+  const response = await extractPastPaper(harness, document);
+
+  expect(response.status).toBe(200);
+  const { candidate } = ExamBlueprintExtractionResponseSchema.parse(await response.json());
+  expect(candidate.sections[0]!.answeringPolicy).toEqual({ mode: "all" });
+  expect(candidate.sections[0]!.items).toHaveLength(4);
+  expect(candidate.extractionIssues).toEqual([]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.messages[0]!.content).toContain(
+    "'Answer all four questions' is mode 'all' with offeredCount 4",
+  );
+});
+
+it.each<[string, (answer: PastPaperAnswer) => void, string, string]>([
+  [
+    "a schema miss",
+    (a) => {
+      a.sections[0]!.title = "Private wording ".repeat(20);
+    },
+    "sections.0.title",
+    "too_big",
+  ],
+  [
+    "an unsupported excerpt",
+    (a) => {
+      a.sections[0]!.items[1]!.labelExcerpt = "Private wording";
+    },
+    "sections.0.items.1.labelExcerpt",
+    "unsupported-excerpt",
+  ],
+  [
+    "marks that are not a number",
+    (a) => {
+      a.sections[0]!.items[1]!.marksText = "Private wording";
+    },
+    "sections.0.items.1.marksText",
+    "invalid-marks",
+  ],
+])("repairs %s in a past paper once", async (_name, change, field, code) => {
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await using harness = setup();
+  respond = (res) => answer(res, pastPaperAnswer(calls.length === 1 ? change : undefined));
+
+  const response = await extractPastPaper(harness);
+
+  expect(response.status).toBe(200);
+  const { candidate } = ExamBlueprintExtractionResponseSchema.parse(await response.json());
+  expect(candidate.extractionIssues).toEqual([]);
+  expect(calls).toHaveLength(2);
+  expect(calls[0]!.messages[0]!.content).not.toContain("Revise the full blueprint.");
+  expect(calls[1]!.messages[0]!.content).toContain("Revise the full blueprint.");
+  expect(calls[1]!.messages[0]!.content).toContain(field);
+  expect(calls[1]!.messages[1]).toEqual(calls[0]!.messages[1]);
+  expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
+    expect.objectContaining({
+      event: "blueprint-extraction",
+      attempt: 1,
+      outcome: "rejected",
+      problems: [expect.objectContaining({ field, code })],
+    }),
+  ]);
+  expect(JSON.stringify(log.mock.calls)).not.toMatch(/Private wording|Task Two|synthetic-secret/);
+});
+
+it("keeps the structure for review when excerpts still do not match after the repair", async () => {
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await using harness = setup();
+  respond = (res) =>
+    answer(
+      res,
+      pastPaperAnswer((a) => {
+        a.statedTotals = [
+          { marksText: "30", basis: "offered", evidenceAlias: "e1", excerpt: "Invented 30 marks" },
+        ];
+        a.sections[0]!.items[1]!.labelExcerpt = "Invented label";
+        a.sections[1]!.answeringPolicy!.excerpt = "Invented rule";
+        a.sections[1]!.instructions = "Invented instruction";
+      }),
+    );
+
+  const response = await extractPastPaper(harness);
+
+  expect(response.status).toBe(200);
+  const { candidate } = ExamBlueprintExtractionResponseSchema.parse(await response.json());
+  expect(calls).toHaveLength(2);
+  expect(candidate.sections.map((section) => section.items.length)).toEqual([2, 2]);
+  expect(candidate).not.toHaveProperty("statedTotals");
+  expect(candidate.sections[1]).not.toHaveProperty("answeringPolicy");
+  expect(candidate.sections[1]).not.toHaveProperty("instructions");
+  for (const targetId of [
+    candidate.id,
+    candidate.sections[0]!.items[1]!.id,
+    candidate.sections[1]!.id,
+  ])
+    expect(candidate.extractionIssues).toContainEqual({
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      targetId,
+      message: "Check this against the paper. The wording read for it was not found there.",
+    });
+  expect(JSON.stringify(candidate)).not.toContain("Invented");
+  expect(JSON.parse(String(log.mock.calls.at(-1)![0]))).toMatchObject({
+    attempt: 2,
+    outcome: "flagged",
+    problemCount: 3,
+  });
+  expect(JSON.stringify(log.mock.calls)).not.toContain("Invented");
+});
+
+it("reports a second unusable past-paper answer in plain words", async () => {
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await using harness = setup();
+  respond = (res) => answer(res, '{"sections":[]}');
+  const response = await extractPastPaper(harness);
+  expect(response.status).toBe(422);
+  expect(await response.json()).toEqual({ error: { code: "HTTP_ERROR", message: unreadable } });
+  expect(calls).toHaveLength(2);
+  expect(JSON.stringify(log.mock.calls)).toContain("outside the response schema");
+});
+
+it.each([401, 429, 503])("does not repair past-paper provider status %s", async (status) => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  await using harness = setup();
+  respond = (res) => res.writeHead(status).end();
+  const response = await extractPastPaper(harness);
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({
+    error: {
+      code: "HTTP_ERROR",
+      message:
+        "The AI service is not available right now. Try again later or set up sections manually.",
+    },
+  });
+  expect(calls).toHaveLength(1);
+});
+
+it.each<[string, number, string, (caller: AbortController) => Promise<{ text: string }>]>([
+  [
+    "a cancellation after the first answer",
+    408,
+    "Reading this paper was cancelled.",
+    async (caller) => {
+      caller.abort();
+      return { text: "{}" };
+    },
+  ],
+  [
+    "a deadline after the first answer",
+    503,
+    "Reading this paper took too long. Try again or set up sections manually.",
+    async () => {
+      await delay(100);
+      return { text: "{}" };
+    },
+  ],
+  [
+    "a request timeout",
+    503,
+    "Reading this paper took too long. Try again or set up sections manually.",
+    async () => {
+      throw new StructuredModelError("timeout");
+    },
+  ],
+])("does not repair a past paper after %s", async (_name, status, message, reply) => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const caller = new AbortController();
+  const generate = vi.fn(() => reply(caller));
+  const controller = createCompatibleBlueprintController(
+    { provider: mode, modelId, generate },
+    { get: () => ({ document: pastPaper.source, originalFileKey: null }) },
+    50,
+  );
+  await expect(
+    controller.extractWithGemini({
+      documentId: pastPaper.source.id,
+      signal: caller.signal,
+    }),
+  ).rejects.toMatchObject({ status, message });
+  expect(generate).toHaveBeenCalledTimes(1);
 });
 
 it("extracts, recovers, saves and confirms a blueprint, then persists and replays the exam", async () => {

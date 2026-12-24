@@ -344,6 +344,7 @@ export interface ConvertedBlueprintResult {
   readonly mandatoryBlockingIssues: readonly ExamBlueprintExtractionIssue[];
   readonly verifiedTotalAnchors: readonly VerifiedTotalAnchor[];
   readonly verifiedEntityAnchorsById: ReadonlyMap<string, VerifiedSourceAnchor>;
+  readonly unsupportedExcerpts: readonly BlueprintOutputProblem[];
 }
 
 export type BlueprintConversionPlan = Pick<
@@ -398,8 +399,46 @@ function excerptContainsMarkValue(excerpt: string, expectedUnits: number): boole
   return false;
 }
 
-function invalidOutput(message: string): never {
-  throw new ServiceError("INVALID_OUTPUT", message);
+/** One broken rule in a provider answer. Holds no model or source text, so it is safe to log. */
+export interface BlueprintOutputProblem {
+  /** Dotted path in the answer, such as `sections.0.items.2.labelExcerpt`. */
+  readonly field: string;
+  readonly code: string;
+  readonly alias?: string;
+}
+
+export class BlueprintOutputError extends ServiceError {
+  constructor(
+    message: string,
+    readonly problems: readonly BlueprintOutputProblem[],
+    repairInstruction: string,
+  ) {
+    super("INVALID_OUTPUT", message, { repairInstruction });
+  }
+}
+
+type AnswerPath = readonly (string | number)[];
+
+function invalidOutput(
+  message: string,
+  path: AnswerPath = [],
+  code = "invalid-structure",
+  alias?: string,
+): never {
+  const field = path.join(".");
+  throw new BlueprintOutputError(
+    message,
+    [{ field, code, ...(alias !== undefined ? { alias } : {}) }],
+    field ? `${message} Correct ${field}${alias ? `, which cites ${alias}` : ""}.` : message,
+  );
+}
+
+export interface BlueprintConversionOptions {
+  /**
+   * Drops each quotation missing from its cited entry, along with the rule or total it supports,
+   * and adds a blocking review issue. Otherwise one such quotation rejects the answer.
+   */
+  readonly flagUnsupportedExcerpts?: boolean;
 }
 
 /**
@@ -412,6 +451,7 @@ export function convertGeminiBlueprintResponse(
   text: string,
   plan: BlueprintConversionPlan,
   allocateId: () => string,
+  { flagUnsupportedExcerpts = false }: BlueprintConversionOptions = {},
 ): ConvertedBlueprintResult {
   if (Buffer.byteLength(text, "utf8") > MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES) {
     invalidOutput("Provider blueprint extraction response exceeds 64 KiB.");
@@ -421,12 +461,23 @@ export function convertGeminiBlueprintResponse(
   try {
     json = JSON.parse(text);
   } catch {
-    invalidOutput("Provider returned invalid blueprint extraction JSON.");
+    invalidOutput("Provider returned invalid blueprint extraction JSON.", [], "invalid-json");
   }
 
   const parsed = GeminiBlueprintResponsePayloadSchema.safeParse(json);
   if (!parsed.success) {
-    invalidOutput("Provider returned blueprint extraction data outside the response schema.");
+    const { issues } = parsed.error;
+    const details = issues
+      .slice(0, 20)
+      .map(
+        ({ path, code, message }) =>
+          `${path.join(".") || "the root object"}: ${code === "unrecognized_keys" ? "Remove extra fields" : message}`,
+      );
+    throw new BlueprintOutputError(
+      "Provider returned blueprint extraction data outside the response schema.",
+      issues.map(({ path, code }) => ({ field: path.join("."), code })),
+      `The answer failed schema validation. ${details.join(". ")}.`,
+    );
   }
 
   const payload = parsed.data;
@@ -436,6 +487,8 @@ export function convertGeminiBlueprintResponse(
   // preserving an authoritative verbatim excerpt when available (PF062A-03).
   const supplementalDepsByKey = new Map<string, MandatorySupplementalDependency>();
   const entityAnchorsById = new Map<string, VerifiedSourceAnchor>();
+  const unsupportedExcerpts: BlueprintOutputProblem[] = [];
+  const unsupportedTargets = new Set<string>();
 
   function recordEntityAnchor(
     entityId: string,
@@ -476,10 +529,15 @@ export function convertGeminiBlueprintResponse(
     }
   }
 
-  function resolveAlias(alias: string): BlueprintEvidenceAliasRecord {
+  function resolveAlias(alias: string, path: AnswerPath): BlueprintEvidenceAliasRecord {
     const record = plan.aliases.get(alias);
     if (!record) {
-      invalidOutput("Provider referenced an unknown or unauthorized evidence alias.");
+      invalidOutput(
+        "Provider referenced an unknown or unauthorized evidence alias.",
+        path,
+        "unknown-alias",
+        alias,
+      );
     }
     return record;
   }
@@ -487,11 +545,12 @@ export function convertGeminiBlueprintResponse(
   function resolveAliasList(
     rawAliases: readonly string[],
     targetId: string,
+    path: AnswerPath,
   ): BlueprintEvidenceAliasRecord[] {
     const seen = new Set<string>();
     const resolved: BlueprintEvidenceAliasRecord[] = [];
     for (const alias of rawAliases) {
-      const record = resolveAlias(alias);
+      const record = resolveAlias(alias, path);
       if (record.isSupplemental) {
         recordSupplementalDependency(targetId, record.segmentId);
       }
@@ -503,31 +562,43 @@ export function convertGeminiBlueprintResponse(
     return resolved;
   }
 
+  /** Returns null for an unsupported quotation, so the caller cannot use it as evidence. */
   function resolveAnchoredExcerpt(
     alias: string | null,
     excerpt: string | null,
-    targetId?: string,
+    targetId: string,
+    path: AnswerPath,
   ): BlueprintEvidenceAliasRecord | null {
     if (excerpt !== null && alias === null) {
-      invalidOutput("Provider supplied an evidence excerpt without an evidence alias.");
+      invalidOutput(
+        "Provider supplied an evidence excerpt without an evidence alias.",
+        path,
+        "excerpt-without-alias",
+      );
     }
     if (alias === null) {
       return null;
     }
-    const record = resolveAlias(alias);
+    const record = resolveAlias(alias, path);
     if (excerpt !== null && !aliasRecordMatchesExcerpt(record, excerpt)) {
-      invalidOutput("Provider supplied an evidence excerpt unsupported by the cited entry.");
+      unsupportedExcerpts.push({ field: path.join("."), code: "unsupported-excerpt", alias });
+      unsupportedTargets.add(targetId);
+      return null;
     }
-    if (record.isSupplemental && targetId !== undefined) {
+    if (record.isSupplemental) {
       recordSupplementalDependency(targetId, record.segmentId, excerpt);
     }
     return record;
   }
 
-  function parseExactMark(raw: string): number {
+  function parseExactMark(raw: string, owner: AnswerPath): number {
     const units = parseMarkUnits(raw.trim());
     if (units === null) {
-      invalidOutput("Provider returned an invalid mark representation.");
+      invalidOutput(
+        "Provider returned an invalid mark representation.",
+        [...owner, "marksText"],
+        "invalid-marks",
+      );
     }
     return units;
   }
@@ -535,23 +606,29 @@ export function convertGeminiBlueprintResponse(
   function convertStatedTotals(
     rawTotals: readonly z.infer<typeof ProviderStatedTotalSchema>[],
     targetId: string,
+    owner: AnswerPath,
   ): ProviderStatedTotalLink[] {
-    return rawTotals.map((raw) => {
-      const marksHundredths = parseExactMark(raw.marksText);
-      const alias = resolveAnchoredExcerpt(raw.evidenceAlias, raw.excerpt, targetId)!;
+    return rawTotals.flatMap((raw, index) => {
+      const path = [...owner, "statedTotals", index];
+      const marksHundredths = parseExactMark(raw.marksText, path);
+      const alias = resolveAnchoredExcerpt(raw.evidenceAlias, raw.excerpt, targetId, [
+        ...path,
+        "excerpt",
+      ]);
+      if (!alias) return [];
       if (!excerptContainsMarkValue(raw.excerpt, marksHundredths)) {
-        invalidOutput("Provider stated total value does not match its cited evidence excerpt.");
+        invalidOutput(
+          "Provider stated total value does not match its cited evidence excerpt.",
+          path,
+          "total-not-in-excerpt",
+        );
       }
-      return {
-        statedTotal: { marksHundredths, basis: raw.basis },
-        alias,
-        excerpt: raw.excerpt,
-      };
+      return [{ statedTotal: { marksHundredths, basis: raw.basis }, alias, excerpt: raw.excerpt }];
     });
   }
 
   const rootId = allocateId();
-  const rootStatedTotalLinks = convertStatedTotals(payload.statedTotals, rootId);
+  const rootStatedTotalLinks = convertStatedTotals(payload.statedTotals, rootId, []);
   let totalNodes = 0;
   const countNode = () => {
     totalNodes += 1;
@@ -572,78 +649,67 @@ export function convertGeminiBlueprintResponse(
   const sectionMetas: ProviderConvertedSectionMeta[] = [];
   const sectionItemIds: string[][] = [];
 
-  for (const rawSection of payload.sections) {
+  for (const [sectionIndex, rawSection] of payload.sections.entries()) {
+    const sectionPath = ["sections", sectionIndex];
     const sectionId = allocateId();
-    const sectionAliases = resolveAliasList(rawSection.evidenceAliases, sectionId);
+    const sectionAliases = resolveAliasList(rawSection.evidenceAliases, sectionId, [
+      ...sectionPath,
+      "evidenceAliases",
+    ]);
     recordEntityAnchor(sectionId, sectionAliases);
-    const sectionTotals = convertStatedTotals(rawSection.statedTotals, sectionId);
+    const sectionTotals = convertStatedTotals(rawSection.statedTotals, sectionId, sectionPath);
 
     let answeringPolicy: ExamAnsweringPolicy | undefined;
     let instructions: string | undefined;
     const rawPolicy = rawSection.answeringPolicy;
     if (rawPolicy !== null) {
+      const policyPath = [...sectionPath, "answeringPolicy"];
       const policyAlias = resolveAnchoredExcerpt(
         rawPolicy.evidenceAlias,
         rawPolicy.excerpt,
         sectionId,
+        [...policyPath, "excerpt"],
       );
-      if (rawPolicy.mode === "choose") {
-        if (rawPolicy.requiredCount === null) {
-          invalidOutput("Choose answering policy requires a positive integer requiredCount.");
-        }
-        answeringPolicy = { mode: "choose", requiredCount: rawPolicy.requiredCount };
-        instructions = rawSection.instructions ?? undefined;
-        if (rawPolicy.offeredCount !== null && rawPolicy.offeredCount !== rawSection.items.length) {
-          issues.push({
-            code: "INVALID_CHOICE_RULE",
-            severity: "blocking",
-            targetId: sectionId,
-            message: "Printed question count differs from the recovered section.",
-            ...(policyAlias
-              ? {
-                  sourceReference: { documentId, segmentId: policyAlias.segmentId },
-                  ...(rawPolicy.excerpt ? { evidenceText: rawPolicy.excerpt } : {}),
-                }
-              : {}),
-          });
-        }
-      } else if (rawPolicy.mode === "all") {
-        if (rawPolicy.requiredCount !== null) {
-          invalidOutput("Compulsory answering policy must not declare requiredCount.");
-        }
-        answeringPolicy = { mode: "all" };
-        instructions = rawSection.instructions ?? undefined;
-        if (rawPolicy.offeredCount !== null && rawPolicy.offeredCount !== rawSection.items.length) {
-          issues.push({
-            code: "INVALID_CHOICE_RULE",
-            severity: "blocking",
-            targetId: sectionId,
-            message: "Printed question count differs from the recovered section.",
-            ...(policyAlias
-              ? {
-                  sourceReference: { documentId, segmentId: policyAlias.segmentId },
-                  ...(rawPolicy.excerpt ? { evidenceText: rawPolicy.excerpt } : {}),
-                }
-              : {}),
-          });
-        }
-      } else {
-        // mode === "unsupported"
-        if (rawPolicy.requiredCount !== null) {
-          invalidOutput("Unsupported answering policy must not declare requiredCount.");
-        }
+      const policyEvidence = policyAlias
+        ? {
+            sourceReference: { documentId, segmentId: policyAlias.segmentId },
+            ...(rawPolicy.excerpt ? { evidenceText: rawPolicy.excerpt } : {}),
+          }
+        : {};
+      if (rawPolicy.mode === "unsupported") {
         issues.push({
           code: "UNSUPPORTED_OPTIONAL_PATTERN",
           severity: "blocking",
           targetId: sectionId,
           message: rawPolicy.note ?? "Review an unsupported optional answering arrangement.",
-          ...(policyAlias
-            ? {
-                sourceReference: { documentId, segmentId: policyAlias.segmentId },
-                ...(rawPolicy.excerpt ? { evidenceText: rawPolicy.excerpt } : {}),
-              }
-            : {}),
+          ...policyEvidence,
         });
+      } else if (policyAlias || rawPolicy.excerpt === null) {
+        // A compulsory rule has no count of its own. "Answer all four" states how many were printed.
+        const printedCounts = [rawPolicy.offeredCount];
+        if (rawPolicy.mode === "all") {
+          answeringPolicy = { mode: "all" };
+          printedCounts.push(rawPolicy.requiredCount);
+        } else {
+          if (rawPolicy.requiredCount === null) {
+            invalidOutput(
+              "Choose answering policy requires a positive integer requiredCount.",
+              [...policyPath, "requiredCount"],
+              "missing-count",
+            );
+          }
+          answeringPolicy = { mode: "choose", requiredCount: rawPolicy.requiredCount };
+        }
+        instructions = rawSection.instructions ?? undefined;
+        if (printedCounts.some((count) => count !== null && count !== rawSection.items.length)) {
+          issues.push({
+            code: "INVALID_CHOICE_RULE",
+            severity: "blocking",
+            targetId: sectionId,
+            message: "Printed question count differs from the recovered section.",
+            ...policyEvidence,
+          });
+        }
       }
     }
 
@@ -651,24 +717,30 @@ export function convertGeminiBlueprintResponse(
     const itemMetas: ProviderConvertedTopItemMeta[] = [];
     const itemIds: string[] = [];
 
-    for (const rawItem of rawSection.items) {
+    for (const [itemIndex, rawItem] of rawSection.items.entries()) {
       countNode();
+      const itemPath = [...sectionPath, "items", itemIndex];
       const itemId = allocateId();
       itemIds.push(itemId);
-      const itemAliases = resolveAliasList(rawItem.evidenceAliases, itemId);
+      const itemAliases = resolveAliasList(rawItem.evidenceAliases, itemId, [
+        ...itemPath,
+        "evidenceAliases",
+      ]);
       const labelAlias = resolveAnchoredExcerpt(
         rawItem.labelEvidenceAlias,
         rawItem.labelExcerpt,
         itemId,
+        [...itemPath, "labelExcerpt"],
       );
+      const labelExcerpt = labelAlias ? rawItem.labelExcerpt : null;
       recordEntityAnchor(itemId, [labelAlias, ...itemAliases]);
 
       if (rawItem.kind === "question") {
         if (rawItem.children.length > 0 || rawItem.statedTotals.length > 0) {
-          invalidOutput("Leaf question must not contain child items or stated totals.");
+          invalidOutput("Leaf question must not contain child items or stated totals.", itemPath);
         }
         const marksHundredths =
-          rawItem.marksText !== null ? parseExactMark(rawItem.marksText) : undefined;
+          rawItem.marksText !== null ? parseExactMark(rawItem.marksText, itemPath) : undefined;
         const leaf: ExamBlueprintCandidateLeafSlot = {
           id: itemId,
           kind: "question",
@@ -680,7 +752,7 @@ export function convertGeminiBlueprintResponse(
           kind: "question",
           printedLabel: rawItem.printedLabel,
           labelAlias,
-          labelExcerpt: rawItem.labelExcerpt,
+          labelExcerpt,
           evidenceAliases: itemAliases,
           descendantAliases: [],
           statedTotals: [],
@@ -692,28 +764,38 @@ export function convertGeminiBlueprintResponse(
 
       // rawItem.kind === "group"
       if (rawItem.marksText !== null) {
-        invalidOutput("Question group must not specify leaf marksText; use statedTotals.");
+        invalidOutput("Question group must not specify leaf marksText; use statedTotals.", [
+          ...itemPath,
+          "marksText",
+        ]);
       }
-      const groupStatedTotals = convertStatedTotals(rawItem.statedTotals, itemId);
+      const groupStatedTotals = convertStatedTotals(rawItem.statedTotals, itemId, itemPath);
       const children: ExamBlueprintCandidateSubItem[] = [];
       const descendantAliases: BlueprintEvidenceAliasRecord[] = [];
       const childPrintedLabels: Array<string | null> = [];
       const subGroupsMeta: ProviderConvertedSubGroupMeta[] = [];
 
-      for (const rawSub of rawItem.children) {
+      for (const [subIndex, rawSub] of rawItem.children.entries()) {
         countNode();
+        const subPath = [...itemPath, "children", subIndex];
         const subId = allocateId();
-        const subAliases = resolveAliasList(rawSub.evidenceAliases, subId);
+        const subAliases = resolveAliasList(rawSub.evidenceAliases, subId, [
+          ...subPath,
+          "evidenceAliases",
+        ]);
         recordEntityAnchor(subId, subAliases);
         descendantAliases.push(...subAliases);
         childPrintedLabels.push(rawSub.printedLabel);
 
         if (rawSub.kind === "question") {
           if (rawSub.children.length > 0 || rawSub.statedTotals.length > 0) {
-            invalidOutput("Sub-level leaf question must not contain children or stated totals.");
+            invalidOutput(
+              "Sub-level leaf question must not contain children or stated totals.",
+              subPath,
+            );
           }
           const marksHundredths =
-            rawSub.marksText !== null ? parseExactMark(rawSub.marksText) : undefined;
+            rawSub.marksText !== null ? parseExactMark(rawSub.marksText, subPath) : undefined;
           const subLeaf: ExamBlueprintCandidateLeafSlot = {
             id: subId,
             kind: "question",
@@ -725,20 +807,27 @@ export function convertGeminiBlueprintResponse(
 
         // rawSub.kind === "group" (Level 2 subgroup)
         if (rawSub.marksText !== null) {
-          invalidOutput("Subgroup must not specify leaf marksText; use statedTotals.");
+          invalidOutput("Subgroup must not specify leaf marksText; use statedTotals.", [
+            ...subPath,
+            "marksText",
+          ]);
         }
-        const subTotals = convertStatedTotals(rawSub.statedTotals, subId);
+        const subTotals = convertStatedTotals(rawSub.statedTotals, subId, subPath);
         const leaves: ExamBlueprintCandidateLeafSlot[] = [];
         const subChildAliases: BlueprintEvidenceAliasRecord[] = [];
-        for (const rawLeaf of rawSub.children) {
+        for (const [leafIndex, rawLeaf] of rawSub.children.entries()) {
           countNode();
+          const leafPath = [...subPath, "children", leafIndex];
           const leafId = allocateId();
-          const leafAliases = resolveAliasList(rawLeaf.evidenceAliases, leafId);
+          const leafAliases = resolveAliasList(rawLeaf.evidenceAliases, leafId, [
+            ...leafPath,
+            "evidenceAliases",
+          ]);
           recordEntityAnchor(leafId, leafAliases);
           descendantAliases.push(...leafAliases);
           subChildAliases.push(...leafAliases);
           const marksHundredths =
-            rawLeaf.marksText !== null ? parseExactMark(rawLeaf.marksText) : undefined;
+            rawLeaf.marksText !== null ? parseExactMark(rawLeaf.marksText, leafPath) : undefined;
           leaves.push({
             id: leafId,
             kind: "question",
@@ -772,7 +861,7 @@ export function convertGeminiBlueprintResponse(
         kind: "group",
         printedLabel: rawItem.printedLabel,
         labelAlias,
-        labelExcerpt: rawItem.labelExcerpt,
+        labelExcerpt,
         evidenceAliases: itemAliases,
         descendantAliases,
         statedTotals: groupStatedTotals,
@@ -840,28 +929,43 @@ export function convertGeminiBlueprintResponse(
   });
 
   // Convert provider-reported uncertainties with strict target & alias validation.
-  for (const uncertainty of payload.uncertainties) {
+  for (const [index, uncertainty] of payload.uncertainties.entries()) {
+    const path = ["uncertainties", index];
     if (uncertainty.targetItemIndex !== null && uncertainty.targetSectionIndex === null) {
-      invalidOutput("Uncertainty targetItemIndex requires a valid targetSectionIndex.");
+      invalidOutput("Uncertainty targetItemIndex requires a valid targetSectionIndex.", [
+        ...path,
+        "targetSectionIndex",
+      ]);
     }
     let targetId = rootId;
     if (uncertainty.targetSectionIndex !== null) {
       const targetSection = sections[uncertainty.targetSectionIndex];
       if (!targetSection) {
-        invalidOutput("Uncertainty targetSectionIndex is out of range.");
+        invalidOutput("Uncertainty targetSectionIndex is out of range.", [
+          ...path,
+          "targetSectionIndex",
+        ]);
       }
       if (uncertainty.targetItemIndex !== null) {
         const targetItemId =
           sectionItemIds[uncertainty.targetSectionIndex]?.[uncertainty.targetItemIndex];
         if (!targetItemId) {
-          invalidOutput("Uncertainty targetItemIndex is out of range.");
+          invalidOutput("Uncertainty targetItemIndex is out of range.", [
+            ...path,
+            "targetItemIndex",
+          ]);
         }
         targetId = targetItemId;
       } else {
         targetId = targetSection.id;
       }
     }
-    const anchor = resolveAnchoredExcerpt(uncertainty.evidenceAlias, uncertainty.excerpt, targetId);
+    const anchor = resolveAnchoredExcerpt(
+      uncertainty.evidenceAlias,
+      uncertainty.excerpt,
+      targetId,
+      [...path, "excerpt"],
+    );
     const severity: "warning" | "blocking" = ALWAYS_BLOCKING_CATEGORIES.has(uncertainty.category)
       ? "blocking"
       : uncertainty.severity;
@@ -876,6 +980,27 @@ export function convertGeminiBlueprintResponse(
             ...(uncertainty.excerpt ? { evidenceText: uncertainty.excerpt } : {}),
           }
         : {}),
+    });
+  }
+
+  if (unsupportedExcerpts.length > 0 && !flagUnsupportedExcerpts) {
+    throw new BlueprintOutputError(
+      "Provider supplied an evidence excerpt unsupported by the cited entry.",
+      unsupportedExcerpts,
+      "Copy each excerpt character for character from the entry it cites. These did not match: " +
+        unsupportedExcerpts
+          .slice(0, 20)
+          .map(({ field, alias }) => `${field} (cites ${alias})`)
+          .join(", ") +
+        ".",
+    );
+  }
+  for (const targetId of unsupportedTargets) {
+    issues.push({
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      targetId,
+      message: "Check this against the paper. The wording read for it was not found there.",
     });
   }
 
@@ -957,5 +1082,6 @@ export function convertGeminiBlueprintResponse(
     mandatoryBlockingIssues,
     verifiedTotalAnchors,
     verifiedEntityAnchorsById: entityAnchorsById,
+    unsupportedExcerpts,
   };
 }

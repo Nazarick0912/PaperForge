@@ -1,3 +1,4 @@
+import { generateAssessmentWithRepair } from "./assessment-repair.js";
 import type { StructuredModelClient } from "./structured-model.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -30,9 +31,14 @@ import {
   type BlueprintPromptPlan,
 } from "./gemini-blueprint-prompt.js";
 import {
+  BLUEPRINT_RESPONSE_LIMITS as limits,
+  BlueprintOutputError,
   buildGeminiBlueprintResponseSchema,
   convertGeminiBlueprintResponse,
   MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+  type BlueprintConversionOptions,
+  type BlueprintOutputProblem,
+  type ConvertedBlueprintResult,
 } from "./gemini-blueprint-response.js";
 import {
   GEMINI_EXAM_MODEL,
@@ -560,41 +566,98 @@ export function createGeminiBlueprintExtractor({
   return createVerifiedBlueprintExtractor(
     admitSupplementalEvidence,
     allocateId,
-    async (plan, signal) => {
+    async (plan, convert, signal) => {
       const request = buildBlueprintRequest(plan, profile, deadlineMs);
       const response = await dispatchOnce(transport, request, deadlineMs, signal);
-      return () => {
+      return convert(() => {
         onUsage?.(readUsage(response));
         checkGenerationCancellation(signal);
         return readCandidateText(response);
-      };
+      });
     },
+  );
+}
+
+// The Gemini pilot's authorization fingerprints its instructions, so these stay out of that wire.
+const COMPATIBLE_RULES = [
+  "",
+  "For answeringPolicy.mode 'all' or 'unsupported', set requiredCount to null. Put the number of questions printed for that section in offeredCount. For example, 'Answer all four questions' is mode 'all' with offeredCount 4.",
+  `Keep each title within ${limits.maxTitleChars} characters, instructions within ${limits.maxInstructionsChars}, message and note within ${limits.maxMessageChars}, excerpt and labelExcerpt within ${limits.maxExcerptChars}, printedLabel within ${limits.maxLabelChars} and marksText within ${limits.maxMarksTextChars}. List at most ${limits.maxAliasesPerEntity} evidenceAliases for one section or item.`,
+  "Write each message and note for a lecturer. Name the question, section or page. Never mention evidence aliases, field names or this schema in them.",
+].join("\n");
+
+function logRejectedOutput(
+  attempt: number,
+  outcome: "rejected" | "flagged",
+  reason: string,
+  problems: readonly BlueprintOutputProblem[],
+) {
+  console.warn(
+    JSON.stringify({
+      event: "blueprint-extraction",
+      attempt,
+      outcome,
+      reason,
+      problemCount: problems.length,
+      problems: problems.slice(0, 20),
+    }),
   );
 }
 
 export function createCompatibleBlueprintExtractor(
   client: StructuredModelClient,
 ): ExamBlueprintExtractor {
-  return createVerifiedBlueprintExtractor(true, randomUUID, async (plan, signal) => {
-    const result = await client.generate({
-      schemaName: "blueprint",
-      systemInstruction: plan.systemInstruction,
-      userText: plan.contents,
-      jsonSchema: buildGeminiBlueprintResponseSchema(),
-      maxTextBytes: MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+  return createVerifiedBlueprintExtractor(true, randomUUID, async (plan, convert, signal) => {
+    let attempt = 0;
+    return generateAssessmentWithRepair({
+      kind: "blueprint",
+      generate: (repair) =>
+        client.generate({
+          schemaName: "blueprint",
+          systemInstruction: plan.systemInstruction + COMPATIBLE_RULES + repair,
+          userText: plan.contents,
+          jsonSchema: buildGeminiBlueprintResponseSchema(),
+          maxTextBytes: MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+          signal,
+        }),
+      convert: ({ text }) => {
+        attempt += 1;
+        try {
+          const result = convert(() => text, { flagUnsupportedExcerpts: attempt > 1 });
+          const { unsupportedExcerpts } = result.converted;
+          if (unsupportedExcerpts.length)
+            logRejectedOutput(attempt, "flagged", "Unsupported excerpts.", unsupportedExcerpts);
+          return result;
+        } catch (error) {
+          if (error instanceof ServiceError && error.code === "INVALID_OUTPUT")
+            logRejectedOutput(
+              attempt,
+              "rejected",
+              error.message,
+              error instanceof BlueprintOutputError ? error.problems : [],
+            );
+          throw error;
+        }
+      },
+      missedSources: () => [],
       signal,
     });
-    return () => {
-      checkGenerationCancellation(signal);
-      return result.text;
-    };
   });
+}
+
+interface VerifiedConversion {
+  readonly converted: ConvertedBlueprintResult;
+  readonly validated: ExamBlueprintCandidate;
 }
 
 function createVerifiedBlueprintExtractor(
   admitSupplementalEvidence: boolean,
   allocateId: () => string,
-  dispatch: (plan: BlueprintPromptPlan, signal?: AbortSignal) => Promise<() => string>,
+  extract: (
+    plan: BlueprintPromptPlan,
+    convert: (readText: () => string, options?: BlueprintConversionOptions) => VerifiedConversion,
+    signal?: AbortSignal,
+  ) => Promise<VerifiedConversion>,
 ): ExamBlueprintExtractor {
   const extractor: ExamBlueprintExtractor = {
     async extractBlueprintCandidate(input, options) {
@@ -625,43 +688,53 @@ function createVerifiedBlueprintExtractor(
         admitSupplementalEvidence: effectiveAdmitSupplemental,
       });
       const authPlan = readAuthoritativeBlueprintPlan(plan, input.structuralSources);
-      const readText = await dispatch(plan, signal);
+      const convert = (
+        readText: () => string,
+        conversionOptions?: BlueprintConversionOptions,
+      ): VerifiedConversion => {
+        // Reject stale or replaced operations immediately on completion before recording usage/trust.
+        if (
+          initialOp !== undefined &&
+          (initialOp.closed || activeOperations.get(input.structuralSources) !== initialOp)
+        ) {
+          checkGenerationCancellation(signal);
+          throw new ServiceError(
+            "INVALID_INPUT",
+            "The blueprint extraction operation expired or was replaced during provider conversion.",
+          );
+        }
 
-      // Reject stale or replaced operations immediately on completion before recording usage/trust.
-      if (
-        initialOp !== undefined &&
-        (initialOp.closed || activeOperations.get(input.structuralSources) !== initialOp)
-      ) {
-        checkGenerationCancellation(signal);
-        throw new ServiceError(
-          "INVALID_INPUT",
-          "The blueprint extraction operation expired or was replaced during provider conversion.",
+        const rawText = readText();
+        // Re-verify authoritative context and supplemental snapshot after provider dispatch.
+        const freshEvidence = prepareStructuralEvidence(input.structuralSources);
+        const converted = convertGeminiBlueprintResponse(
+          rawText,
+          authPlan,
+          allocateId,
+          conversionOptions,
         );
-      }
-
-      const rawText = readText();
-      // Re-verify authoritative context and supplemental snapshot after provider dispatch.
-      const freshEvidence = prepareStructuralEvidence(input.structuralSources);
-      const converted = convertGeminiBlueprintResponse(rawText, authPlan, allocateId);
-      const freshSupplementalMap = authPlan.admitSupplementalEvidence
-        ? loadAdmittedSupplementalMap(
-            input.structuralSources,
-            converted.admittedSupplementalSegmentIds,
-          )
-        : undefined;
-      const validated = validateBlueprintCandidate(
-        converted.candidate,
-        freshEvidence,
-        authPlan.observations,
-        () => ({
-          groupLabels: converted.verifiedGroupLabels,
-          strictTopLevelGroups: true,
-          ...(freshSupplementalMap ? { supplementalEntries: freshSupplementalMap } : {}),
-          ...(converted.mandatorySupplementalDependencies.length > 0
-            ? { mandatorySupplementalDependencies: converted.mandatorySupplementalDependencies }
-            : {}),
-        }),
-      );
+        const freshSupplementalMap = authPlan.admitSupplementalEvidence
+          ? loadAdmittedSupplementalMap(
+              input.structuralSources,
+              converted.admittedSupplementalSegmentIds,
+            )
+          : undefined;
+        const validated = validateBlueprintCandidate(
+          converted.candidate,
+          freshEvidence,
+          authPlan.observations,
+          () => ({
+            groupLabels: converted.verifiedGroupLabels,
+            strictTopLevelGroups: true,
+            ...(freshSupplementalMap ? { supplementalEntries: freshSupplementalMap } : {}),
+            ...(converted.mandatorySupplementalDependencies.length > 0
+              ? { mandatorySupplementalDependencies: converted.mandatorySupplementalDependencies }
+              : {}),
+          }),
+        );
+        return { converted, validated };
+      };
+      const { converted, validated } = await extract(plan, convert, signal);
 
       // Record immutable, operation-bound verification data strictly for the originating operation.
       if (initialOp !== undefined) {

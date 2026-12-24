@@ -500,6 +500,23 @@ describe("structural context regressions", () => {
     },
   );
   it.each([
+    ["Answer ALL three (3) questions.", "all"],
+    ["Answer all THREE(3) multiple choice questions (MCQ).", "all"],
+    ["Answer any two (2) questions.", "choose2"],
+    ["Answer any two (2) of the following three (3) questions.", "choose2"],
+  ])("reads a count restated in brackets in %s", async (rule, policy) => {
+    const result = await extractText("Section A", rule, "Q1 [5] Q2 [5] Q3 [5]");
+    expect(summarize(result)).toMatchObject({ policies: [policy], issues: [] });
+  });
+  it.each([
+    ["Answer any two (3) questions.", "UNSUPPORTED_OPTIONAL_PATTERN"],
+    ["Answer all forty (40) questions.", "INVALID_CHOICE_RULE"],
+    ["Answer all fourty two (42) questions.", "INVALID_CHOICE_RULE"],
+  ])("reviews a count that does not fit in %s", async (rule, issue) => {
+    const result = await extractText("Section A", rule, "Q1 [5] Q2 [5] Q3 [5]");
+    expect(summarize(result).issues).toEqual(["B:" + issue]);
+  });
+  it.each([
     [following, "Q1 [5] Q2 [5] Q3 [5] Q4 [5]"],
     ["Answer any 3 of the following 2 questions", "Q1 [5] Q2 [5]"],
   ])("checks stated counts against the section for %s", async (rule, questions) => {

@@ -40,13 +40,38 @@ const colonQualifier = new RegExp(
   "i",
 );
 const count = /(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)/.source;
+const numberWords =
+  "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(
+    " ",
+  );
+const tens = "twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
+const restatedCount = new RegExp(
+  String.raw`\b(?:(${tens.join("|")}|fourty)(?:[\s-](${numberWords.slice(0, 9).join("|")}))?|(${numberWords.join("|")}))\s*\((\d+)\)`,
+  "gi",
+);
 const simpleRule = new RegExp(
   /^(?:answer|attempt|choose|select)\s+(?:(?:any|only)\s+)?/.source +
     String.raw`(?:all(?:\s+${count})?|both|${count}(?:\s+(?:out of|of)\s+(?:the\s+)?(?:following\s+)?${count})?)` +
-    /(?:\s+(?:of\s+)?(?:the\s+)?(?:following\s+)?(?:questions?|items?))?(?:\s+in (?:this section|all sections))?$/
+    /(?:\s+(?:of\s+)?(?:the\s+)?(?:following\s+)?(?:(?:multiple[\s-]choice\s+)?questions?(?:\s*\(mcqs?\))?|items?))?(?:\s+in (?:this section|all sections))?$/
       .source,
   "i",
 );
+
+/** Reads "four (4)" as "4". Numbers that disagree stay as printed, so the rule needs review. */
+export function mergeRestatedCounts(text: string) {
+  return text.replace(
+    restatedCount,
+    (printed, ten?: string, unit?: string, word?: string, digits?: string) => {
+      const position = (list: string[], value = "") => list.indexOf(value.toLowerCase()) + 1;
+      const value = ten
+        ? (position(tens, ten.replace(/^fourty$/i, "forty")) + 1) * 10 + position(numberWords, unit)
+        : position(numberWords, word);
+      return value === Number(digits) ? digits! : printed;
+    },
+  );
+}
+const isSimpleRule = (text: string) => simpleRule.test(mergeRestatedCounts(text));
+
 const section = /\b(?:section|part)\s+(?:[a-z]|\d+|[ivx]+)\b/;
 const explicit = /\b(?:question|q)\s*\.?\s*\d{1,6}\b(?:\s*\([a-z]{1,5}\))*/;
 const numbered = /(?:^|(?<=\s))\d{1,6}(?:[.)](?=\s|$)|(?:\s*\([a-z]{1,5}\))+)/;
@@ -114,7 +139,7 @@ function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal
     if (match.groups!.policy) {
       // A colon can introduce a qualifier or delimit the following questions.
       // Keep the original characters so joined citations retain their offsets.
-      const qualifier = simpleRule.test(token)
+      const qualifier = isSimpleRule(token)
         ? colonQualifier.exec(visible.slice(scanner.lastIndex))?.[0]
         : undefined;
       if (qualifier) {
@@ -122,7 +147,7 @@ function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal
         token = visible.slice(match.index, scanner.lastIndex).trim();
       }
       const inline = token.search(/\s+q(?:uestion)?\s*\d+\b/i);
-      if (inline > 0 && simpleRule.test(token.slice(0, inline))) {
+      if (inline > 0 && isSimpleRule(token.slice(0, inline))) {
         token = token.slice(0, inline);
         scanner.lastIndex = match.index + inline;
       }
@@ -147,7 +172,7 @@ function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal
       // A stem verb may instead introduce examples or algorithms. Resume scanning its marks.
       const instruction =
         atBoundary || /[:—–-]$/.test(prefix) || /^(?:instructions?|directions?)\s*:/i.test(prefix);
-      const rule = simpleRule.test(token);
+      const rule = isSimpleRule(token);
       const constrained =
         /\b(?:questions?|sub-?questions?|parts?|groups?|sections?|either|remaining|from each|or more)\b/i.test(
           token,
