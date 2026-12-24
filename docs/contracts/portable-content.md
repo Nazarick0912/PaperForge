@@ -40,6 +40,16 @@ Each list item (`ListItemSchema` / `ListItem`) has shape `{ inlines: InlineNode[
 - Both marks may coexist on one `TextInlineNode`. Empty arrays (`marks: []`) and duplicate marks (`["bold", "bold"]`) are rejected (`ASM-INV-04`).
 - Marks have **set semantics**: `["bold", "italic"]` and `["italic", "bold"]` have identical formatting meaning, while `TextInlineNodeSchema` preserves the accepted array order without silently rewriting input. Future editor/export adapters may canonicalize mark order when checking semantic equivalence.
 
+### Inline code in text
+
+Text between a pair of backticks is shown as inline code. This is a display rule, not a mark, so the saved text keeps its backticks. Views and exports use `inlineSegments`, which follows CommonMark:
+
+- Code ends at the next run of backticks with the same length. Two backticks can enclose code that contains one.
+- A pair stays on one line and can cross bold or italic text. It cannot cross an equation. Backticks inside LaTeX are left alone.
+- An unmatched backtick is ordinary text.
+
+Titles and accepted answers are plain strings and stay as written. Slides do not show inline code yet.
+
 ## 4. Flat List Scope
 
 - `OrderedListBlock` and `UnorderedListBlock` are **strictly flat** (`ListItem` contains `inlines` only — no nested `blocks`, no recursive child lists, no `start` offset, and no numbering/bullet style attributes).

@@ -9,6 +9,7 @@ import {
   ASSESSMENT_INTENT_VALUE,
   AssessmentPreviewSchema,
   AssessmentPresentationProfileSchema,
+  newExamProfile,
 } from "@paperforge/shared";
 import { createCanvas } from "@napi-rs/canvas";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -213,6 +214,75 @@ async function verifyLongQuiz(privateDir) {
   } finally {
     await task.destroy();
   }
+}
+
+// PDF.js adds spaces where it finds gaps between runs.
+const spaceless = (runs) => runs.join("").replace(/\s+/g, "");
+
+// The default export of a paper that has a course code and prompts with inline code.
+async function verifyHandOut(exportPdf) {
+  const exam = sampleExam();
+  exam.title = "Introduction to Web Pages";
+  exam.presentationProfile = newExamProfile();
+  const [first, second] = exam.sections;
+  const template = first.items[1];
+  const question = (prompt) => ({ ...template, id: randomUUID(), prompt });
+  // Each tag moves one character at a time across the end of a line. Browsers can break both.
+  const tags = ["</button>", "<br />"];
+  const positions = 90;
+  first.items = tags.flatMap((tag) =>
+    Array.from({ length: positions }, (_, i) =>
+      question(content(paragraph(text("x".repeat(i + 1) + " `" + tag + "`")))),
+    ),
+  );
+  const count = first.items.length;
+  second.items = [
+    question(content(paragraph(text('Say "why" `<a title="it\'s">` isn\'t closed.')))),
+    question(content(paragraph(text("Name "), text("`<b>", ["bold"]), text("`. One ` stays.")))),
+  ];
+  const quiz = sampleQuiz();
+  quiz.title = "HTML quick check";
+  quiz.questions[2].blankSentence = {
+    before: [text("Complete `<a ")],
+    after: [text('="help.html">`')],
+  };
+  quiz.questions[3].prompt = content(paragraph(text("Explain `</button>`.")));
+
+  for (const draft of [exam, quiz])
+    for (const view of ["questionPaper", "markingScheme"]) {
+      const name = "hand-out " + draft.kind + " " + view;
+      const task = getDocument({ data: await exportPdf(draft, view), useSystemFonts: true });
+      try {
+        const pdf = await task.promise;
+        const pages = [];
+        const code = [];
+        for (let i = 1; i <= pdf.numPages; i++) {
+          const { items, styles } = await (await pdf.getPage(i)).getTextContent();
+          pages.push(items.map((t) => t.str).join(" "));
+          for (const { str, fontName, hasEOL } of items)
+            if (styles[fontName].fontFamily === "monospace") code.push(str, hasEOL ? "\n" : "");
+        }
+        const all = pages.join(" ").replace(/\s+/g, " ");
+        assert.match(pages[0], /WEB 101/, name + " has no course code");
+        for (const page of pages.slice(1)) assert.match(page, /WEB 101/, name + " running code");
+        if (draft === quiz) {
+          assert.doesNotMatch(all, /`/, name + " shows backticks");
+          assert.equal(spaceless(code), '<a________="help.html"></button>', name);
+        } else {
+          for (const tag of tags)
+            assert.equal(code.join("").split(tag).length - 1, positions, name + " splits " + tag);
+          assert.match(spaceless(code), /<br\/><atitle="it's"><b>$/, name);
+          assert.ok(all.includes('<a title="it\'s">'), name + " loses the space in a tag");
+          assert.equal(all.match(/`/g)?.length, 1, name + " must keep only the unmatched backtick");
+          assert.ok(all.includes('Say "why"') && all.includes("isn't closed"), name + " quotes");
+          // Section B continues after the last question in Section A.
+          assert.match(all, new RegExp(`Section B.* ${count + 1} Say .* ${count + 2} Name`), name);
+        }
+      } finally {
+        await task.destroy();
+      }
+      console.log(name, "course code, inline code and numbering verified");
+    }
 }
 
 const db = new DatabaseSync(":memory:");
@@ -427,6 +497,15 @@ try {
   }
 
   await verifyLongQuiz(privateDir);
+  await verifyHandOut(async (draft, view) => {
+    runAsOwner(
+      ownerId,
+      () => repository.get(draft.id) ?? repository.create(draft, { courseCode: "WEB 101" }),
+    );
+    const response = await request(draft.id, "/export/pdf", { view });
+    if (response.status !== 200) assert.fail(await response.text());
+    return new Uint8Array(await response.arrayBuffer());
+  });
   const invalid = structuredClone(quiz);
   invalid.questions[0].explanation = {
     blocks: [{ type: "blockMath", latex: "\\invalidVerifierCommand{" }],

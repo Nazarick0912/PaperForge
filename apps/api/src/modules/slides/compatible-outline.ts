@@ -16,6 +16,7 @@ import {
 } from "../../services/ai/evidence.js";
 import { describePassage, questionTargets } from "../../services/ai/passage-packing.js";
 import { passageSlice } from "../../services/ai/slide-generation.js";
+import { ServiceError } from "../../services/errors.js";
 import type { SourceContext } from "../../services/source-context.js";
 import {
   citations,
@@ -39,17 +40,19 @@ const rowSchema = z.strictObject({
   layout: SlideLayoutKindSchema,
   refs: z.array(index).min(1).max(4),
 });
+const sectionSchema = z.strictObject({
+  title: line,
+  objectives: z.array(index).optional(),
+  slides: z.array(rowSchema).min(1).max(MAX_DECK_SLIDES),
+});
 const outlineSchema = z.strictObject({
+  sections: z.array(sectionSchema).min(1).max(MAX_DECK_SLIDES),
+});
+const partSchema = z.strictObject({
   sections: z
-    .array(
-      z.strictObject({
-        title: line,
-        objectives: z.array(index).optional(),
-        slides: z.array(rowSchema).min(1).max(MAX_DECK_SLIDES),
-      }),
-    )
+    .array(sectionSchema.extend({ sectionNumber: index }))
     .min(1)
-    .max(MAX_DECK_SLIDES),
+    .max(MAX_SECTIONS),
 });
 const planSchema = z.strictObject({
   sections: z
@@ -130,6 +133,14 @@ function checkOpening(sections: Section[]) {
     invalid("only headings");
 }
 
+function normalize(text: string) {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\p{P}\s]+/gu, " ")
+    .trim();
+}
+
 function describeEvidence(passages: Passages) {
   return passages.map((passage, i) => ({ id: i + 1, ...describePassage(passage) }));
 }
@@ -152,6 +163,45 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
             (i) => learningObjectives[i - 1] ?? invalid("an unknown objective"),
           )
         : undefined;
+
+    // Only accepted parts reserve titles. A failed attempt must not conflict with its correction.
+    let accepted = new Set<string>();
+    function distinct(sections: Section[], canRetry: boolean) {
+      const seen = new Set(accepted);
+      let position = 0;
+      const repeats: number[] = [];
+      const kept = sections
+        .map((section) => ({
+          ...section,
+          slides: section.slides.filter((row) => {
+            position++;
+            const heading = normalize(row.title);
+            const pair = JSON.stringify([heading, normalize(row.summary ?? "")]);
+            const content = row.layout === "titleAndContent" || row.layout === "twoColumn";
+            if (seen.has(pair) || (content && seen.has(heading))) {
+              repeats.push(position);
+              return false;
+            }
+            seen.add(pair);
+            if (content) seen.add(heading);
+            return true;
+          }),
+        }))
+        .filter((section) => section.slides.length);
+      if (repeats.length && canRetry)
+        invalid(
+          "repeated slides at positions " +
+            repeats.join(", ") +
+            ". Give each a distinct title and teaching point, including across parts",
+        );
+      if (repeats.length && targetSlideCount)
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "These sources support fewer distinct slides. Try a lower count or Automatic.",
+        );
+      accepted = seen;
+      return kept;
+    }
 
     async function planTogether() {
       const passages = evidencePassages(context);
@@ -183,7 +233,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
             evidence: describeEvidence(passages),
           },
           retries: RETRIES,
-          convert(answer) {
+          convert(answer, canRetry) {
             const count = total(answer.sections.map((section) => section.slides.length));
             if (targetSlideCount && count !== targetSlideCount)
               invalid(`${count} slides instead of ${targetSlideCount}`);
@@ -195,7 +245,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
             }));
             checkOpening(sections);
             return {
-              sections,
+              sections: distinct(sections, canRetry),
               neededSlideCount:
                 answer.neededSlideCount && answer.neededSlideCount > MAX_DECK_SLIDES
                   ? answer.neededSlideCount
@@ -232,6 +282,17 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
             })),
           },
           retries: RETRIES,
+          suggest({ sections }) {
+            if (topicFocus) return;
+            const used = new Set(sections.flatMap((s) => s.material));
+            const unused = blocks.flatMap((_, i) => (used.has(i + 1) ? [] : [i + 1]));
+            if (unused.length < blocks.length / 4) return;
+            return (
+              "Your plan left out material IDs " +
+              unused.join(", ") +
+              ". Cover them unless they are only covers, contents pages, reference lists or administrative notes."
+            );
+          },
           convert({ sections }) {
             for (const section of sections) {
               objectives(section.objectives);
@@ -252,13 +313,13 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
         signal,
       );
       const { sections: plan, needed, shares } = allocation;
-      const groups: { section: Plan; slides: number }[][] = [];
+      const groups: { section: Plan; sectionNumber: number; slides: number }[][] = [];
       plan.forEach((section, i) => {
         const group = groups.at(-1);
-        const slides = shares[i]!;
-        if (group && total(group.map((part) => part.slides)) + slides <= ROWS_PER_REQUEST)
-          group.push({ section, slides });
-        else groups.push([{ section, slides }]);
+        const part = { section, sectionNumber: i + 1, slides: shares[i]! };
+        if (group && total(group.map((part) => part.slides)) + part.slides <= ROWS_PER_REQUEST)
+          group.push(part);
+        else groups.push([part]);
       });
       const parts = await inPairs(groups, signal, async (group, linked) => {
         const opens = group === groups[0];
@@ -273,9 +334,9 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
         return request(
           {
             name: "slide_outline",
-            schema: outlineSchema,
+            schema: partSchema,
             instructions: [
-              `Plan part of a longer deck. Return the ${group.length} sections in write, in order, with ${targetSlideCount ? "exactly" : "up to"} the given number of slides in each, ${wanted} in total. Omit objectives.`,
+              `Plan part of a longer deck. Return the ${group.length} sections in write, in order, with ${targetSlideCount ? "exactly" : "up to"} the given number of slides in each, ${wanted} in total. Copy each sectionNumber from write into its section. Omit objectives.`,
               opens
                 ? "The first slide of the first section is a title slide with the supplied title. It is included in the number."
                 : "Do not add a title slide.",
@@ -285,8 +346,9 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
             ],
             input: {
               ...settings,
-              deck: plan.map(({ title, focus }) => ({ title, focus })),
-              write: group.map(({ section, slides }, i) => ({
+              deck: plan.map(({ title, focus }, i) => ({ sectionNumber: i + 1, title, focus })),
+              write: group.map(({ section, sectionNumber, slides }, i) => ({
+                sectionNumber,
                 title: section.title,
                 focus: section.focus,
                 slides: slides + Number(opens && !i),
@@ -294,14 +356,17 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
               evidence: describeEvidence(passages),
             },
             retries: RETRIES,
-            convert(answer) {
+            convert(answer, canRetry) {
               if (answer.sections.length !== group.length)
                 invalid(`${answer.sections.length} sections instead of ${group.length}`);
               const count = total(answer.sections.map((section) => section.slides.length));
               if (targetSlideCount ? count !== wanted : count > wanted)
                 invalid(`${count} slides instead of ${wanted}`);
-              const sections = answer.sections.map((section, i): Section => {
-                const planned = group[i]!.section;
+              const byNumber = new Map(answer.sections.map((s) => [s.sectionNumber, s]));
+              const sections = group.map(({ section: planned, sectionNumber }, i): Section => {
+                const section =
+                  byNumber.get(sectionNumber) ??
+                  invalid("a missing or repeated section number. Include section " + sectionNumber);
                 return {
                   title: planned.title,
                   learningObjectives: objectives(planned.objectives),
@@ -313,7 +378,7 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
                 };
               });
               if (opens) checkOpening(sections);
-              return sections;
+              return distinct(sections, canRetry);
             },
           },
           linked,
@@ -333,6 +398,10 @@ export function createCompatibleOutline(request: ReturnType<typeof createSlideRe
       ? await planTogether()
       : await planInParts(blocks);
     const opening = drafted[0]!.slides[0]!;
+    // A cover repeated verbatim as the only teaching point is a one-slide lesson.
+    if (drafted.length === 1 && drafted[0]!.slides.length === 1 && opening.layout === "title")
+      opening.layout = "titleAndContent";
+    checkOpening(drafted);
     if (opening.layout === "title") opening.title = title;
     const cite = (items: { sourceReferences: SourceReference[] }[]) =>
       uniqueEvidenceReferences(items.flatMap((item) => item.sourceReferences));

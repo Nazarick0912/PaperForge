@@ -738,6 +738,8 @@ type ExportProps<T extends string> = {
   disabled?: boolean;
   previewFailure?: { message: string; retry: () => void };
   perform: (id: T, signal: AbortSignal) => Promise<void | "review">;
+  /** Suggestions for the selected format. They never block the download. */
+  notes?: (id: T) => ReactNode;
   children?: ReactNode;
 };
 export function ExportDialog<T extends string>(props: ExportProps<T>) {
@@ -753,6 +755,7 @@ function ExportSteps<T extends string>({
   disabled,
   previewFailure,
   perform,
+  notes,
   children,
 }: ExportProps<T>) {
   const [selected, setSelected] = useState(initialFormat ?? formats[0]?.id);
@@ -873,6 +876,7 @@ function ExportSteps<T extends string>({
       {busy && <progress aria-label="Preparing export" className="mt-3 w-full" />}
       {!blocked && (
         <fieldset className="min-w-0" disabled={busy}>
+          {notes?.(format.id)}
           {children}
         </fieldset>
       )}

@@ -135,6 +135,9 @@ export function SlidesComposer() {
     if (step === "deck") setStep(undefined);
   }
   const rows = active ? positions(active.sections) : [];
+  const cited = new Set(
+    rows.flatMap(({ slide }) => slide.sourceReferences.map((ref) => ref.documentId.toLowerCase())),
+  );
   const index = Math.max(
     0,
     rows.findIndex((r) => r.slide.id === current),
@@ -278,6 +281,13 @@ export function SlidesComposer() {
                 sources into more than one deck.
               </p>
             )}
+            {selected
+              .filter((source) => !cited.has(source.id.toLowerCase()))
+              .map((source) => (
+                <p key={source.id} role="note" className="text-sm text-ed-warn wrap-anywhere">
+                  No slide cites {sourceTitle(source)}.
+                </p>
+              ))}
             {details.scope.documents.map(
               (doc) =>
                 doc.gaps.length > 0 && (

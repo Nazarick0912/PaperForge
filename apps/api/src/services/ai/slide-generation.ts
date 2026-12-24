@@ -18,6 +18,7 @@ import {
   admittedReferenceValidator,
   completeSelection,
   evidencePassages,
+  findSlidePassages,
   prepareEvidence,
   uniqueEvidenceReferences,
 } from "./evidence.js";
@@ -199,6 +200,7 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
 /** Authoritative slide boundary for outline and deck generation. */
 export function createSlideGeneration(
   adapter: SlideGeneration = createMockSlideGeneration(),
+  deckEvidenceBudget?: number,
 ): SlideGeneration {
   return {
     async generateSlideOutline(input, options) {
@@ -271,14 +273,23 @@ export function createSlideGeneration(
           "INVALID_INPUT",
           `A deck can have at most ${MAX_DECK_SLIDES} slides.`,
         );
-      const instructionalSources = prepareEvidence(
-        input.instructionalSources,
-        outlineEvidence(outline.data),
-      );
+      const { plans } = outlineEvidence(outline.data);
+      for (const plan of plans) {
+        if (plan.sourceReferences.length) continue;
+        const matches = findSlidePassages(
+          input.instructionalSources,
+          [plan.title, plan.summary].filter(Boolean).join(" "),
+        );
+        plan.sourceReferences = uniqueEvidenceReferences(matches.flatMap((p) => p.references));
+        plan.passageSlices = matches.map(passageSlice);
+      }
+      const instructionalSources = prepareEvidence(input.instructionalSources, {
+        plans,
+        budget: deckEvidenceBudget,
+      });
       const passages = evidencePassages(instructionalSources);
       for (const section of outline.data.sections) {
         for (const slide of section.slides) {
-          if (!slide.sourceReferences.length) continue;
           const matches = passages.filter((p) => matchesPlan(p, slide));
           if (!matches.length)
             throw new ServiceError(

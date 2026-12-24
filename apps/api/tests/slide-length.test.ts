@@ -67,7 +67,7 @@ const context = (...documents: SourceDocument[]) =>
 
 interface Input {
   material: { id: number; opening: string }[];
-  write: { title: string; slides: number }[];
+  write: { sectionNumber: number; title: string; slides: number }[];
   evidence: { id: number; text: string }[];
   previousAnswer?: { sections: { slides: object[] }[] };
 }
@@ -85,7 +85,7 @@ const rows = (count: number, opens: boolean) =>
     refs: [1],
   }));
 
-/** A model that plans one section per material ID and writes what it is asked for. */
+/** A model that distributes the material across up to ten sections and writes what it is asked for. */
 function setup(slidesPerSection: number, answer?: (call: Call) => object | undefined) {
   const calls: Call[] = [];
   let active = 0;
@@ -104,12 +104,13 @@ function setup(slidesPerSection: number, answer?: (call: Call) => object | undef
             sections: call.material.slice(0, 10).map(({ id }) => ({
               title: "Part " + id,
               focus: "Teach part " + id,
-              material: [id],
+              material: call.material.filter((m) => (m.id - 1) % 10 === id - 1).map((m) => m.id),
               slides: slidesPerSection,
             })),
           }
         : {
-            sections: call.write.map(({ title, slides }, i) => ({
+            sections: call.write.map(({ sectionNumber, title, slides }, i) => ({
+              sectionNumber,
               title,
               slides: rows(slides, call.rules.includes("supplied title") && !i),
             })),
@@ -172,7 +173,13 @@ it.each([25, 60, 100])("plans exactly %i slides after a part is miscounted", asy
     slips += 1;
     const wanted = call.write.map(({ slides }) => slides);
     wanted[0]! -= 1;
-    return { sections: wanted.map((slides, i) => ({ title: "Short", slides: rows(slides, !i) })) };
+    return {
+      sections: wanted.map((slides, i) => ({
+        sectionNumber: call.write[i]!.sectionNumber,
+        title: "Short",
+        slides: rows(slides, !i),
+      })),
+    };
   });
   const outline = await service.generateSlideOutline(request(lecture(12), count));
   expect(plans(outline)).toHaveLength(count);
@@ -229,6 +236,141 @@ it("plans only from the selected parts of a source", async () => {
   const sent = JSON.stringify(calls);
   expect(sent).toContain("idea 20 ");
   expect(sent).not.toContain("idea 21 ");
+});
+
+it.each([undefined, "Chapter 1"])(
+  "asks once about unused material unless focused on %s",
+  async (topicFocus) => {
+    const { service, calls } = setup(0, (call) =>
+      call.name === "slide_plan"
+        ? {
+            sections: [{ title: "Start", focus: "Intro", material: [1], slides: 3 }],
+          }
+        : undefined,
+    );
+    const input = request(lecture(30));
+    const result = await service.generateSlideOutline({
+      ...input,
+      config: { ...input.config, topicFocus },
+    });
+    expect(plans(result)).toHaveLength(4);
+    const attempts = calls.filter((call) => call.name === "slide_plan");
+    expect(attempts).toHaveLength(topicFocus ? 1 : 2);
+    if (!topicFocus) {
+      expect(attempts[1]!.rules).toContain(
+        attempts[0]!.material
+          .slice(1)
+          .map((m) => m.id)
+          .join(", "),
+      );
+      expect(attempts[1]!.rules).toContain("administrative notes");
+    }
+  },
+);
+
+it("keeps the usable plan if the coverage correction is malformed", async () => {
+  const { service, calls } = setup(0, (call) => {
+    if (call.name !== "slide_plan") return;
+    if (call.previousAnswer) return { sections: [] };
+    return { sections: [{ title: "Start", focus: "Intro", material: [1], slides: 3 }] };
+  });
+  expect(plans(await service.generateSlideOutline(request(lecture(30))))).toHaveLength(4);
+  expect(calls.filter((call) => call.name === "slide_plan")).toHaveLength(2);
+});
+
+it("keeps one teaching slide when every row repeats the cover", async () => {
+  const { service } = setup(0, () => ({
+    sections: [
+      { title: "Examples", slides: rows(4, true).map((row) => ({ ...row, title: "Course" })) },
+    ],
+  }));
+  const outline = await service.generateSlideOutline(request(lecture(1, 5)));
+  expect(plans(outline)).toMatchObject([{ title: "Course", layout: "titleAndContent" }]);
+});
+
+it.each([undefined, 5])(
+  "corrects repeated slides but keeps numbered examples (count %s)",
+  async (target) => {
+    const { service, calls } = setup(0, () => {
+      const slides = rows(5, true);
+      slides[1]!.title = "Worked example 1";
+      slides[2]!.title = "Worked example 2";
+      slides[3] = { ...slides[1]!, title: "WORKED   example 1!", summary: "Other wording." };
+      slides[4] = { ...slides[2]!, layout: "sectionDivider", summary: "ONE TAKEAWAY" };
+      return { sections: [{ title: "Examples", slides }] };
+    });
+    const result = service.generateSlideOutline(request(lecture(1, 5), target));
+    if (target)
+      await expect(result).rejects.toMatchObject({
+        code: "INVALID_OUTPUT",
+        message: expect.stringMatching(/fewer distinct slides.*lower.*Automatic/i),
+      });
+    else
+      expect(plans(await result).map((r) => r.title)).toEqual([
+        "Course",
+        "Worked example 1",
+        "Worked example 2",
+      ]);
+    expect(calls).toHaveLength(3);
+    expect(calls[1]!.previousAnswer).toBeDefined();
+  },
+);
+
+it.each([undefined, 31])(
+  "finds repeated content across concurrently planned parts (count %s)",
+  async (target) => {
+    const { service, calls } = setup(3, (call) => {
+      if (!call.write) return;
+      const sections = call.write.map(({ title, sectionNumber, slides }, i) => ({
+        title,
+        sectionNumber,
+        slides: rows(slides, !i && call.rules.includes("supplied title")),
+      }));
+      sections[0]!.slides[1]!.title = "Common point";
+      return { sections };
+    });
+    const result = service.generateSlideOutline(request(lecture(12), target));
+    if (target) await expect(result).rejects.toThrow(/fewer distinct slides/i);
+    else expect(plans(await result).filter((row) => row.title === "Common point")).toHaveLength(1);
+    expect(calls.filter((c) => c.write && c.previousAnswer)).toHaveLength(2);
+  },
+);
+
+it("matches reversed sections to their numbered plan and objectives", async () => {
+  const { service } = setup(0, (call) => {
+    if (call.name === "slide_plan")
+      return {
+        sections: [1, 2, 3].map((n) => ({
+          title: "Topic " + n,
+          objectives: [n],
+          focus: "Teach topic " + n,
+          slides: 3,
+          material: [n],
+        })),
+      };
+    return {
+      sections: call.write
+        .map(({ sectionNumber, title, slides }, i) => ({
+          sectionNumber,
+          title,
+          slides: rows(slides, !i && call.rules.includes("supplied title")).map((row, j) => ({
+            ...row,
+            title: title + " point " + j,
+          })),
+        }))
+        .reverse(),
+    };
+  });
+  const input = request(lecture(12), 25);
+  const outline = await service.generateSlideOutline({
+    ...input,
+    config: { ...input.config, learningObjectives: ["One", "Two", "Three"] },
+  });
+  expect(outline.sections.map((s) => [s.title, s.learningObjectives, s.slides[1]!.title])).toEqual([
+    ["Topic 1", ["One"], "Topic 1 point 1"],
+    ["Topic 2", ["Two"], "Topic 2 point 1"],
+    ["Topic 3", ["Three"], "Topic 3 point 1"],
+  ]);
 });
 
 it("shares slides by need and keeps every section", () => {

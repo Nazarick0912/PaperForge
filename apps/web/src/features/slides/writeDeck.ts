@@ -1,9 +1,13 @@
 import {
   MAX_SLIDES_PER_REQUEST,
   SlideDeckSchema,
+  SlideSchema,
   checkSlideOutlineConformity,
+  type Slide,
   type SlideDeck,
   type SlideOutline,
+  type SlideOutlineSection,
+  type SlideOutlineSlide,
   type SlideThemeId,
   type SourceReference,
 } from "@paperforge/shared";
@@ -11,16 +15,18 @@ import { errorMessage } from "../../lib/workspace";
 import { positions } from "./deck";
 
 export interface DeckPart {
-  /** Changes when the educator edits a slide in this part. */
-  key: string;
   outline: SlideOutline;
   otherSlides: string[];
   from: number;
   to: number;
 }
 
-/** Splits a deck into requests, keeping sections together where they fit. */
-export function deckParts(outline: SlideOutline): DeckPart[] {
+function slideKey(section: SlideOutlineSection, row: SlideOutlineSlide) {
+  return JSON.stringify([section.id, section.title, section.learningObjectives, row]);
+}
+
+/** Keep sections together where they fit. Skip finished rows before scheduling requests. */
+function deckParts(outline: SlideOutline, finished: Map<string, Slide>): DeckPart[] {
   const pieces = outline.sections.flatMap((section) => {
     const { length } = section.slides;
     const parts = Math.ceil(length / MAX_SLIDES_PER_REQUEST);
@@ -42,29 +48,39 @@ export function deckParts(outline: SlideOutline): DeckPart[] {
     else groups.push([piece]);
   }
   const all = positions(outline.sections);
-  let written = 0;
-  return groups.map((sections) => {
-    const from = written + 1;
-    written += positions(sections).length;
-    const to = written;
-    return {
-      key: JSON.stringify([
-        outline.id,
-        outline.title,
-        sections.map(({ id, title, slides }) => [
-          id,
-          title,
-          slides.map((row) => [row.id, row.title, row.summary, row.layout]),
-        ]),
-      ]),
-      outline: { ...outline, sourceReferences: [], sections },
-      otherSlides: all.flatMap(({ slide }, i) =>
-        i + 1 < from || i + 1 > to ? [slide.title.slice(0, 160)] : [],
-      ),
-      from,
-      to,
-    };
-  });
+  const waiting: DeckPart[] = [];
+  let offset = 0;
+  for (const group of groups) {
+    let part: DeckPart | undefined;
+    for (const section of group) {
+      for (const row of section.slides) {
+        offset++;
+        if (finished.has(slideKey(section, row))) {
+          part = undefined;
+          continue;
+        }
+        if (!part) {
+          part = {
+            outline: { ...outline, sourceReferences: [], sections: [] },
+            from: offset,
+            to: offset,
+            otherSlides: [],
+          };
+          waiting.push(part);
+        }
+        const sections = part.outline.sections;
+        if (sections.at(-1)?.id !== section.id) sections.push({ ...section, slides: [] });
+        sections.at(-1)!.slides.push(row);
+        part.to = offset;
+      }
+    }
+  }
+  for (const part of waiting) {
+    part.otherSlides = all.flatMap(({ slide }, i) =>
+      i + 1 < part.from || i + 1 > part.to ? [slide.title.slice(0, 160)] : [],
+    );
+  }
+  return waiting;
 }
 
 function unique(references: SourceReference[]) {
@@ -72,22 +88,27 @@ function unique(references: SourceReference[]) {
   return [...new Map(references.map((ref) => [key(ref), ref])).values()];
 }
 
-export function joinParts(
+function joinParts(
   outline: SlideOutline,
   theme: SlideThemeId,
-  decks: SlideDeck[],
+  finished: Map<string, Slide>,
 ): SlideDeck {
-  const written = decks.flatMap((deck) => deck.sections);
   const sections = outline.sections.map((plan) => {
-    const found = written.filter((section) => section.outlineSectionId === plan.id);
+    const slides = plan.slides.map((row) => finished.get(slideKey(plan, row))!);
     return {
-      ...found[0],
-      slides: found.flatMap((section) => section.slides),
-      sourceReferences: unique(found.flatMap((section) => section.sourceReferences)),
+      id: crypto.randomUUID(),
+      outlineSectionId: plan.id,
+      title: plan.title,
+      learningObjectives: plan.learningObjectives,
+      slides,
+      sourceReferences: unique(slides.flatMap((slide) => slide.sourceReferences)),
     };
   });
   const deck = SlideDeckSchema.safeParse({
-    ...decks[0],
+    id: crypto.randomUUID(),
+    title: outline.title,
+    outlineId: outline.id,
+    aspectRatio: "16:9",
     theme,
     sections,
     sourceReferences: unique(sections.flatMap((section) => section.sourceReferences)),
@@ -98,11 +119,11 @@ export function joinParts(
 }
 
 export function restoreParts(raw: string) {
-  const parts = new Map<string, SlideDeck>();
+  const parts = new Map<string, Slide>();
   try {
     for (const [key, value] of JSON.parse(raw || "[]")) {
-      const deck = SlideDeckSchema.safeParse(value);
-      if (typeof key === "string" && deck.success) parts.set(key, deck.data);
+      const slide = SlideSchema.safeParse(value);
+      if (typeof key === "string" && slide.success) parts.set(key, slide.data);
     }
   } catch {
     parts.clear();
@@ -125,16 +146,17 @@ export async function writeDeck({
 }: {
   outline: SlideOutline;
   theme: SlideThemeId;
-  finished: Map<string, SlideDeck>;
+  finished: Map<string, Slide>;
   write: (part: DeckPart) => Promise<SlideDeck>;
   onWriting: (from: number, label: string) => void;
   onFinished: () => void;
   signal: AbortSignal;
 }): Promise<SlideDeck> {
-  const parts = deckParts(outline);
-  const keys = new Set(parts.map((part) => part.key));
+  const keys = new Set(
+    outline.sections.flatMap((section) => section.slides.map((row) => slideKey(section, row))),
+  );
   for (const key of finished.keys()) if (!keys.has(key)) finished.delete(key);
-  const waiting = parts.filter((part) => !finished.has(part.key));
+  const waiting = deckParts(outline, finished);
   const active = new Set<DeckPart>();
   let failure: { part: DeckPart; error: unknown } | undefined;
   function report() {
@@ -147,7 +169,7 @@ export async function writeDeck({
         ? `${first.from}–${second.to}`
         : current.map(range).join(" and ");
     const unit = !second && first.from === first.to ? "slide" : "slides";
-    onWriting(first.from, `Writing ${unit} ${label} of ${parts.at(-1)!.to}`);
+    onWriting(first.from, `Writing ${unit} ${label} of ${keys.size}`);
   }
   async function work() {
     while (!failure && !signal.aborted) {
@@ -158,7 +180,13 @@ export async function writeDeck({
       try {
         const deck = await write(part);
         signal.throwIfAborted();
-        finished.set(part.key, deck);
+        if (!checkSlideOutlineConformity(deck, part.outline).conforms)
+          throw new Error("The finished slides do not match the outline.");
+        for (const [s, section] of part.outline.sections.entries()) {
+          for (const [i, row] of section.slides.entries()) {
+            finished.set(slideKey(section, row), deck.sections[s]!.slides[i]!);
+          }
+        }
         onFinished();
       } catch (error) {
         failure ??= { part, error };
@@ -172,16 +200,15 @@ export async function writeDeck({
   signal.throwIfAborted();
   if (failure) {
     const { part, error } = failure;
-    if (parts.length === 1) throw error;
+    if (part.from === 1 && part.to === keys.size) throw error;
     throw new Error(
-      `Slides ${part.from}–${part.to} were not written. ${errorMessage(error)}` +
+      (part.from === part.to
+        ? "Slide " + part.from + " was not written. "
+        : "Slides " + part.from + "–" + part.to + " were not written. ") +
+        errorMessage(error) +
         (finished.size ? " Finished slides are kept." : ""),
       { cause: error },
     );
   }
-  return joinParts(
-    outline,
-    theme,
-    parts.map((part) => finished.get(part.key)!),
-  );
+  return joinParts(outline, theme, finished);
 }

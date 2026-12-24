@@ -20,6 +20,7 @@ import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/wo
 import { Toaster } from "../../components/studio";
 import { UploadProvider } from "../../components/studio/Upload";
 import { mockUploads } from "../../tests/background-uploads";
+import { restoreParts, writeDeck } from "./writeDeck";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -523,6 +524,8 @@ it("returns a restored outline to settings when a selected source disappears", a
   expect(request("generate-outline").sourceReferences).toEqual(
     documents.map((doc) => ({ documentId: doc.id })),
   );
+  expect(screen.getByRole("note")).toHaveTextContent("No slide cites Source 2");
+  expect(screen.getByRole("note")).not.toHaveTextContent("Source 1");
   page.unmount();
   available = documents.slice(0, 1);
   await reload();
@@ -1235,7 +1238,40 @@ it("keeps finished batches after a failure and only requests the missing ones", 
   expect(titles(saved[0])).toEqual(range(1, 30).map((n) => "Point " + n));
 });
 
-it("stops on cancel and reuses finished batches after a reload, except edited ones", async () => {
+it("keeps completed slides across a renamed deck, removal, insertion and reorder", async () => {
+  const plan = longOutline(25);
+  plan.title = "Networks (2)";
+  let finished = restoreParts("");
+  const requested: string[] = [];
+  const run = () =>
+    writeDeck({
+      outline: plan,
+      theme: deck.theme,
+      finished,
+      signal: new AbortController().signal,
+      onWriting: () => {},
+      onFinished: () => {},
+      write: async (part) => {
+        if (part.from > 16 && plan.title === "Networks (2)") throw new Error("Busy");
+        requested.push(...part.outline.sections.flatMap((s) => s.slides.map((r) => r.title)));
+        return writeSlides({ outline: part.outline, theme: deck.theme });
+      },
+    });
+  await expect(run()).rejects.toThrow(/Busy/);
+  finished = restoreParts(JSON.stringify([...finished]));
+  requested.length = 0;
+  plan.title = "Networks (3)";
+  const rows = plan.sections[0]!.slides;
+  rows.splice(0, 1);
+  rows.splice(2, 0, { ...rows[0]!, id: id(), title: "New topic" });
+  rows.push(rows.shift()!);
+  const result = await run();
+  expect(requested).toEqual(["New topic", ...range(17, 25).map((n) => "Point " + n)]);
+  expect(result.title).toBe(plan.title);
+  expect(titles(result)).toEqual(rows.map((r) => r.title));
+});
+
+it("stops on cancel and reuses every unchanged slide after a reload", async () => {
   const { held, page, reopen } = await draftLong(longOutline(10, 10, 10));
   click("Create slides");
   await waitFor(() => expect(held).toHaveLength(2));
@@ -1256,7 +1292,7 @@ it("stops on cancel and reuses finished batches after a reload, except edited on
   await held[3]!.answer();
   await held[4]!.answer();
   await screen.findByLabelText("Speaker notes");
-  expect(written().slice(3)).toEqual([range(11, 20), range(21, 30)]);
+  expect(written().slice(3)).toEqual([[12], range(21, 30)]);
   expect(titles(saved[0])).toEqual(range(1, 30).map((n) => "Point " + n));
 });
 

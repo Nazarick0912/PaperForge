@@ -7,6 +7,7 @@ import { useLocation, useNavigate } from "react-router";
 import {
   ExamBlueprintDraftDetailResponseSchema,
   AssessmentPresentationProfileSchema,
+  newExamProfile,
   type AssessmentPresentationProfile,
   type ExamBlueprintDraftDetailResponse as Detail,
   type ExamBlueprintDraftSummary,
@@ -111,7 +112,7 @@ function readDetail(raw: string) {
 }
 function blank(details: DetailsState, presentationProfile?: AssessmentPresentationProfile) {
   const doc = newExam(details.title.trim() || "Untitled exam", details.courseCode.trim());
-  if (presentationProfile) doc.presentationProfile = presentationProfile;
+  doc.presentationProfile = newExamProfile(presentationProfile);
   const section = doc.sections[0]!;
   section.title = "Section A";
   section.items[0] = {
@@ -650,7 +651,7 @@ function Review({
         <Findings state={state} />
       </section>
       <PaperFormatSection
-        value={state.draft.presentationProfile}
+        value={newExamProfile(state.draft.presentationProfile)}
         courseCode={details.courseCode}
         notice={
           draft.originalCandidate.presentationProfile &&
@@ -778,7 +779,7 @@ export function ExamComposer() {
             </section>
             {!pastId && (
               <PaperFormatSection
-                value={presentationProfile}
+                value={newExamProfile(presentationProfile)}
                 courseCode={details.courseCode}
                 onChange={(profile) => setProfile(JSON.stringify(profile))}
               />

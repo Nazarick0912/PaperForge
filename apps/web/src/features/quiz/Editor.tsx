@@ -1,7 +1,8 @@
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
-import { useEffect, useLayoutEffect, useState, useRef } from "react";
+import { useEffect, useLayoutEffect, useState, useRef, type ComponentProps } from "react";
+import { printedCourseCode } from "@paperforge/shared";
 import { flushSync } from "react-dom";
-import { PaperFormat } from "../../components/studio/PaperFormat";
+import { PaperFormat, useFormatPanel } from "../../components/studio/PaperFormat";
 import { count as describeCount } from "../../components/studio/documents";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import {
@@ -111,7 +112,7 @@ function QuizPaper({ doc }: { doc: QuizDoc }) {
   return (
     <article className="hidden font-ed-paper print:block" aria-label="Quiz question paper">
       <header className="border-b pb-4 text-center">
-        <p>{doc.courseCode}</p>
+        <p>{printedCourseCode(doc.presentationProfile, doc.courseCode)}</p>
         <h1 className="text-2xl font-semibold">{doc.title || "Untitled quiz"}</h1>
         <p>
           {describeCount(doc.questions.length, "question")} ·{" "}
@@ -206,7 +207,7 @@ function Editor({ id }: { id: string }) {
     directSelection.current = null;
   }, [preview, selected, field, key, ready]);
   const [exporting, setExporting] = useState(false);
-  const [formatOpen, setFormatOpen] = useState(false);
+  const panel = useFormatPanel();
   const [wide, setWide] = useState(() => window.innerWidth >= 1024);
   useLayoutEffect(() => {
     const resize = () => setWide(window.innerWidth >= 1024);
@@ -329,16 +330,18 @@ function Editor({ id }: { id: string }) {
       }))}
     />
   );
+  const changeFormat: ComponentProps<typeof PaperFormat>["onChange"] = (profile, options) =>
+    e.update((d) => {
+      d.presentationProfile = profile;
+    }, options);
   const format = (
     <PaperFormat
+      key={panel.headerRequest}
+      startAtHeader={panel.headerRequest > 0}
       quiz
       value={doc.presentationProfile}
       courseCode={doc.courseCode}
-      onChange={(presentationProfile, options) =>
-        e.update((d) => {
-          d.presentationProfile = presentationProfile;
-        }, options)
-      }
+      onChange={changeFormat}
     />
   );
   const list = (
@@ -466,9 +469,9 @@ function Editor({ id }: { id: string }) {
           <Button
             compact
             variant="ghost"
-            aria-expanded={formatOpen}
+            aria-expanded={panel.open}
             className="aria-expanded:bg-ed-sunken aria-expanded:text-ed-ink"
-            onClick={() => setFormatOpen(!formatOpen)}
+            onClick={panel.toggle}
           >
             <SlidersHorizontal className="max-sm:hidden" />
             Paper format
@@ -564,7 +567,7 @@ function Editor({ id }: { id: string }) {
               </div>
             </article>
           </div>
-          {formatOpen &&
+          {panel.open &&
             (wide ? (
               <aside
                 aria-label="Paper format"
@@ -572,14 +575,14 @@ function Editor({ id }: { id: string }) {
               >
                 <div className="mb-3 flex items-center justify-between">
                   <h2 className="text-base font-semibold">Paper format</h2>
-                  <IconButton label="Close paper format" onClick={() => setFormatOpen(false)}>
+                  <IconButton label="Close paper format" onClick={panel.close}>
                     <X />
                   </IconButton>
                 </div>
                 {format}
               </aside>
             ) : (
-              <Drawer title="Paper format" open onClose={() => setFormatOpen(false)}>
+              <Drawer title="Paper format" open onClose={panel.close}>
                 {format}
               </Drawer>
             ))}
@@ -593,6 +596,8 @@ function Editor({ id }: { id: string }) {
           blocked={issues.length > 0 || !!e.pending}
           save={(signal) => savedQuiz(currentDoc.id, () => e.save(signal))}
           close={() => setExporting(false)}
+          changeFormat={changeFormat}
+          editHeader={panel.editHeader}
           jump={(itemId) => jump({ itemId })}
         />
       )}

@@ -467,8 +467,11 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SaveAssessmentSchema",
         "assessmentMarks",
         "exportFilename",
+        "inlineSegments",
         "letters",
+        "printedCourseCode",
         "questionLabel",
+        "sectionStarts",
         // Infrastructure (5)
         "ApiErrorCodeSchema",
         "ApiErrorResponseSchema",
@@ -626,10 +629,11 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "TextInlineNodeSchema",
         "TextMarkSchema",
         "UnorderedListBlockSchema",
-        // Assessment foundation, presentation profile & mark utilities (12)
+        // Assessment foundation, presentation profile & mark utilities (13)
         "AssessmentBaseSchema",
         "AssessmentPresentationProfileSchema",
         "DEFAULT_PRESENTATION_PROFILE",
+        "newExamProfile",
         "CognitiveLevelSchema",
         "DifficultyLevelSchema",
         "GradedQuestionBaseSchema",
@@ -727,7 +731,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(295);
+      expect(Object.keys(SharedExports)).toHaveLength(299);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

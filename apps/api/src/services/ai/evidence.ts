@@ -7,12 +7,14 @@ import {
 import type { createRepositories } from "../../infrastructure/database/repositories.js";
 import { DEFAULT_EVIDENCE_CHARACTERS } from "../../config/env.js";
 import {
+  interleavePassages,
   packPassages,
   scopedPassages,
   type Candidate,
   type EvidencePassage,
   type PackOptions,
 } from "./passage-packing.js";
+import { topicWords } from "../documents/understanding/builder.js";
 import { ServiceError } from "../errors.js";
 import { textExcerpt } from "./operation.js";
 import {
@@ -373,6 +375,42 @@ export function completeSelection(context: SourceContext): SourceContext {
   return requireIssued(context).full ?? context;
 }
 
+function rankedPassages(trusted: IssuedContextRecord, query: string) {
+  const ids = trusted.context.sources.map((s) => s.document.id);
+  const scoped = trusted.context.sources.some((s) => s.selectionScope !== "document")
+    ? trusted.candidates.flatMap((group, i) =>
+        group.map(({ ordinal, text }) => ({ sourceId: ids[i]!, ordinal, text })),
+      )
+    : undefined;
+  return trusted.rank?.(ids, query, scoped) ?? [];
+}
+
+/** Find evidence for an added slide before the cited rows narrow the batch. */
+export function findSlidePassages(context: SourceContext, query: string): EvidencePassage[] {
+  const trusted = requireIssued(context);
+  const candidates = trusted.candidates.flat();
+  const [hit] = rankedPassages(trusted, query);
+  const match =
+    hit &&
+    candidates.find(
+      (p) => p.references[0]!.documentId === hit.sourceId && p.ordinal === hit.ordinal,
+    );
+  if (match) return [structuredClone(match)];
+  // Readers without a search index can still match the admitted text.
+  const words = new Set(topicWords(query));
+  let best: EvidencePassage | undefined;
+  let score = 0;
+  for (const passage of candidates) {
+    const matches = topicWords(passage.text).filter((word) => words.has(word)).length;
+    if (matches > score) {
+      best = passage;
+      score = matches;
+    }
+  }
+  // For a generic heading with no hits, offer a sample across the selection.
+  return structuredClone(best ? [best] : interleavePassages(candidates).slice(0, 4));
+}
+
 export function prepareEvidence(
   context: SourceContext,
   options: PackOptions & {
@@ -394,13 +432,7 @@ export function prepareEvidence(
   if (trusted.packed && !options.maxWireBytes) return context;
   const scores = new Map<string, Map<number, number>>();
   if (options.query && trusted.rank) {
-    const ids = trusted.context.sources.map((s) => s.document.id);
-    const scoped = trusted.context.sources.some((s) => s.selectionScope !== "document")
-      ? trusted.candidates.flatMap((group, i) =>
-          group.map(({ ordinal, text }) => ({ sourceId: ids[i]!, ordinal, text })),
-        )
-      : undefined;
-    for (const { sourceId, ordinal, score } of trusted.rank(ids, options.query, scoped)) {
+    for (const { sourceId, ordinal, score } of rankedPassages(trusted, options.query)) {
       const id = sourceId.toLowerCase();
       const ranks = scores.get(id) ?? new Map();
       ranks.set(ordinal, score);

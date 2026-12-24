@@ -13,9 +13,10 @@ import {
 import { createPortal } from "react-dom";
 import katex from "katex";
 import { Sigma } from "lucide-react";
+import { inlineSegments, type InlinePiece } from "@paperforge/shared";
 import { Button, TextArea } from "./Controls";
 import { Popover } from "./Overlays";
-import { groupEditableText, textPieces } from "./textGroups";
+import { overlapsCode, styleCode, updateCode } from "./editableCode";
 
 const richFormat = "application/x-paperforge-richtext";
 import { encode, parseRichText, serialiseRichText } from "../../lib/workspace/rich-text";
@@ -35,44 +36,34 @@ function math(text: string, display: boolean) {
     return null;
   }
 }
-export function RichTextView({
-  value,
-  className = "",
-  wordGroups,
-}: {
-  value: string;
-  className?: string;
-  wordGroups?: RegExp;
-}) {
+const plainText = ({ text, display }: Part) => (display === undefined ? text : undefined);
+function viewPiece({ run, text, marker }: InlinePiece<Part>, key: number) {
+  if (marker) return null;
+  if (run.display === undefined) {
+    const marked = run.italic ? <em>{text}</em> : text;
+    return <Fragment key={key}>{run.bold ? <strong>{marked}</strong> : marked}</Fragment>;
+  }
+  const html = math(run.text, run.display);
+  const className = run.display ? undefined : "ed-formula";
+  return html ? (
+    <span key={key} className={className} dangerouslySetInnerHTML={{ __html: html }} />
+  ) : (
+    <span key={key} className={className}>
+      {run.text}
+    </span>
+  );
+}
+export function RichTextView({ value, className = "" }: { value: string; className?: string }) {
   return (
     <span className={"ed-rich " + className}>
-      {parseRichText(value).map(({ text, display, bold, italic }, i) => {
-        if (display === undefined) {
-          const content = wordGroups
-            ? textPieces(text, wordGroups).map(({ text, grouped }, j) =>
-                grouped ? (
-                  <span className="ed-text-group" key={`${i}-${j}`}>
-                    {text}
-                  </span>
-                ) : (
-                  text
-                ),
-              )
-            : text;
-          const marked = italic ? <em>{content}</em> : content;
-          return <Fragment key={i}>{bold ? <strong>{marked}</strong> : marked}</Fragment>;
-        }
-        const html = math(text, display);
-        return html ? (
-          <span
-            key={i}
-            className={display ? undefined : "ed-formula"}
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
+      {inlineSegments(parseRichText(value), plainText).map(({ code, pieces }, i) => {
+        const content = pieces.map(viewPiece);
+        return code ? (
+          <code key={i} className="ed-code">
+            {content}
+          </code>
         ) : (
-          <span key={i} className={display ? undefined : "ed-formula"}>
-            {text}
-          </span>
+          <Fragment key={i}>{content}</Fragment>
         );
       })}
     </span>
@@ -153,6 +144,30 @@ function partNode(part: Part) {
   }
   return node;
 }
+function editableContent(parts: Part[], equations: boolean) {
+  const fragment = document.createDocumentFragment();
+  if (!equations) {
+    for (const part of parts) fragment.append(partNode(part));
+    return fragment;
+  }
+  for (const { code, pieces } of inlineSegments(parts, plainText)) {
+    const parent = code ? document.createElement("code") : fragment;
+    for (const { run, text, marker } of pieces) {
+      const node = partNode(run.display === undefined ? { ...run, text } : run);
+      if (marker) {
+        const span = document.createElement("span");
+        span.className = "ed-code-mark";
+        span.append(node);
+        parent.append(span);
+      } else parent.append(node);
+    }
+    if (parent instanceof HTMLElement) {
+      styleCode(parent, true);
+      fragment.append(parent);
+    }
+  }
+  return fragment;
+}
 function read(node: Node, context?: Element | null) {
   const parts: Part[] = [];
   function visit(child: Node, bold: boolean, italic: boolean) {
@@ -219,15 +234,11 @@ function adjacent(range: Range, back: boolean) {
   const node = range.startContainer;
   const offset = range.startOffset;
   if (node.nodeType === Node.TEXT_NODE && offset !== (back ? 0 : node.textContent?.length)) return;
+  const beside = (at: Node) => (back ? at.previousSibling : at.nextSibling);
   let near =
-    node.nodeType === Node.TEXT_NODE
-      ? ((back ? node.previousSibling : node.nextSibling) ??
-        (node.parentElement?.matches(".ed-text-group")
-          ? back
-            ? node.parentElement.previousSibling
-            : node.parentElement.nextSibling
-          : null))
-      : node.childNodes[offset - (back ? 1 : 0)];
+    node.nodeType === Node.TEXT_NODE ? beside(node) : node.childNodes[offset - (back ? 1 : 0)];
+  for (let at = node; !near && at.parentElement?.closest(".ed-code"); near = beside(at))
+    at = at.parentElement;
   while (near instanceof Text && !near.length)
     near = back ? near.previousSibling : near.nextSibling;
   if (near instanceof HTMLElement && near.hasAttribute("data-latex")) return near;
@@ -344,28 +355,30 @@ export function RichTextField({
   onLeave,
   multiline = true,
   equations = true,
-  wordGroups,
   starterField,
 }: Editable & {
   multiline?: boolean;
+  /** Slides turn this off. They show neither equations nor inline code. */
   equations?: boolean;
-  wordGroups?: RegExp;
   starterField?: StarterField;
 }) {
   const starter = isStarterText(input, starterField);
   const root = useRef<HTMLSpanElement>(null);
   const [dock, setDock] = useState<Element | null>(null);
   const last = useRef<string | undefined>(undefined);
+  const refreshCode = useRef(false);
+  const editingNodes = useRef<ChildNode[] | null>(null);
   const saved = useRef<Range | null>(null);
   const inline = useRef<HTMLElement | null>(null);
   const [equation, setEquation] = useState<Equation | null>(null);
-  // React never owns the editable descendants. Replace them only on external changes.
+  // React never owns the editable descendants. Ignore echoes of the field’s own changes.
   useLayoutEffect(() => {
     const el = root.current;
     if (!el || last.current === input) return;
     const focused = document.activeElement === el;
-    el.replaceChildren(...parseRichText(starter ? "" : input).map(partNode));
-    if (wordGroups) groupEditableText(el, wordGroups);
+    el.replaceChildren(editableContent(parseRichText(starter ? "" : input), equations));
+    refreshCode.current = false;
+    editingNodes.current = null;
     ensureLastLine(el);
     saved.current = null;
     inline.current = null;
@@ -374,7 +387,7 @@ export function RichTextField({
       caretAfter(
         el.lastChild instanceof HTMLBRElement ? el.lastChild.previousSibling! : el.lastChild,
       );
-  }, [input, starter, wordGroups]);
+  }, [input, starter, equations]);
   if (useContext(Original)) {
     return (
       <span
@@ -384,18 +397,18 @@ export function RichTextField({
         aria-readonly="true"
         aria-multiline={multiline}
       >
-        <RichTextView value={input} className={"ed-inline " + className} wordGroups={wordGroups} />
+        <RichTextView value={input} className={"ed-inline " + className} />
       </span>
     );
   }
-  function emit(el: HTMLElement, composing = false) {
+  function emit(el: HTMLElement) {
     if (
       !el.textContent &&
       el.querySelectorAll("br").length <= 1 &&
       !el.querySelector("[data-latex]")
     )
       el.replaceChildren();
-    if (wordGroups && !composing) groupEditableText(el, wordGroups);
+    if (equations) refreshCode.current = updateCode(el);
     last.current = read(el);
     onChange(last.current);
   }
@@ -408,16 +421,16 @@ export function RichTextField({
   function insert(node: Node, range: Range) {
     const el = root.current;
     if (!el) return;
+    // The range may target an equation in the newly formatted, unfocused field.
+    editingNodes.current = null;
     el.focus({ preventScroll: true });
     range.deleteContents();
     const end = node instanceof DocumentFragment ? node.lastChild : node;
     if (!end) return;
     range.insertNode(node);
-    const group = end.parentElement?.closest(".ed-text-group");
-    if (group) group.replaceWith(...group.childNodes);
     if (end.nextSibling instanceof Text && !end.nextSibling.length) end.nextSibling.remove();
-    ensureLastLine(el);
     caretAfter(end);
+    ensureLastLine(el);
     discreteEdit(el);
   }
   function copy(e: ClipboardEvent<HTMLElement>) {
@@ -458,7 +471,13 @@ export function RichTextField({
         } else if (equations && event.data === "$" && !/^\d/.test(node.data.slice(offset))) {
           const match = /(?<![\\$])\$([^$\r\n]+)\$$/.exec(node.data.slice(0, offset));
           const latex = match?.[1];
-          if (match && latex && latex === latex.trim() && math(latex, false)) {
+          if (
+            match &&
+            latex &&
+            latex === latex.trim() &&
+            !overlapsCode(el, node, match.index, offset) &&
+            math(latex, false)
+          ) {
             const formula = chip(latex, false);
             range.setStart(node, match.index);
             insert(formula, range);
@@ -468,7 +487,7 @@ export function RichTextField({
         }
       }
     }
-    emit(el, event instanceof InputEvent && event.isComposing);
+    emit(el);
   }
   function edit(el: HTMLElement) {
     const range = new Range();
@@ -476,6 +495,7 @@ export function RichTextField({
     setEquation({ existing: el, anchor: root.current ?? el, range });
   }
   function remove(el: HTMLElement) {
+    editingNodes.current = null;
     const marker = document.createTextNode("");
     el.replaceWith(marker);
     root.current?.focus({ preventScroll: true });
@@ -518,24 +538,35 @@ export function RichTextField({
         suppressContentEditableWarning
         className={"ed-rich ed-inline " + className}
         onInput={(e) => typed(e.currentTarget, e.nativeEvent)}
-        onCompositionEnd={(e) => {
-          if (wordGroups) groupEditableText(e.currentTarget, wordGroups);
-        }}
-        onFocus={(e) =>
+        onFocus={(e) => {
+          if (editingNodes.current && e.target === e.currentTarget) {
+            e.currentTarget.replaceChildren(...editingNodes.current);
+            editingNodes.current = null;
+          }
           setDock(
             e.currentTarget.closest("[data-equation-tools]")?.querySelector(".ed-equations") ??
               null,
-          )
-        }
+          );
+        }}
         onBlur={(e) => {
-          if (!(e.relatedTarget instanceof Element && e.relatedTarget.closest(".ed-equations")))
-            setDock(null);
           saved.current = selection(e.currentTarget);
+          if (e.relatedTarget instanceof Element && e.relatedTarget.closest(".ed-equations"))
+            return;
+          setDock(null);
           if (
-            !equation &&
-            !(e.relatedTarget instanceof Element && e.relatedTarget.closest(".ed-equations"))
+            equation ||
+            (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))
           )
-            onLeave?.();
+            return;
+          if (refreshCode.current && !editingNodes.current) {
+            // Show newly paired code at rest. Keep the editing nodes for native Undo on return.
+            editingNodes.current = Array.from(e.currentTarget.childNodes);
+            e.currentTarget.replaceChildren(
+              editableContent(parseRichText(last.current ?? input), equations),
+            );
+            ensureLastLine(e.currentTarget);
+          }
+          onLeave?.();
         }}
         onClick={(e) => {
           const existing =
@@ -554,16 +585,12 @@ export function RichTextField({
             equations && data.types?.includes(richFormat)
               ? parseRichText(data.getData(richFormat))
               : [{ text: data.getData("text/plain").replace(/\r\n?/g, "\n") }];
-          const fragment = document.createDocumentFragment();
-          for (const part of parts)
-            fragment.append(
-              partNode(
-                multiline || part.display !== undefined
-                  ? part
-                  : { ...part, text: part.text.replaceAll("\n", " ") },
-              ),
-            );
-          insert(fragment, selection(e.currentTarget));
+          const pasted = parts.map((part) =>
+            multiline || part.display !== undefined
+              ? part
+              : { ...part, text: part.text.replaceAll("\n", " ") },
+          );
+          insert(editableContent(pasted, equations), selection(e.currentTarget));
         }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
@@ -609,7 +636,7 @@ export function RichTextField({
             // Split enclosing emphasis so selected text can also be unformatted.
             for (
               let wrapper = first.parentElement;
-              wrapper && wrapper !== el && wrapper.matches("strong,em,b,i,.ed-text-group");
+              wrapper && wrapper !== el && wrapper.matches("strong,em,b,i");
               wrapper = first.parentElement
             ) {
               const tail = new Range();

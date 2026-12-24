@@ -19,7 +19,7 @@ import {
   prepareEvidence,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
-import { createSlideGeneration, outlineEvidence } from "../../services/ai/slide-generation.js";
+import { createSlideGeneration } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { createCompatibleSlideGeneration } from "./compatible-generation.js";
 import { generationDeadlineMs } from "../../services/ai/operation.js";
@@ -77,7 +77,10 @@ export function createSlideGenerationRoutes(
   const compatible = config.AI_PROVIDER === "openai-compatible";
   const generation =
     suppliedGeneration ??
-    createSlideGeneration(compatible ? createCompatibleSlideGeneration(model) : undefined);
+    createSlideGeneration(
+      compatible ? createCompatibleSlideGeneration(model) : undefined,
+      config.AI_EVIDENCE_CHARACTERS,
+    );
   const enabled =
     compatible ||
     (config.AI_PROVIDER === "gemini" &&
@@ -227,17 +230,7 @@ export function createSlideGenerationRoutes(
         outline: input.outline,
         otherSlides: input.otherSlides,
         theme: input.theme,
-        instructionalSources: prepareEvidence(context, {
-          ...outlineEvidence(input.outline),
-          // Cited plans already determine the passages to replay.
-          query: input.outline.sections
-            .flatMap((section) => section.slides)
-            .filter((slide) => !slide.sourceReferences.length)
-            .map((slide) => slide.title)
-            .join(" "),
-          focus: false,
-          budget: config.AI_EVIDENCE_CHARACTERS,
-        }),
+        instructionalSources: context,
       },
       { signal },
     );

@@ -31,16 +31,19 @@ export interface SlideRequest<T, R> {
   input: object;
   /** How often to ask again after an unusable answer. */
   retries: number;
-  convert: (answer: T) => R;
+  convert: (answer: T, canRetry: boolean) => R;
+  /** One optional correction for a valid answer. Keep it if the correction is unusable. */
+  suggest?: (answer: T) => string | undefined;
 }
 
 /** Asks the model until `convert` accepts the answer, telling it what was wrong each time. */
 export function createSlideRequest(model: StructuredModelClient | undefined) {
   return async function request<T, R>(
-    { name, schema, instructions, input, retries, convert }: SlideRequest<T, R>,
+    { name, schema, instructions, input, retries, convert, suggest }: SlideRequest<T, R>,
     signal?: AbortSignal,
   ): Promise<R> {
     if (!model) throw new ServiceError("PROVIDER_UNAVAILABLE", "The slide model is unavailable.");
+    let fallback: R | undefined;
     let previousAnswer: unknown;
     let correction: string | undefined;
     for (let attempt = 0; ; attempt += 1) {
@@ -67,14 +70,22 @@ export function createSlideRequest(model: StructuredModelClient | undefined) {
         }
         const parsed = schema.safeParse(answer);
         if (!parsed.success) invalid("invalid slide content");
-        return convert(parsed.data);
+        const result = convert(parsed.data, attempt < retries);
+        if (attempt >= retries || fallback !== undefined) return result;
+        const suggestion = suggest?.(parsed.data);
+        if (!suggestion) return result;
+        previousAnswer = answer;
+        fallback = result;
+        correction = suggestion + " Return the full corrected answer.";
       } catch (error) {
-        if (
-          attempt >= retries ||
-          signal?.aborted ||
-          !(error instanceof ServiceError && error.code === "INVALID_OUTPUT")
-        )
+        if (signal?.aborted || !(error instanceof ServiceError) || error.code === "CANCELLED")
           throw error;
+        if (
+          fallback !== undefined &&
+          (error.code === "INVALID_OUTPUT" || error.code === "PROVIDER_UNAVAILABLE")
+        )
+          return fallback;
+        if (attempt >= retries || error.code !== "INVALID_OUTPUT") throw error;
         previousAnswer = answer;
         correction =
           "Your previous answer was rejected. " +

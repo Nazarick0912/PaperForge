@@ -2155,3 +2155,61 @@ it.each(["local", "external"])(
     expect(question().getByLabelText("Question prompt")).toHaveTextContent("New question");
   },
 );
+
+it("suggests answer lines and header details on export, and adds the lines in one step", async () => {
+  courseCode = "CAT 304";
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  const previews = () => requests("POST", assessmentUrl + "/preview").map(body);
+  expect(previews().at(-1)).toMatchObject({ courseCode: "CAT 304" });
+  expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
+  expect(screen.getByText(/Short-answer questions have no space for answers\./)).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Marking scheme PDF" }));
+  expect(screen.queryByRole("button", { name: "Add answer lines" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Add header details" })).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Question paper PDF" }));
+  const before = previews().length;
+  click("Add answer lines");
+  expect(screen.queryByRole("button", { name: "Add answer lines" })).toBeNull();
+  await waitFor(() => expect(previews().length).toBeGreaterThan(before));
+  expect(previews().at(-1).assessment.presentationProfile.writeInSpace).toBe("ruled");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+  fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
+  expect(screen.queryByRole("button", { name: "Add header details" })).toBeNull();
+  fireEvent.click(screen.getByRole("radio", { name: "Question paper PDF" }));
+  click("Add header details");
+  await waitFor(() => expect(screen.getByLabelText("Institution")).toHaveFocus());
+  expect(screen.getByLabelText("Space for answers")).toHaveValue("ruled");
+  click("Undo");
+  expect(screen.getByLabelText("Space for answers")).toHaveValue("none");
+});
+
+it("does not suggest answer lines without a short-answer question", async () => {
+  draft.questions = [mcq, exact];
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  expect(screen.queryByRole("button", { name: "Add answer lines" })).toBeNull();
+});
+
+it("shows code in the student quiz and leaves accepted answers as written", async () => {
+  draft.questions = [
+    { ...mcq, prompt: content("What closes `<b>`?") },
+    { ...exact, acceptedAnswers: ["`</b>`"] },
+  ];
+  await editor();
+  expect(question().getByLabelText("Question prompt").querySelector("code")).toHaveTextContent(
+    "`<b>`",
+  );
+  click("Try quiz");
+  const code = await screen.findByText("<b>");
+  expect(code.tagName).toBe("CODE");
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Question navigator" })).getByText("2"),
+  );
+  input("Your answer", "wrong");
+  click("Check answer");
+  expect(screen.getByText("`</b>`")).toBeVisible();
+});
