@@ -1,5 +1,5 @@
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
 import { MAX_DECK_SLIDES, slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
@@ -41,6 +41,20 @@ function Studio({ id }: { id: string }) {
   const [exporting, setExporting] = useState(false);
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
+  const scrollPane = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const pane = scrollPane.current;
+    const viewport = window.visualViewport;
+    if (!pane || !viewport) return;
+    // Mobile keyboards can cover the bottom of the pane without changing its layout height.
+    const resize = () => {
+      pane.style.paddingBottom =
+        Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) + "px";
+    };
+    resize();
+    viewport.addEventListener("resize", resize);
+    return () => viewport.removeEventListener("resize", resize);
+  }, [editor.status, editor.conflict]);
   const deck = editor.doc;
   const rows = positions(deck?.sections ?? []);
   const index = Math.max(
@@ -56,22 +70,25 @@ function Studio({ id }: { id: string }) {
     return new Map(laidOut.map(({ slide, number }) => [slide.id, number]));
   }, [deck]);
   const original = row?.slide;
-  function commit(next: SlideDoc, field?: string) {
+  function commit(slideId: string, change: (current: SlideDoc) => SlideDoc, field?: string) {
     editor.update(
       (d) => {
-        const found = positions(d.sections).find((r) => r.slide.id === next.id);
-        if (found) d.sections[found.s]!.slides[found.i] = next;
+        const found = positions(d.sections).find((r) => r.slide.id === slideId);
+        if (found) d.sections[found.s]!.slides[found.i] = change(found.slide);
       },
-      { coalesceKey: field && next.id + field },
+      { coalesceKey: field && slideId + field },
     );
   }
-  const proposal = useProposal(deck?.id ?? id, original, commit);
+  const proposal = useProposal(deck?.id ?? id, original, (next) => commit(next.id, () => next));
   const { value } = proposal;
   const busy = proposal.phase === "writing";
   const comparing = proposal.view === "original";
   const showing = comparing ? original : (value ?? original);
   const slide = value ?? original;
-  const replace = value ? proposal.edit : commit;
+  function updateSlide(change: (current: SlideDoc) => SlideDoc, field?: string) {
+    if (value) proposal.edit(change(value), field);
+    else if (original) commit(original.id, change, field);
+  }
   function selectId(next: string) {
     if (next !== selected || field) setParams({ slide: next }, { replace: true, state });
   }
@@ -313,7 +330,7 @@ function Studio({ id }: { id: string }) {
               (slide.layout === "twoColumn" || slide.layout === "titleAndContent")
             )
               setLayout(kind);
-            else replace(changeLayout(slide, kind));
+            else updateSlide((current) => changeLayout(current, kind));
           }}
         />
         <Themes
@@ -339,7 +356,10 @@ function Studio({ id }: { id: string }) {
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
-        <div className="flex min-w-0 flex-1 flex-col overflow-auto">
+        <div
+          ref={scrollPane}
+          className="ed-slide-scroll flex min-w-0 flex-1 flex-col overflow-auto"
+        >
           <div className="flex shrink-0 items-center gap-2 px-4 py-2 text-sm text-ed-ink-2">
             <span className="shrink-0 text-ed-ink-3">Section {s + 1}</span>
             <InlineText
@@ -371,7 +391,7 @@ function Studio({ id }: { id: string }) {
                   number={numbers?.get(original.id)}
                   footer={deck.footer}
                   readOnly
-                  replace={() => {}}
+                  update={() => {}}
                 />
               }
             >
@@ -381,7 +401,7 @@ function Studio({ id }: { id: string }) {
                 theme={deck.theme}
                 number={numbers?.get(original.id)}
                 footer={deck.footer}
-                replace={replace}
+                update={updateSlide}
                 focus={focusSection ? undefined : (field ?? undefined)}
               />
             </ReviewSurface>
@@ -414,9 +434,10 @@ function Studio({ id }: { id: string }) {
               aria-label="Speaker notes"
               readOnly={busy || comparing}
               aria-busy={busy}
-              onChange={(e) =>
-                replace({ ...slide, speakerNotes: e.target.value || undefined }, "speakerNotes")
-              }
+              onChange={(e) => {
+                const speakerNotes = e.target.value || undefined;
+                updateSlide((current) => ({ ...current, speakerNotes }), "speakerNotes");
+              }}
             />
           </div>
         </div>
@@ -427,7 +448,7 @@ function Studio({ id }: { id: string }) {
           title="Change layout?"
           confirmLabel="Change layout"
           onClose={() => setLayout(undefined)}
-          onConfirm={() => replace(changeLayout(slide, layout))}
+          onConfirm={() => updateSlide((current) => changeLayout(current, layout))}
         >
           This removes{" "}
           {slide.layout === "twoColumn" ? "both columns and their headings" : "the slide body"}. The

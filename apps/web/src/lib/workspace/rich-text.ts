@@ -173,8 +173,16 @@ export function contentToRichText(content: PortableContent): string {
   content.blocks.forEach((block, i) => {
     if (block.type === "codeBlock") lines.push(run("c", block.text));
     else if (block.type === "blockMath") lines.push(encode({ text: block.latex, display: true }));
-    else if (block.type === "paragraph") lines.push(renderInlines(block.inlines));
-    else {
+    else if (block.type === "paragraph") {
+      const value = renderInlines(block.inlines);
+      const previous = content.blocks[i - 1]?.type;
+      // A blank line between like lists separates them. A paragraph emptied
+      // by a cut needs an explicit text run to keep its insertion point.
+      const separator =
+        (previous === "orderedList" || previous === "unorderedList") &&
+        content.blocks[i + 1]?.type === previous;
+      lines.push(!value && separator ? run("t", "") : value);
+    } else {
       if (content.blocks[i - 1]?.type === block.type) lines.push("");
       const prefix = block.type === "orderedList" ? "1. " : "- ";
       for (const item of block.items) lines.push(prefix + renderInlines(item.inlines));
