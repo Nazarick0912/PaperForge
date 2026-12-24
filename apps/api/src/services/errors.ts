@@ -15,6 +15,7 @@ export type ServiceErrorCode =
 export interface ServiceErrorOptions {
   readonly cause?: unknown;
   readonly retryable?: boolean;
+  readonly repairInstruction?: string;
 }
 
 /**
@@ -25,11 +26,13 @@ export interface ServiceErrorOptions {
 export class ServiceError extends Error {
   readonly code: ServiceErrorCode;
   readonly retryable: boolean;
+  readonly repairInstruction: string | undefined;
 
   constructor(code: ServiceErrorCode, message: string, options: ServiceErrorOptions = {}) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "ServiceError";
     this.code = code;
     this.retryable = options.retryable ?? false;
+    this.repairInstruction = options.repairInstruction;
   }
 }

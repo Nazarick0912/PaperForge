@@ -1947,8 +1947,16 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
                 return createErrorResponse(c, 400, "VALIDATION_ERROR", error.message);
               case "SOURCE_UNUSABLE":
               case "UNSUPPORTED_FORMAT":
-              case "INVALID_OUTPUT":
                 return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
+              case "INVALID_OUTPUT":
+                return createErrorResponse(
+                  c,
+                  422,
+                  "HTTP_ERROR",
+                  configuredMode === "openai-compatible"
+                    ? error.message + " Generate the exam again."
+                    : error.message,
+                );
               case "CANCELLED":
                 return createErrorResponse(
                   c,

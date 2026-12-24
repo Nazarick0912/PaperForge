@@ -178,9 +178,15 @@ function parseProviderResponse(response: unknown): QuizAiProviderResponse {
     const parsed = QuizAiProviderResponseSchema.safeParse(data);
 
     if (!parsed.success) {
+      const [issue] = parsed.error.issues;
+      const detail = issue?.code === "unrecognized_keys" ? "Remove extra fields." : issue?.message;
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The quiz provider response does not match the response schema.",
+        {
+          repairInstruction:
+            `The answer failed schema validation at ${issue?.path.join(".") || "the root object"}. ${detail ?? ""}`.trimEnd(),
+        },
       );
     }
 
@@ -221,6 +227,9 @@ export function convertQuizAiResponse(
       throw new ServiceError(
         "INVALID_OUTPUT",
         "The quiz provider returned a question kind inconsistent with its slot.",
+        {
+          repairInstruction: `Slot ${question.slot} has kind ${question.kind}. It requires kind ${slot.kind}.`,
+        },
       );
     }
 
@@ -228,7 +237,14 @@ export function convertQuizAiResponse(
   }
 
   if (bySlot.size !== plan.slots.size) {
-    throw new ServiceError("INVALID_OUTPUT", "The quiz provider omitted a required question slot.");
+    const missing = [...plan.slots.keys()].filter((slot) => !bySlot.has(slot));
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "The quiz provider omitted a required question slot.",
+      {
+        repairInstruction: `Include the missing quiz slots: ${missing.join(", ")}.`,
+      },
+    );
   }
 
   const questions: QuizQuestion[] = [];

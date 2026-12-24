@@ -1,6 +1,8 @@
+import { generateAssessmentWithRepair } from "../../services/ai/assessment-repair.js";
 import { missedSources } from "../../services/ai/passage-packing.js";
 import type { QuizGenerationService } from "../../services/ai/index.js";
 import { checkGenerationCancellation, invokeGeneration } from "../../services/ai/operation.js";
+import type { ProviderDispatchBudget } from "../../services/ai/structured-model.js";
 import type { ServiceCallOptions } from "../../services/errors.js";
 import {
   buildQuizAiPrompt,
@@ -11,7 +13,8 @@ import { convertQuizAiResponse } from "./quiz-ai-response.js";
 
 export type QuizAiProvider = (
   prompt: QuizAiPromptPlan["providerPrompt"],
-  options?: ServiceCallOptions,
+  options: ServiceCallOptions | undefined,
+  dispatchBudget: ProviderDispatchBudget,
 ) => Promise<unknown>;
 
 /** Offline composition point. Only an explicitly injected provider can dispatch. */
@@ -31,51 +34,28 @@ export function createQuizAiGeneration({
 
       const plan = buildQuizAiPrompt(input, promptLimits);
 
-      const generate = (repair = "") =>
-        invokeGeneration(
-          (providerOptions) =>
-            provider(
-              {
-                systemInstruction: plan.providerPrompt.systemInstruction + repair,
-                contents: plan.providerPrompt.contents,
-              },
-              providerOptions,
-            ),
-          signal,
-          "The quiz provider failed.",
-        );
-
-      const quiz = convertQuizAiResponse(await generate(), plan);
-      const missed = missedSources(
-        [...plan.evidence.values()],
-        quiz.questions.length,
-        quiz.sourceReferences,
-      );
-      if (missed.length) {
-        try {
-          const retry = convertQuizAiResponse(
-            await generate(
-              "\nRevise the full quiz. You missed sources " +
-                missed.join(", ") +
-                ". Meet the per-source targets using supported citations.",
-            ),
-            plan,
-          );
-          if (
-            missedSources(
-              [...plan.evidence.values()],
-              retry.questions.length,
-              retry.sourceReferences,
-            ).length < missed.length
-          )
-            return retry;
-        } catch {
-          checkGenerationCancellation(signal);
-        }
-      }
-      checkGenerationCancellation(signal);
-
-      return quiz;
+      const evidence = [...plan.evidence.values()];
+      return generateAssessmentWithRepair({
+        kind: "quiz",
+        generate: (repair, dispatchBudget) =>
+          invokeGeneration(
+            (providerOptions) =>
+              provider(
+                {
+                  systemInstruction: plan.providerPrompt.systemInstruction + repair,
+                  contents: plan.providerPrompt.contents,
+                },
+                providerOptions,
+                dispatchBudget,
+              ),
+            signal,
+            "The quiz provider failed.",
+          ),
+        convert: (answer) => convertQuizAiResponse(answer, plan),
+        missedSources: (quiz) =>
+          missedSources(evidence, quiz.questions.length, quiz.sourceReferences),
+        signal,
+      });
     },
   };
 }

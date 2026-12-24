@@ -1,5 +1,9 @@
 import { ServiceError } from "../errors.js";
 
+export interface ProviderDispatchBudget {
+  remaining: number;
+}
+
 export interface StructuredModelRequest {
   schemaName: string;
   systemInstruction: string;
@@ -9,6 +13,7 @@ export interface StructuredModelRequest {
   maxTextBytes: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  dispatchBudget?: ProviderDispatchBudget;
 }
 export interface StructuredModelResult {
   text: string;

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { generateAssessmentWithRepair } from "./assessment-repair.js";
 import { configuredModel } from "./openai-compatible-client.js";
 import type { StructuredModelClient } from "./structured-model.js";
 import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import {
   buildGeminiExamResponseSchema,
   convertGeminiExamResponse,
+  ExamCriteriaTotalError,
 } from "./gemini-exam-response.js";
 import {
   resolveEducationalExamRuntimeConfig,
@@ -28,7 +30,6 @@ import {
   type LiveEducationalExamAuthorization,
 } from "./exam-authorization.js";
 import { missedSources } from "./passage-packing.js";
-import { checkGenerationCancellation } from "./operation.js";
 import type { InstructionalSourceReader } from "./evidence.js";
 import {
   createGuardedHydrogenExamTransport,
@@ -114,40 +115,31 @@ export function createEducationalExamServiceRuntime(
       generation: {
         async generateExam(input, options) {
           const plan = buildGeminiExamPrompt(input, { leaves: 64, sections: 16, nodes: 200 });
-          const generate = (repair = "") =>
-            model.generate({
-              schemaName: "exam",
-              systemInstruction: plan.systemInstruction + repair,
-              userText: plan.contents,
-              jsonSchema: buildGeminiExamResponseSchema(),
-              maxTextBytes: 256 * 1024,
-              signal: options?.signal,
-            });
-          const exam = convertGeminiExamResponse((await generate()).text, plan, randomUUID);
-          const missed = missedSources(plan.passages, plan.slots.size, exam.sourceReferences);
-          if (missed.length) {
-            try {
-              const retry = convertGeminiExamResponse(
-                (
-                  await generate(
-                    "\nRevise the full exam. You missed sources " +
-                      missed.join(", ") +
-                      ". Meet the per-source targets using supported citations.",
-                  )
-                ).text,
+          return generateAssessmentWithRepair({
+            kind: "exam",
+            generate: (repair, dispatchBudget) =>
+              model.generate({
+                schemaName: "exam",
+                systemInstruction: plan.systemInstruction + repair,
+                userText: plan.contents,
+                jsonSchema: buildGeminiExamResponseSchema(),
+                maxTextBytes: 256 * 1024,
+                signal: options?.signal,
+                dispatchBudget,
+              }),
+            convert: ({ text }, previousError) =>
+              convertGeminiExamResponse(
+                text,
                 plan,
                 randomUUID,
-              );
-              if (
-                missedSources(plan.passages, plan.slots.size, retry.sourceReferences).length <
-                missed.length
-              )
-                return retry;
-            } catch {
-              checkGenerationCancellation(options?.signal);
-            }
-          }
-          return exam;
+                previousError instanceof ExamCriteriaTotalError
+                  ? previousError.criteriaSlots
+                  : undefined,
+              ),
+            missedSources: (exam) =>
+              missedSources(plan.passages, plan.slots.size, exam.sourceReferences),
+            signal: options?.signal,
+          });
         },
       },
     };

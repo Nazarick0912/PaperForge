@@ -164,6 +164,14 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
           case "CANCELLED":
             return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
 
+          case "INVALID_OUTPUT":
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The AI returned an invalid quiz. Generate the quiz again.",
+            );
+
           case "PROVIDER_UNAVAILABLE":
             return createErrorResponse(
               c,

@@ -21,7 +21,7 @@ function responseSchema(plan: ExamPrompt) {
     leaves: z
       .array(
         z.strictObject({
-          slot: z.string().refine((slot) => plan.slots.has(slot)),
+          slot: z.string().refine((slot) => plan.slots.has(slot), "Use a supplied slot alias."),
           question,
           modelAnswer: answer,
           markingGuidance: guidance,
@@ -29,7 +29,9 @@ function responseSchema(plan: ExamPrompt) {
             .array(z.strictObject({ description: guidance, marksHundredths: MarkUnitsSchema }))
             .max(6),
           citations: z
-            .array(z.string().refine((id) => plan.references.has(id)))
+            .array(
+              z.string().refine((id) => plan.references.has(id), "Use a supplied evidence alias."),
+            )
             .min(1)
             .max(plan.references.size),
         }),
@@ -80,10 +82,26 @@ export function buildGeminiExamResponseSchema() {
 
 type ExamPrompt = ReturnType<typeof buildGeminiExamPrompt>;
 
+export class ExamCriteriaTotalError extends ServiceError {
+  constructor(
+    slot: string,
+    given: bigint,
+    required: number,
+    readonly criteriaSlots: ReadonlySet<string>,
+  ) {
+    super("INVALID_OUTPUT", "The marking criteria do not add up to the confirmed marks.", {
+      repairInstruction:
+        `Slot ${slot} has criteria totaling ${given} hundredths of a mark. It requires ${required} hundredths. ` +
+        "Correct the marks and keep the same marking mode for each slot.",
+    });
+  }
+}
+
 export function convertGeminiExamResponse(
   text: string,
   plan: ExamPrompt,
   allocateId: () => string,
+  preserveCriteria?: ReadonlySet<string>,
 ): ExamAssessment {
   let json: unknown;
   try {
@@ -93,9 +111,15 @@ export function convertGeminiExamResponse(
   }
   const payload = responseSchema(plan).safeParse(json);
   if (!payload.success) {
+    const [issue] = payload.error.issues;
+    const detail = issue?.code === "unrecognized_keys" ? "Remove extra fields." : issue?.message;
     throw new ServiceError(
       "INVALID_OUTPUT",
       "The model returned examination content outside the response schema.",
+      {
+        repairInstruction:
+          `The answer failed schema validation at ${issue?.path.join(".") || "the root object"}. ${detail ?? ""}`.trimEnd(),
+      },
     );
   }
   const bySlotId = new Map<string, (typeof payload.data.leaves)[number]>();
@@ -110,7 +134,21 @@ export function convertGeminiExamResponse(
     bySlotId.set(slotId, leaf);
   }
   if (bySlotId.size !== plan.slots.size) {
-    throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.");
+    const missing = [...plan.slots].filter(([, id]) => !bySlotId.has(id)).map(([alias]) => alias);
+    throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.", {
+      repairInstruction: `Include the missing examination slots: ${missing.join(", ")}.`,
+    });
+  }
+
+  const criteriaSlots = new Set(
+    payload.data.leaves.filter((leaf) => leaf.criteria.length).map((leaf) => leaf.slot),
+  );
+  if (
+    preserveCriteria &&
+    (criteriaSlots.size !== preserveCriteria.size ||
+      [...criteriaSlots].some((slot) => !preserveCriteria.has(slot)))
+  ) {
+    throw new ServiceError("INVALID_OUTPUT", "The AI changed the marking mode.");
   }
 
   const id = allocateId();
@@ -147,15 +185,11 @@ export function convertGeminiExamResponse(
               marksHundredths: criterion.marksHundredths,
             })),
           };
-    if (
-      marking.mode === "criteria" &&
-      marking.criteria.reduce((sum, item) => sum + BigInt(item.marksHundredths), 0n) !==
-        BigInt(slot.marksHundredths)
-    ) {
-      throw new ServiceError(
-        "INVALID_OUTPUT",
-        "The marking criteria do not add up to the confirmed marks.",
-      );
+    if (marking.mode === "criteria") {
+      const total = marking.criteria.reduce((sum, item) => sum + BigInt(item.marksHundredths), 0n);
+      if (total !== BigInt(slot.marksHundredths)) {
+        throw new ExamCriteriaTotalError(leaf.slot, total, slot.marksHundredths, criteriaSlots);
+      }
     }
     return {
       kind: "question",

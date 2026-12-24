@@ -331,6 +331,207 @@ function setup({
 const notes = createServiceFixtures().sources.instructional;
 const sourceReferences = [{ documentId: notes.id, segmentId: notes.segments[0]!.id }];
 
+const repairPlan = () => ({
+  id: randomUUID(),
+  title: "Data structures",
+  structuralSourceReferences: [],
+  sections: [
+    {
+      id: randomUUID(),
+      title: "Stacks",
+      answeringPolicy: { mode: "all" as const },
+      items: [1, 2].map(() => ({
+        id: randomUUID(),
+        kind: "question" as const,
+        marksHundredths: 300,
+      })),
+    },
+  ],
+});
+
+const examAnswer = (firstMarks: number, secondMarks = 300) =>
+  JSON.stringify({
+    leaves: [firstMarks, secondMarks].map((marksHundredths, index) => ({
+      slot: `q${index + 1}`,
+      question: "Define a stack.",
+      modelAnswer: "Last in, first out.",
+      markingGuidance: "Check the order.",
+      criteria: [
+        { description: "Identify removal order.", marksHundredths },
+        { description: "Identify insertion order.", marksHundredths: 50 },
+      ],
+      citations: ["e1"],
+    })),
+  });
+
+it.each([
+  { name: "repairs bad marks", second: examAnswer(250, 250), status: 201, missingSource: false },
+  {
+    name: "accepts a valid repair that still misses a source",
+    second: examAnswer(250, 250),
+    status: 201,
+    missingSource: true,
+  },
+  {
+    name: "reports the second invalid answer",
+    second: examAnswer(250, 100),
+    status: 422,
+    missingSource: false,
+  },
+])("exam $name using two provider calls", async ({ second, status, missingSource }) => {
+  await using harness = setup();
+  const { local, send } = harness;
+  const instructionalReferences = [...sourceReferences];
+  asTestOwner(local, () => {
+    local.repositories.sources.save(notes);
+    if (missingSource) {
+      const other = createServiceFixtures().sources.instructional;
+      other.id = randomUUID();
+      other.segments = other.segments.map((segment) => ({ ...segment, id: randomUUID() }));
+      local.repositories.sources.save(other);
+      instructionalReferences.push({ documentId: other.id, segmentId: other.segments[0]!.id });
+    }
+  });
+  respond = (res) => answer(res, calls.length === 1 ? examAnswer(150, 250) : second);
+  const response = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    requestId: randomUUID(),
+    instructionalReferences,
+    plan: repairPlan(),
+  });
+
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.messages[0]!.content).toMatch(/q1.*200.*300/u);
+  expect(response.status).toBe(status);
+  if (status === 422) {
+    expect(await response.json()).toEqual({
+      error: {
+        code: "HTTP_ERROR",
+        message:
+          "The marking criteria do not add up to the confirmed marks. Generate the exam again.",
+      },
+    });
+  } else {
+    const exam = GenerateExamAssessmentResponseSchema.parse(await response.json()).assessment;
+    expect(exam.sourceReferences).toEqual(sourceReferences);
+    expect(exam.sections[0]?.items[0]).toMatchObject({
+      marking: { mode: "criteria", criteria: [{ marksHundredths: 250 }, { marksHundredths: 50 }] },
+    });
+  }
+});
+
+it("cancels an exam after the first answer without a repair call", async () => {
+  await using harness = setup();
+  const { local } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  const controller = new AbortController();
+  const generate = vi.fn(async () => {
+    controller.abort();
+    return { text: examAnswer(150, 250) };
+  });
+  const runtime = createEducationalExamServiceRuntime({
+    env: parseEnv({ AI_PROVIDER: mode, AI_MODEL: modelId, AI_BASE_URL: baseUrl }),
+    usageLedger: local.usageLedger,
+    client: { provider: mode, modelId, generate },
+  });
+  await expect(
+    runtime.generation.generateExam(
+      {
+        blueprint: repairPlan(),
+        instructionalSources: resolveInstructionalContext(
+          sourceReferences,
+          local.repositories.sources,
+        ),
+      },
+      { signal: controller.signal },
+    ),
+  ).rejects.toMatchObject({ code: "CANCELLED" });
+  expect(generate).toHaveBeenCalledTimes(1);
+});
+
+it.each([401, 402, 429, 503])("does not repair exam provider status %s", async (status) => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  respond = (res) => res.writeHead(status).end();
+  const response = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    requestId: randomUUID(),
+    instructionalReferences: sourceReferences,
+    plan: repairPlan(),
+  });
+  expect(response.status).toBe(503);
+  expect(calls).toHaveLength(1);
+});
+
+it("limits exam format negotiation to two provider calls", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  respond = (res) => res.writeHead(400).end();
+  const response = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    requestId: randomUUID(),
+    instructionalReferences: sourceReferences,
+    plan: repairPlan(),
+  });
+  expect(response.status).toBe(503);
+  expect(calls).toHaveLength(2);
+});
+
+it.each([true, false])("repairs quiz question type once (valid repair: %s)", async (valid) => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  const question = {
+    slot: "q1",
+    kind: "trueFalse",
+    prompt: "A stack uses LIFO.",
+    correctAnswer: true,
+    explanation: "Last in first out.",
+    citations: ["e1"],
+  };
+  const wrongKind = {
+    slot: "q1",
+    kind: "mcq",
+    prompt: "Which order does a stack use?",
+    options: ["LIFO", "FIFO"],
+    correctOptionIndex: 0,
+    explanation: "Last in first out.",
+    citations: ["e1"],
+  };
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({ questions: [valid && calls.length === 2 ? question : wrongKind] }),
+    );
+  const response = await send(
+    "quizzes/generate",
+    "quiz-generation",
+    {
+      title: "Practice",
+      sourceReferences,
+      questionCounts: { trueFalse: 1 },
+      defaultMarksHundredths: 200,
+    },
+    { "X-PaperForge-Generator": mode },
+  );
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.messages[0]!.content).toMatch(/q1.*mcq.*trueFalse/u);
+  if (valid) {
+    expect(response.status).toBe(200);
+    expect(QuizAssessmentSchema.parse(await response.json()).questions[0]).toMatchObject({
+      kind: "trueFalse",
+      marksHundredths: 200,
+    });
+  } else {
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "INTERNAL_ERROR",
+        message: "The AI returned an invalid quiz. Generate the quiz again.",
+      },
+    });
+  }
+});
+
 it("supports 64 leaves while rejecting 65 before dispatch", async () => {
   await using harness = setup();
   const { local } = harness;

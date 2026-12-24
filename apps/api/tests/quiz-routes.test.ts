@@ -494,7 +494,11 @@ describe("POST /api/v1/quizzes/generate", () => {
         "INTERNAL_ERROR",
       );
 
-      expect(error.message).toBe("Quiz generation failed.");
+      expect(error.message).toBe(
+        code === "INVALID_OUTPUT"
+          ? "The AI returned an invalid quiz. Generate the quiz again."
+          : "Quiz generation failed.",
+      );
     },
   );
 
@@ -798,7 +802,7 @@ describe("POST /api/v1/quizzes/generate with the offline AI adapter", () => {
     { name: "repeated evidence alias", output: changedQuestion(0, { citations: ["e1", "e1"] }) },
     { name: "missing question slot", output: { questions: providerResponse().questions.slice(1) } },
     { name: "duplicate question slot", output: changedQuestion(2, { slot: "q2" }) },
-  ])("returns a sanitized error for $name without retry or fallback", async ({ output }) => {
+  ])("returns a sanitized error after one repair attempt for $name", async ({ output }) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const provider = vi.fn<QuizAiProvider>().mockResolvedValue(output);
 
@@ -808,8 +812,8 @@ describe("POST /api/v1/quizzes/generate with the offline AI adapter", () => {
       "INTERNAL_ERROR",
     );
 
-    expect(error.message).toBe("Quiz generation failed.");
-    expect(provider).toHaveBeenCalledTimes(1);
+    expect(error.message).toBe("The AI returned an invalid quiz. Generate the quiz again.");
+    expect(provider).toHaveBeenCalledTimes(2);
   });
 
   it.each([

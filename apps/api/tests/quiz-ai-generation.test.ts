@@ -222,7 +222,7 @@ describe("offline AI quiz generation adapter", () => {
     await makeDraftGenerator(provider)(config);
 
     expect(provider).toHaveBeenCalledTimes(1);
-    expect(provider).toHaveBeenCalledWith(expected, undefined);
+    expect(provider.mock.calls[0]?.slice(0, 2)).toEqual([expected, undefined]);
     const prompt = provider.mock.calls[0]![0];
     expect(Object.keys(prompt).sort()).toEqual(["contents", "systemInstruction"]);
 
@@ -308,7 +308,7 @@ describe("offline AI quiz generation adapter", () => {
     await expect(makeDraftGenerator(provider)(settings)).rejects.toMatchObject({
       code: "INVALID_OUTPUT",
     });
-    expect(provider).toHaveBeenCalledTimes(2);
+    expect(provider).toHaveBeenCalledTimes(3);
   });
 
   it.each([
@@ -329,14 +329,17 @@ describe("offline AI quiz generation adapter", () => {
       name: "oversized object",
       response: changedQuestion(0, { explanation: "x".repeat(MAX_QUIZ_AI_RESPONSE_BYTES + 1) }),
     },
-  ])("rejects $name without retry or deterministic fallback", async ({ response }) => {
-    const provider = vi.fn<QuizAiProvider>().mockResolvedValue(response);
+  ])(
+    "rejects $name after one repair attempt without deterministic fallback",
+    async ({ response }) => {
+      const provider = vi.fn<QuizAiProvider>().mockResolvedValue(response);
 
-    await expect(makeDraftGenerator(provider)(config)).rejects.toMatchObject({
-      code: "INVALID_OUTPUT",
-    });
-    expect(provider).toHaveBeenCalledTimes(1);
-  });
+      await expect(makeDraftGenerator(provider)(config)).rejects.toMatchObject({
+        code: "INVALID_OUTPUT",
+      });
+      expect(provider).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("preserves a typed provider failure without retry or fallback", async () => {
     const failure = new ServiceError("PROVIDER_UNAVAILABLE", "Synthetic provider unavailable.");
