@@ -17,6 +17,9 @@ Module 2 helps educators rapidly author formative quizzes grounded in instructio
 
 1. **Select / Upload Instructional Material**: The educator supplies text-based `PDF`, `DOCX`, or `PPTX` teaching material via the shared `SourceDocument` ingestion workflow.
 2. **Configure Quiz Parameters**: The educator chooses desired question count, supported question types (multiple-choice, fill-in-the-blank, True/False, short-answer candidates), and cognitive-level guidance.
+   - `Mixed` difficulty gives each question a target of medium, easy or hard in turn and saves it with the question.
+   - Short answers have their own marks, starting at twice the default, so they can have several parts.
+   - When several sources are selected, about one question in five combines two of them.
 3. **Generate Quiz Draft**: Module 2 calls the shared backend AI-provider abstraction with the `SourceDocument` content and configuration to produce a structured quiz draft including suggested answers and explanations.
 4. **Educator Review & Refinement**: The educator inspects the editable generated quiz draft, verifies answer correctness and source grounding, reviews any `SourceDocument` extraction warnings, and makes draft edits before handoff or export (item removal, individual question regeneration UX, and educator-only interactive preview remain provisional capabilities whose initial implementation scope stays open under `DEC-005` pending Module 2 owner review; the canonical quiz contract and pure `replaceQuizQuestion` utility are technically accepted in `PF-02.5`).
 5. **Transfer to Module 3**: The educator transfers the structured quiz draft to Module 3 for unified formatting, mathematical notation editing, and Moodle XML (or printable assessment) export.

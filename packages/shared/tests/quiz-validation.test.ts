@@ -81,6 +81,23 @@ describe("checkQuizGenerationConformity", () => {
     });
   });
 
+  it("checks short answers against their own marks", () => {
+    const config = { ...uniformMixedQuizConfigFixture, shortAnswerMarksHundredths: 300 };
+    const quiz = structuredClone(conformingUniformMixedQuizFixture);
+    expect(checkQuizGenerationConformity(quiz, config).issues).toMatchObject(
+      quiz.questions.flatMap((question, index) =>
+        question.kind === "shortAnswer"
+          ? [{ code: "DEFAULT_MARKS_MISMATCH", path: `questions[${index}].marksHundredths` }]
+          : [],
+      ),
+    );
+    expect(checkQuizGenerationConformity(quiz, config).conforms).toBe(false);
+    for (const question of quiz.questions)
+      if (question.kind === "shortAnswer") question.marksHundredths = 300;
+    expect(checkQuizGenerationConformity(quiz, config).conforms).toBe(true);
+    expect(checkQuizGenerationConformity(quiz, uniformMixedQuizConfigFixture).conforms).toBe(false);
+  });
+
   it("permits title differences, advisory difficulty variance, non-4 MCQ option counts, partial cognitive-set coverage, and mixed shortAnswer modes", () => {
     const varied = structuredClone(conformingUniformMixedQuizFixture);
     varied.title = "Educator Refined Title";

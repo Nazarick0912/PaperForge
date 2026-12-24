@@ -8,6 +8,8 @@ export interface StructuredModelRequest {
   jsonSchema: Record<string, unknown>;
   maxTextBytes: number;
   timeoutMs?: number;
+  /** Replaces the configured timeout when several calls share one longer deadline. */
+  remainingMs?: number;
   signal?: AbortSignal;
 }
 export interface StructuredModelResult {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   QuizGenerationConfigSchema,
   QuizQuestionKindSchema,
+  quizQuestionMarks,
   type QuizGenerationConfig,
 } from "../src/index.js";
 import { invalidSourceReferenceListExamples } from "./fixtures/assessments/index.js";
@@ -230,6 +231,27 @@ describe("QuizGenerationConfigSchema — negative validation and exact arithmeti
         defaultMarksHundredths: 20_000_000_000_000,
       }).success,
     ).toBe(false);
+  });
+
+  it("accepts separate short answer marks and counts them toward the overflow limit", () => {
+    const config = {
+      ...mcqOnlyQuizConfigFixture,
+      questionCounts: { mcq: 1, shortAnswer: 1 },
+      defaultMarksHundredths: 1,
+    };
+    const parse = (shortAnswerMarksHundredths: unknown) =>
+      QuizGenerationConfigSchema.safeParse({ ...config, shortAnswerMarksHundredths });
+    expect(parse(250)).toMatchObject({ success: true, data: { shortAnswerMarksHundredths: 250 } });
+    expect(parse(undefined).success).toBe(true);
+    for (const marks of [0, -1, 1.5, "200", null]) expect(parse(marks).success).toBe(false);
+    expect(parse(Number.MAX_SAFE_INTEGER - 1).success).toBe(true);
+    expect(parse(Number.MAX_SAFE_INTEGER).success).toBe(false);
+    expect(quizQuestionMarks({ ...config, shortAnswerMarksHundredths: 250 }, "mcq")).toBe(1);
+    expect(quizQuestionMarks({ ...config, shortAnswerMarksHundredths: 250 }, "shortAnswer")).toBe(
+      250,
+    );
+    expect(quizQuestionMarks(config, "shortAnswer")).toBe(1);
+    expect(quizQuestionMarks(mcqOnlyQuizConfigFixture, "mcq")).toBe(100);
   });
 
   it("handles malformed JSON-compatible payloads cleanly without throwing", () => {
