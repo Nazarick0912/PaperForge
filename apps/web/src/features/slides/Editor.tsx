@@ -41,6 +41,12 @@ import { FooterMenu, LayoutMenu, Themes } from "./Tools";
 import { SlideStrip } from "./SlideStrip";
 import { DeckExport } from "./Export";
 
+function refreshReferences(deck: SlidesDoc) {
+  for (const section of deck.sections)
+    section.sourceReferences = unique(section.slides.flatMap((slide) => slide.sourceReferences));
+  deck.sourceReferences = unique(deck.sections.flatMap((section) => section.sourceReferences));
+}
+
 export function SlidesEditor() {
   const { id = "" } = useParams();
   return <Studio key={id} id={id} />;
@@ -99,11 +105,7 @@ function Studio({ id }: { id: string }) {
         d.sections[found.s]!.slides[found.i] = next;
         const before = found.slide.layout === "titleAndContent" && found.slide.visual;
         const after = next.layout === "titleAndContent" && next.visual;
-        if ((before || after) && before !== after) {
-          for (const section of d.sections)
-            section.sourceReferences = unique(section.slides.flatMap((s) => s.sourceReferences));
-          d.sourceReferences = unique(d.sections.flatMap((s) => s.sourceReferences));
-        }
+        if ((before || after) && before !== after) refreshReferences(d);
       },
       { coalesceKey: field && slideId + field },
     );
@@ -127,7 +129,10 @@ function Studio({ id }: { id: string }) {
   function reorder(from: number, to: number) {
     if (!rows[from] || !rows[to]) return;
     select(from);
-    editor.update((d) => moveSlide(d.sections, from, to));
+    editor.update((d) => {
+      moveSlide(d.sections, from, to);
+      refreshReferences(d);
+    });
   }
   const focusSection = selected === section?.id;
   useEffect(() => {
@@ -217,6 +222,7 @@ function Studio({ id }: { id: string }) {
   function insert(next: SlideDoc) {
     editor.update((d) => {
       d.sections[s]!.slides.splice(i + 1, 0, next);
+      refreshReferences(d);
     });
     selectId(next.id);
   }
@@ -224,6 +230,7 @@ function Studio({ id }: { id: string }) {
     const next = newSlideSection();
     editor.update((d) => {
       d.sections.splice(s + 1, 0, next);
+      refreshReferences(d);
     });
     selectId(next.slides[0]!.id);
   }
@@ -237,7 +244,7 @@ function Studio({ id }: { id: string }) {
     const next = deck.sections[s + 1] ?? deck.sections[s - 1];
     if (!next) return;
     selectId(next.slides[0]!.id);
-    editor.removeItem("Section", (d) => d.sections, section.id);
+    editor.removeItem("Section", (d) => d.sections, section.id, refreshReferences);
   };
   const remove = () => {
     if (section.slides.length === 1) return removeSection();
@@ -246,6 +253,7 @@ function Studio({ id }: { id: string }) {
       "Slide",
       (d) => d.sections.find((item) => item.id === section.id)?.slides,
       slide.id,
+      refreshReferences,
     );
   };
   const locked = busy || !!value;

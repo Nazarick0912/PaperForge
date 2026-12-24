@@ -18,6 +18,7 @@ import {
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
 import { ServiceError } from "../../services/errors.js";
 import { batchBytes, evidenceBatches, slideEvidence, type Evidence } from "./slide-evidence.js";
+import { providerTitles } from "./provider-titles.js";
 import { measurementSupport } from "./slide-precision.js";
 
 const line = z.string().trim().min(1).max(360);
@@ -246,16 +247,20 @@ export function createGeminiDeckGenerator(
     settings: { slideCount?: number; maxSlides?: number; [key: string]: unknown },
     signal: AbortSignal,
     batchCount: number,
+    protectTitles: ReturnType<typeof providerTitles>,
     selected?: Slide[],
   ) {
     if (signal.aborted) throw new ServiceError("CANCELLED", "Generation cancelled.");
     const slides = selected?.map((slide, i) => slideInput(slide, evidence, i));
     const count = selected?.length ?? settings.slideCount;
-    const contents = JSON.stringify({
-      ...settings,
-      slides,
-      evidence: evidence.map(({ data }, i) => ({ id: i + 1, ...data })),
-    });
+    const contents = JSON.stringify(
+      {
+        ...settings,
+        slides,
+        evidence: evidence.map(({ data }, i) => ({ id: i + 1, ...data })),
+      },
+      protectTitles,
+    );
     const key = ownerKey(createHash("sha256").update(contents).digest("hex"));
     const cached = cache.get(key);
     if (cached && cached.expires > Date.now()) return cached.rows;
@@ -354,8 +359,9 @@ export function createGeminiDeckGenerator(
       } = config;
       const entries = slideEvidence(sourceReferences, sources, acceptPartial);
       // The default title comes from the private file name. Keep it on the saved deck only.
+      const protectTitles = providerTitles(entries.map((entry) => entry.sourceTitle));
       const settings = {
-        title: entries.some((entry) => entry.sourceTitle === title) ? undefined : title,
+        title,
         topicFocus,
         intendedAudience,
         learningObjectives,
@@ -402,6 +408,7 @@ export function createGeminiDeckGenerator(
           },
           signal,
           batches.length,
+          protectTitles,
         );
         for (const row of rows) {
           let section = sections.at(-1);
@@ -481,10 +488,18 @@ export function createGeminiDeckGenerator(
           last.bytes += extra;
         }
       }
+      const protectTitles = providerTitles(evidence.map((entry) => entry.sourceTitle));
       const replacements: Slide[] = [];
       for (const { targets, keys } of groups) {
         const relevant = evidence.filter((item) => keys.has(keyOf(item.reference)));
-        const rows = await request(relevant, { instructions }, signal, groups.length, targets);
+        const rows = await request(
+          relevant,
+          { instructions },
+          signal,
+          groups.length,
+          protectTitles,
+          targets,
+        );
         replacements.push(...rows.map((row) => materialize(row, relevant, targets[row.id - 1])));
       }
       const parsed = SlideSchema.array().safeParse(replacements);

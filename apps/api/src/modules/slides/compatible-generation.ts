@@ -21,6 +21,7 @@ import { matchesPlan, type SlideGeneration } from "../../services/ai/slide-gener
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { createCompatibleOutline } from "./compatible-outline.js";
 import { citations, createSlideRequest, index, invalid, line } from "./compatible-request.js";
+import { providerTitles } from "./provider-titles.js";
 import { bullets, TEXT_ONLY } from "./gemini-deck.js";
 
 const columnSchema = z.strictObject({ heading: line, points: z.array(line).min(1).max(3) });
@@ -149,7 +150,7 @@ function slideGeneration(
                   .max(missing.size),
               }),
               instructions: [
-                "Correct only the failed visuals listed in slides. Return each original id with its visual. The text and citations are fixed. Keep every label and table row in source order. Use a blank corner header if needed.",
+                "Correct only the failed visuals listed in slides. Return each original id with its visual. The text and citations are fixed. Keep every label and table row in source order. For tables copy the source column headings and matching cells from one table. Never combine rows or split a column. Use a blank corner header if needed.",
                 ...visualRules,
               ],
               input: {
@@ -298,23 +299,14 @@ export function createGeminiSlideGeneration(
   freeTier = false,
 ): SlideGeneration {
   function action(context: SourceContext, slideCount?: number) {
-    const privateTitles = new Set(
-      completeSelection(context).sources.flatMap(({ document }) => [
-        document.fileName,
-        document.fileName.replace(/\.[^.]+$/, "").trim(),
-      ]),
+    const protectTitles = providerTitles(
+      completeSelection(context).sources.map(({ document }) => document.fileName),
     );
     return slideGeneration(
       {
         async generate({ systemInstruction, userText, jsonSchema, signal, schemaName }) {
           const input = JSON.parse(userText);
-          const contents = JSON.stringify(input, (key, value) =>
-            (key === "title" || key === "section") && privateTitles.has(value)
-              ? undefined
-              : key === "otherSlides" && Array.isArray(value)
-                ? value.filter((v) => !privateTitles.has(v))
-                : value,
-          );
+          const contents = JSON.stringify(input, protectTitles);
           const text = await transport(
             {
               operation: "deck",
