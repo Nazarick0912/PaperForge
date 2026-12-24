@@ -1,5 +1,6 @@
 import { render } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { contentToRichText } from "../../lib/workspace/codecs";
 import { OutlineItem, outlineText } from "./OutlineItem";
 
 it.each([
@@ -30,6 +31,15 @@ it.each([
     Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
     rect.mockRestore();
   }
+});
+
+it("keeps literal code in outline search text and labels, including trailing newlines", () => {
+  const text = contentToRichText({
+    blocks: [{ type: "codeBlock", text: "\t<code>\n`literal` $x$\n" }],
+  });
+  expect(outlineText(text)).toBe("<code> `literal` $x$");
+  const { container } = render(<OutlineItem number={1} text={text} topic="" detail="2 marks" />);
+  expect(container.querySelector(".ed-outline-stem")).toHaveTextContent("<code> `literal` $x$");
 });
 
 it("shows code without its backticks in the outline and its tooltip", () => {

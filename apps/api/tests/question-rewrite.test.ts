@@ -18,6 +18,7 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence, runAsOwner } from "../src/infrastructure/database/index.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
+import { questionQuery } from "../src/services/ai/question-rewrite.js";
 import { textParagraphs } from "../src/services/ai/operation.js";
 import {
   StructuredModelError,
@@ -282,6 +283,8 @@ it("retries a labels-only exam proposal and saves the edited leaf with its origi
   expect(payload).toMatchObject({ educatorInstruction: "Rewrite this question", ...targets });
   expect(payload.untrustedData).not.toHaveProperty("targetDifficulty");
   expect(payload.untrustedData).not.toHaveProperty("targetCognitiveLevel");
+  expect(request.systemInstruction).toContain("Difficulty (challenge) — hard.");
+  expect(request.systemInstruction).toContain("Bloom level (thinking skill) — analyze.");
   expect(request.systemInstruction).toContain("few hints");
   expect(request.systemInstruction).toContain("identify how they relate");
   expect(request.systemInstruction).toContain("target wins");
@@ -351,6 +354,50 @@ it("repairs invalid JSON once and only applies permitted model edits to an MCQ",
     untrustedData: { evidence: ["Solve for x."] },
   });
   expect(assessments.get(quiz.id)).toEqual(quiz);
+});
+
+it("retries when only the line endings in code changed", async () => {
+  const generate = vi.fn(async (request: StructuredModelRequest) => {
+    const { wording } = JSON.parse(request.userText).untrustedData;
+    wording.promptCode_0 = request.systemInstruction.includes("invalid or unchanged")
+      ? "if x:\n  return 2"
+      : "if x:\r\n  return 1";
+    return { text: JSON.stringify({ wording }) };
+  });
+  const { post, path, exam, slope, assessments, asOwner } = workspace(generate);
+  slope.prompt = { blocks: [{ type: "codeBlock", text: "if x:\n  return 1" }] };
+  asOwner(() => assessments.save(exam));
+  const response = await post(path(exam.id, slope.id, "exams"));
+  const preview = ExamQuestionRewriteResponseSchema.parse(await response.json());
+  expect(generate).toHaveBeenCalledTimes(2);
+  expect(questionQuery(preview.proposedQuestion)).toBe("if x:\n  return 2");
+});
+
+it("rewrites literal code, adds a fenced answer and retries from the original after invalid code", async () => {
+  const text = "if (x < 3) {\n\treturn x;\n}";
+  const { post, path, exam, slope, assessments, asOwner } = workspace(async (request) => {
+    const { wording } = JSON.parse(request.userText).untrustedData;
+    expect(wording.promptCode_0).toBe("return 1;");
+    wording.promptCode_0 = text;
+    wording.modelAnswer_1 = request.systemInstruction.includes("invalid or unchanged")
+      ? "Example\n```\n" + text + "\n```"
+      : "```\n  \n```";
+    return { text: JSON.stringify({ wording }) };
+  });
+  slope.prompt = { blocks: [{ type: "codeBlock", text: "return 1;" }] };
+  slope.marking.modelAnswer = textParagraphs("One.");
+  asOwner(() => assessments.save(exam));
+  const response = await post(path(exam.id, slope.id, "exams"));
+  const { originalQuestion, proposedQuestion } = ExamQuestionRewriteResponseSchema.parse(
+    await response.json(),
+  );
+  expect(originalQuestion).toEqual(slope);
+  expect(questionQuery(proposedQuestion)).toBe(text);
+  expect(proposedQuestion.marking.modelAnswer.blocks).toEqual([
+    ...textParagraphs("Example").blocks,
+    { type: "codeBlock", text },
+  ]);
+  expect(proposedQuestion.marksHundredths).toBe(slope.marksHundredths);
 });
 
 it("preserves the exam rubric, marks and equation when a model tries to change structure", async () => {

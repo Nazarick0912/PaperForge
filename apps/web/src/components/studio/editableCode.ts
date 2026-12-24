@@ -46,6 +46,8 @@ export function overlapsCode(root: HTMLElement, node: Text, from: number, to: nu
       if (piece.run !== node) continue;
       const end = offset + piece.text.length;
       if (code && from < end && to > offset) return true;
+      // The closing backtick may not have been typed yet.
+      if (!code && offset < from && from <= end && node.data[from - 1] === "`") return true;
       offset = end;
     }
   }

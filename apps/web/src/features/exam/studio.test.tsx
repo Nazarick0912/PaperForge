@@ -198,6 +198,27 @@ it.each([
     expect(screen.getByLabelText("Title")).toHaveValue(title);
   },
 );
+it("adds literal code to an exam, undoes removal and saves question and marking blocks", async () => {
+  open();
+  fireEvent.click(await screen.findByLabelText("Marking scheme"));
+  const text = '\n\t<item a="&">]]> \'\n\n</item>  \n';
+  for (const label of ["Question 1", "Question 1 model answer", "Question 1 marking guidance"]) {
+    click("Add code block to " + label);
+    const field = screen.getByLabelText(label + " code block 1");
+    expect(field).toHaveFocus();
+    fireEvent.change(field, { target: { value: text } });
+  }
+  click("Remove Question 1 code block 1");
+  expect(screen.queryByLabelText("Question 1 code block 1")).toBeNull();
+  click("Undo");
+  expect(screen.getByLabelText("Question 1 code block 1")).toHaveValue(text);
+  click("Save");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const leaf = body(writes()[0]!).sections[0].items[0];
+  for (const field of [leaf.prompt, leaf.marking.modelAnswer, leaf.marking.guidance])
+    expect(field.blocks[1]).toEqual({ type: "codeBlock", text });
+});
+
 it("sends the selected sources and exact same plan and request after a lost response, then assigns the course", async () => {
   let failed = false;
   handle = (path) => {

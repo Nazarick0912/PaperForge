@@ -1,6 +1,6 @@
 import { newExamProfile } from "@paperforge/shared";
 import { expect, it } from "vitest";
-import { toCanonical } from "./codecs";
+import { contentToRichText, toCanonical } from "./codecs";
 import {
   newExam,
   newGroup,
@@ -27,6 +27,19 @@ function fails(doc: Doc, ...fields: string[]) {
   }
   return issues;
 }
+
+it("points to empty and oversized code without treating internal blank lines as issues", () => {
+  const doc = newExam("HTML");
+  const leaf = newLeaf();
+  doc.sections[0]!.items = [leaf];
+  const check = (text: string) => {
+    leaf.prompt = contentToRichText({ blocks: [{ type: "codeBlock", text }] });
+    return outstanding(doc).find((issue) => issue.field === "stem");
+  };
+  expect(check("  \t\n")?.text).toContain("empty code block");
+  expect(check("x".repeat(8193))?.text).toContain("8,192");
+  expect(check("\n\t<b>\n\n</b>\n")).toBeUndefined();
+});
 
 it("points to incomplete exam fields including optional text that was left empty", () => {
   const doc = newExam(" ");

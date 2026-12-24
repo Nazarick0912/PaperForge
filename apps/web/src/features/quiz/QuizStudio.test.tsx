@@ -634,6 +634,43 @@ it("confirms a marking change only while it would discard entered answers", asyn
   expect(question(3).getByLabelText("Model answer")).toBeEmptyDOMElement();
 });
 
+it("keeps the drop target and both writing fields when all preceding prose is deleted", async () => {
+  await editor();
+  const fields = question();
+  const before = fields.getByLabelText("Question prompt");
+  fireEvent.click(fields.getByRole("button", { name: "Add code block to Question prompt" }));
+  const code = fields.getByLabelText("Question prompt code block 1");
+  fireEvent.change(code, { target: { value: "return 1" } });
+  before.focus();
+  before.textContent = "";
+  fireEvent.input(before, { inputType: "deleteByDrag" });
+  expect(before).toHaveFocus();
+  expect(fields.getByLabelText("Question prompt after code 1")).toBeVisible();
+  fireEvent.change(code, { target: { value: "Moved\nreturn 1" } });
+  editRich(before, "New prompt");
+  click("Save");
+  await waitFor(() => expect(request("PUT", assessmentUrl)).toBeDefined());
+  expect(body(request("PUT", assessmentUrl)!).questions[0].prompt.blocks).toEqual([
+    ...content("New prompt").blocks,
+    { type: "codeBlock", text: "Moved\nreturn 1" },
+  ]);
+});
+
+it("links an oversized choice to its code block and keeps all pasted text", async () => {
+  await editor();
+  click("Add code block to Choice B");
+  const code = question().getByLabelText("Choice B code block 1");
+  fireEvent.change(code, { target: { value: "x".repeat(8193) } });
+  click("Save");
+  fireEvent.click(
+    await screen.findByRole("link", {
+      name: "Question 1 choice B has a code block longer than 8,192 characters. Shorten it or split it into smaller blocks.",
+    }),
+  );
+  expect(code).toHaveFocus();
+  expect(code).toHaveValue("x".repeat(8193));
+});
+
 it("focuses the empty choice when revealing a choices issue", async () => {
   await editor();
   editRich(question().getByLabelText("Choice B"), "");
@@ -945,6 +982,24 @@ it("keeps starter sentences entered into choices and explanations visible and st
     explanation: content(starterText.explanation),
     options: [{ content: content(starterText.explanation) }, expect.anything()],
   });
+});
+
+it("keeps typed code literal in the quiz and reveals marking code only after checking", async () => {
+  draft.questions = [model];
+  await editor();
+  const text = "\n\t<img src='x'> \n\n`literal` $x$ & ]]> \n";
+  for (const label of ["Question prompt", "Model answer", "Marking guidance"]) {
+    click("Add code block to " + label);
+    fireEvent.change(screen.getByLabelText(label + " code block 1"), { target: { value: text } });
+  }
+  click("Try quiz");
+  expect(await screen.findByText("Lecturer preview")).toBeVisible();
+  const blocks = () => Array.from(document.querySelectorAll("code"), (el) => el.textContent);
+  expect(blocks()).toEqual([text]);
+  input("Your answer", "Student response");
+  click("Check answer");
+  expect(blocks()).toEqual([text, text, text]);
+  expect(document.querySelector("code img")).toBeNull();
 });
 
 it("tries the unsaved draft with case and whitespace matching and excludes model answers from scoring", async () => {
