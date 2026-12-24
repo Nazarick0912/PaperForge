@@ -843,6 +843,36 @@ it("splits 20-mark questions into parts by default and balances difficulty by ma
     for (const child of item.children) expect(child).not.toMatchObject({ difficulty: "easy" });
   }
 });
+it.each([
+  { fixed: "easy", forbidden: "hard", shortCount: "5", longMarks: "20" },
+  { fixed: "hard", forbidden: "easy", shortCount: "1", longMarks: "24" },
+] as const)(
+  "keeps Balanced questions compatible with fixed difficulty when the 1-mark questions are $fixed",
+  async ({ fixed, forbidden, shortCount, longMarks }) => {
+    await compose();
+    change("Questions in section 1", "2");
+    change("Questions in section 2", "1");
+    change("Marks each in section 2", longMarks);
+    change("Section 2 difficulty", "easy");
+    click("Add section");
+    change("Marks each in section 3", "1");
+    change("Questions in section 3", shortCount);
+    change("Section 3 difficulty", fixed);
+    change("Total marks", "35");
+
+    const [balanced, long, short] = (await sentPlan()).sections;
+    expect(balanced!.items).toHaveLength(2);
+    for (const item of balanced!.items) {
+      expect(item).toMatchObject({ kind: "question", marksHundredths: 500 });
+      expect(item).not.toMatchObject({ difficulty: forbidden });
+    }
+    expect(long!.items[0]).toMatchObject({
+      kind: "group",
+      children: [{ difficulty: "easy" }, { difficulty: "easy" }, { difficulty: "easy" }],
+    });
+    expect(short!.items[0]).toMatchObject({ kind: "question", difficulty: fixed });
+  },
+);
 it("keeps part marks equal to the question through edits, fractions and a single question", async () => {
   await compose();
   click("Remove section 1");
@@ -871,12 +901,23 @@ it("keeps part marks equal to the question through edits, fractions and a single
     children: [{ marksHundredths: 125 }, { marksHundredths: 250 }, { marksHundredths: 250 }],
   });
 });
-it("shares uneven totals across equal alternatives with parts", async () => {
+it("preserves uneven totals across questions when retyping a part's original marks", async () => {
   await compose();
   click("Remove section 1");
   change("Questions in section 1", "3");
   change("Total marks", "100");
   click("Even out marks");
+  const label = "Section 1 part (a) marks";
+  const original = "11.11";
+  expect(screen.getByLabelText(label)).toHaveValue(original);
+  change(label, "");
+  const generate = screen.getByRole("button", { name: /^Generate \d+ question/ });
+  expect(generate).toBeDisabled();
+  for (let length = 1; length <= original.length; length++) {
+    change(label, original.slice(0, length));
+  }
+  expect(generate).toBeEnabled();
+  expect(screen.getByText(/100 of 100 marks/)).toBeVisible();
   const plan = await sentPlan();
   const totals = plan.sections[0]!.items.map((item) =>
     item.kind === "group"

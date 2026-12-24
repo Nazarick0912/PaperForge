@@ -19,6 +19,8 @@ PaperForge's educational examination path remains **mock-first** by default (`AI
 
 Live educational dispatch requires a deeply frozen `LiveEducationalExamAuthorization` issued via `createSingleUseHydrogenExamPilotAuthorization(...)` from the exact confirmed `ExamBlueprint` and authoritative persisted SQLite instructional sources.
 
+Reissue any authorization created before `exam-prompt-v2` because the prompt version changed.
+
 - **Five independent pre-reservation validations**:
   1. **Exact authorized original instructional selection**: `resolveInstructionalContext` records the canonical original selection (`canonicalizeInstructionalSelection`) privately inside `evidence.ts` and propagates it intact through `prepareNativeTextContext` without leaking excluded references or metadata into the external Gemini request. Canonical reference semantics match `SourceReferenceListSchema`: case-insensitive UUID normalization (lowercased), rejection of duplicate `(documentId, segmentId ?? "")` entries, order sensitivity across distinct references, and strict distinction between whole-document `{ documentId }` and segment-level `{ documentId, segmentId }` selections (even when their admitted native-text projections are identical). Forged, cloned, or mutated `SourceContext` objects are rejected immediately.
   2. **Exact authoritative admitted evidence fingerprint (`admittedEvidenceFingerprintSha256`)**: Canonical SHA-256 over the admitted native-text projection (document IDs, statuses, scope, segment IDs, verbatim text, and locators), verified against both the incoming context and freshly re-read persisted SQLite sources.

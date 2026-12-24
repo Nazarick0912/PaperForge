@@ -39,11 +39,14 @@ describe("balanced difficulty", () => {
   });
 
   it("compares balanced questions with fixed ones elsewhere in the paper", () => {
-    const [long] = balanceDifficulty([{ marks: 2000, parts: 1 }], [500, 500, 2000]);
+    const [long] = balanceDifficulty(
+      [{ marks: 2000, parts: 1 }],
+      [{ marks: 500 }, { marks: 500 }, { marks: 2000 }],
+    );
     expect(long).toEqual(["medium"]);
     const short = balanceDifficulty(
       repeat(3, 500).map((marks) => ({ marks, parts: 1 })),
-      [500, 500, 500, 2000],
+      [{ marks: 500 }, { marks: 500 }, { marks: 500 }, { marks: 2000 }],
     );
     expect(short.flat()).not.toContain("hard");
   });

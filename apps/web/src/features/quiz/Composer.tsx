@@ -86,16 +86,23 @@ export function QuizComposer() {
   const levels: CognitiveLevel[] = CognitiveLevelSchema.options.filter((level) =>
     levelSelection.split(",").includes(level),
   );
-  const [marks, setMarks] = useEntryState("marks", "1");
-  const [ownShortMarks, setShortMarks] = useEntryState("shortAnswerMarks", "suggested");
+  const [savedMarks, setMarks] = useEntryState<string | undefined>("marks", undefined);
+  const [ownShortMarks, setShortMarks] = useEntryState<string | undefined>(
+    "shortAnswerMarks",
+    undefined,
+  );
   const [topic, setTopic] = useEntryState("topic", "");
   const generated = useRef<QuizAssessment>(undefined);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const course = courseCode.trim();
   const courseValid = !course || CourseCodeSchema.safeParse(course).success;
+  const marks = savedMarks ?? "1";
   const defaultMarksHundredths = readMarks(marks);
-  const shortMarks =
-    ownShortMarks === "suggested" ? formatMarks(2 * (defaultMarksHundredths || 0)) : ownShortMarks;
+  const suggestShortMarks =
+    ownShortMarks === "suggested" || (ownShortMarks === undefined && savedMarks === undefined);
+  const shortMarks = suggestShortMarks
+    ? formatMarks(2 * (defaultMarksHundredths || 0))
+    : (ownShortMarks ?? marks);
   const shortAnswerMarksHundredths = shortAnswer > 0 ? readMarks(shortMarks) : undefined;
   const config = QuizGenerationConfigSchema.safeParse({
     title: title.trim(),
@@ -314,7 +321,10 @@ export function QuizComposer() {
               label="Default marks per question"
               inputMode="decimal"
               value={marks}
-              onChange={(event) => setMarks(event.target.value)}
+              onChange={(event) => {
+                if (ownShortMarks === undefined && suggestShortMarks) setShortMarks("suggested");
+                setMarks(event.target.value);
+              }}
             />
             {shortAnswer > 0 && (
               <TextField

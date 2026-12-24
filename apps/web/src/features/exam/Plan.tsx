@@ -104,7 +104,7 @@ function withPart(r: Row, index: number, value: string): Row {
   const parts = partsOf(r).map((part, i) => (i === index ? value : part));
   const marks = parts.map(parseMarkUnits);
   const sum = marks.reduce<number>((n, m) => n + (m ?? 0), 0);
-  return { ...r, parts, extra: 0, each: marks.every(Boolean) ? formatMarks(sum) : r.each };
+  return { ...r, parts, each: marks.every(Boolean) ? formatMarks(sum) : r.each };
 }
 function row(i: number, count = 1, each = "10"): Row {
   return {
@@ -217,14 +217,14 @@ export function blueprint(
 ): ExamBlueprint {
   const questions = rows.flatMap((r) =>
     Array.from({ length: r.count }, (_, i) => ({
-      balanced: r.difficulty === "balanced",
+      difficulty: r.difficulty,
       marks: parseMarkUnits(r.each)! + (i < r.extra ? 1 : 0),
       parts: partsOf(r).length,
     })),
   );
   const spread = balanceDifficulty(
-    questions.filter((q) => q.balanced),
-    questions.map((q) => q.marks),
+    questions.filter((q) => q.difficulty === "balanced"),
+    questions,
   );
   return {
     id: crypto.randomUUID(),
