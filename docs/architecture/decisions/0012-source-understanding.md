@@ -1,0 +1,29 @@
+# ADR-0012. Derived source understanding
+
+## Status
+
+Implemented, review pending.
+
+## Context
+
+A PDF line can be too short to explain a topic. A recovered line can repeat the same warning in its compatibility text. An extraction warning can mean either a missing diagram or uncertain reading order. Educators need to distinguish these cases before they choose material.
+
+## Decision
+
+The API derives [passages, sections, and readiness](../../contracts/source-document.md#13-source-library-responses) from each validated source. The saved source and its citation IDs stay immutable. A passage links its compact text to the contributing IDs. A section groups passages under a title. Only source evidence supports citations.
+
+SQLite v16 stores the derived data alongside the source. Both import paths write it in the source transaction. Foreign keys cascade deletes, and triggers update an external-content FTS5 index on passage changes. Queries join the source row to enforce current ownership, including after a legacy claim.
+
+At startup, the migration transaction rebuilds missing or outdated rows with the same TypeScript builder. A change to the projection requires a builder version bump. Rebuilding replaces any AI overview with a structural one and makes no network requests.
+
+An invalid snapshot or a mismatched ID leaves the original row untouched and contributes no search results. If the payload parses as JSON and has a valid database ID and recognizable format, the library can show an unusable entry. Unparseable payloads stay out of the list and startup continues. Startup retries these rows on the next rebuild. Database and index errors still roll back the transaction.
+
+Upload authorization covers images for visual reading and bounded passage text for an AI overview. The overview can run after commit when both generation and visual reading use the OpenAI-compatible provider. A quota, billing, or credentials failure during visual reading leaves the structural overview in place. The job sends passage text as untrusted data. Local validation requires one result for each supplied section. The server supplies every citation ID and location. AI titles and concepts affect ranking and display only.
+
+## Consequences
+
+Listing reads cached summaries without parsing each source. FTS5 ranks matches across the selected, owned sources using BM25. Its term statistics cover the local index. The extra storage and rebuild cost grow with the amount of source text.
+
+The optional overview queue runs one request at a time, holds up to eight waiting jobs, and cancels on shutdown. Each attempt checks that the source still exists under the uploader's account and has at most two minutes within a four-minute job deadline. Throttling, server errors and timeouts allow up to two retries. The queue honors `Retry-After` or waits one then two seconds. A quota or billing rejection ends the job immediately.
+
+The model receives up to 32,000 characters across at most 64 evenly spaced sections. Other sections keep their structural titles and concepts. Excess jobs and failed requests keep their structural overview.

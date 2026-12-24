@@ -95,7 +95,7 @@ export const privacy = {
       paragraphs: [
         "An administrator can configure an OpenAI-compatible server for exam, quiz, blueprint and slide tasks. It may run locally or be hosted by another organisation. Google Gemini is an optional service for authorised exam generation and blueprint extraction. The standard server does not enable Gemini for quiz or slide generation.",
         "A generation or rewrite request can send source text, the text and structure of a past paper, a confirmed blueprint, titles, settings, your instructions and relevant draft content. Rewriting a question sends the whole question, including its answers and marking guidance. A selection can include a whole source. A remote service receives this material even if you originally imported the document locally.",
-        "Visual extraction is a separate option. If available and you select “Read figures and scanned pages” during upload, PaperForge can send full PDF pages, cropped regions and text from the same page, or embedded Office images, to Gemini or the configured compatible service. Leave it unchecked for native extraction. This choice applies to import only.",
+        "If you select “Read figures and scanned pages” during upload, PaperForge can send full PDF pages, cropped regions and nearby text, or embedded Office images, to the configured AI service. When the same compatible service handles visual reading and generation, PaperForge can also send text from across the document to create an overview. Leave the option unchecked to process the upload locally.",
         "Ask your administrator which provider receives requests and check its rules for retention, reuse and model training before proceeding.",
       ],
     },

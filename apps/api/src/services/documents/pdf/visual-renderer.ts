@@ -3,6 +3,7 @@ import type { Canvas } from "@napi-rs/canvas";
 import type { SourceNormalizedBoundingBox } from "@paperforge/shared";
 import type * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import { ServiceError } from "../../errors.js";
+import { isBlankVisual } from "../visual-triage.js";
 import type { NativePdfExtractionLimits } from "../limits.js";
 import {
   computeBoundedRenderScale,
@@ -222,11 +223,15 @@ function boundsDifferMaterially(
   );
 }
 
+function encodeVisual(canvas: Canvas): Buffer | undefined {
+  return isBlankVisual(canvas) ? undefined : canvas.toBuffer("image/png");
+}
+
 function renderCroppedPng(
   pageCanvas: Canvas,
   crop: PixelCropGeometry,
   surfaceBudget: LiveSurfaceBudget,
-): Buffer {
+): Buffer | undefined {
   const allocated = surfaceBudget.allocate(crop.width, crop.height);
   try {
     const ctx = allocated.context;
@@ -243,7 +248,7 @@ function renderCroppedPng(
       crop.width,
       crop.height,
     );
-    return allocated.canvas.toBuffer("image/png");
+    return encodeVisual(allocated.canvas);
   } finally {
     surfaceBudget.release(allocated.canvas);
   }
@@ -258,12 +263,12 @@ function renderBoundedResizedFullPagePng(
   targetW: number,
   targetH: number,
   surfaceBudget: LiveSurfaceBudget,
-): { readonly buffer: Buffer; readonly widthPx: number; readonly heightPx: number } {
+): { readonly buffer: Buffer | undefined; readonly widthPx: number; readonly heightPx: number } {
   const tw = Math.max(1, Math.round(targetW));
   const th = Math.max(1, Math.round(targetH));
   if (tw >= pageCanvas.width && th >= pageCanvas.height) {
     return {
-      buffer: pageCanvas.toBuffer("image/png"),
+      buffer: encodeVisual(pageCanvas),
       widthPx: pageCanvas.width,
       heightPx: pageCanvas.height,
     };
@@ -275,7 +280,7 @@ function renderBoundedResizedFullPagePng(
     ctx.fillRect(0, 0, tw, th);
     ctx.drawImage(pageCanvas, 0, 0, pageCanvas.width, pageCanvas.height, 0, 0, tw, th);
     return {
-      buffer: allocated.canvas.toBuffer("image/png"),
+      buffer: encodeVisual(allocated.canvas),
       widthPx: tw,
       heightPx: th,
     };
@@ -299,11 +304,12 @@ export interface RenderPlannedPdfVisualsInput {
 
 export interface RenderPlannedPdfVisualsOutput {
   readonly manifest: WorkerVisualManifest;
+  readonly skipped: ReadonlyMap<string, "blank" | "limit" | "render">;
   readonly limitationsByUnresolvedId: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
- * Revisits only selected PDF pages in ascending physical page order using the same open
+ * Revisits only selected PDF pages in priority order using the same open
  * `PDFDocumentProxy`, rendering one PNG crop or full page at a time under `LiveSurfaceBudget`
  * and writing exclusively into the parent-owned job staging directory.
  */
@@ -318,6 +324,7 @@ export async function renderPlannedPdfVisuals(
     }
   };
 
+  const skipped = new Map<string, "blank" | "limit" | "render">();
   const limitationsByUnresolvedId = new Map<string, string[]>();
   const addLimitation = (unresolvedVisualId: string, note: string): void => {
     const list = limitationsByUnresolvedId.get(unresolvedVisualId);
@@ -334,10 +341,11 @@ export async function renderPlannedPdfVisuals(
     return {
       manifest: { jobId, assets: [] },
       limitationsByUnresolvedId,
+      skipped,
     };
   }
 
-  // Group deterministically by ascending physical page number while preserving per-page order.
+  // Group deterministically by priority while preserving per-page order.
   const plannedPagesByNumber = new Map<number, WorkerPlannedPageGeometry>();
   for (const plannedPage of input.pages ?? []) {
     plannedPagesByNumber.set(plannedPage.pageNumber, plannedPage);
@@ -354,7 +362,6 @@ export async function renderPlannedPdfVisuals(
       pageNumbers.push(target.pageNumber);
     }
   }
-  pageNumbers.sort((a, b) => a - b);
 
   const stagedAssets: WorkerStagedVisualAssetEntry[] = [];
   let stagedCount = 0;
@@ -366,6 +373,7 @@ export async function renderPlannedPdfVisuals(
 
     if (stagedCount >= limits.maxStagedVisualAssetsPerDocument) {
       for (const target of pageTargets) {
+        skipped.set(target.unresolvedVisualId, "limit");
         addLimitation(
           target.unresolvedVisualId,
           `Visual asset was not rendered because the per-document staged visual limit (${limits.maxStagedVisualAssetsPerDocument} images) was reached.`,
@@ -424,6 +432,7 @@ export async function renderPlannedPdfVisuals(
 
       if (!scalePlan.ok) {
         for (const target of pageTargets) {
+          skipped.set(target.unresolvedVisualId, "limit");
           addLimitation(
             target.unresolvedVisualId,
             `Visual rendering skipped on page ${pageNumber}: ${scalePlan.reason}`,
@@ -468,6 +477,7 @@ export async function renderPlannedPdfVisuals(
               ? renderErr.message
               : String(renderErr);
         for (const target of pageTargets) {
+          skipped.set(target.unresolvedVisualId, "render");
           addLimitation(
             target.unresolvedVisualId,
             `Visual rendering on page ${pageNumber} did not complete cleanly (${detail}); visual retained unresolved without rendered image.`,
@@ -480,6 +490,7 @@ export async function renderPlannedPdfVisuals(
         throwIfAborted();
 
         if (stagedCount >= limits.maxStagedVisualAssetsPerDocument) {
+          skipped.set(target.unresolvedVisualId, "limit");
           addLimitation(
             target.unresolvedVisualId,
             `Visual asset was not rendered because the per-document staged visual limit (${limits.maxStagedVisualAssetsPerDocument} images) was reached.`,
@@ -494,7 +505,7 @@ export async function renderPlannedPdfVisuals(
           );
         }
 
-        let pngBuffer: Buffer;
+        let pngBuffer: Buffer | undefined;
         let widthPx: number;
         let heightPx: number;
         let renderedBounds: SourceNormalizedBoundingBox | undefined;
@@ -524,7 +535,7 @@ export async function renderPlannedPdfVisuals(
               widthPx = resized.widthPx;
               heightPx = resized.heightPx;
             } else {
-              pngBuffer = pageCanvas.toBuffer("image/png");
+              pngBuffer = encodeVisual(pageCanvas);
               widthPx = pageCanvas.width;
               heightPx = pageCanvas.height;
             }
@@ -553,6 +564,7 @@ export async function renderPlannedPdfVisuals(
             throw encodeErr;
           }
           const detail = encodeErr instanceof Error ? encodeErr.message : String(encodeErr);
+          skipped.set(target.unresolvedVisualId, "render");
           addLimitation(
             target.unresolvedVisualId,
             `Visual asset encoding failed on page ${pageNumber} (${detail}); visual retained unresolved without rendered image.`,
@@ -560,8 +572,13 @@ export async function renderPlannedPdfVisuals(
           continue;
         }
 
+        if (!pngBuffer) {
+          skipped.set(target.unresolvedVisualId, "blank");
+          continue;
+        }
         const byteLength = pngBuffer.byteLength;
         if (byteLength > limits.maxVisualAssetBytes) {
+          skipped.set(target.unresolvedVisualId, "limit");
           addLimitation(
             target.unresolvedVisualId,
             `Encoded PNG (${byteLength} bytes) exceeded the ${limits.maxVisualAssetBytes}-byte per-image staging limit; visual retained unresolved without rendered image.`,
@@ -570,6 +587,7 @@ export async function renderPlannedPdfVisuals(
         }
 
         if (aggregateStagedBytes + byteLength > limits.maxAggregateStagedVisualBytes) {
+          skipped.set(target.unresolvedVisualId, "limit");
           addLimitation(
             target.unresolvedVisualId,
             `Staging encoded PNG (${byteLength} bytes) would exceed the ${limits.maxAggregateStagedVisualBytes}-byte aggregate document staging limit; visual retained unresolved without rendered image.`,
@@ -620,5 +638,6 @@ export async function renderPlannedPdfVisuals(
       assets: stagedAssets,
     },
     limitationsByUnresolvedId,
+    skipped,
   };
 }

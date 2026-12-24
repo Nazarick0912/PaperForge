@@ -504,6 +504,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     if (this.expenditureGuard.isFaulted()) {
       return {
         status: "accounting-or-operational-failure",
+        dispatched: false,
         reason: "ACCOUNTING_FAULTED",
         message:
           this.expenditureGuard.getFaultReason() ??
@@ -723,6 +724,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       ) {
         return {
           status: "accounting-or-operational-failure",
+          dispatched: false,
           reason: reservation.reason,
           message: reservation.message,
           accounting: notReservedAccounting,
@@ -772,6 +774,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           ok: false,
           failure: {
             status: "accounting-or-operational-failure",
+            dispatched: false,
             reason: "SETTLEMENT_PERSISTENCE_FAILED",
             message: settled.message,
             provenance: baseProvenance,
@@ -842,6 +845,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
             : "ACCOUNTING_UNCERTAIN";
       return {
         status: "accounting-or-operational-failure",
+        dispatched: false,
         reason: failureReason,
         message: dispatchClaim.message,
         provenance: baseProvenance,
@@ -1122,6 +1126,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       if (!settled.ok) {
         return {
           status: "accounting-or-operational-failure",
+          dispatched: true,
           reason: "SETTLEMENT_PERSISTENCE_FAILED",
           message: settled.message,
           ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
@@ -1140,6 +1145,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       if (hungAfterAbort) {
         return {
           status: "accounting-or-operational-failure",
+          dispatched: true,
           reason: "OPERATIONAL_FAILURE",
           message:
             "Underlying Gemini provider transport did not settle within the post-abort grace period; conservative expenditure reservation was retained and shared transport ownership remains held until the underlying operation completes.",
@@ -1275,6 +1281,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           this.expenditureGuard.latchAccountingFault(faultMessage);
           return {
             status: "accounting-or-operational-failure",
+            dispatched: true,
             reason: "SETTLEMENT_PERSISTENCE_FAILED",
             message: settledUnrep.message,
             provenance: finalProvenance,
@@ -1289,6 +1296,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
 
         return {
           status: "accounting-or-operational-failure",
+          dispatched: true,
           reason: "UNREPRESENTABLE_USAGE_METADATA",
           message: faultMessage,
           provenance: finalProvenance,
@@ -1311,6 +1319,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         if (!settledLate.ok) {
           return {
             status: "accounting-or-operational-failure",
+            dispatched: true,
             reason: "SETTLEMENT_PERSISTENCE_FAILED",
             message: settledLate.message,
             provenance: finalProvenance,
@@ -1388,6 +1397,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       if (!settled.ok) {
         return {
           status: "accounting-or-operational-failure",
+          dispatched: true,
           reason: "SETTLEMENT_PERSISTENCE_FAILED",
           message: settled.message,
           provenance: finalProvenance,
@@ -1487,6 +1497,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       this.expenditureGuard.latchAccountingFault(safeFaultMsg);
       return {
         status: "accounting-or-operational-failure",
+        dispatched: true,
         reason: "OPERATIONAL_FAILURE",
         message: safeFaultMsg,
         provenance: baseProvenance,

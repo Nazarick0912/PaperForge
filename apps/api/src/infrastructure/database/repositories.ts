@@ -38,7 +38,7 @@ import {
 } from "./ownership.js";
 import { createAccountRepositories, type RemovalStorage } from "./accounts.js";
 
-import { MAX_GENERATION_TEXT_LENGTH } from "../../services/ai/evidence.js";
+import { indexSource, sourceUnderstandingRepository } from "./source-understanding.js";
 import { DEC002_NATIVE_PDF_LIMITS } from "../../services/documents/limits.js";
 import { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
 import {
@@ -971,36 +971,30 @@ function sourceRepository(
   const select = database.prepare(
     `SELECT payload, original_file_key FROM source_documents WHERE id = ? AND ${owned}`,
   );
+  const selectOwnedId = database.prepare(
+    `SELECT 1 FROM source_documents WHERE id = ? AND ${owned}`,
+  );
   const listPage = database.prepare(`
-    SELECT id,${sourceFields},
-      json_extract(payload, '$.fileName') AS fileName,
-      json_extract(payload, '$.format') AS format,
-      json_extract(payload, '$.status') AS status,
-      json_array_length(payload, '$.segments') AS segmentCount,
-      json_array_length(payload, '$.warnings') AS warningCount,
-      coalesce(json_array_length(payload, '$.ingestion.visualAssets'), 0) AS retainedVisualCount,
-      coalesce(json_array_length(payload, '$.ingestion.unresolvedVisuals'), 0) AS unresolvedVisualCount,
-      -- Evidence aligns with segments by index. Exclude non-native entries in one pass.
-      -- UI hint only: SQLite counts code points, generation enforces UTF-16 units.
-      json_extract(payload, '$.status') != 'unusable' AND EXISTS (
-        SELECT s.key FROM jsonb_each(payload, '$.segments') s
-        WHERE s.type = 'object' AND length(s.value ->> 'text') <= ${MAX_GENERATION_TEXT_LENGTH}
-          AND trim(s.value ->> 'text', char(9,10,11,12,13,32,160)) != ''
-        EXCEPT
-        SELECT e.key FROM jsonb_each(payload, '$.ingestion.segmentEvidence') e
-        WHERE e.type != 'object' OR e.value ->> 'kind' IS NOT 'text'
-          OR e.value ->> 'origin' IS NOT 'native'
-      ) AS generationEligible
-    FROM source_documents
-    WHERE ${owned} AND rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
+    SELECT id,${sourceFields}, listing
+    FROM source_documents d JOIN source_understanding ON source_id=d.id
+    WHERE ${owned} AND d.rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
       ELSE (SELECT rowid - 1 FROM source_documents WHERE id = ? AND ${owned})
     END
-    ORDER BY rowid DESC
+    ORDER BY d.rowid DESC
     LIMIT ?
   `);
   const insert = database.prepare(
     `INSERT INTO source_documents (id, payload, original_file_key,owner_user_id,created_at,updated_at,course_code,draft_status) VALUES (?, ?, ?,pf_owner(),${timestamps},${timestamps},?,?)`,
   );
+  function insertDocument(
+    document: SourceDocument,
+    key: PrivateFileKey | null,
+    metadata?: DocumentMetadataUpdate,
+  ) {
+    rejectForeignId(database, "source_documents", document.id);
+    insert.run(document.id, JSON.stringify(document), key, ...metadataValues(metadata));
+    indexSource(database, document);
+  }
   const attachOriginal = database.prepare(
     `UPDATE source_documents SET original_file_key = ?,updated_at=${timestamps} WHERE id = ? AND ${owned}`,
   );
@@ -1227,6 +1221,10 @@ function sourceRepository(
   }
 
   return {
+    ...sourceUnderstandingRepository(database),
+    exists(id: string) {
+      return selectOwnedId.get(id) !== undefined;
+    },
     get,
     getVisualAssets,
     getVisualAsset,
@@ -1298,11 +1296,14 @@ function sourceRepository(
       const id = cursor === undefined ? null : UuidV4Schema.parse(cursor);
       const rows = listPage.all(id, id, SOURCE_LIST_PAGE_SIZE + 1);
       return SourceListSchema.parse({
-        sources: rows.slice(0, SOURCE_LIST_PAGE_SIZE).map(({ fileName, ...row }) => {
+        sources: rows.slice(0, SOURCE_LIST_PAGE_SIZE).map(({ listing, ...row }) => {
+          const { fileName, ...summary }: Record<string, unknown> = JSON.parse(
+            z.string().parse(listing),
+          );
           const displayName = typeof fileName === "string" ? win32.basename(fileName) : "";
           return {
+            ...summary,
             ...row,
-            generationEligible: row.generationEligible === 1,
             ...(displayName.trim() && displayName !== "." && displayName !== ".."
               ? { fileName: displayName.slice(0, 255) }
               : {}),
@@ -1334,8 +1335,7 @@ function sourceRepository(
         }
         const existing = get(document.id);
         if (existing === undefined) {
-          rejectForeignId(database, "source_documents", document.id);
-          insert.run(document.id, JSON.stringify(document), key, ...metadataValues(metadata));
+          insertDocument(document, key, metadata);
         } else if (
           !isDeepStrictEqual(
             comparableSourceSnapshot(existing.document),
@@ -1400,8 +1400,7 @@ function sourceRepository(
         }
         const existing = get(document.id);
         if (existing === undefined) {
-          rejectForeignId(database, "source_documents", document.id);
-          insert.run(document.id, JSON.stringify(document), key, ...metadataValues(metadata));
+          insertDocument(document, key, metadata);
           for (const mapping of normalizedMappings) {
             insertVisualAsset.run(mapping.assetId, document.id, mapping.storageKey);
           }

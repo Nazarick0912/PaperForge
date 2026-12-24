@@ -256,7 +256,7 @@ function runWorker(): void {
           ...(message.visualRendering !== undefined
             ? {
                 visualRendering: {
-                  stagingDir: message.visualRendering.stagingDir,
+                  ...message.visualRendering,
                   jobId: expectedJobId,
                 },
                 onRenderPlan: (plan) => {

@@ -1,3 +1,4 @@
+import { COMPATIBLE_VISUAL_TARGET_LIMIT } from "./services/documents/limits.js";
 import { createCompatibleVisionService } from "./services/documents/vision/compatible-provider.js";
 import { configuredModel } from "./services/ai/openai-compatible-client.js";
 import type { StructuredModelClient } from "./services/ai/structured-model.js";
@@ -28,6 +29,7 @@ import {
   type VisionProviderDiagnosticSink,
 } from "./services/documents/index.js";
 import { IngestionJobs } from "./services/documents/ingestion-jobs.js";
+import { createDigestQueue } from "./services/documents/understanding/digest.js";
 
 export type LocalPersistence = ReturnType<typeof openLocalPersistence>;
 
@@ -116,8 +118,12 @@ export function createIngestionRuntime({
   testVisionEndpointBaseUrl,
   onVisionProviderDiagnostic,
 }: CreateIngestionRuntimeOptions): IngestionRuntime {
-  const pdfExtractor = createNativePdfDocumentExtractor();
-  const officeExtractor = createNativeOfficeDocumentExtractor();
+  const limits =
+    env.PAPERFORGE_VISION_MODE === "openai-compatible"
+      ? { maxStagedVisualAssetsPerDocument: COMPATIBLE_VISUAL_TARGET_LIMIT }
+      : undefined;
+  const pdfExtractor = createNativePdfDocumentExtractor({ limits });
+  const officeExtractor = createNativeOfficeDocumentExtractor({ limits });
   const extractor = createCompositeNativeDocumentExtractor({
     pdf: pdfExtractor,
     office: officeExtractor,
@@ -140,6 +146,7 @@ export function createIngestionRuntime({
       extractor,
       prepareOfficeVisuals,
       stagingRootDir,
+      concurrency: env.PAPERFORGE_VISION_CONCURRENCY,
       visionService: createCompatibleVisionService(
         client ?? configuredModel(env),
         env.AI_TIMEOUT_MS ?? 120000,
@@ -204,6 +211,10 @@ export function createIngestionRuntime({
 
   const jobs = new IngestionJobs({
     extractor,
+    ...(env.AI_PROVIDER === "openai-compatible" &&
+    env.PAPERFORGE_VISION_MODE === "openai-compatible"
+      ? { digests: createDigestQueue(client ?? configuredModel(env), local.repositories.sources) }
+      : {}),
     persist: local.persistSourceImport,
     ...(hybridConfig !== undefined ? { hybrid: hybridConfig } : {}),
   });
@@ -213,6 +224,7 @@ export function createIngestionRuntime({
   const routeDependencies: IngestionRouteDependencies = {
     jobs,
     readSource: (id) => local.repositories.sources.get(id)?.document,
+    readUnderstanding: local.repositories.sources.understanding,
     listSources: (cursor) => local.repositories.sources.list(cursor),
     updateSourceMetadata: local.repositories.sources.updateMetadata,
     deleteUploadedSource: local.deleteUploadedSource,

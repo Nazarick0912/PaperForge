@@ -1,5 +1,6 @@
 import type { SourceNormalizedBoundingBox } from "@paperforge/shared";
 import type { NativePdfExtractionLimits } from "../limits.js";
+import { hasMaterialTextLoss } from "../visual-triage.js";
 import {
   bboxArea,
   bboxesCloseOrOverlap,
@@ -502,6 +503,7 @@ export function clusterPageVectorPrimitives(params: {
 export function detectDocumentVisualRegions(
   pagesInput: readonly PageVisualInputs[],
   limits: NativePdfExtractionLimits,
+  combineRegions = false,
 ): PageVisualDetectionOutput[] {
   const totalPages = pagesInput.length;
 
@@ -769,7 +771,6 @@ export function detectDocumentVisualRegions(
 
     const nonDecorativeImages = page.images.filter((i) => !i.isDecorativeCandidate);
     const nonDecorativeVectors = page.vectorCandidates.filter((v) => !v.isDecorativeCandidate);
-    const nonWhiteFrac = page.input.nonWhitePixelFraction;
 
     // Preflight Correction 2: NEVER classify as blank before verifying zero unsupported,
     // oversized-removed, or uninspected visual content exists on the page.
@@ -779,8 +780,7 @@ export function detectDocumentVisualRegions(
       nonDecorativeImages.length === 0 &&
       nonDecorativeVectors.length === 0 &&
       page.tableCandidates.length === 0 &&
-      nonWhiteFrac !== undefined &&
-      nonWhiteFrac < 0.001
+      page.input.hasVisibleInk === false
     ) {
       routingReasons.push(
         "Zero native text, zero visual candidates, zero unsupported operators, and blank rendered analysis canvas.",
@@ -909,6 +909,7 @@ export function detectDocumentVisualRegions(
         tableCandidates: page.tableCandidates,
         proposedVisualRegions: [region],
         pageRouting,
+        hasFullPageRaster: hasFullPageImage,
         routingReasons,
         limitations,
         escalationCause: "visual-processing-disabled",
@@ -918,9 +919,9 @@ export function detectDocumentVisualRegions(
     // Visible non-text ink ONLY when zero usable native text exists (OBS-P043-006: rendered native
     // text glyphs themselves produce non-white pixels on compact pages and must never trigger a
     // full-page visual fallback without independent visual evidence).
-    if (textQuality.nonWsChars === 0 && nonWhiteFrac !== undefined && nonWhiteFrac >= 0.001) {
+    if (textQuality.nonWsChars === 0 && page.input.hasVisibleInk) {
       routingReasons.push(
-        `Zero native text extracted while visible rendered ink (${(nonWhiteFrac * 100).toFixed(2)}% non-white pixels) was detected on the page.`,
+        "Zero native text extracted while visible rendered ink was detected on the page.",
       );
       const region: ProposedVisualRegion = {
         id: `p${String(pageNum).padStart(2, "0")}-r01-fullpage`,
@@ -1164,7 +1165,13 @@ export function detectDocumentVisualRegions(
         const overlap = bboxOverlapRatioOfFirst(tb.bounds, seed.bbox);
         if (overlap >= 0.25 && textTrim.length <= 80) {
           regionBBox = unionBBox(regionBBox, tb.bounds);
-        } else if (includesVector && overlap >= 0.04 && textTrim.length <= 55) {
+        } else if (
+          includesVector &&
+          textTrim.length <= 55 &&
+          (overlap >= 0.04 ||
+            (combineRegions && bboxesCloseOrOverlap(tb.bounds, seed.bbox, 0.08, 0.08)))
+        ) {
+          // Labels at the ends of leader lines often sit just outside the detected graphic.
           regionBBox = unionBBox(regionBBox, tb.bounds);
         } else if (
           textTrim.length <= 8 &&
@@ -1234,7 +1241,10 @@ export function detectDocumentVisualRegions(
     const totalActiveRegionArea = activeRegions.reduce((acc, r) => acc + bboxArea(r.bbox), 0);
 
     const severeTextCorruption =
-      textQuality.corruptedCharCount >= 8 || textQuality.corruptedRatio >= 0.03;
+      textQuality.corruptedCharCount >= 8 ||
+      textQuality.corruptedRatio >= 0.03 ||
+      (combineRegions &&
+        hasMaterialTextLoss(textQuality.corruptedCharCount, textQuality.nonWsChars));
     const heavyFragmentedMath =
       textQuality.mathSymbolCount >= 12 && textQuality.fragmentedShortBlocks >= 25;
 
@@ -1262,7 +1272,7 @@ export function detectDocumentVisualRegions(
       routingReasons.push(
         `Page combines native text (${textQuality.nonWsChars} chars) with full-page raster image coverage.`,
       );
-    } else if (totalActiveRegionArea >= 0.68) {
+    } else if (totalActiveRegionArea >= 0.68 || (combineRegions && activeRegions.length > 1)) {
       pageRouting = "native-plus-full-page";
       escalationCause = "visual-processing-disabled";
       routingReasons.push(
@@ -1289,7 +1299,6 @@ export function detectDocumentVisualRegions(
       nonDecorativeImages.length === 0 &&
       nonDecorativeVectors.length === 0
     ) {
-      // Defensive fallback: nonWhiteFrac was between 0.001 and 0.005 with zero text/candidates
       pageRouting = "full-page-vision";
       escalationCause = "visual-processing-disabled";
       routingReasons.push(
@@ -1310,6 +1319,7 @@ export function detectDocumentVisualRegions(
       tableCandidates: page.tableCandidates,
       proposedVisualRegions: proposedRegions,
       pageRouting,
+      hasFullPageRaster: hasFullPageImage,
       routingReasons,
       limitations,
       escalationCause,

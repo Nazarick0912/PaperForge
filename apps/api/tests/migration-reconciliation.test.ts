@@ -128,7 +128,7 @@ afterEach(() => {
   }
 });
 
-describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => {
+describe("INT-008 & INT-009: SQLite v16 migration reconciliation matrix", () => {
   let canonicalBaseline: ReturnType<typeof captureCanonicalSchemaSignature>;
 
   beforeAll(() => {
@@ -143,9 +143,9 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
     }
   });
 
-  it("converges fresh DB onto the exact canonical v15 schema", () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(15);
-    expect(canonicalBaseline.userVersion).toBe(15);
+  it("converges fresh DB onto the exact canonical v16 schema", () => {
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(16);
+    expect(canonicalBaseline.userVersion).toBe(16);
     expect(canonicalBaseline.fkCheck).toEqual([]);
     expect(canonicalBaseline.integrity).toEqual([{ integrity_check: "ok" }]);
     expect(Object.keys(canonicalBaseline.columnsByTable).sort()).toEqual([
@@ -162,13 +162,20 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
       "sessions",
       "slide_decks",
       "source_documents",
+      "source_fts",
+      "source_fts_config",
+      "source_fts_data",
+      "source_fts_docsize",
+      "source_fts_idx",
+      "source_passages",
+      "source_understanding",
       "source_visual_assets",
       "users",
     ]);
   });
 
-  it.each([7, 8, 9, 10, 11, 12, 13, 14])(
-    "converges canonical v%i onto the exact fresh DB v15 schema",
+  it.each([7, 8, 9, 10, 11, 12, 13, 14, 15])(
+    "converges canonical v%i onto the exact fresh DB v16 schema",
     (startVersion) => {
       const dir = createTempRoot(`v${startVersion}`);
       const { databasePath } = openPrivateStorage(dir);
@@ -364,7 +371,7 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
           db.exec("UPDATE exam_assessment_provenance SET generation_mode='openai-compatible'"),
         ).toThrow(/immutable/i);
       }
-      // Idempotent reopen of already-upgraded v15 database
+      // Idempotent reopen of already-upgraded v16 database
       const reopened = openLocalPersistence(dir);
       try {
         expect(reopened.repositories.slideDecks.get(fixtures.slides.deck.id)).toEqual(
@@ -377,7 +384,7 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
     },
   );
 
-  it("converges legacy Module 4 v8 with application data onto the exact fresh DB v15 schema", () => {
+  it("converges legacy Module 4 v8 with application data onto the exact fresh DB v16 schema", () => {
     const legacyAppRoot = createTempRoot("legacy-m4-v8-app");
     const legacyAppStorage = openPrivateStorage(legacyAppRoot);
     buildLegacyModule4V8Database(legacyAppStorage.databasePath);
@@ -724,7 +731,7 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
     const raw = new DatabaseSync(databasePath);
     try {
       raw.exec("PRAGMA foreign_keys = ON");
-      expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+      expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 16 });
       expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
       expect(() =>
@@ -781,6 +788,9 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
     [14, "trg_exam_assessment_provenance_immutable_delete"],
     [15, "trg_source_documents_immutable_owner"],
     [15, "trg_courses_immutable_owner"],
+    [16, "trg_passage_delete"],
+    [16, "trg_passage_update"],
+    [16, "trg_passage_insert"],
   ] as const)("rejects v%i with missing protection %s", (version, trigger) => {
     using db = new DatabaseSync(":memory:");
     applyCanonicalUpTo(db, version);
@@ -844,8 +854,8 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
     );
   });
 
-  it("rejects v15 reconciliation DDL with a substituted foreign-key action on reopen", () => {
-    const dir = createTempRoot("reconciliation-fk-v15");
+  it("rejects v16 reconciliation DDL with a substituted foreign-key action on reopen", () => {
+    const dir = createTempRoot("reconciliation-fk-v16");
     openLocalPersistence(dir).close();
     {
       using db = new DatabaseSync(openPrivateStorage(dir).databasePath);
@@ -933,25 +943,25 @@ describe("INT-008 & INT-009: SQLite v15 migration reconciliation matrix", () => 
       /trg_ai_usage_attempts_immutable_operation_identity/i,
     );
 
-    // 9e. Corrupted v15 database missing an immutable trigger must not silently pass reopen
-    const corruptV15Root = createTempRoot("corrupt-v15");
-    const store = openLocalPersistence(corruptV15Root);
-    const corruptV15Path = openPrivateStorage(corruptV15Root).databasePath;
+    // 9e. Corrupted v16 database missing an immutable trigger must not silently pass reopen
+    const corruptV16Root = createTempRoot("corrupt-v16");
+    const store = openLocalPersistence(corruptV16Root);
+    const corruptV16Path = openPrivateStorage(corruptV16Root).databasePath;
     store.close();
-    const tamper = new DatabaseSync(corruptV15Path);
+    const tamper = new DatabaseSync(corruptV16Path);
     try {
       tamper.exec("DROP TRIGGER trg_ai_usage_attempts_terminal_transport_state");
     } finally {
       tamper.close();
     }
-    expect(() => openLocalPersistence(corruptV15Root)).toThrow(
+    expect(() => openLocalPersistence(corruptV16Root)).toThrow(
       /trg_ai_usage_attempts_terminal_transport_state/i,
     );
 
     // 9f. Future user_version rejected directly via migrate()
     const futureMem = new DatabaseSync(":memory:");
     try {
-      futureMem.exec("PRAGMA user_version = 16");
+      futureMem.exec(`PRAGMA user_version = ${CURRENT_DATABASE_SCHEMA_VERSION + 1}`);
       expect(() => migrate(futureMem)).toThrow(/newer version/i);
     } finally {
       futureMem.close();

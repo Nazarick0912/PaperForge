@@ -276,7 +276,13 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     const srcRes = await fetch(`${apiOrigin}/api/v1/sources/${nativeJob.sourceId}`);
     expect(srcRes.status).toBe(200);
     const srcBody = (await srcRes.json()) as Record<string, unknown>;
-    expect(Object.keys(srcBody)).toEqual(["source", "extractionSummary"]);
+    expect(Object.keys(srcBody)).toEqual([
+      "source",
+      "readiness",
+      "contentSummary",
+      "overview",
+      "extractionSummary",
+    ]);
     expect(SourceRetrievalSchema.parse(srcBody).extractionSummary).toBeDefined();
   });
 

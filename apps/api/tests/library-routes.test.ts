@@ -537,7 +537,7 @@ it("handles administration, account guards, session revocation, and sanitized di
     aiModel: "library-model",
     aiBaseUrl: "http://127.0.0.1:1234/v1",
     visionMode: "openai-compatible",
-    databaseSchemaVersion: 15,
+    databaseSchemaVersion: 16,
     counts: {
       users: 3,
       admins: 1,

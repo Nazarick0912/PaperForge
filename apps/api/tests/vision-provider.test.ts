@@ -1320,6 +1320,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(settleFailOut.status).toBe("accounting-or-operational-failure");
       if (settleFailOut.status === "accounting-or-operational-failure") {
         expect(settleFailOut.reason).toBe("SETTLEMENT_PERSISTENCE_FAILED");
+        expect(settleFailOut.dispatched).toBe(true);
       }
       expect(guard.isFaulted()).toBe(true);
 
@@ -1328,6 +1329,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(postFaultCall.status).toBe("accounting-or-operational-failure");
       if (postFaultCall.status === "accounting-or-operational-failure") {
         expect(postFaultCall.reason).toBe("ACCOUNTING_FAULTED");
+        expect(postFaultCall.dispatched).toBe(false);
       }
     } finally {
       await server.close();

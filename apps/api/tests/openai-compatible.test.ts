@@ -103,6 +103,9 @@ const client = (shutdown?: AbortSignal, key?: string) =>
 
 it("validates settings without disclosing credentials and strips the AI environment from workers", () => {
   const raw = { AI_PROVIDER: mode, AI_BASE_URL: baseUrl + "///", AI_MODEL: " " + modelId + " " };
+  expect(
+    parseEnv({ ...raw, PAPERFORGE_VISION_CONCURRENCY: "8" }).PAPERFORGE_VISION_CONCURRENCY,
+  ).toBe(8);
   expect(parseEnv(raw)).toMatchObject({
     AI_BASE_URL: baseUrl,
     AI_MODEL: modelId,
@@ -118,6 +121,9 @@ it("validates settings without disclosing credentials and strips the AI environm
     { AI_MODEL: "a\nb" },
     { AI_MODEL: "x".repeat(129) },
     { AI_API_KEY: "x\r\ny" },
+    { PAPERFORGE_VISION_CONCURRENCY: "0" },
+    { PAPERFORGE_VISION_CONCURRENCY: "9" },
+    { PAPERFORGE_VISION_CONCURRENCY: "1.5" },
     { AI_TIMEOUT_MS: "999" },
     { AI_TIMEOUT_MS: "300001" },
     { AI_TIMEOUT_MS: "2000.5" },
@@ -177,6 +183,34 @@ it("tries only unsupported formats, remembers success, includes schema and unwra
   }
   await client().generate(request);
   expect(calls.at(-1)?.auth).toBeUndefined();
+});
+it("distinguishes a throttled image request from an exhausted account without exposing provider text", async () => {
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  for (const [code, expected] of [
+    ["rate_limit_exceeded", { reason: "rate-limited", retryAfterMs: 3000, retryable: true }],
+    ["insufficient_quota", { reason: "quota", retryable: false }],
+    ["billing_hard_limit_reached", { reason: "quota", retryable: false }],
+  ] as const) {
+    respond = (res) =>
+      res
+        .writeHead(429, { "Retry-After": "3" })
+        .end(JSON.stringify({ error: { code, message: apiKey } }));
+    for (const schemaName of ["visual", "source_overview"]) {
+      await expect(client().generate({ ...request, schemaName })).rejects.toMatchObject(expected);
+    }
+  }
+  expect(JSON.stringify(log.mock.calls)).not.toContain(apiKey);
+});
+it("honours a service outage retry header for the overview", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  respond = (res) => res.writeHead(503, { "Retry-After": "4" }).end();
+  await expect(
+    client().generate({ ...request, schemaName: "source_overview" }),
+  ).rejects.toMatchObject({
+    httpStatus: 503,
+    retryAfterMs: 4000,
+    retryable: true,
+  });
 });
 it.each([400, 401, 404, 429, 500, 307])(
   "handles HTTP %s without forwarding secrets or following redirects",

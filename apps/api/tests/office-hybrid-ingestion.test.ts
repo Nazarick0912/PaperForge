@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createCanvas } from "@napi-rs/canvas";
+import { unzipSync, zipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -23,6 +25,37 @@ import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { addSyntheticOfficeImages } from "./helpers/synthetic-office-images.js";
 
 describe("hybrid Office outcome safeguards", () => {
+  it("leaves a transparent Word image out of staging without losing a real picture", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "paperforge-office-blank-"));
+    const local = openLocalPersistence(root);
+    const runtime = createIngestionRuntime({ env: parseEnv({ NODE_ENV: "test" }), local });
+    try {
+      const files = unzipSync(
+        addSyntheticOfficeImages(buildSimpleDocx(["Lesson"]), "docx", 1).content,
+      );
+      files["word/media/diagram.png"] = Uint8Array.from(createCanvas(120, 80).encodeSync("png"));
+      const { document, targets, visualAssets } = await runtime.prepareOfficeVisuals({
+        format: "docx",
+        content: zipSync(files),
+        fileName: "pictures.docx",
+      });
+      expect(targets).toHaveLength(1);
+      expect(visualAssets.map(({ descriptor }) => descriptor.mimeType)).toEqual([
+        "image/jpeg",
+        "image/png",
+      ]);
+      const blank = document.ingestion?.unresolvedVisuals.find((v) =>
+        v.explanation.startsWith("No reading needed."),
+      );
+      expect(blank?.reasonCode).toBe("OTHER_LIMITATION");
+      expect(blank?.visualAssetIds).toBeUndefined();
+    } finally {
+      await runtime.jobs.shutdown();
+      local.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("preserves conflicting native table evidence and rejects forged Office provenance", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "paperforge-office-authority-"));
     const local = openLocalPersistence(root);
@@ -202,6 +235,7 @@ describe("hybrid Office outcome safeguards", () => {
             stagingRootDir,
             usageLedger: local.usageLedger,
             persistWithVisualAssets,
+            concurrency: 8, // Gemini must still run one request at a time and stop immediately on refusal.
             visionService: {
               providerKind: scenario === "budget" ? real.providerKind : mock.providerKind,
               providerName: scenario === "budget" ? real.providerName : mock.providerName,
@@ -221,7 +255,10 @@ describe("hybrid Office outcome safeguards", () => {
         } else {
           const { source, visualProgress, accountingSummary } = await operation;
           expect(extractVisual).toHaveBeenCalledTimes(scenario === "budget" ? 1 : 2);
-          expect(visualProgress).toEqual({ completed: 2, total: 2 });
+          expect(visualProgress).toEqual({
+            completed: scenario === "budget" ? 0 : 2,
+            total: source.ingestion!.unresolvedVisuals.length,
+          });
           expect(persistWithVisualAssets).toHaveBeenCalledTimes(1);
           expect(source.ingestion?.visualAssets).toHaveLength(3);
           expect(source.ingestion?.unresolvedVisuals).toEqual(

@@ -1,0 +1,198 @@
+import type {
+  SourceContentSummary,
+  SourceDetailedProvenance,
+  SourceDocument,
+  SourceLocator,
+  SourceReadiness,
+  UnresolvedSourceVisual,
+} from "@paperforge/shared";
+import { NO_READING_NEEDED_PREFIX, PARTIALLY_READ_PREFIX } from "../source-markers.js";
+import { hasMaterialTextLoss } from "../visual-triage.js";
+
+export const units = { pdf: "page", pptx: "slide", docx: "paragraph" } as const;
+
+export function position(at?: SourceLocator | SourceDetailedProvenance) {
+  if (!at) return undefined;
+  if ("pageNumber" in at) return at.pageNumber;
+  if ("slideNumber" in at) return at.slideNumber;
+  return at.paragraphNumber;
+}
+
+export function pageOrSlideCount(document: SourceDocument): SourceContentSummary | undefined {
+  if (document.format === "docx") return;
+  let count = 0;
+  function track(at?: SourceLocator | SourceDetailedProvenance) {
+    count = Math.max(count, position(at) ?? 0);
+  }
+  for (const segment of document.segments) track(segment.locator);
+  for (const warning of document.warnings) track(warning.locator);
+  if (document.ingestion) {
+    const { segmentEvidence, visualAssets, unresolvedVisuals, auxiliaryContent } =
+      document.ingestion;
+    for (const items of [segmentEvidence, visualAssets, unresolvedVisuals, auxiliaryContent]) {
+      for (const { provenance } of items) track(provenance);
+    }
+  }
+  return count ? { unit: units[document.format], count } : undefined;
+}
+
+const messages = {
+  unread: "Some pages could not be read.",
+  visual: "Some images could not be fully read.",
+  loss: "Some text could not be read.",
+  disabled: "Images were skipped in text-only mode.",
+  partial: "Small details may be missing or uncertain.",
+};
+
+function visualIssue(visual: UnresolvedSourceVisual, usable: boolean, documentHasContent: boolean) {
+  const { reasonCode, explanation } = visual;
+  if (reasonCode === "OTHER_LIMITATION" && explanation.startsWith(NO_READING_NEEDED_PREFIX)) return;
+  const disabled =
+    reasonCode === "VISUAL_PROCESSING_DISABLED" ||
+    reasonCode === "EXTERNAL_PROCESSING_UNAUTHORIZED";
+  if (!usable) {
+    if (visual.provenance.kind !== "docx") return "unread";
+    return disabled && documentHasContent ? "disabled" : "visual";
+  }
+  if (explanation.startsWith(PARTIALLY_READ_PREFIX)) return "partial";
+  if (reasonCode === "UNREADABLE_SOURCE" && explanation.startsWith("Detected corrupted/PUA glyphs"))
+    return;
+  return disabled ? "disabled" : "visual";
+}
+
+const damagedGlyph = /[\uFFFD\p{Co}]/u;
+function comparableLine(text: string) {
+  return Array.from(text.normalize("NFKC").replace(/\s+/gu, ""));
+}
+
+function matchesRecovery(line: string[], candidate: string[]) {
+  const extra = candidate.length - line.length;
+  if (extra < 0) return false;
+  // A visual reading may join wrapped PDF lines. Require a readable anchor before
+  // matching part of a longer line, so a lone symbol cannot match arbitrary text.
+  const anchor = line.findIndex((char) => /[\p{L}\p{N}]/u.test(char));
+  if (anchor === -1 || (extra > 0 && line.filter((char) => !damagedGlyph.test(char)).length < 12))
+    return false;
+  for (
+    let i = candidate.indexOf(line[anchor]!, anchor);
+    i !== -1 && i <= extra + anchor;
+    i = candidate.indexOf(line[anchor]!, i + 1)
+  ) {
+    if (line.every((char, j) => damagedGlyph.test(char) || char === candidate[i - anchor + j]))
+      return true;
+  }
+  return false;
+}
+
+function recoveredLines(document: SourceDocument) {
+  const lines = new Map<number, string[][]>();
+  for (const item of document.ingestion?.segmentEvidence ?? []) {
+    if (
+      item.origin !== "ai" ||
+      item.provenance.kind !== "pdf" ||
+      item.provenance.granularity !== "page"
+    )
+      continue;
+    const value =
+      item.kind === "text"
+        ? item.recoveredText
+        : item.kind === "equation"
+          ? item.equation.displayText
+          : undefined;
+    for (const part of value?.split("\n") ?? []) {
+      const line = comparableLine(part);
+      if (!line.length || damagedGlyph.test(part)) continue;
+      const key = item.provenance.pageNumber;
+      const group = lines.get(key) ?? [];
+      group.push(line);
+      lines.set(key, group);
+    }
+  }
+  return lines;
+}
+
+export function readiness(
+  document: SourceDocument,
+  usable: Set<number | undefined>,
+  usableVisualAssets: ReadonlySet<string>,
+): SourceReadiness {
+  const unit = units[document.format];
+  const issues = new Map<keyof typeof messages, Set<number>>();
+  function add(code: keyof typeof messages, number?: number) {
+    const locations = issues.get(code) ?? new Set<number>();
+    if (number !== undefined) locations.add(number);
+    issues.set(code, locations);
+  }
+  const text = new Map<number | undefined, { size: number; damaged: number }>();
+  const recovered = recoveredLines(document);
+  for (const [index, segment] of document.segments.entries()) {
+    const evidence = document.ingestion?.segmentEvidence[index];
+    if (evidence && (evidence.origin === "ai" || evidence.kind !== "text")) continue;
+    const at = position(segment.locator ?? evidence?.provenance);
+    const counts = text.get(at) ?? { size: 0, damaged: 0 };
+    let damaged = 0;
+    for (const char of segment.text) {
+      if (!/\s/u.test(char)) counts.size++;
+      if (damagedGlyph.test(char)) damaged++;
+    }
+    if (damaged && at !== undefined) {
+      const line = comparableLine(segment.text);
+      if (recovered.get(at)?.some((candidate) => matchesRecovery(line, candidate))) damaged = 0;
+    }
+    counts.damaged += damaged;
+    text.set(at, counts);
+  }
+  for (const [number, { size, damaged }] of text) {
+    if (hasMaterialTextLoss(damaged, size)) add("loss", number);
+  }
+  for (const visual of document.ingestion?.unresolvedVisuals ?? []) {
+    const at = position(visual.provenance);
+    const hasContent =
+      unit === "paragraph"
+        ? (visual.visualAssetIds?.some((id) => usableVisualAssets.has(id.toLowerCase())) ?? false)
+        : at === undefined || usable.has(at);
+    const issue = visualIssue(visual, hasContent, usable.size > 0);
+    if (issue) add(issue, at);
+  }
+  if (unit !== "paragraph") {
+    for (const warning of document.warnings) {
+      const at = position(warning.locator);
+      if (warning.code === "UNREADABLE_CONTENT" && at !== undefined && !usable.has(at))
+        add("unread", at);
+    }
+  }
+  const reasons: SourceReadiness["reasons"] = [];
+  for (const [code, locations] of issues) {
+    const numbers = [...locations].sort((a, b) => a - b);
+    let message = messages[code];
+    if (code === "unread") {
+      const noun = unit === "slide" ? "Slide" : "Page";
+      const where =
+        numbers.length > 6
+          ? "Some " + unit + "s"
+          : noun +
+            (numbers.length === 1 ? " " : "s ") +
+            new Intl.ListFormat("en").format(numbers.map(String));
+      message = where + " could not be read.";
+    }
+    reasons.push({
+      code,
+      severity: code === "disabled" || code === "partial" ? "note" : "gap",
+      message,
+      ...(numbers.length ? { location: { unit, numbers } } : {}),
+    });
+  }
+  if (!usable.size) {
+    if (!reasons.some((reason) => reason.severity === "gap"))
+      reasons.unshift({
+        code: "empty",
+        severity: "gap",
+        message: "No readable teaching material was found.",
+      });
+    return { state: "unusable", reasons };
+  }
+  return {
+    state: reasons.some((reason) => reason.severity === "gap") ? "needs-check" : "ready",
+    reasons,
+  };
+}

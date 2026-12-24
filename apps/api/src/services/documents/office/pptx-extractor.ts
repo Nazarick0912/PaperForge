@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { NO_READING_NEEDED_PREFIX } from "../source-markers.js";
 import type { CollectOfficeImage } from "./visual-staging.js";
 import {
   SOURCE_INGESTION_SCHEMA_VERSION,
@@ -885,16 +886,12 @@ export function extractNativePptxDocument(
       };
     }): void => {
       const id = randomUUID();
-      const skipped =
-        params.embeddedImage && options.collectImage?.(id, params.embeddedImage) === false;
-      const explanation = skipped
-        ? params.explanation + " Office image preparation reached its target or input byte budget."
-        : params.explanation;
-      const warningIndex = addWarning(params.warningCode, explanation, params.slideNumber);
+      if (params.embeddedImage) options.collectImage?.(id, params.embeddedImage);
+      const warningIndex = addWarning(params.warningCode, params.explanation, params.slideNumber);
       unresolvedVisuals.push({
         id,
-        reasonCode: skipped ? "PROCESSING_LIMIT_EXCEEDED" : params.reasonCode,
-        explanation,
+        reasonCode: params.reasonCode,
+        explanation: params.explanation,
         provenance: params.provenance,
         ...(params.limitations !== undefined && params.limitations.length > 0
           ? { limitations: [...params.limitations] }
@@ -915,7 +912,7 @@ export function extractNativePptxDocument(
 
       if (!rel) {
         addWarning(
-          "OTHER_LIMITATION",
+          "UNREADABLE_CONTENT",
           `Slide ${slideNumber} relationship "${rId || "(missing)"}" is missing, invalid, or external and was skipped.`,
           slideNumber,
         );
@@ -1129,21 +1126,30 @@ export function extractNativePptxDocument(
 
             const supportedPreparation =
               inspected.mimeType === "image/png" || inspected.mimeType === "image/jpeg";
+            const placeholder = getElementsByLocalName(node, "ph")[0];
+            const titleOnly =
+              !options.collectImage &&
+              (slideNumber === 1 || slideNumber === sldIdEls.length) &&
+              placeholder?.namespaceURI === PRESENTATION_NAMESPACE &&
+              ["title", "ctrTitle"].includes(placeholder.getAttribute("type") ?? "");
             const dimSuffix =
               inspected.widthPx !== null && inspected.heightPx !== null
                 ? ` (${inspected.mimeType}, ${inspected.widthPx}x${inspected.heightPx}px)`
                 : ` (${inspected.mimeType})`;
             addUnresolved({
-              reasonCode:
-                options.collectImage && !supportedPreparation
+              reasonCode: titleOnly
+                ? "OTHER_LIMITATION"
+                : options.collectImage && !supportedPreparation
                   ? "UNSUPPORTED_MEDIA_FORMAT"
                   : "VISUAL_PROCESSING_DISABLED",
-              warningCode: "OMITTED_VISUAL_CONTENT",
-              explanation: withAltText(
-                options.collectImage
-                  ? `Slide ${slideNumber} (${shapeName}): embedded visual "${mediaEntry.path}"${dimSuffix} remains unresolved.${supportedPreparation ? "" : " Office preparation supports embedded PNG and JPEG."}`
-                  : `Slide ${slideNumber} (${shapeName}): embedded visual "${mediaEntry.path}"${dimSuffix} was not recovered during native-only PPTX extraction; export to PDF if visual extraction is required.`,
-              ),
+              warningCode: titleOnly ? "OTHER_LIMITATION" : "OMITTED_VISUAL_CONTENT",
+              explanation: titleOnly
+                ? NO_READING_NEEDED_PREFIX + " This picture fills a slide title placeholder."
+                : withAltText(
+                    options.collectImage
+                      ? `Slide ${slideNumber} (${shapeName}): embedded visual "${mediaEntry.path}"${dimSuffix} remains unresolved.${supportedPreparation ? "" : " Office preparation supports embedded PNG and JPEG."}`
+                      : `Slide ${slideNumber} (${shapeName}): embedded visual "${mediaEntry.path}"${dimSuffix} was not recovered during native-only PPTX extraction; export to PDF if visual extraction is required.`,
+                  ),
               provenance: picProvenance,
               slideNumber,
               ...(options.collectImage && supportedPreparation

@@ -489,6 +489,9 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "IngestionJobSchema",
         "IngestionVisualProgressSchema",
         "SourceRetrievalSchema",
+        "SourceReadinessSchema",
+        "SourceContentSummarySchema",
+        "SourceOverviewSchema",
         "SOURCE_LIST_PAGE_SIZE",
         "SourceListSchema",
         // PF-06.3 Exam blueprint extraction HTTP contracts (5)
@@ -722,7 +725,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(290);
+      expect(Object.keys(SharedExports)).toHaveLength(293);
       expect("Assessment" in SharedExports).toBe(false);
     });
 
