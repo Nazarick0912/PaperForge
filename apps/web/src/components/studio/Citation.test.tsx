@@ -1,7 +1,12 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { SourceDocument, SourceReference } from "@paperforge/shared";
+import {
+  projectSourceSegmentText,
+  type SourceDocument,
+  type SourceReference,
+  type SourceSegmentEvidence,
+} from "@paperforge/shared";
 import { reload, setWorkspaceUser } from "../../lib/workspace";
 import { makeRichHybridSource } from "../../features/sources/evidence.fixture";
 import { Citation } from "./Citation";
@@ -98,15 +103,74 @@ it("shows the cited text by page, marks skipped text and links to the first cite
   );
 });
 
-it("lets the reader expand a long passage", async () => {
+it("keeps the focused toggle before the expanded, keyboard-focusable passage", async () => {
   const sources = await openSources(cite(4));
   const toggle = sources.getByRole("button", { name: "Show full passage" });
+  const passage = sources.getByText(lines[4]![0]);
   expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(passage.tabIndex).toBe(-1);
+  toggle.focus();
   fireEvent.click(toggle);
-  expect(sources.getByRole("button", { name: "Show less" })).toHaveAttribute(
-    "aria-expanded",
-    "true",
+  expect(sources.getByRole("button", { name: "Show less" })).toHaveFocus();
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(toggle).toHaveAttribute("aria-controls", passage.id);
+  expect(toggle.compareDocumentPosition(passage) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(passage.tabIndex).toBe(0);
+  fireEvent.click(toggle);
+  expect(toggle).toHaveFocus();
+  expect(passage.tabIndex).toBe(-1);
+});
+
+it("keeps adjacent native text and an image reading separate on the same page", async () => {
+  const hybrid = makeRichHybridSource(documentId);
+  const ingestion = hybrid.ingestion!;
+  const native = ingestion.segmentEvidence.find(({ origin }) => origin === "native")!;
+  const table = ingestion.segmentEvidence.find(({ kind }) => kind === "table")!;
+  const nativeText = "The river water is expected to reach its highest level";
+  const imageText = "in the sediment storage tank";
+  const image: SourceSegmentEvidence = {
+    segmentId: table.segmentId,
+    kind: "text",
+    origin: "ai",
+    provenance: table.provenance,
+    aiProvenance: table.aiProvenance,
+    visualAssetIds: table.visualAssetIds,
+    recoveredText: imageText,
+    uncertainty: { level: "high", notes: ["The image is blurred."] },
+  };
+  source = {
+    ...hybrid,
+    status: "ready",
+    warnings: [],
+    segments: [
+      { ...hybrid.segments[0]!, text: nativeText },
+      { ...hybrid.segments[1]!, text: projectSourceSegmentText(image) },
+    ],
+    ingestion: { ...ingestion, segmentEvidence: [native, image], unresolvedVisuals: [] },
+  };
+  const sources = await openSources(
+    source.segments.map(({ id: segmentId }) => ({ documentId, segmentId })),
   );
+  expect(sources.getByText(nativeText)).toBeVisible();
+  expect(sources.getByText(imageText)).toBeVisible();
+  expect(sources.getByText("Read from image")).toBeVisible();
+  expect(sources.queryByText(`${nativeText} ${imageText}`)).toBeNull();
+});
+
+it("keeps focus in Sources when Retry is replaced and Escape returns to the trigger", async () => {
+  status = 503;
+  const sources = await openSources(cite(0));
+  const dialog = screen.getByRole("dialog", { name: "Sources" });
+  const retry = sources.getByRole("button", { name: "Retry" });
+  retry.focus();
+  status = 200;
+  fireEvent.click(retry);
+  expect(dialog).toHaveFocus();
+  expect(await sources.findByText(lines[0]![0])).toBeVisible();
+  expect(dialog).toHaveFocus();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(dialog).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Sources (1)" })).toHaveFocus();
 });
 
 it("says when a passage is missing and still shows the others", async () => {
@@ -141,5 +205,6 @@ it("shows a cited table as a table instead of its stored text", async () => {
   const index = source.ingestion!.segmentEvidence.findIndex(({ kind }) => kind === "table");
   const sources = await openSources([{ documentId, segmentId: source.segments[index]!.id }]);
   expect(sources.getByRole("table", { name: "Table 1. Readings" })).toBeVisible();
+  expect(sources.getByText("Read from image")).toBeVisible();
   expect(sources.queryByText(/\[TABLE/)).toBeNull();
 });

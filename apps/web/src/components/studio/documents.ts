@@ -70,10 +70,15 @@ function sharedTopic(topics: string[]) {
   return topic.charAt(0).toUpperCase() + topic.slice(1);
 }
 
+// Course codes use SQLite NOCASE, which folds ASCII letters.
+const courseKey = (code?: string | null) =>
+  code?.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
 function sharedCourse(sources: Source[], courses: Course[]) {
   const code = sources[0]?.courseCode;
-  if (!code || sources.some((source) => source.courseCode !== code)) return "";
-  return courses.find((course) => course.code === code)?.title ?? code;
+  const key = courseKey(code);
+  if (!code || sources.some((source) => courseKey(source.courseCode) !== key)) return "";
+  return courses.find((course) => courseKey(course.code) === key)?.title ?? code;
 }
 
 export function suggestTitle(

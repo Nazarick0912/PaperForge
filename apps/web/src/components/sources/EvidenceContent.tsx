@@ -13,6 +13,14 @@ import { RichTextView, serialiseRichText } from "../studio/RichText";
 import { requestVisualPreview } from "../../lib/api/sources";
 import { errorMessage } from "../../lib/workspace";
 
+export function ImageReadingLabel() {
+  return (
+    <div>
+      <Chip>Read from image</Chip>
+    </div>
+  );
+}
+
 function StructuredTableView({ table }: { table: SourceTable }) {
   const rows = new Map<number, SourceTableCell[]>();
   for (const cell of table.cells) {

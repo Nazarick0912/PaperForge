@@ -134,19 +134,28 @@ it("links a server validation message to the field it names", async () => {
 
 it.each([
   { status: 401, message: "Email or password is incorrect." },
-  { status: 403, message: "This account is disabled. Ask an administrator to restore it." },
+  {
+    status: 403,
+    serverMessage: "Account disabled.",
+    message: "This account is disabled. Ask an administrator to restore it.",
+  },
   {
     status: null,
     message: "PaperForge can't be reached. Check that it's running, then try again.",
   },
 ])(
   "shows a useful message for a failed sign-in ($status) without losing the fields",
-  async ({ status, message }) => {
+  async ({ status, serverMessage, message }) => {
     showLogin({
       signIn: () =>
         status === null
           ? Promise.reject(new TypeError("Failed to fetch"))
-          : Promise.resolve(Response.json({}, { status })),
+          : Promise.resolve(
+              Response.json(
+                serverMessage ? { error: { code: "HTTP_ERROR", message: serverMessage } } : {},
+                { status },
+              ),
+            ),
     });
     const { email, password } = await fillManual();
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));

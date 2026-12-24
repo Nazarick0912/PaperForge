@@ -1,8 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { BookOpen } from "lucide-react";
 import type { SourceDocument, SourceReference, SourceRetrieval } from "@paperforge/shared";
-import { StructuredContent, type StructuredEntry } from "../sources/EvidenceContent";
+import {
+  ImageReadingLabel,
+  StructuredContent,
+  type StructuredEntry,
+} from "../sources/EvidenceContent";
 import { Button } from "./Controls";
 import { Popover } from "./Overlays";
 import { locationLabel, locationUnit, segmentText, sourcePosition } from "./scope";
@@ -12,7 +16,8 @@ import { errorMessage, sourceTitle, useLibrary } from "../../lib/workspace";
 
 const LONG_PASSAGE = 480;
 
-type Passage = { positions: number[]; last: number; blocks: (string | StructuredEntry)[] };
+type TextBlock = { kind: "text"; text: string; fromImage?: boolean };
+type Passage = { positions: number[]; last: number; blocks: (TextBlock | StructuredEntry)[] };
 
 function joinLines(format: SourceDocument["format"], text: string, next: string) {
   // PDF text arrives one printed line at a time. Rejoin sentences that wrapped.
@@ -34,20 +39,21 @@ function citedPassages(source: SourceDocument, references: SourceReference[]) {
       passage = { positions: position === undefined ? [] : [position], last: index, blocks: [] };
       passages.push(passage);
     } else {
-      if (!adjacent) passage.blocks.push("…");
+      if (!adjacent) passage.blocks.push({ kind: "text", text: "…" });
       if (position !== undefined) passage.positions.push(position);
       passage.last = index;
     }
     const evidence = source.ingestion?.segmentEvidence[index];
+    if (evidence && evidence.kind !== "text") {
+      passage.blocks.push(evidence);
+      return;
+    }
     const previous = passage.blocks.at(-1);
-    if (evidence && evidence.kind !== "text") passage.blocks.push(evidence);
-    else if (adjacent && typeof previous === "string")
-      passage.blocks[passage.blocks.length - 1] = joinLines(
-        source.format,
-        previous,
-        segmentText(source, index),
-      );
-    else passage.blocks.push(segmentText(source, index));
+    const fromImage = evidence?.origin === "ai";
+    const text = segmentText(source, index);
+    if (adjacent && previous?.kind === "text" && !previous.fromImage && !fromImage)
+      previous.text = joinLines(source.format, previous.text, text);
+    else passage.blocks.push({ kind: "text", text, fromImage });
   });
   return { passages, missing: wanted.size };
 }
@@ -55,12 +61,19 @@ function citedPassages(source: SourceDocument, references: SourceReference[]) {
 function PassageText({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   const long = text.length > LONG_PASSAGE;
+  const passageId = useId();
+  const toggle = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (toggle.current && document.activeElement === toggle.current)
+      toggle.current.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [open]);
   return (
     <div>
-      <p className={"whitespace-pre-wrap" + (long && !open ? " line-clamp-6" : "")}>{text}</p>
       {long && (
         <button
+          ref={toggle}
           type="button"
+          aria-controls={passageId}
           aria-expanded={open}
           className="min-h-11 font-medium text-ed-accent hover:underline sm:min-h-8"
           onClick={() => setOpen(!open)}
@@ -68,6 +81,13 @@ function PassageText({ text }: { text: string }) {
           {open ? "Show less" : "Show full passage"}
         </button>
       )}
+      <p
+        id={passageId}
+        tabIndex={open ? 0 : undefined}
+        className={"whitespace-pre-wrap" + (long && !open ? " line-clamp-6" : "")}
+      >
+        {text}
+      </p>
     </div>
   );
 }
@@ -94,13 +114,18 @@ function CitedSource({
             {locationLabel(locationUnit(source.format), positions) || "Location unavailable"}
           </p>
           <div className="mt-1 grid min-w-0 gap-2 border-l-2 border-ed-line-strong pl-3">
-            {blocks.map((block, i) =>
-              typeof block === "string" ? (
-                <PassageText key={i} text={block} />
-              ) : (
-                <StructuredContent key={i} entry={block} />
-              ),
-            )}
+            {blocks.map((block, i) => (
+              <div key={i} className="grid min-w-0 gap-1">
+                {(block.kind === "text" ? block.fromImage : block.origin === "ai") && (
+                  <ImageReadingLabel />
+                )}
+                {block.kind === "text" ? (
+                  <PassageText text={block.text} />
+                ) : (
+                  <StructuredContent entry={block} />
+                )}
+              </div>
+            ))}
           </div>
         </div>
       ))}
@@ -179,9 +204,10 @@ function CitationDetail({ references }: { references: SourceReference[] }) {
         <li>
           <Button
             compact
-            onClick={() => {
+            onClick={({ currentTarget }) => {
+              currentTarget.closest<HTMLElement>('[role="dialog"]')?.focus();
               setLoaded(undefined);
-              retry(attempt + 1);
+              retry((previous) => previous + 1);
             }}
           >
             Retry

@@ -1,11 +1,12 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SourceDocument, SourceOverview, SourceVisualAsset } from "@paperforge/shared";
 import {
+  ImageReadingLabel,
   StructuredContent,
   VisualPreview,
   type StructuredEntry,
 } from "../../components/sources/EvidenceContent";
-import { Button, Chip } from "../../components/studio";
+import { Button } from "../../components/studio";
 import { isPreviewable } from "../../lib/api/sources";
 
 import { locationUnit, sourcePosition } from "../../components/studio/scope";
@@ -206,11 +207,7 @@ export function EducatorEvidence({
                 if (block.kind === "text") {
                   return (
                     <div key={index} className="grid gap-1">
-                      {block.fromImage && (
-                        <div>
-                          <Chip>Read from image</Chip>
-                        </div>
-                      )}
+                      {block.fromImage && <ImageReadingLabel />}
                       <p className="text-sm whitespace-pre-wrap wrap-anywhere">
                         {block.parts.join("\n")}
                       </p>
@@ -226,11 +223,7 @@ export function EducatorEvidence({
                     : undefined;
                 return (
                   <div key={entry.segmentId} className="grid min-w-0 gap-2">
-                    {entry.origin === "ai" && (
-                      <div>
-                        <Chip>Read from image</Chip>
-                      </div>
-                    )}
+                    {entry.origin === "ai" && <ImageReadingLabel />}
                     <StructuredContent entry={entry} />
                     {image && (
                       <VisualPreview
