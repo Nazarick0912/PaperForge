@@ -2,6 +2,7 @@ import {
   ExamAssessmentSchema,
   ExamBlueprintSchema,
   checkExamBlueprintConformity,
+  newExamProfile,
   type ExamAssessment,
   type ExamBlueprint,
   type ExamQuestionItem,
@@ -75,11 +76,7 @@ function validateDraft(
     throw new ServiceError("INVALID_OUTPUT", "The generated exam failed canonical validation.");
   }
   const draft = parsed.data;
-  if (blueprint.presentationProfile) {
-    draft.presentationProfile = structuredClone(blueprint.presentationProfile);
-  } else {
-    delete draft.presentationProfile;
-  }
+  draft.presentationProfile = newExamProfile(blueprint.presentationProfile);
   checkAssessmentSize(draft, "The generated exam");
   if (!checkExamBlueprintConformity(draft, blueprint).conforms) {
     throw new ServiceError(

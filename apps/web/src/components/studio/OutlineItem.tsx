@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { inlineSegments } from "@paperforge/shared";
 import { parseRichText, RichTextView, serialiseRichText } from "./RichText";
 
 const symbols: Record<string, string> = {
@@ -34,11 +35,16 @@ const symbols: Record<string, string> = {
 };
 export function outlineText(value: string) {
   return (
-    parseRichText(value)
-      .map(({ display, text }) =>
+    inlineSegments(parseRichText(value), ({ display, text }) =>
+      display === undefined ? text : undefined,
+    )
+      .flatMap(({ pieces }) => pieces)
+      .map(({ run: { display, text: latex }, text, marker }) =>
         display === undefined
-          ? text
-          : text
+          ? marker
+            ? ""
+            : text
+          : latex
               .replace(/\\(?:begin|end)\{[a-zA-Z]*matrix\}/g, (tag) =>
                 tag.startsWith("\\begin") ? "[" : "]",
               )
@@ -97,7 +103,7 @@ function OutlineStem({ text, topic }: { text: string; topic: string }) {
   const parts = useMemo(
     () =>
       parseRichText(text.trim()).map(({ text, display }) =>
-        display === undefined ? { text: text.replace(/\s+/g, " ") } : { text, display: false },
+        display === undefined ? { text } : { text, display: false },
       ),
     [text],
   );

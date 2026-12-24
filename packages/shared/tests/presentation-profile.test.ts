@@ -12,6 +12,9 @@ import {
   checkExamBlueprintConformity,
   computeExamBlueprintFindingContextFingerprint,
   createWorkingDraftFromCandidate,
+  newExamProfile,
+  printedCourseCode,
+  sectionStarts,
 } from "../src/index.js";
 import {
   scenarioFAssessmentFixture,
@@ -85,6 +88,30 @@ describe("assessment presentation profile", () => {
     { headerMeta: { secondaryInstructions: ["x".repeat(501)] } },
   ])("rejects invalid profile %#", (invalid) => {
     expect(profile.safeParse(invalid).success).toBe(false);
+  });
+
+  it("numbers new exams through the paper and leaves saved papers restarting in each section", () => {
+    const sections = [{ items: [1, 2, 3] }, { items: [4] }, { items: [5, 6] }];
+    expect(sectionStarts({ sections })).toEqual([0, 0, 0]);
+    expect(sectionStarts({ sections, presentationProfile: profile.parse({}) })).toEqual([0, 0, 0]);
+    const presentationProfile = newExamProfile();
+    expect(presentationProfile).toStrictEqual({
+      ...DEFAULT_PRESENTATION_PROFILE,
+      continuousNumbering: true,
+    });
+    expect(sectionStarts({ sections, presentationProfile })).toEqual([0, 3, 4]);
+    const restart = profile.parse({ paperStyle: "mixed-test", continuousNumbering: false });
+    expect(newExamProfile(restart)).toStrictEqual(restart);
+  });
+
+  it("prints the document's course code until the author changes or clears it", () => {
+    const code = (headerMeta?: object) =>
+      printedCourseCode(headerMeta && profile.parse({ headerMeta }), " WEB 101 ");
+    expect(code()).toBe("WEB 101");
+    expect(code({ institution: "Example College" })).toBe("WEB 101");
+    expect(code({ courseCode: "WEB 101 / A" })).toBe("WEB 101 / A");
+    expect(code({ courseCode: null })).toBe("");
+    expect(printedCourseCode(undefined, null)).toBe("");
   });
 
   it("accepts partial profiles on assessments and blueprints while preserving omitted fields", () => {

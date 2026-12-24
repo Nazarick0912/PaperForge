@@ -1,6 +1,6 @@
 import { render } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { OutlineItem } from "./OutlineItem";
+import { OutlineItem, outlineText } from "./OutlineItem";
 
 it.each([
   ["Let $x+y+z=100$ be the total.", 120, "Linear systems", false],
@@ -30,4 +30,14 @@ it.each([
     Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
     rect.mockRestore();
   }
+});
+
+it("shows code without its backticks in the outline and its tooltip", () => {
+  const text = "One ` here\nand `</p>` there `";
+  expect(outlineText(text)).toBe("One ` here and </p> there `");
+  const { container } = render(<OutlineItem number={1} text={text} topic="" detail="1 mark" />);
+  expect(container.querySelector(".ed-outline-stem")).toHaveTextContent(
+    "One ` here and </p> there `",
+  );
+  expect(container.querySelector(".ed-outline-stem code")).toHaveTextContent("</p>");
 });
