@@ -592,6 +592,15 @@ it("locks history shortcuts and buttons during refinement but still saves", asyn
   expect(button("Redo")).toBeEnabled();
 });
 
+it("shows the cited passage for a slide", async () => {
+  open();
+  await screen.findByLabelText("Speaker notes");
+  click("Sources (1)");
+  const cited = within(screen.getByRole("dialog", { name: "Sources" }));
+  expect(await cited.findByText(evidence)).toBeVisible();
+  expect(cited.getByText("Networks.pdf")).toBeVisible();
+});
+
 it("keeps one polite save failure in the header flow until retry succeeds", async () => {
   failSave = true;
   open();

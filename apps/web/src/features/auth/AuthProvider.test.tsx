@@ -299,3 +299,17 @@ it.each(["network", "timeout"] as const)("explains a %s failure", (kind) => {
     "PaperForge can't be reached. Check that it's running, then try again.",
   );
 });
+
+it.each(["login", "register"] as const)(
+  "points to the right address when the server refuses the host on %s",
+  (action) => {
+    const error = new ApiClientError({
+      kind: "http",
+      status: 403,
+      message: "Use the configured PaperForge loopback address.",
+    });
+    expect(describeAuthError(error, action)).toBe(
+      "PaperForge can't be used from this address. Open http://127.0.0.1:3000 instead.",
+    );
+  },
+);

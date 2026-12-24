@@ -1,39 +1,145 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router";
 import { BookOpen } from "lucide-react";
-import type { SourceReference, SourceRetrieval } from "@paperforge/shared";
+import type { SourceDocument, SourceReference, SourceRetrieval } from "@paperforge/shared";
+import { StructuredContent, type StructuredEntry } from "../sources/EvidenceContent";
 import { Button } from "./Controls";
 import { Popover } from "./Overlays";
-import { sourcePosition, locationLabel, locationUnit } from "./scope";
+import { locationLabel, locationUnit, segmentText, sourcePosition } from "./scope";
 import { requestSource } from "../../lib/api/sources";
+import { isApiClientError } from "../../lib/api/errors";
 import { errorMessage, sourceTitle, useLibrary } from "../../lib/workspace";
 
-function citationLocation(source: SourceRetrieval["source"], refs: SourceReference[]) {
-  if (refs.some((ref) => !ref.segmentId)) return "Whole document";
-  const selected = new Set(refs.map((r) => r.segmentId?.toLowerCase()));
-  const places = source.segments.flatMap((s, i) => {
-    if (!selected.has(s.id.toLowerCase())) return [];
-    const at = sourcePosition(source, i);
-    return at === undefined ? [] : [at];
-  });
-  return locationLabel(locationUnit(source.format), places) || "Location unavailable";
+const LONG_PASSAGE = 480;
+
+type Passage = { positions: number[]; last: number; blocks: (string | StructuredEntry)[] };
+
+function joinLines(format: SourceDocument["format"], text: string, next: string) {
+  // PDF text arrives one printed line at a time. Rejoin sentences that wrapped.
+  const wrapped =
+    format === "pdf" && text.slice(text.lastIndexOf("\n") + 1).length > 40 && /^\p{Ll}/u.test(next);
+  return text + (wrapped ? " " : "\n") + next;
 }
+
+function citedPassages(source: SourceDocument, references: SourceReference[]) {
+  const wanted = new Set(references.flatMap(({ segmentId }) => segmentId?.toLowerCase() ?? []));
+  const passages: Passage[] = [];
+  source.segments.forEach(({ id }, index) => {
+    if (!wanted.delete(id.toLowerCase())) return;
+    const position = sourcePosition(source, index);
+    let passage = passages.at(-1);
+    const adjacent = passage?.last === index - 1;
+    // Word paragraphs are short, so neighbours read better together. Pages and slides stay apart.
+    if (!passage || (source.format === "docx" ? !adjacent : passage.positions[0] !== position)) {
+      passage = { positions: position === undefined ? [] : [position], last: index, blocks: [] };
+      passages.push(passage);
+    } else {
+      if (!adjacent) passage.blocks.push("…");
+      if (position !== undefined) passage.positions.push(position);
+      passage.last = index;
+    }
+    const evidence = source.ingestion?.segmentEvidence[index];
+    const previous = passage.blocks.at(-1);
+    if (evidence && evidence.kind !== "text") passage.blocks.push(evidence);
+    else if (adjacent && typeof previous === "string")
+      passage.blocks[passage.blocks.length - 1] = joinLines(
+        source.format,
+        previous,
+        segmentText(source, index),
+      );
+    else passage.blocks.push(segmentText(source, index));
+  });
+  return { passages, missing: wanted.size };
+}
+
+function PassageText({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > LONG_PASSAGE;
+  return (
+    <div>
+      <p className={"whitespace-pre-wrap" + (long && !open ? " line-clamp-6" : "")}>{text}</p>
+      {long && (
+        <button
+          type="button"
+          aria-expanded={open}
+          className="min-h-11 font-medium text-ed-accent hover:underline sm:min-h-8"
+          onClick={() => setOpen(!open)}
+        >
+          {open ? "Show less" : "Show full passage"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function CitedSource({
+  source,
+  references,
+  inLibrary,
+}: {
+  source: SourceDocument;
+  references: SourceReference[];
+  inLibrary: boolean;
+}) {
+  const { passages, missing } = citedPassages(source, references);
+  const page = passages[0]?.positions[0];
+  return (
+    <div className="mt-1 grid gap-2">
+      {references.some(({ segmentId }) => !segmentId) && (
+        <p className="text-ed-ink-2">Whole document</p>
+      )}
+      {passages.map(({ positions, blocks }, index) => (
+        <div key={index}>
+          <p className="text-[13px] font-medium text-ed-ink-2">
+            {locationLabel(locationUnit(source.format), positions) || "Location unavailable"}
+          </p>
+          <div className="mt-1 grid min-w-0 gap-2 border-l-2 border-ed-line-strong pl-3">
+            {blocks.map((block, i) =>
+              typeof block === "string" ? (
+                <PassageText key={i} text={block} />
+              ) : (
+                <StructuredContent key={i} entry={block} />
+              ),
+            )}
+          </div>
+        </div>
+      ))}
+      {missing > 0 && (
+        <p className="text-ed-warn">
+          {missing === 1 ? "A cited passage" : missing + " cited passages"} can't be found in this
+          document.
+        </p>
+      )}
+      {inLibrary && (
+        <Link
+          className="justify-self-start py-1 font-medium text-ed-accent underline-offset-2 hover:underline"
+          to={
+            "/sources?" + new URLSearchParams({ open: source.id, ...(page && { page: page + "" }) })
+          }
+        >
+          Open in Source Library
+        </Link>
+      )}
+    </div>
+  );
+}
+
+type Item = { result: SourceRetrieval } | { error: string } | "removed";
 
 function CitationDetail({ references }: { references: SourceReference[] }) {
   const { sources } = useLibrary();
   const [attempt, retry] = useState(0);
-  const [loaded, setLoaded] = useState<{
-    references: SourceReference[];
-    items: Array<{ result: SourceRetrieval } | { error: string }>;
-  }>();
+  const [loaded, setLoaded] = useState<{ references: SourceReference[]; items: Item[] }>();
   const items = loaded?.references === references ? loaded.items : undefined;
   useEffect(() => {
     const controller = new AbortController();
     const ids = [...new Set(references.map(({ documentId }) => documentId.toLowerCase()))];
     void Promise.all(
-      ids.map(async (id) => {
+      ids.map(async (id): Promise<Item> => {
         try {
           return { result: await requestSource(id, controller.signal) };
         } catch (error) {
+          if (isApiClientError(error) && error.status === 404) return "removed";
           return { error: errorMessage(error) };
         }
       }),
@@ -45,26 +151,31 @@ function CitationDetail({ references }: { references: SourceReference[] }) {
   if (!items) return <p role="status">Loading sources…</p>;
   const ids = [...new Set(references.map(({ documentId }) => documentId.toLowerCase()))];
   return (
-    <ul className="grid max-h-[45dvh] gap-3 overflow-auto text-sm wrap-anywhere">
+    <ul className="grid gap-4 text-sm wrap-anywhere">
       {ids.map((id, index) => {
         const item = items[index];
         const summary = sources.find((source) => source.id.toLowerCase() === id);
-        const source = item && "result" in item ? item.result.source : undefined;
+        const source =
+          typeof item === "object" && "result" in item ? item.result.source : undefined;
         const refs = references.filter((ref) => ref.documentId.toLowerCase() === id);
         return (
-          <li key={id}>
+          <li key={id} className="min-w-0">
             <p className="font-medium">
               {summary ? sourceTitle(summary) : (source?.fileName ?? "Source")}
             </p>
-            {item && "error" in item ? (
+            {item === "removed" ? (
+              <p className="text-ed-warn">
+                This source is no longer in your library, so the cited passage can't be shown.
+              </p>
+            ) : item && "error" in item ? (
               <p role="alert">{item.error}</p>
             ) : (
-              source && <p className="text-ed-ink-2">{citationLocation(source, refs)}</p>
+              source && <CitedSource source={source} references={refs} inLibrary={!!summary} />
             )}
           </li>
         );
       })}
-      {items.some((item) => "error" in item) && (
+      {items.some((item) => typeof item === "object" && "error" in item) && (
         <li>
           <Button
             compact
@@ -87,7 +198,7 @@ export function Citation({ references }: { references: SourceReference[] }) {
   return (
     <Popover
       label="Sources"
-      className="w-72 max-w-[calc(100vw-2rem)]"
+      className="max-h-[45dvh] w-[26rem] max-w-[calc(100vw-2rem)]"
       trigger={
         <Button
           compact

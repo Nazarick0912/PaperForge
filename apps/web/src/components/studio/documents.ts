@@ -1,3 +1,4 @@
+import type { Course } from "@paperforge/shared";
 import { sourceTitle, type DocSummary as Doc, type Source } from "../../lib/workspace";
 import { FileText, ClipboardList, Presentation } from "lucide-react";
 export const moduleIcons = { exam: FileText, quiz: ClipboardList, slides: Presentation };
@@ -34,8 +35,7 @@ export function filenameTitle(stem: string) {
   return title.charAt(0).toUpperCase() + title.slice(1);
 }
 
-export function suggestTitle(kind: Doc["kind"], source: Source | undefined, docs: Doc[]) {
-  if (!source) return "";
+function sourceTopic(source: Source) {
   const fileName = source.fileName ?? "";
   const stem = fileName.replace(/\.(pdf|docx|pptx)$/i, "");
   const oldStem = stem.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
@@ -49,12 +49,49 @@ export function suggestTitle(kind: Doc["kind"], source: Source | undefined, docs
     .replace(/^[a-z]{2,6}\s*\d{3,5}[a-z]?\b[\s:–—_-]*/i, "")
     .replace(/\s*[:–—-]?\s+lecture(?:\s+notes)?$/i, "")
     .trim();
-  const topic = trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+const connectingWords =
+  /^(?:\P{L}+|a|an|and|at|by|for|from|in|of|on|or|the|to|with|dan|di|untuk|yang|week|lecture|chapter|topic|unit|part|section|module|lesson|notes?|slides?|introduction|overview|revision)$/iu;
+/** The longest run of words that every title has, without numbers or filler at either end. */
+function sharedTopic(topics: string[]) {
+  const [first = [], ...others] = topics.map((topic) => topic.split(/[\s:–—]+/).filter(Boolean));
+  const rest = others.map((words) => " " + words.join(" ").toLowerCase() + " ");
+  let best: string[] = [];
+  for (let start = 0; start < first.length; start++) {
+    for (let end = start + best.length + 1; end <= first.length; end++) {
+      const words = first.slice(start, end);
+      if (!rest.every((title) => title.includes(" " + words.join(" ").toLowerCase() + " "))) break;
+      if (!connectingWords.test(words[0]!) && !connectingWords.test(words.at(-1)!)) best = words;
+    }
+  }
+  const topic = best.join(" ");
+  return topic.charAt(0).toUpperCase() + topic.slice(1);
+}
+
+function sharedCourse(sources: Source[], courses: Course[]) {
+  const code = sources[0]?.courseCode;
+  if (!code || sources.some((source) => source.courseCode !== code)) return "";
+  return courses.find((course) => course.code === code)?.title ?? code;
+}
+
+export function suggestTitle(
+  kind: Doc["kind"],
+  sources: Source[],
+  docs: Doc[],
+  courses: Course[] = [],
+) {
+  if (!sources.length) return "";
+  const topics = sources.map(sourceTopic);
+  const topic =
+    sources.length === 1 ? topics[0]! : sharedTopic(topics) || sharedCourse(sources, courses);
+  const pastPaper = sources.every((source) => source.category === "Past paper");
   const base =
     kind === "exam"
-      ? /\bfinal\b/i.test(topic) && source.category === "Past paper"
+      ? /\bfinal\b/i.test(topic) && pastPaper
         ? "Final examination"
-        : /\bmid[\s-]?(?:term|semester)\b/i.test(topic) && source.category === "Past paper"
+        : /\bmid[\s-]?(?:term|semester)\b/i.test(topic) && pastPaper
           ? "Mid-semester test"
           : topic && !/\b(?:exam(?:ination)?|test)(?:\s+\d+)?$/i.test(topic)
             ? topic + " test"
