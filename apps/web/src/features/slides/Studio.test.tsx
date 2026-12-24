@@ -360,6 +360,68 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(2);
 });
 
+const audiences = [
+  "First-year undergraduates",
+  "Second-year undergraduates",
+  "Third-year undergraduates",
+  "Fourth-year undergraduates",
+  "Postgraduates",
+  "General audience",
+];
+const options = () =>
+  within(screen.getByLabelText("Audience"))
+    .getAllByRole<HTMLOptionElement>("option")
+    .map((option) => option.value);
+
+it("offers every undergraduate year and sends the chosen one", async () => {
+  open("/slides/new?source=" + documentId);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  expect(options()).toEqual(audiences);
+  fill("Audience", "Third-year undergraduates");
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline").intendedAudience).toBe("Third-year undergraduates");
+});
+
+it("shows and sends the new name for a remembered final-year audience", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (!String(url).endsWith("generate-outline")) return fallback(url, init);
+    const { intendedAudience } = JSON.parse(String(init?.body));
+    return Response.json({ ...outline, intendedAudience });
+  });
+  const path = "/slides/new?source=" + documentId;
+  const key = id();
+  const remember = () => {
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const entry = sessionStorage.key(i)!;
+      const value = sessionStorage.getItem(entry)!;
+      sessionStorage.setItem(entry, value.replaceAll("Fourth-year", "Final-year"));
+    }
+  };
+  const settings = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  fill("Audience", "Fourth-year undergraduates");
+  settings.unmount();
+  remember();
+  const restored = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  expect(screen.getByLabelText("Audience")).toHaveValue("Fourth-year undergraduates");
+  expect(options()).toEqual(audiences);
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline").intendedAudience).toBe("Fourth-year undergraduates");
+
+  // An outline drafted under the old name stays usable.
+  restored.unmount();
+  remember();
+  open(path, key);
+  await waitFor(() => expect(button("Create slides")).toBeEnabled());
+  click("Create slides");
+  await screen.findByLabelText("Speaker notes");
+  expect(request("generate-deck").outline.intendedAudience).toBe("Fourth-year undergraduates");
+});
+
 it("returns a restored outline to settings when a selected source disappears", async () => {
   const other = id();
   const documents = [documentId, other].map((sourceId, index) => ({
