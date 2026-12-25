@@ -8,11 +8,16 @@ import {
   type SlideVisualSuggestion,
 } from "@paperforge/shared";
 import { z } from "zod";
-import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
+import {
+  uniqueEvidenceReferences,
+  type InstructionalSourceReader,
+} from "../../services/ai/evidence.js";
+import { describePassage } from "../../services/ai/passage-packing.js";
 import { covers } from "../../services/ai/slide-generation.js";
 import type { Passages } from "./compatible-request.js";
 import { slideEvidence } from "./slide-evidence.js";
 import { equationTree } from "./slide-equation.js";
+import { approximateNumbers } from "./slide-precision.js";
 import { containsFormula, relationshipsSupported } from "./visual-grounding.js";
 import { visualMeasurementsSupported } from "./visual-evidence.js";
 
@@ -45,6 +50,21 @@ export function candidates(passages: Passages, sources?: InstructionalSourceRead
   return choices;
 }
 
+export function visualEvidence(passages: Passages, sources?: InstructionalSourceReader) {
+  const references = uniqueEvidenceReferences(passages.flatMap((p) => p.references));
+  const items = sources ? slideEvidence(references, sources, true) : [];
+  return passages.map((passage) => {
+    const cited = items.filter(({ reference }) =>
+      passage.references.some((r) => covers(r, reference)),
+    );
+    const numbers = approximateNumbers(cited).filter((value) => passage.text.includes(value));
+    return {
+      ...describePassage(passage),
+      ...(numbers.length && { approximateNumbers: numbers }),
+    };
+  });
+}
+
 // A malformed visual can cost a retry, never the valid text in its batch.
 export const draftVisual = z
   .strictObject({
@@ -62,7 +82,8 @@ export const draftVisual = z
 export const visualRules = [
   "Write each visual with its explanation. Explain what students should notice and why it matters in short points that also stand alone. Never point at a missing image. Omit visual unless requested.",
   "For a figure cite the supplied figure evidence ID and omit visual. PaperForge adds the selected image.",
-  "For other requests provide visual as an object with ONLY the fields for that kind. Use only the cited passages. Copy numbers, signs, units and precision exactly. Prefix estimates and AI-read values with ≈.",
+  "For other requests provide visual as an object with ONLY the fields for that kind. Use only the cited passages. Copy numbers, signs, units and precision exactly.",
+  "Write ≈ before a number only if the passage lists it in approximateNumbers or already marks it with ≈. Copy every other number without ≈, even from an AI-read passage.",
   "Table: header (2–5 strings, at least one nonblank, leave the corner empty if the source does) and rows (1–8 arrays of matching width). Keep cells brief, at most 80 characters each and 1100 total. Keep each measurement with its source row label and original units. Copy header words from the evidence or approved outline. Use only words present in cited passages for all cell values.",
   "Diagram: structure (process, cycle or hierarchy), labels (2–8 verbatim source phrases, each at most 40 characters), links (objects with zero-based from and to). Make one chain or closed ring in the order the cited passage presents, or a rooted tree with each parent and child named together.",
   "Code: code is one short continuous excerpt of complete lines copied verbatim from a cited passage including indentation and newlines. No fences, no rewriting. Maths: latex is one short formula copied from evidence without delimiters.",
@@ -118,7 +139,9 @@ export function checkedVisual(
     !visualMeasurementsSupported(
       visual,
       cited.map((p) => ({
-        data: { text: p.text, origin: p.origin === "native" ? "native" : "ai" },
+        // One origin covers a whole passage. With the source at hand, precision is
+        // checked against its individual items below.
+        data: { text: p.text, origin: sources || p.origin === "native" ? "native" : "ai" },
       })),
     )
   )
