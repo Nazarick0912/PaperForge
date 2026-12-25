@@ -167,17 +167,20 @@ export function BoxFrame({
           </span>,
           gripSlot,
         )}
-      {active &&
-        handles.map((handle) => (
-          <button
-            key={handle}
-            type="button"
-            className={"slide-handle " + handle}
-            data-handle={handle}
-            tabIndex={-1}
-            aria-label={"Resize " + label + " " + handle}
-          />
-        ))}
+      {active && (
+        <div className="slide-handles">
+          {handles.map((handle) => (
+            <button
+              key={handle}
+              type="button"
+              className={"slide-handle " + handle}
+              data-handle={handle}
+              tabIndex={-1}
+              aria-label={"Resize " + label + " " + handle}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

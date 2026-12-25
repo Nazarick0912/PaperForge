@@ -6,6 +6,7 @@ import type { SlideDoc } from "../../lib/workspace";
 import { Canvas } from "./Canvas";
 import { previewSlide } from "./deck";
 import { copyRows, pasteRows, plainRow, rowsOf, serialize, spliceRows, text } from "./slideEditing";
+import slideStyles from "./slideText.css?raw";
 
 const base = { id: crypto.randomUUID(), title: "Seed journeys", sourceReferences: [] };
 const content: SlideDoc = { ...base, layout: "titleAndContent", body: "Watch the seeds" };
@@ -505,3 +506,42 @@ it("offers a drag point outside the slide even when text covers every edge", () 
   fireEvent.pointerUp(parent, { pointerId: 1 });
   expect(read().boxes?.title).toMatchObject({ x: 120, y: 140 });
 });
+
+it.each([
+  ["Slide body", content, ["Subtitle"]],
+  ["Left column", columns, ["Subtitle", "Left heading", "Right heading"]],
+  ["Right column", columns, ["Subtitle", "Left heading", "Right heading"]],
+  ["Slide title", { ...base, layout: "title" }, ["Subtitle"]],
+] as [string, SlideDoc, string[]][])(
+  "stacks the %s resize handles over empty hints but under text",
+  (label, slide, hints) => {
+    const sheet = document.head.appendChild(document.createElement("style"));
+    sheet.textContent = slideStyles;
+    // The outermost z-index inside the slide decides which element gets the pointer.
+    function layer(el: Element) {
+      let z = 0;
+      for (let e = el; e.tagName !== "ARTICLE"; e = e.parentElement!) {
+        const value = parseInt(getComputedStyle(e).zIndex);
+        if (!isNaN(value)) z = value;
+      }
+      return z;
+    }
+    try {
+      open(slide);
+      const frame = screen.getByRole("button", { name: "Move " + label });
+      act(() => frame.focus());
+      const handles = screen.getAllByRole("button", { name: /^Resize / }).map(layer);
+      expect(handles).toHaveLength(8);
+      const lowest = Math.min(...handles);
+      const highest = Math.max(...handles);
+      for (const hint of hints) {
+        const empty = layer(screen.getByLabelText(hint));
+        expect(lowest).toBeGreaterThan(empty);
+        expect(empty).toBeGreaterThan(layer(frame.firstElementChild!));
+      }
+      expect(layer(screen.getByLabelText("Slide title"))).toBeGreaterThan(highest);
+    } finally {
+      sheet.remove();
+    }
+  },
+);
