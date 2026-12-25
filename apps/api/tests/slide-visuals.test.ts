@@ -166,7 +166,9 @@ it("uses verified, owned pixels for the studio and preserves the deck on a missi
     });
     expect(blocked.status).toBe(422);
     expect(await blocked.text()).toMatch(/Grid.*accents.*Edit or remove/);
-    expect(auth.asOwner(() => local.deleteUploadedSource(doc.id))).toBe("in-use");
+    expect(auth.asOwner(() => local.deleteUploadedSource(doc.id))).toMatchObject({
+      kind: "in-use",
+    });
     expect((await foreign.request(url, { headers })).status).toBe(404);
     expect((await foreign.request(url + "/export.pptx", { headers })).status).toBe(404);
     expect((await foreign.request(assetUrl + figure.assetId, { headers })).status).toBe(404);

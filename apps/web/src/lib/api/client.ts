@@ -132,7 +132,7 @@ function parseJsonSafely(rawText: string): { ok: true; data: unknown } | { ok: f
   }
 }
 
-function buildHttpError(status: number, rawText: string): ApiClientError {
+function buildHttpError({ status, headers }: Response, rawText: string): ApiClientError {
   const parsedJson = parseJsonSafely(rawText);
   if (parsedJson.ok) {
     const validatedError = ApiErrorResponseSchema.safeParse(parsedJson.data);
@@ -140,6 +140,7 @@ function buildHttpError(status: number, rawText: string): ApiClientError {
       return new ApiClientError({
         kind: "http",
         status,
+        headers,
         apiCode: validatedError.data.error.code,
         message: validatedError.data.error.message,
       });
@@ -260,7 +261,7 @@ export async function apiRequestWithReader<T>(
 
     checkSession();
     if (!response.ok) {
-      const error = buildHttpError(response.status, await response.text());
+      const error = buildHttpError(response, await response.text());
       checkSession();
       if (response.status === 401 && !controller.signal.aborted && revision === sessionRevision)
         unauthorized.forEach((listener) => listener());

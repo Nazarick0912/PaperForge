@@ -224,6 +224,35 @@ export interface SourceDocumentReferenceCounts {
   readonly usageAttemptCount: number;
 }
 
+export interface SourceUse {
+  readonly kind: "exam" | "quiz" | "presentation" | "confirmed-plan";
+  readonly title: string;
+  /** False when nothing in the app can remove the item. */
+  readonly removable: boolean;
+}
+
+export interface SourceDeletionContext {
+  /** Saved work the source owner can open, by the title they see. */
+  readonly uses: readonly SourceUse[];
+  /** A record the source owner cannot open also depends on the source. */
+  readonly otherRecords: boolean;
+  readonly usageRecords: boolean;
+  readonly unconfirmedPlans: readonly {
+    readonly id: string;
+    readonly revision: number;
+    readonly title: string;
+  }[];
+}
+
+const planRow = z.object({
+  id: UuidV4Schema,
+  revision: z.number(),
+  title: z.string().nullable(),
+  own: z.number(),
+  direct: z.number(),
+  confirmed: z.number(),
+});
+
 export class SourceDocumentInUseError extends Error {
   readonly sourceId: string;
   readonly references: SourceDocumentReferenceCounts;
@@ -1069,21 +1098,22 @@ function sourceRepository(
       .get() !== undefined;
   const sameSourceOwner =
     "owner_user_id IS (SELECT owner_user_id FROM source_documents WHERE id = :sourceId)";
+  const planCitesSource = `(
+    source_document_id = :sourceId
+    OR EXISTS (
+      SELECT 1 FROM json_tree(working_draft_payload)
+      WHERE key = 'documentId' AND atom = :sourceId COLLATE NOCASE
+    )
+    OR EXISTS (
+      SELECT 1 FROM json_tree(original_candidate_payload)
+      WHERE key = 'documentId' AND atom = :sourceId COLLATE NOCASE
+    )
+  )`;
   const countBlueprintDraftRefs = hasBlueprintDraftsTable
     ? database.prepare(`
         SELECT COUNT(*) AS count
         FROM exam_blueprint_drafts
-        WHERE ${sameSourceOwner} AND (
-           source_document_id = :sourceId
-           OR EXISTS (
-             SELECT 1 FROM json_tree(working_draft_payload)
-             WHERE key = 'documentId' AND atom = :sourceId COLLATE NOCASE
-           )
-           OR EXISTS (
-             SELECT 1 FROM json_tree(original_candidate_payload)
-             WHERE key = 'documentId' AND atom = :sourceId COLLATE NOCASE
-           )
-        )
+        WHERE ${sameSourceOwner} AND ${planCitesSource}
       `)
     : undefined;
   const countBlueprintConfirmationRefs = hasBlueprintConfirmationsTable
@@ -1223,28 +1253,87 @@ function sourceRepository(
     return count;
   }
 
-  function countAssessmentReferences(sourceId: string): number {
-    const lowerSourceId = sourceId.toLowerCase();
-    let count = 0;
-    for (const row of selectSourceOwnerAssessments.all({ sourceId })) {
-      const assessment = AssessmentSchema.parse(JSON.parse(payloadRow.parse(row).payload));
-      if (assessmentReferencesSource(assessment, lowerSourceId)) {
-        count += 1;
-      }
-    }
-    return count;
+  function sourceOwnerAssessments(sourceId: string): Assessment[] {
+    return selectSourceOwnerAssessments
+      .all({ sourceId })
+      .map((row) => AssessmentSchema.parse(JSON.parse(payloadRow.parse(row).payload)));
   }
 
-  function countSlideDeckReferences(sourceId: string): number {
+  function referencingSlideDecks(sourceId: string): SlideDeck[] {
     const lowerSourceId = sourceId.toLowerCase();
-    let count = 0;
-    for (const row of selectSourceOwnerSlideDecks.all({ sourceId })) {
-      const deck = SlideDeckSchema.parse(JSON.parse(payloadRow.parse(row).payload));
-      if (slideDeckReferencesSource(deck, lowerSourceId)) {
-        count += 1;
-      }
-    }
-    return count;
+    return selectSourceOwnerSlideDecks
+      .all({ sourceId })
+      .map((row) => SlideDeckSchema.parse(JSON.parse(payloadRow.parse(row).payload)))
+      .filter((deck) => slideDeckReferencesSource(deck, lowerSourceId));
+  }
+
+  function deletionContext(id: string, fileName: string): SourceDeletionContext {
+    const sourceId = UuidV4Schema.parse(id);
+    const lowerSourceId = sourceId.toLowerCase();
+    const plans = database
+      .prepare(
+        `SELECT id, revision, json_extract(working_draft_payload, '$.title') AS title,
+          ${sameSourceOwner} AS own,
+          source_document_id = :sourceId AS direct,
+          EXISTS (SELECT 1 FROM exam_blueprint_confirmations WHERE draft_id = d.id) AS confirmed
+        FROM exam_blueprint_drafts d
+        WHERE source_document_id = :sourceId OR (${sameSourceOwner} AND ${planCitesSource})
+        ORDER BY updated_at DESC, id`,
+      )
+      .all({ sourceId })
+      .map((row) => {
+        const plan = planRow.parse(row);
+        return { ...plan, title: plan.title?.trim() || fileName };
+      });
+    const planIds = new Set(plans.filter((plan) => plan.own).map((plan) => plan.id.toLowerCase()));
+    const confirmations = database
+      .prepare(
+        "SELECT blueprint_id, draft_id FROM exam_blueprint_confirmations WHERE source_document_id = ?",
+      )
+      .all(sourceId)
+      .map((row) => ({
+        blueprintId: String(row.blueprint_id).toLowerCase(),
+        draftId: String(row.draft_id).toLowerCase(),
+      }));
+    const confirmedIds = new Set(confirmations.map((item) => item.blueprintId));
+    const hasProvenance = database.prepare(
+      "SELECT 1 FROM exam_assessment_provenance WHERE assessment_id = ?",
+    );
+    const assessments = sourceOwnerAssessments(sourceId)
+      .filter(
+        (item) =>
+          assessmentReferencesSource(item, lowerSourceId) ||
+          (item.kind === "exam" &&
+            item.blueprintId !== undefined &&
+            confirmedIds.has(item.blueprintId.toLowerCase())),
+      )
+      .map((item) => ({
+        kind: item.kind,
+        title: item.title,
+        removable: hasProvenance.get(item.id) === undefined,
+      }));
+    return {
+      uses: [
+        ...assessments.filter((item) => item.kind === "exam"),
+        ...assessments.filter((item) => item.kind === "quiz"),
+        ...referencingSlideDecks(sourceId).map(({ title }) => ({
+          kind: "presentation" as const,
+          title,
+          removable: true,
+        })),
+        ...plans
+          .filter((plan) => plan.own && plan.confirmed)
+          .map(({ title }) => ({ kind: "confirmed-plan" as const, title, removable: false })),
+      ],
+      otherRecords:
+        plans.some((plan) => !plan.own || (!plan.direct && !plan.confirmed)) ||
+        confirmations.some((item) => !planIds.has(item.draftId)) ||
+        countStandaloneBlueprintReferences(sourceId) > 0,
+      usageRecords: readCount(countUsageAttemptRefs, sourceId) > 0,
+      unconfirmedPlans: plans
+        .filter((plan) => plan.own && plan.direct && !plan.confirmed)
+        .map(({ id, revision, title }) => ({ id, revision, title })),
+    };
   }
 
   function countReferences(sourceId: string): SourceDocumentReferenceCounts {
@@ -1253,8 +1342,10 @@ function sourceRepository(
       blueprintDraftCount: readCount(countBlueprintDraftRefs, parsedId),
       blueprintConfirmationCount: readCount(countBlueprintConfirmationRefs, parsedId),
       standaloneBlueprintCount: countStandaloneBlueprintReferences(parsedId),
-      assessmentCount: countAssessmentReferences(parsedId),
-      slideDeckCount: countSlideDeckReferences(parsedId),
+      assessmentCount: sourceOwnerAssessments(parsedId).filter((item) =>
+        assessmentReferencesSource(item, parsedId.toLowerCase()),
+      ).length,
+      slideDeckCount: referencingSlideDecks(parsedId).length,
       visualAssetCount: readCount(countVisualAssetRefs, parsedId),
       usageAttemptCount: readCount(countUsageAttemptRefs, parsedId),
     };
@@ -1262,6 +1353,7 @@ function sourceRepository(
 
   return {
     ...sourceUnderstandingRepository(database),
+    deletionContext,
     exists(id: string) {
       return selectOwnedId.get(id) !== undefined;
     },

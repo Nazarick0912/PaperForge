@@ -319,6 +319,13 @@ export function createExamBlueprintLifecycleRepository(database: DatabaseSync) {
       updated_at = ?
     WHERE id = ? AND revision = ? AND ${owned}
   `);
+  const deleteUnconfirmedDraftsStmt = database.prepare(`
+    DELETE FROM exam_blueprint_drafts
+    WHERE source_document_id = ? AND ${owned}
+      AND NOT EXISTS (
+        SELECT 1 FROM exam_blueprint_confirmations WHERE draft_id = exam_blueprint_drafts.id
+      )
+  `);
 
   const selectConfirmationByDraftRev = database.prepare(
     "SELECT blueprint_id FROM exam_blueprint_confirmations WHERE draft_id = ? AND draft_revision = ? AND blueprint_id IN (SELECT id FROM exam_blueprints WHERE pf_owner() IS NULL OR owner_user_id=pf_owner())",
@@ -461,6 +468,11 @@ export function createExamBlueprintLifecycleRepository(database: DatabaseSync) {
         }
         throw error;
       }
+    },
+
+    /** Runs inside the caller's transaction so the drafts and their source go together. */
+    deleteUnconfirmedDrafts(sourceDocumentId: string): number {
+      return Number(deleteUnconfirmedDraftsStmt.run(sourceDocumentId).changes);
     },
 
     confirmDraftAtomically(

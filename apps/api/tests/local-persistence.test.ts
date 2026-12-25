@@ -80,7 +80,9 @@ describe("local persistence", () => {
         if (kind === "exam") assessments.save(exam.assessment);
         if (kind === "quiz") assessments.save(quiz.assessment);
         if (kind === "blueprint") blueprints.save(exam.blueprint);
-        expect(local.deleteUploadedSource(pdf.id.toUpperCase())).toBe("in-use");
+        expect(local.deleteUploadedSource(pdf.id.toUpperCase())).toMatchObject({
+          kind: "in-use",
+        });
         const saved = local.repositories.sources.get(pdf.id)!;
         expect(saved.document).toEqual(pdf);
         expect(local.sourceFiles.read(saved.originalFileKey!)).toEqual(bytes);

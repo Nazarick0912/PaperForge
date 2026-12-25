@@ -45,13 +45,63 @@ export type ReadSourceVisualAssetResult =
 export interface IngestionRouteDependencies {
   jobs: Pick<IngestionJobs, "admit" | "get" | "cancel"> &
     Partial<Pick<IngestionJobs, "getCapabilities" | "processing">>;
-  deleteUploadedSource?(id: string): SourceDeletionResult;
+  deleteUploadedSource?(id: string, confirmedPlans?: string): SourceDeletionResult;
   readSource(id: string): SourceDocument | undefined;
   readUnderstanding?: ReturnType<typeof createRepositories>["sources"]["understanding"];
   listSources?(cursor?: string): SourceList;
   updateSourceMetadata?: ReturnType<typeof createRepositories>["sources"]["updateMetadata"];
   readSourceAccountingSummary?(sourceId: string): IngestionAccountingSummary | undefined;
   readSourceVisualAsset?(sourceId: string, assetId: string): ReadSourceVisualAssetResult;
+}
+
+const UNCONFIRMED_PLANS_HEADER = "X-PaperForge-Unconfirmed-Plans";
+const MAX_NAMED_ITEMS = 3;
+
+function nameSome(names: readonly string[]): string {
+  const rest = names.length - MAX_NAMED_ITEMS;
+  const shown = rest > 0 ? [...names.slice(0, MAX_NAMED_ITEMS), `${rest} more`] : names;
+  return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown.join();
+}
+
+const USE_LABELS = {
+  exam: "exam",
+  quiz: "quiz",
+  presentation: "presentation",
+  "confirmed-plan": "confirmed exam plan",
+} as const;
+
+function inUseMessage({
+  uses,
+  otherRecords,
+  usageRecords,
+}: Extract<SourceDeletionResult, { kind: "in-use" }>): string {
+  if (uses.length === 0) {
+    return "This document can't be deleted. PaperForge keeps records that depend on it, and they can't be removed from your library.";
+  }
+  const names = nameSome(uses.map((use) => `the ${USE_LABELS[use.kind]} “${use.title}”`));
+  let next = `Delete ${uses.length === 1 ? "it" : "them"} first, then try again.`;
+  if (uses.some((use) => !use.removable))
+    next =
+      "PaperForge keeps confirmed exam plans and the exams made from them, so this document can't be deleted.";
+  else if (otherRecords)
+    next =
+      "PaperForge also keeps other records that depend on it, so this document can't be deleted.";
+  else if (usageRecords)
+    next = "It is also linked to an AI usage record and must be kept for accounting.";
+  return `This document is used by ${names}. ${next}`;
+}
+
+function unconfirmedPlansMessage({
+  titles,
+  changed,
+}: Extract<SourceDeletionResult, { kind: "unconfirmed-plans" }>): string {
+  const names = nameSome(titles.map((title) => `“${title}”`));
+  return (
+    (changed ? "Something changed since the last warning, so nothing was deleted. " : "") +
+    (titles.length === 1
+      ? `This document has an unconfirmed exam plan, ${names}. Deleting the document also deletes that plan.`
+      : `This document has ${titles.length} unconfirmed exam plans: ${names}. Deleting the document also deletes those plans.`)
+  );
 }
 
 export function createIngestionRoutes(
@@ -270,7 +320,18 @@ export function createIngestionRoutes(
         "PaperForge is processing a document or running an authoring operation. Wait for it to finish, then try again.",
       );
     }
-    switch (deleteUploadedSource(id.data.toLowerCase())) {
+    const result = deleteUploadedSource(
+      id.data.toLowerCase(),
+      c.req.header(UNCONFIRMED_PLANS_HEADER),
+    );
+    if (typeof result === "object") {
+      return result.kind === "in-use"
+        ? createErrorResponse(c, 409, "HTTP_ERROR", inUseMessage(result))
+        : createErrorResponse(c, 409, "HTTP_ERROR", unconfirmedPlansMessage(result), {
+            [UNCONFIRMED_PLANS_HEADER]: result.confirmation,
+          });
+    }
+    switch (result) {
       case "missing":
         return createErrorResponse(
           c,
@@ -284,13 +345,6 @@ export function createIngestionRoutes(
           403,
           "HTTP_ERROR",
           "Only uploaded documents in this workspace can be deleted.",
-        );
-      case "in-use":
-        return createErrorResponse(
-          c,
-          409,
-          "HTTP_ERROR",
-          "This document is used by a saved presentation, quiz, exam or blueprint. Remove those references before deleting it.",
         );
       case "accounting":
         return createErrorResponse(

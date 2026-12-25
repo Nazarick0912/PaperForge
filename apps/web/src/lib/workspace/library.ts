@@ -239,10 +239,11 @@ export async function updateSource(id: string, patch: SourceMetadataUpdate, sign
   mutate({ sources: state.sources.map((s) => (s.id === id ? { ...s, ...source } : s)) });
   return source;
 }
-export async function deleteSource(id: string) {
+export async function deleteSource(id: string, confirmation?: string) {
   const epoch = revision;
-  const result = await deleteUploadedSource(id);
+  const result = await deleteUploadedSource(id, confirmation);
   check(epoch);
+  if ("unconfirmed" in result) return result;
   mutate({ sources: state.sources.filter((s) => s.id !== id) });
   return result;
 }

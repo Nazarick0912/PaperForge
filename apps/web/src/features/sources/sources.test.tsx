@@ -105,7 +105,7 @@ const fetcher = vi.fn<typeof fetch>();
 let upload: (url: string, init?: RequestInit) => Response;
 let job: (id: string, method?: string) => Response;
 let patch: (init?: RequestInit, id?: string) => Response;
-let removal: () => Response;
+let removal: (init?: RequestInit) => Response;
 let retrieved: SourceDocument;
 let detailFields: Omit<SourceRetrieval, "source">;
 let account: string | null;
@@ -169,7 +169,7 @@ beforeEach(() => {
         if (init?.method === "DELETE") {
           expect(new Headers(init.headers).get(INGESTION_INTENT_HEADER)).toBe("ingestion");
           expect(init.redirect).toBe("error");
-          return removal();
+          return removal(init);
         }
         return Response.json({ source: retrieved, ...detailFields });
       }
@@ -750,6 +750,56 @@ it.each(["pdf", "docx"] as const)(
     expect(screen.queryByText("Revised notes")).toBeNull();
   },
 );
+
+it("asks before deleting unconfirmed exam plans and repeats the warning when they change", async () => {
+  const header = "X-PaperForge-Unconfirmed-Plans";
+  const sent: (string | null)[] = [];
+  let answer = () => new Response(null, { status: 204 });
+  const warn = (message: string, confirmation: string) => () =>
+    Response.json(
+      { error: { code: "HTTP_ERROR", message } },
+      { status: 409, headers: { [header]: confirmation } },
+    );
+  removal = (init) => {
+    sent.push(new Headers(init?.headers).get(header));
+    return answer();
+  };
+  answer = warn("It has an unconfirmed exam plan, “Final”.", "first");
+  open("/sources?open=" + sourceId);
+  await screen.findByText(/^Part 1\b/);
+  click("Delete source");
+  click("Confirm deletion");
+  expect(await screen.findByText(/unconfirmed exam plan, “Final”/)).toBeVisible();
+  click("Keep source");
+  expect(screen.queryByText(/“Final”/)).toBeNull();
+  expect(sent).toEqual([null]);
+
+  click("Confirm deletion");
+  await screen.findByText(/“Final”/);
+  answer = warn("It has an unconfirmed exam plan, “Resit”.", "second");
+  click("Delete source anyway");
+  expect(await screen.findByText(/“Resit”/)).toBeVisible();
+  answer = () =>
+    Response.json(
+      { error: { code: "HTTP_ERROR", message: "Used by the exam “Final”." } },
+      { status: 409 },
+    );
+  click("Delete source anyway");
+  expect(await screen.findByText("Used by the exam “Final”.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Delete source anyway" })).toBeNull();
+  expect(sent).toEqual([null, null, "first", "second"]);
+
+  answer = warn("It has an unconfirmed exam plan, “Resit”.", "third");
+  click("Confirm deletion");
+  await screen.findByText(/“Resit”/);
+  answer = () => {
+    items = items.filter((item) => item.id !== sourceId);
+    return new Response(null, { status: 204 });
+  };
+  click("Delete source anyway");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(sent.slice(4)).toEqual([null, "third"]);
+});
 
 it("shows the AI disclosure and uploads sequentially, respecting the text-only choice", async () => {
   const order: string[] = [];
