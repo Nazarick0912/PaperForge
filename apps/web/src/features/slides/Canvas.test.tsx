@@ -594,3 +594,34 @@ it("cuts a hole for each visible handle and none for the side handles of a small
   );
   expect(holes(20, 20)).toEqual(corners(60, 70));
 });
+
+it("notifies onSelectionChange as focus moves between text fields, visuals and deselection", () => {
+  const seen: (string | undefined)[] = [];
+  function Test() {
+    const [slide, set] = useState<SlideDoc>({
+      ...base,
+      layout: "titleAndContent",
+      body: "Watch the seeds",
+      visual: {
+        kind: "table",
+        header: ["Metric", "Value"],
+        rows: [["Latency", "12 ms"]],
+      },
+    });
+    return (
+      <Canvas
+        slide={slide}
+        theme="academic-clean"
+        onSelectionChange={(role) => seen.push(role)}
+        update={(change) => set((prev) => change(prev))}
+      />
+    );
+  }
+  render(<Test />);
+  focus("Slide title");
+  expect(seen.at(-1)).toBe("title");
+  act(() => screen.getByLabelText("Header 1").focus());
+  expect(seen.at(-1)).toBe("visual");
+  fireEvent.keyDown(screen.getByLabelText("Header 1"), { key: "Escape" });
+  expect(seen.at(-1)).toBeUndefined();
+});

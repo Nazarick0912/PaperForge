@@ -51,6 +51,7 @@ export function BoxFrame({
   preview,
   commit,
   fits,
+  onActivate,
 }: {
   role: SlideBoxRole;
   label: string;
@@ -61,6 +62,7 @@ export function BoxFrame({
   preview: (drag?: Drag) => void;
   commit: (box: VisualRect, key?: string) => void;
   fits: (box: VisualRect) => boolean;
+  onActivate?: () => void;
 }) {
   const box = boxes[role]!;
   const start = useRef<{
@@ -99,6 +101,7 @@ export function BoxFrame({
   return (
     <div
       className="slide-frame"
+      data-role={role}
       data-selected={active || undefined}
       style={{
         left: scale(box.x),
@@ -161,6 +164,10 @@ export function BoxFrame({
         }
         if (e.key === "Enter") {
           e.preventDefault();
+          if (onActivate) {
+            onActivate();
+            return;
+          }
           const article = e.currentTarget.closest("article")!;
           article
             .querySelector<HTMLElement>('[contenteditable][aria-label="' + label + '"]')
@@ -190,6 +197,7 @@ export function BoxFrame({
         gripSlot &&
         createPortal(
           <span
+            data-visual-grip={role === "visual" ? "" : undefined}
             className="hidden sm:inline-flex items-center gap-1 px-2 h-8 cursor-move touch-none select-none rounded-sm text-ed-accent hover:bg-ed-desk"
             title={"Drag to move " + label}
             aria-hidden="true"

@@ -1,7 +1,7 @@
 import { fitVisualBox, useBoxCitations } from "./visualBoxes";
-import { withBox } from "./boxes";
 import { unique } from "./writeDeck";
-import { VisualDialog, withVisual } from "./VisualDialog";
+import { applyVisualToSlide, starterVisual, withVisual } from "./visualHelpers";
+import { AnchoredPanel, Figures } from "./FigurePicker";
 import { measureEquation } from "../../components/studio/VisualPreview";
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -9,14 +9,26 @@ import { useLocation, useParams, useSearchParams } from "react-router";
 import {
   ArrowLeft,
   ArrowRight,
+  Check,
+  ChevronDown,
+  Code2,
+  Image,
   ImagePlus,
   Copy,
   Ellipsis,
+  Network,
   NotebookText,
   Plus,
+  Sigma,
+  Table2,
   Trash2,
 } from "lucide-react";
-import { MAX_DECK_SLIDES, slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
+import {
+  MAX_DECK_SLIDES,
+  slidePresentation,
+  type SlideLayoutKind,
+  type SlideVisual,
+} from "@paperforge/shared";
 import {
   Button,
   ConfirmDialog,
@@ -60,7 +72,9 @@ function Studio({ id }: { id: string }) {
   const selected = params.get("slide"),
     field = params.get("field");
   const missingVisuals = typeof state?.missingVisuals === "string" ? state.missingVisuals : "";
-  const [editingVisual, setEditingVisual] = useState(false);
+  const [pickingFigureSlide, setPickingFigureSlide] = useState<string>();
+  const [visualFocusToken, setVisualFocusToken] = useState(0);
+  const visualTriggerRef = useRef<HTMLButtonElement>(null);
   const [exporting, setExporting] = useState(false);
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
@@ -171,7 +185,7 @@ function Studio({ id }: { id: string }) {
       if (
         e.target instanceof Element &&
         e.target.closest(
-          "input,textarea,select,[contenteditable=true],dialog,[role=dialog],[role=menu]",
+          "input,textarea,select,[contenteditable=true],dialog,[role=dialog],[role=menu],[data-visual-panel],[data-visual-toolbar],[data-visual-overlay]",
         )
       )
         return;
@@ -261,8 +275,27 @@ function Studio({ id }: { id: string }) {
   };
   const locked = busy || !!value;
   const hasVisual = slide.layout === "titleAndContent" && !!slide.visual;
+  const currentVisualKind = slide.layout === "titleAndContent" ? slide.visual?.kind : undefined;
   const removesContent = layout === "title" || layout === "sectionDivider";
   const full = rows.length >= MAX_DECK_SLIDES;
+  const pickingFigure = pickingFigureSlide === slide.id;
+  const theme = deck.theme;
+  function insertVisual(visual: SlideVisual) {
+    updateSlide((current) =>
+      current.layout === "titleAndContent"
+        ? applyVisualToSlide(current, visual, theme, credits.citation(current))
+        : current,
+    );
+    setVisualFocusToken((n) => n + 1);
+  }
+  function removeVisual() {
+    setPickingFigureSlide(undefined);
+    updateSlide((current) =>
+      current.layout === "titleAndContent"
+        ? applyVisualToSlide(current, undefined, theme, credits.citation(current))
+        : current,
+    );
+  }
   return (
     <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
       {missingVisuals && (
@@ -407,16 +440,71 @@ function Studio({ id }: { id: string }) {
           }}
         />
         {slide.layout === "titleAndContent" && (
-          <Button
-            variant="ghost"
-            className="max-lg:w-11 max-lg:p-0"
-            title={hasVisual ? "Edit visual" : "Add visual"}
-            aria-label={hasVisual ? "Edit visual" : "Add visual"}
-            onClick={() => setEditingVisual(true)}
-          >
-            <ImagePlus />
-            <span className="max-lg:hidden">{hasVisual ? "Edit visual" : "Add visual"}</span>
-          </Button>
+          <Menu
+            label={hasVisual ? "Visual" : "Add visual"}
+            trigger={
+              <Button
+                ref={visualTriggerRef}
+                variant="ghost"
+                className="max-lg:w-11 max-lg:p-0"
+                title={hasVisual ? "Visual" : "Add visual"}
+                aria-label={hasVisual ? "Visual" : "Add visual"}
+              >
+                <ImagePlus />
+                <span className="max-lg:hidden">{hasVisual ? "Visual" : "Add visual"}</span>
+                <ChevronDown className="max-lg:hidden" />
+              </Button>
+            }
+            items={[
+              {
+                label: "Table",
+                icon: currentVisualKind === "table" ? <Check /> : <Table2 />,
+                onSelect: () => {
+                  setPickingFigureSlide(undefined);
+                  insertVisual(starterVisual("table"));
+                },
+              },
+              {
+                label: "Diagram",
+                icon: currentVisualKind === "diagram" ? <Check /> : <Network />,
+                onSelect: () => {
+                  setPickingFigureSlide(undefined);
+                  insertVisual(starterVisual("diagram"));
+                },
+              },
+              {
+                label: "Code",
+                icon: currentVisualKind === "code" ? <Check /> : <Code2 />,
+                onSelect: () => {
+                  setPickingFigureSlide(undefined);
+                  insertVisual(starterVisual("code"));
+                },
+              },
+              {
+                label: "Maths",
+                icon: currentVisualKind === "maths" ? <Check /> : <Sigma />,
+                onSelect: () => {
+                  setPickingFigureSlide(undefined);
+                  insertVisual(starterVisual("maths"));
+                },
+              },
+              {
+                label: "Figure",
+                icon: currentVisualKind === "figure" ? <Check /> : <Image />,
+                onSelect: () => setPickingFigureSlide(slide.id),
+              },
+              ...(hasVisual
+                ? [
+                    {
+                      label: "Remove visual",
+                      icon: <Trash2 />,
+                      danger: true,
+                      onSelect: removeVisual,
+                    },
+                  ]
+                : []),
+            ]}
+          />
         )}
         <Themes
           disabled={credits.pending}
@@ -488,11 +576,14 @@ function Studio({ id }: { id: string }) {
               <Canvas
                 key={slide.id + slide.layout + key}
                 slide={slide}
+                deck={deck}
                 theme={deck.theme}
                 number={numbers?.get(original.id)}
                 footer={deck.footer}
+                citation={credits.citation(slide)}
                 update={updateSlide}
                 focus={focusSection ? undefined : (field ?? undefined)}
+                visualFocusToken={visualFocusToken}
               />
             </ReviewSurface>
             <SlideStrip slide={original} proposal={proposal} />
@@ -532,24 +623,24 @@ function Studio({ id }: { id: string }) {
           </div>
         </div>
       </div>
-      {editingVisual && slide.layout === "titleAndContent" && (
-        <VisualDialog
-          slide={slide}
-          deck={deck}
-          close={() => setEditingVisual(false)}
-          apply={(visual, citation) => {
-            updateSlide((current) =>
-              current.layout === "titleAndContent"
-                ? fitVisualBox(
-                    withVisual(visual ? current : withBox(current, "visual"), visual),
-                    deck.theme,
-                    citation,
-                  )
-                : current,
-            );
-            setEditingVisual(false);
-          }}
-        />
+      {pickingFigure && slide.layout === "titleAndContent" && visualTriggerRef.current && (
+        <AnchoredPanel
+          anchor={visualTriggerRef.current}
+          label="Choose a figure"
+          placement="below"
+          className="w-[380px] max-w-[calc(100vw-1rem)]"
+          onClose={() => setPickingFigureSlide(undefined)}
+        >
+          <Figures
+            deck={deck}
+            value={slide.visual?.kind === "figure" ? slide.visual : undefined}
+            hideAltText
+            onChange={(figure) => {
+              insertVisual(figure);
+              setPickingFigureSlide(undefined);
+            }}
+          />
+        </AnchoredPanel>
       )}
       {layout && (
         <ConfirmDialog

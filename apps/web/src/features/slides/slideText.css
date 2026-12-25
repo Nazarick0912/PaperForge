@@ -179,3 +179,25 @@
     background: #db2777;
   }
 }
+
+.slide-visual-edge {
+  position: absolute;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  border: 1.5px solid #2563eb;
+  background: white;
+  color: #2563eb;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+}
+.slide-visual-edge:hover,
+.slide-visual-edge:focus-visible {
+  background: #2563eb;
+  color: white;
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}

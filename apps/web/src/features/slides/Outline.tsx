@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { unique } from "./writeDeck";
-import { Figures, figureReferences } from "./VisualDialog";
+import { figureReferences } from "./visualHelpers";
+import { Figures } from "./FigurePicker";
 import { SourceFigure } from "../../components/studio/SourceFigure";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import {
