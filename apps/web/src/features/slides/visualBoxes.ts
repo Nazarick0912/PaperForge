@@ -1,46 +1,52 @@
 import { useEffect, useState } from "react";
-import { slidePresentation, type SlideThemeId, type SourceReference } from "@paperforge/shared";
-import { loadCitation, measureEquation } from "../../components/studio/VisualPreview";
+import { slidePresentation, type SlideThemeId, type SourceDocument } from "@paperforge/shared";
+import { measureEquation } from "../../components/studio/VisualPreview";
+import { requestSource } from "../../lib/api/sources";
 import type { SlideDoc } from "../../lib/workspace";
 import { withBox } from "./boxes";
 
-function key(slide: SlideDoc) {
-  return slide.boxes?.visual && slide.sourceReferences.length
-    ? JSON.stringify(slide.sourceReferences)
-    : "";
-}
+const moved = (slide: SlideDoc) => !!slide.boxes?.visual && slide.sourceReferences.length > 0;
 
-// Fetch the unwrapped credits only when the set of moved, cited visuals changes.
-// Rewrap locally for every theme and width, including the visual dialog preview.
+/**
+ * Credits for cited visuals whose box was moved. Sources are kept rather than finished text,
+ * so a figure that adds a citation can be fitted in the same edit that adds it.
+ */
 export function useBoxCitations(slides: SlideDoc[]) {
-  const keys = JSON.stringify([...new Set(slides.map(key).filter(Boolean))].sort());
-  const [loaded, setLoaded] = useState<{ keys: string; lines: Map<string, string> }>();
+  // Null marks a source that failed. The credit and export checks already report it.
+  const [sources, setSources] = useState(() => new Map<string, SourceDocument | null>());
+  const wanted = slides
+    .filter(moved)
+    .flatMap((slide) => slide.sourceReferences.map((r) => r.documentId.toLowerCase()));
+  const missing = JSON.stringify([...new Set(wanted)].filter((id) => !sources.has(id)).sort());
   useEffect(() => {
-    if (keys === "[]") return;
+    if (missing === "[]") return;
     const controller = new AbortController();
-    const lines = new Map<string, string>();
     void Promise.all(
-      (JSON.parse(keys) as string[]).map(async (k) => {
+      (JSON.parse(missing) as string[]).map(async (id) => {
         try {
-          const text = await loadCitation(
-            JSON.parse(k) as SourceReference[],
-            { x: 0, y: 0, width: Number.MAX_SAFE_INTEGER, height: 32 },
-            "academic-clean",
-            controller.signal,
-          );
-          lines.set(k, text);
+          return [id, (await requestSource(id, controller.signal)).source] as const;
         } catch {
-          // Missing sources are reported by the existing credit and export checks.
+          return [id, null] as const;
         }
       }),
-    ).then(() => {
-      if (!controller.signal.aborted) setLoaded({ keys, lines });
+    ).then((rows) => {
+      if (!controller.signal.aborted) setSources((current) => new Map([...current, ...rows]));
     });
     return () => controller.abort();
-  }, [keys]);
+  }, [missing]);
   return {
-    pending: keys !== "[]" && loaded?.keys !== keys,
-    citation: (slide: SlideDoc) => loaded?.lines.get(key(slide)),
+    pending: missing !== "[]",
+    addSource: (source: SourceDocument) =>
+      setSources((current) => new Map(current).set(source.id.toLowerCase(), source)),
+    /** The unwrapped credit. Callers wrap it for their own theme and width. */
+    citation: (slide: SlideDoc) => {
+      if (!moved(slide)) return;
+      const refs = slide.sourceReferences;
+      const docs = refs.flatMap((r) => sources.get(r.documentId.toLowerCase()) ?? []);
+      return slidePresentation
+        .citationLines(refs, docs, Number.MAX_SAFE_INTEGER, "Arial")
+        ?.join("\n");
+    },
   };
 }
 

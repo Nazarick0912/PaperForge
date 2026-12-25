@@ -5,17 +5,35 @@ import {
   type SlidePage,
   type SlideThemeId,
   type SlideParagraph,
+  type SlideVisual,
+  type SourceDocument,
 } from "@paperforge/shared";
-import { useState, useRef } from "react";
+import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import { Bold, Italic, List, ListOrdered } from "lucide-react";
 import { IconButton } from "../../components/studio";
 import { EditableText, scale, type TextTools } from "./EditableText";
-import type { SlideDoc } from "../../lib/workspace";
+import { sameValue, type SlideDoc, type SlidesDoc } from "../../lib/workspace";
 import { BoxFrame, Guides, handleHoles, type Drag } from "./BoxFrame";
 import { sameBox, withBox } from "./boxes";
 import { previewSlide } from "./deck";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
+import {
+  FigureInlinePopover,
+  VisualCanvasOverlay,
+  VisualMobileSheet,
+  VisualToolbar,
+  useNarrowViewport,
+} from "./VisualEditor";
+import {
+  addDiagramNode,
+  addTableColumn,
+  addTableRow,
+  applyVisualToSlide,
+  ordered,
+  validateVisualDraft,
+  type CitationFor,
+} from "./visualHelpers";
 
 const labels = {
   title: "Slide title",
@@ -133,34 +151,125 @@ function change(slide: SlideDoc, key: Field, value: string): SlideDoc {
   };
 }
 
+/** Number diagram labels by reading order everywhere they are listed or moved. */
+function readable(visual: SlideVisual): SlideVisual {
+  return visual.kind === "diagram" ? ordered(visual) : visual;
+}
+
 export function Canvas({
   slide,
+  deck,
   theme,
   number,
   footer,
+  citationFor,
+  onSource,
   update,
   readOnly,
   focus,
+  visualFocusToken,
+  onSelectionChange,
 }: {
   slide: SlideDoc;
+  deck?: SlidesDoc;
   theme: SlideThemeId;
   number?: number;
   footer?: string;
+  citationFor?: CitationFor;
+  onSource?: (source: SourceDocument) => void;
   update: (change: (current: SlideDoc) => SlideDoc, key?: string) => void;
   readOnly?: boolean;
   focus?: string;
+  visualFocusToken?: number;
+  onSelectionChange?: (role: SlideBoxRole | undefined) => void;
 }) {
   const [position, setPosition] = useState<
     number | { field: string; at: number } | { page: number; role: SlideBoxRole }
   >(() => (focus ? { field: focus, at: 0 } : 0));
   const [editing, setEditing] = useState<Field>();
+  const [editingVisual, setEditingVisual] = useState(false);
+  const [figurePopoverOpen, setFigurePopoverOpen] = useState(false);
+  const [figureAnchor, setFigureAnchor] = useState<HTMLDivElement | null>(null);
+  const [activeCell, setActiveCell] = useState({ row: 0, col: 0 });
+  const [activeNode, setActiveNode] = useState(0);
+  const [focusRequest, setFocusRequest] = useState(0);
+  const [draftState, setDraftState] = useState<{
+    base: SlideVisual | undefined;
+    value: SlideVisual;
+    error: string;
+  }>();
   const tools = useRef<TextTools | null>(null);
   const toolbar = useRef<HTMLDivElement>(null);
   const [gripSlot, setGripSlot] = useState<HTMLSpanElement | null>(null);
+  const narrow = useNarrowViewport();
   const values = fields(slide);
   const [citation, setCitation] = useState("");
   const [selected, setSelected] = useState<SlideBoxRole>();
   const [drag, setDrag] = useState<Drag>();
+  const savedVisual = slide.layout === "titleAndContent" ? slide.visual : undefined;
+  // Every edit and save clones the deck, so only a changed value replaces the draft.
+  const activeDraft =
+    draftState && sameValue(draftState.base, savedVisual) ? draftState : undefined;
+  if (draftState && !activeDraft) setDraftState(undefined);
+  const shownVisual = activeDraft?.value ?? savedVisual;
+  const displayVisual = shownVisual && readable(shownVisual);
+  const isEditingVisual = !readOnly && editingVisual && !!savedVisual;
+  const effectiveCitation = citationFor?.(slide) || citation || undefined;
+  const citationOf: CitationFor = (next) =>
+    citationFor?.(next) ??
+    (sameValue(next.sourceReferences, slide.sourceReferences) ? effectiveCitation : undefined);
+
+  const lastVisualToken = useRef(visualFocusToken ?? 0);
+  useEffect(() => {
+    const token = visualFocusToken ?? 0;
+    if (!token || token === lastVisualToken.current || !savedVisual) return;
+    lastVisualToken.current = token;
+    setEditing(undefined);
+    setSelected(undefined);
+    setActiveCell({ row: 0, col: 0 });
+    setActiveNode(0);
+    setEditingVisual(true);
+    setFigurePopoverOpen(savedVisual.kind === "figure");
+    setFocusRequest((n) => n + 1);
+  }, [visualFocusToken, savedVisual]);
+
+  const sheet = useRef<HTMLElement>(null);
+  const tap = useRef<HTMLButtonElement>(null);
+  const lastSheetFocus = useRef(0);
+  useLayoutEffect(() => {
+    if (focusRequest === lastSheetFocus.current) return;
+    lastSheetFocus.current = focusRequest;
+    // Start in the content, past the Remove visual and Done buttons.
+    if (narrow)
+      sheet.current
+        ?.querySelector<HTMLElement>("input:enabled,textarea:enabled,select:enabled")
+        ?.focus();
+  }, [focusRequest, narrow]);
+
+  useEffect(() => {
+    if (!isEditingVisual) return;
+    function insideVisual(target: EventTarget | null) {
+      if (!(target instanceof Element)) return false;
+      return Boolean(
+        target.closest(
+          '[data-visual-overlay],[data-visual-toolbar],[data-visual-panel],[data-visual-grip],.slide-visual-tap,.slide-frame[data-role="visual"]',
+        ),
+      );
+    }
+    function outside(e: Event) {
+      if (!insideVisual(e.target)) {
+        setEditingVisual(false);
+        setFigurePopoverOpen(false);
+      }
+    }
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside, true);
+    };
+  }, [isEditingVisual]);
+
   const preview = previewSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
   const pages = slidePresentation.layout(preview, theme, measureEquation);
   const boxes = targets(pages, values);
@@ -176,7 +285,9 @@ export function Canvas({
   // Reflow can leave this page in the deck but move the active column off it.
   // Keep its keyed frame mounted so pointer capture and keyboard focus survive.
   const follow =
-    drag?.role ?? (typeof position === "object" && "role" in position ? position.role : undefined);
+    drag?.role ??
+    (isEditingVisual ? "visual" : undefined) ??
+    (typeof position === "object" && "role" in position ? position.role : undefined);
   let index = Math.min(requested, pages.length - 1);
   if (follow && !slidePresentation.pageBoxes(pages[index]!)[follow]) {
     const candidates = pages.flatMap((p, i) => (slidePresentation.pageBoxes(p)[follow] ? [i] : []));
@@ -184,14 +295,86 @@ export function Canvas({
   }
   const page = pages[index]!;
   const rects = slidePresentation.pageBoxes(page);
-  const active =
+  const active: SlideBoxRole | undefined =
     selected ??
-    (editing === "leftHeading"
-      ? "leftColumn"
-      : editing === "rightHeading"
-        ? "rightColumn"
-        : editing);
+    (isEditingVisual
+      ? "visual"
+      : editing === "leftHeading"
+        ? "leftColumn"
+        : editing === "rightHeading"
+          ? "rightColumn"
+          : editing);
   const current = active && rects[active];
+  const visualError = activeDraft?.error ?? page.visual?.error;
+
+  const selectionCallback = useRef(onSelectionChange);
+  selectionCallback.current = onSelectionChange;
+  const prevActive = useRef<SlideBoxRole | undefined>(undefined);
+  useEffect(() => {
+    if (prevActive.current !== active) {
+      prevActive.current = active;
+      selectionCallback.current?.(active);
+    }
+  }, [active]);
+
+  function activateVisual(focusInside = false) {
+    setEditing(undefined);
+    setSelected(undefined);
+    setEditingVisual(true);
+    if (savedVisual?.kind === "figure") setFigurePopoverOpen(true);
+    if (focusInside) setFocusRequest((n) => n + 1);
+  }
+
+  /** Returns to the visual itself without opening the figure options. */
+  function focusVisual() {
+    setEditing(undefined);
+    setSelected(undefined);
+    setEditingVisual(true);
+    setFocusRequest((n) => n + 1);
+  }
+
+  function focusControl(selector: string) {
+    const control = toolbar.current?.parentElement?.querySelector<HTMLElement>(selector);
+    control?.focus();
+    return !!control;
+  }
+  const focusVisualToolbar = () =>
+    focusControl("[data-visual-toolbar] :is(button, select):enabled");
+
+  function deactivateVisual() {
+    setEditingVisual(false);
+    setFigurePopoverOpen(false);
+  }
+
+  function changeVisual(nextVisual: SlideVisual, coalesceKey?: string) {
+    if (slide.layout !== "titleAndContent") return;
+    const result = validateVisualDraft(slide, nextVisual, theme, citationOf);
+    if (!result.ok) {
+      setDraftState({ base: savedVisual, value: nextVisual, error: result.error });
+      return;
+    }
+    setDraftState(undefined);
+    update(
+      (currentSlide) =>
+        currentSlide.layout === "titleAndContent"
+          ? applyVisualToSlide(currentSlide, result.visual, theme, citationOf)
+          : currentSlide,
+      coalesceKey,
+    );
+  }
+
+  function removeVisual() {
+    setDraftState(undefined);
+    setEditingVisual(false);
+    setFigurePopoverOpen(false);
+    setSelected(undefined);
+    update((currentSlide) =>
+      currentSlide.layout === "titleAndContent"
+        ? applyVisualToSlide(currentSlide, undefined, theme)
+        : currentSlide,
+    );
+  }
+
   const frames = (Object.keys(slidePresentation.boxLimits) as SlideBoxRole[])
     .filter((role) => rects[role])
     .map((role) => (
@@ -204,13 +387,15 @@ export function Canvas({
         gripSlot={gripSlot}
         select={(on) => setSelected(on ? role : undefined)}
         preview={setDrag}
+        onActivate={role === "visual" ? () => activateVisual(true) : undefined}
         fits={(box) => {
           if (role !== "visual" || !page.visual) return true;
           if (
             page.visual.citation &&
             box.width < page.visual.width &&
-            (!citation ||
-              slidePresentation.wrapCitation(citation, box.width, page.body.label).length > 2)
+            (!effectiveCitation ||
+              slidePresentation.wrapCitation(effectiveCitation, box.width, page.body.label).length >
+                2)
           )
             return false;
           return !slidePresentation.visualArea(
@@ -263,7 +448,10 @@ export function Canvas({
           fontSize: scale(box.pointSize),
           lineHeight: box.lineHeight / box.pointSize,
         }}
-        onActive={(active) => setEditing(active ? key : undefined)}
+        onActive={(isActive) => {
+          if (isActive) deactivateVisual();
+          setEditing(isActive ? key : undefined);
+        }}
         onChange={(value, at) => {
           setPosition({ field: key, at });
           update((current) => change(current, key, value), key);
@@ -271,6 +459,60 @@ export function Canvas({
       />
     );
   });
+
+  const visualOverlay =
+    !readOnly && page.visual && displayVisual && savedVisual ? (
+      <VisualCanvasOverlay
+        area={page.visual}
+        visual={displayVisual}
+        savedVisual={readable(savedVisual)}
+        theme={theme}
+        active={isEditingVisual}
+        narrow={narrow}
+        hasError={!!visualError}
+        activeCell={activeCell}
+        activeNode={activeNode}
+        focusRequest={focusRequest}
+        onActivate={() =>
+          activateVisual(displayVisual.kind === "code" || displayVisual.kind === "maths")
+        }
+        onDeactivate={deactivateVisual}
+        onFocusCell={(row, col) => setActiveCell({ row, col })}
+        onFocusNode={(nodeIndex) => setActiveNode(nodeIndex)}
+        onChange={changeVisual}
+        onAddRow={() => {
+          if (displayVisual.kind !== "table" || displayVisual.rows.length >= 8) return;
+          const { table, nextRow } = addTableRow(displayVisual);
+          changeVisual(table);
+          setActiveCell({ row: nextRow, col: Math.min(activeCell.col, table.header.length - 1) });
+          setFocusRequest((n) => n + 1);
+        }}
+        onAddColumn={() => {
+          if (displayVisual.kind !== "table" || displayVisual.header.length >= 5) return;
+          const { table, nextCol } = addTableColumn(displayVisual);
+          changeVisual(table);
+          setActiveCell({ row: activeCell.row, col: nextCol });
+          setFocusRequest((n) => n + 1);
+        }}
+        onAddNode={() => {
+          if (displayVisual.kind !== "diagram" || displayVisual.labels.length >= 8) return;
+          const { diagram, nextIndex } = addDiagramNode(displayVisual, activeNode);
+          changeVisual(diagram);
+          setActiveNode(nextIndex);
+          setFocusRequest((n) => n + 1);
+        }}
+        onFigureAnchor={setFigureAnchor}
+        onOpenSheet={activateVisual}
+        onTabOut={focusVisualToolbar}
+        tapRef={tap}
+      />
+    ) : null;
+
+  const showVisualToolbar =
+    !readOnly && !narrow && !!displayVisual && (active === "visual" || !!visualError);
+  const showMobileSheet =
+    !readOnly && narrow && !!displayVisual && (isEditingVisual || !!visualError);
+
   return (
     <>
       <SlidePreview
@@ -286,13 +528,16 @@ export function Canvas({
                 pages,
                 index,
                 onCitation: setCitation,
+                hideVisualPicture: !narrow && !!page.visual,
                 onPage: (next) => {
                   if (editing && !boxes[next]?.has(editing)) setEditing(undefined);
+                  if (isEditingVisual && !pages[next]?.visual) deactivateVisual();
                   setPosition(next);
                 },
                 text: (
                   <>
                     {frames}
+                    {visualOverlay}
                     {text}
                     {drag && <Guides drag={drag} />}
                   </>
@@ -300,6 +545,52 @@ export function Canvas({
               }
         }
       />
+      {showMobileSheet && displayVisual && (
+        <VisualMobileSheet
+          ref={sheet}
+          visual={displayVisual}
+          deck={deck}
+          activeCell={activeCell}
+          activeNode={activeNode}
+          error={visualError}
+          hasDraft={!!activeDraft}
+          onFocusCell={(row, col) => setActiveCell({ row, col })}
+          onFocusNode={(nodeIndex) => setActiveNode(nodeIndex)}
+          onChange={changeVisual}
+          onSource={onSource}
+          onRevertDraft={() => setDraftState(undefined)}
+          onRemove={removeVisual}
+          onClose={() => {
+            tap.current?.focus();
+            deactivateVisual();
+          }}
+        />
+      )}
+      {!readOnly &&
+        !narrow &&
+        !drag &&
+        isEditingVisual &&
+        figurePopoverOpen &&
+        figureAnchor &&
+        displayVisual?.kind === "figure" && (
+          <FigureInlinePopover
+            anchor={figureAnchor}
+            deck={deck}
+            value={displayVisual}
+            error={visualError}
+            onChange={(fig, coalesceKey) => changeVisual(fig, coalesceKey)}
+            onSource={onSource}
+            onTabOut={(back) => {
+              if (!back) return focusVisualToolbar();
+              figureAnchor.focus();
+              return true;
+            }}
+            onClose={() => {
+              if (document.activeElement?.closest("[data-visual-panel]")) figureAnchor.focus();
+              setFigurePopoverOpen(false);
+            }}
+          />
+        )}
       <div
         ref={toolbar}
         onBlur={(e) => {
@@ -313,23 +604,23 @@ export function Canvas({
         }}
         onKeyDown={(e) => {
           const bar = e.currentTarget;
-          const active = tools.current;
-          if (!active) return;
+          const activeTool = tools.current;
+          if (!activeTool) return;
           if (
             e.key === "Escape" ||
             (e.key === "Tab" && e.shiftKey && e.target === bar.firstElementChild)
           ) {
             e.preventDefault();
-            active.restore();
+            activeTool.restore();
           } else if (e.key === "Tab" && !e.shiftKey && e.target === bar.lastElementChild) {
-            const next = active.editor.nextElementSibling;
+            const next = activeTool.editor.nextElementSibling;
             if (next instanceof HTMLElement && next.matches("[contenteditable]")) {
               e.preventDefault();
               next.focus();
             }
           }
         }}
-        className="row-start-3 flex h-11 items-center justify-center gap-1 text-sm text-ed-ink-2"
+        className="row-start-3 flex min-h-11 flex-wrap items-center justify-center gap-1 py-1 text-sm text-ed-ink-2"
       >
         <span className="sr-only" aria-live="polite">
           {selected &&
@@ -338,6 +629,32 @@ export function Canvas({
             `Position ${Math.round(current.x)}, ${Math.round(current.y)}. Width ${Math.round(current.width)}, height ${Math.round(current.height)} points.`}
         </span>
         <span className="contents" ref={setGripSlot} />
+        {showVisualToolbar && displayVisual && (
+          <VisualToolbar
+            visual={displayVisual}
+            activeCell={activeCell}
+            activeNode={activeNode}
+            error={visualError}
+            hasDraft={!!activeDraft}
+            onChange={changeVisual}
+            onSelectCell={(row, col, shouldFocus) => {
+              setActiveCell({ row, col });
+              if (shouldFocus) setFocusRequest((n) => n + 1);
+            }}
+            onSelectNode={(nodeIndex, shouldFocus) => {
+              setActiveNode(nodeIndex);
+              if (shouldFocus) setFocusRequest((n) => n + 1);
+            }}
+            onToggleFigurePicker={() => {
+              setEditingVisual(true);
+              setFigurePopoverOpen((open) => !open);
+            }}
+            onRevertDraft={() => setDraftState(undefined)}
+            onRemove={removeVisual}
+            onReturn={focusVisual}
+            onTabOut={() => focusControl("[data-visual-overlay] ~ [contenteditable]")}
+          />
+        )}
         {editing === "title" && slide.title === "Untitled" && (
           <span role="status">A title is required. Type to replace “Untitled”.</span>
         )}

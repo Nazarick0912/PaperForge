@@ -20,7 +20,7 @@ import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/wo
 import { Toaster } from "../../components/studio";
 import { UploadProvider } from "../../components/studio/Upload";
 import { mockUploads } from "../../tests/background-uploads";
-import { withVisual } from "./VisualDialog";
+import { withVisual } from "./visualHelpers";
 import { restoreParts, writeDeck } from "./writeDeck";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
@@ -1220,17 +1220,20 @@ it("allows confirmation of missing pages after restoring the outline", async () 
 it("keeps code and citations across undo, redo, a rewrite and a warned layout change", async () => {
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
-  click("Code");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Code" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
   const text = "\tif (x < 2) {\n\n  visit();\n}\n";
   fill("Code", text);
-  click("Insert visual");
-  expect(button("Edit visual")).toBeEnabled();
+  fireEvent.keyDown(screen.getByLabelText("Code"), { key: "Escape" });
+  expect(button("Visual")).toBeEnabled();
+  click("Undo");
   click("Undo");
   expect(button("Add visual")).toBeEnabled();
   click("Redo");
-  click("Edit visual");
+  click("Redo");
+  fireEvent.click(screen.getByRole("button", { name: "Edit code" }));
   expect(screen.getByLabelText("Code")).toHaveValue(text);
-  click("Cancel");
+  fireEvent.keyDown(screen.getByLabelText("Code"), { key: "Escape" });
   click("Layout");
   fireEvent.click(screen.getByRole("menuitem", { name: "Two columns" }));
   expect(screen.getByText(/This removes the visual/)).toBeInTheDocument();
@@ -1251,45 +1254,104 @@ it("keeps code and citations across undo, redo, a rewrite and a warned layout ch
 it("edits a table, replaces it with a hierarchy and removes the visual", async () => {
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
-  expect(button("Insert visual")).toBeDisabled();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Table" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
   fill("Header 1", "City");
   fill("Header 2", "Region");
   fill("Row 1, column 1", "A");
   click("Add row");
   click("Add column");
-  expect(button("Insert visual")).toBeEnabled();
+  expect(screen.getByLabelText("Header 3")).toBeInTheDocument();
+  expect(screen.getByLabelText("Row 3, column 1")).toBeInTheDocument();
   click("Remove column 3");
+  act(() => screen.getByLabelText("Row 3, column 1").focus());
   click("Remove row 3");
-  click("Insert visual");
-  click("Edit visual");
   expect(screen.getByLabelText("Row 1, column 1")).toHaveValue("A");
-  click("Diagram");
+  click("Visual");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Diagram" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
   fill("Structure", "hierarchy");
   fill("Label 1", "Start");
   fill("Label 2", "Move");
   fill("Label 3", "End");
+  act(() => screen.getByLabelText("Label 3").focus());
   fill("Parent of label 3", "1");
   click("Add label");
+  expect(screen.getByLabelText("Label 4")).toBeInTheDocument();
   click("Remove label 4");
+  act(() => screen.getByLabelText("Label 2").focus());
   click("Move label 2 down");
-  click("Apply changes");
-  click("Edit visual");
   expect(screen.getByLabelText("Label 2")).toHaveValue("End");
+  fireEvent.click(screen.getByLabelText("Label 2"));
   expect(screen.getByLabelText("Parent of label 2")).toHaveValue("2");
   click("Remove visual");
   expect(button("Add visual")).toBeEnabled();
 });
-it("explains unsupported formulae before insertion and accepts a fraction", async () => {
+it("explains unsupported formulae on the slide and accepts a fraction", async () => {
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
-  click("Maths");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Maths" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
   fill("LaTeX", "\\hat{x}");
   expect(screen.getByRole("alert")).toHaveTextContent("accents");
-  expect(button("Insert visual")).toBeDisabled();
   fill("LaTeX", "\\frac{x}{y}");
-  click("Insert visual");
-  click("Edit visual");
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.getByLabelText("LaTeX")).toHaveValue("\\frac{x}{y}");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({
+    visual: { kind: "maths", block: { type: "blockMath", latex: "\\frac{x}{y}" } },
+  });
+});
+
+it("keeps an invalid formula and its warning while notes are edited, saved and undone", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Maths" }));
+  fill("LaTeX", "\\hat{x}");
+  const kept = () => {
+    expect(screen.getByLabelText("LaTeX")).toHaveValue("\\hat{x}");
+    expect(screen.getByRole("alert")).toHaveTextContent(/accents.*This edit isn’t saved/);
+  };
+  fill("Speaker notes", "Explain the hat");
+  kept();
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  await waitFor(() => expect(button("Save")).toBeDisabled());
+  kept();
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({
+    speakerNotes: "Explain the hat",
+    visual: { block: { latex: "x = y" } },
+  });
+  click("Undo");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("Ask for examples");
+  kept();
+  click("Revert");
+  expect(screen.getByLabelText("LaTeX")).toHaveValue("x = y");
+});
+
+it("goes to the current visual when its type is chosen again, and Undo restores a replaced one", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Table" }));
+  fill("Header 1", "City");
+  fill("Row 1, column 1", "Ipoh");
+  act(() => screen.getByLabelText("Speaker notes").focus());
+  expect(screen.queryByRole("button", { name: "Add row" })).toBeNull();
+
+  click("Visual");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Table" }));
+  expect(screen.getByLabelText("Header 1")).toHaveValue("City");
+  expect(screen.getByLabelText("Header 1")).toHaveFocus();
+  expect(screen.getByLabelText("Row 1, column 1")).toHaveValue("Ipoh");
+  expect(button("Add row")).toBeVisible();
+
+  click("Visual");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Diagram" }));
+  expect(screen.queryByLabelText("Header 1")).toBeNull();
+  click("Undo");
+  expect(screen.getByLabelText("Header 1")).toHaveValue("City");
+  expect(screen.getByLabelText("Row 1, column 1")).toHaveValue("Ipoh");
 });
 
 it("names the slide and disables download when saved maths fails preflight", async () => {
@@ -1886,9 +1948,8 @@ it("removes stale section and deck references after a visual change", async () =
   });
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
-  click("Code");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Code" }));
   fill("Code", "draw()");
-  click("Insert visual");
   click("Save");
   await waitFor(() => expect(saved.length).toBeGreaterThan(0));
   expect(saved.at(-1)!.sourceReferences).toEqual(sourceReferences);
@@ -1959,11 +2020,10 @@ it("grows a table for a new font and undoes the theme and rectangle together", a
 });
 it("removes only the visual override when an edited table cannot grow in place", async () => {
   openTable(819, 422);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit visual" }));
+  const cell = await screen.findByLabelText("Row 1, column 1");
+  act(() => cell.focus());
   click("Add row");
   fill("Row 3, column 1", "Rain");
-  expect(button("Apply changes")).toBeEnabled();
-  click("Apply changes");
   click("Save");
   await waitFor(() => expect(saved).toHaveLength(1));
   expect(saved[0]!.sections[0]!.slides[0]!.boxes).toEqual({
@@ -1974,10 +2034,9 @@ it("removes only the visual override when an edited table cannot grow in place",
 it("undoes table growth and the section and deck reference refresh together", async () => {
   // The only slide no longer cites the source still listed on the section and deck.
   openTable(360, 170);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit visual" }));
+  const cell = await screen.findByLabelText("Row 1, column 1");
+  act(() => cell.focus());
   click("Add row");
-  fill("Row 3, column 1", "Rain");
-  click("Apply changes");
   click("Save");
   await waitFor(() => expect(saved).toHaveLength(1));
   const check = (d: SlideDeck, height: number, refs: SlideDeck["sourceReferences"]) => {

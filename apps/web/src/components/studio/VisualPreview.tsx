@@ -285,15 +285,17 @@ export function VisualPreview({
   area,
   theme,
   refs,
+  hidePicture,
 }: {
   onCitation?: (text: string) => void;
   area: Area;
   theme: SlideThemeId;
   refs: SourceReference[];
+  hidePicture?: boolean;
 }) {
   return (
     <>
-      <Picture area={area} theme={theme} />
+      {!hidePicture && <Picture area={area} theme={theme} />}
       {area.citation && (
         <Credit onCitation={onCitation} refs={refs} rect={area.citation} theme={theme} />
       )}

@@ -140,6 +140,7 @@ export function SlidePreview({
   canvas?: boolean;
   editor?: {
     onCitation?: (text: string) => void;
+    hideVisualPicture?: boolean;
     pages: SlidePage[];
     index: number;
     onPage: (index: number) => void;
@@ -172,6 +173,7 @@ export function SlidePreview({
       {page.visual && (
         <VisualPreview
           onCitation={editor?.onCitation}
+          hidePicture={editor?.hideVisualPicture}
           area={page.visual}
           refs={slide.sourceReferences}
           theme={theme}
