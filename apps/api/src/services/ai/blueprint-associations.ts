@@ -69,6 +69,7 @@ export interface SourceStructureIndex {
    */
   readonly subgroupTotalOccurrences: Map<string, number>;
   readonly entryPositionBySegmentId: Map<string, number>;
+  readonly inferredQuestions: readonly { sectionKey: string | undefined; signal: Signal }[];
 }
 
 export function questionOwnerKey(secKey: string | undefined, questionNumber: number): string {
@@ -177,6 +178,13 @@ export function buildSourceStructureIndex(
     const list = signalsBySegment.get(segId);
     if (list) list.push({ event, index: i });
     else signalsBySegment.set(segId, [{ event, index: i }]);
+  }
+
+  const inferredQuestions: { sectionKey: string | undefined; signal: Signal }[] = [];
+  let printedSection: string | undefined;
+  for (const signal of events) {
+    if (signal.kind === "section") printedSection = sectionKey(signal.text);
+    if (signal.inferred) inferredQuestions.push({ sectionKey: printedSection, signal });
   }
 
   let currentSection: string | undefined;
@@ -567,6 +575,7 @@ export function buildSourceStructureIndex(
     segmentDescendantQuestions,
     subgroupTotalOccurrences,
     entryPositionBySegmentId,
+    inferredQuestions,
   };
 }
 
@@ -737,6 +746,48 @@ function descendantAliasHasExclusiveOwner(
   return true;
 }
 
+/** Questions known only from their neighbours have no mark or total to reveal that a model dropped them. */
+function droppedQuestions(
+  { documentId, inferredQuestions, sections: sourceSections }: SourceStructureIndex,
+  sections: readonly ProviderConvertedSectionMeta[],
+): ExamBlueprintExtractionIssue[] {
+  const dropped = new Map<string | undefined, Signal[]>();
+  for (const { sectionKey: key, signal } of inferredQuestions) {
+    const number = parseTopLevelPrintedQuestionNumber(signal.text);
+    const recovered = sections.some((section) => {
+      const title = sectionKey(section.title);
+      return (
+        (title === key || !sourceSections.has(title)) &&
+        section.items.some(({ printedLabel, labelAlias, evidenceAliases }) => {
+          const claimed = parseTopLevelPrintedQuestionNumber(printedLabel);
+          return claimed === undefined
+            ? [labelAlias, ...evidenceAliases].some(
+                (alias) => alias?.segmentId.toLowerCase() === signal.segmentId.toLowerCase(),
+              )
+            : claimed === number;
+        })
+      );
+    });
+    if (!recovered) dropped.set(key, [...(dropped.get(key) ?? []), signal]);
+  }
+  return Array.from(dropped, ([key, signals]) => {
+    const [first] = signals;
+    const numbers = signals.map(({ text }) => String(Number.parseInt(text, 10)));
+    const target = sections.find(({ title }) => sectionKey(title) === key);
+    return {
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      ...(target ? { targetId: target.id } : {}),
+      message:
+        numbers.length > 1
+          ? `Questions ${new Intl.ListFormat("en").format(numbers)} are printed in the paper but missing here. Add them, or confirm they are not questions.`
+          : `Question ${numbers[0]} is printed in the paper but missing here. Add it, or confirm it is not a question.`,
+      sourceReference: { documentId, segmentId: first!.segmentId },
+      ...(first!.excerpt ? { evidenceText: first!.excerpt } : {}),
+    };
+  });
+}
+
 /**
  * Verifies source-to-candidate associations for AI-converted sections, top-level groups,
  * and subgroup stated totals.
@@ -763,6 +814,14 @@ export function verifyProviderGroupAssociations(
   const acceptedStatedTotalLinksById = new Map<string, ProviderStatedTotalLink[]>();
 
   const hasObservedGroupTotals = observations.totals.some((total) => total.scope === "group");
+  // A rule printed above the first section covers every section, so any of them may cite it.
+  const paperRuleSegmentIds = new Set(
+    [...observations.rules, ...observations.constraints]
+      .filter(({ section }) => section === undefined)
+      .flatMap(({ signal }) =>
+        (signal.fragments ?? [signal]).map((part) => part.segmentId.toLowerCase()),
+      ),
+  );
 
   const candidateSectionKeyCounts = new Map<string | undefined, number>();
   for (const section of sections) {
@@ -799,19 +858,18 @@ export function verifyProviderGroupAssociations(
     const secKey = sectionKey(section.title);
     const keyCount = candidateSectionKeyCounts.get(secKey) ?? 0;
     const sectionExistsInSource = sourceIndex.sections.has(secKey);
-    const hasCrossSectionAlias = section.evidenceAliases.some((alias) =>
-      aliasBelongsExclusivelyToOtherSection(sourceIndex, alias, secKey),
+    const badAlias = section.evidenceAliases.find(
+      (alias) =>
+        !paperRuleSegmentIds.has(alias.segmentId.toLowerCase()) &&
+        aliasBelongsExclusivelyToOtherSection(sourceIndex, alias, secKey),
     );
     const sectionOwned =
       keyCount === 1 &&
-      !hasCrossSectionAlias &&
+      !badAlias &&
       ((secKey !== undefined && sectionExistsInSource) ||
         (secKey === undefined && !sourceIndex.hasNamedSections && sections.length === 1));
 
-    if (hasCrossSectionAlias && secKey !== undefined && sectionExistsInSource) {
-      const badAlias = section.evidenceAliases.find((alias) =>
-        aliasBelongsExclusivelyToOtherSection(sourceIndex, alias, secKey),
-      );
+    if (badAlias && secKey !== undefined && sectionExistsInSource) {
       blockIssue(
         section.id,
         "Verify this section. Some of it comes from a different section of the paper.",
@@ -1292,6 +1350,8 @@ export function verifyProviderGroupAssociations(
       }
     }
   }
+
+  issues.push(...droppedQuestions(sourceIndex, sections));
 
   return {
     verifiedGroupLabels,

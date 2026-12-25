@@ -1,6 +1,7 @@
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionIssueCodeSchema,
+  ExtractionWarningCodeSchema,
   parseMarkUnits,
   type ExamAnsweringPolicy,
   type ExamBlueprintCandidate,
@@ -421,6 +422,15 @@ const technicalTerm = new RegExp(
     ")\\b",
   "gi",
 );
+const plainWarningNames: Record<z.infer<typeof ExtractionWarningCodeSchema>, string> = {
+  LAYOUT_UNCERTAIN: "uncertain layout",
+  OMITTED_VISUAL_CONTENT: "unread pictures",
+  UNREADABLE_CONTENT: "unreadable text",
+  NO_USABLE_TEXT: "no readable text",
+  PROVENANCE_UNAVAILABLE: "unknown text position",
+  OTHER_LIMITATION: "a reading problem",
+};
+const warningCode = new RegExp(`\\b(?:${ExtractionWarningCodeSchema.options.join("|")})\\b`, "gi");
 const PLAIN_FINDINGS: Partial<Record<ExamBlueprintExtractionIssueCode, string>> = {
   MISSING_MARKS: "Check the marks here. Some could not be read from the paper.",
   INVALID_MARKS: "Check the marks here. They could not be read clearly.",
@@ -636,10 +646,17 @@ export function convertGeminiBlueprintResponse(
     return resolved;
   }
 
-  /** Lecturers read these notes, so one that names internals becomes a plain message. */
+  /** Lecturers read these notes. Warning codes are put in words, other internals get a plain message. */
   function plainNote(note: string, code: ExamBlueprintExtractionIssueCode, path: AnswerPath) {
-    const terms = note.match(technicalTerm);
-    if (!terms) return note;
+    const plain = note
+      .replace(
+        warningCode,
+        (code) => plainWarningNames[code.toUpperCase() as keyof typeof plainWarningNames],
+      )
+      .replace(/^[a-z]/, (letter) => letter.toUpperCase());
+    const technical = plain.match(technicalTerm) ?? [];
+    const terms = [...(note.match(warningCode) ?? []), ...technical];
+    if (!terms.length) return note;
     rewordedNotes.push({
       field: path.join("."),
       code: "technical-wording",
@@ -647,7 +664,9 @@ export function convertGeminiBlueprintResponse(
         (term) => !/^[er]\d+$/i.test(term) || plan.aliases.has(term),
       ),
     });
-    return PLAIN_FINDINGS[code] ?? "Check this part against the paper.";
+    return technical.length
+      ? (PLAIN_FINDINGS[code] ?? "Check this part against the paper.")
+      : plain;
   }
 
   /** Returns null for an unsupported quotation, so the caller cannot use it as evidence. */

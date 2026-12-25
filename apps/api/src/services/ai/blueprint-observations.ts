@@ -60,6 +60,7 @@ export function observeStructuralEvidence(
   const numbers: Observations["numbers"] = new Map();
   const constraints: Observations["constraints"] = [];
   const rules: Observations["rules"] = [];
+  const numberingGaps = new Map<string | undefined, Signal[]>();
   let started = false;
 
   const registerOnly = !events.some((e) => e.kind === "label" && /\d/.test(e.text));
@@ -141,13 +142,7 @@ export function observeStructuralEvidence(
       if (!digits) continue;
       const n = Number(digits[0]);
       if (previous !== undefined && n > previous + 1)
-        issues.push(
-          problem(
-            evidence.documentId,
-            event,
-            "Question numbering is incomplete or out of sequence.",
-          ),
-        );
+        numberingGaps.set(section, [...(numberingGaps.get(section) ?? []), event]);
       const sequence = numbers.get(section) ?? [];
       if (n !== question || !text.includes("(")) sequence.push(n);
       numbers.set(section, sequence);
@@ -189,6 +184,19 @@ export function observeStructuralEvidence(
       });
     }
   }
+  for (const [first, ...more] of numberingGaps.values()) {
+    const places = [first!, ...more].map(({ text }) => String(Number(text.match(/\d+/)![0])));
+    issues.push(
+      problem(
+        evidence.documentId,
+        first!,
+        "Question numbering is incomplete or out of sequence." +
+          (more.length
+            ? ` Check the numbers before Questions ${new Intl.ListFormat("en").format(places)}.`
+            : ""),
+      ),
+    );
+  }
   return { issues, totals, numbers, constraints, rules, headings };
 }
 
@@ -227,6 +235,8 @@ function enforceConstraints(
 
 export const ANSWERING_RULE_MISMATCH =
   "Set the answering rule again. The one read for this section is not the printed one.";
+export const ANSWERING_RULE_CONFLICT =
+  "Set the answering rule. The paper says to answer all questions, but this section prints a different rule.";
 export const QUESTION_COUNT_MISMATCH = "Printed question count differs from the recovered section.";
 
 export function followsRule(
@@ -249,6 +259,9 @@ function enforceRules(
 ) {
   const documentId = candidate.structuralSourceReferences[0]!.documentId;
   const ruled = new Set(rules.map((r) => r.section));
+  const answerAll = rules.some(
+    ({ section, rule }) => section === undefined && rule?.mode === "all",
+  );
   for (const { section, rule, signal } of rules) {
     if (!rule) continue;
     const evidence = {
@@ -266,10 +279,12 @@ function enforceRules(
         : candidate.sections.filter((part) => !headings.has(sectionKey(part.title)));
     const shared = section === undefined && rule.mode === "choose" && owners.length > 1;
     for (const part of owners) {
-      if (
-        !part.answeringPolicy ||
-        (!shared && followsRule(rule, part.answeringPolicy, part.items.length))
-      )
+      if (!part.answeringPolicy) continue;
+      const conflict =
+        answerAll &&
+        section !== undefined &&
+        !followsRule(rule, { mode: "all" }, part.items.length);
+      if (!conflict && !shared && followsRule(rule, part.answeringPolicy, part.items.length))
         continue;
       delete part.answeringPolicy;
       delete part.instructions;
@@ -277,7 +292,7 @@ function enforceRules(
         code: "INVALID_CHOICE_RULE",
         severity: "blocking",
         targetId: part.id,
-        message: ANSWERING_RULE_MISMATCH,
+        message: conflict ? ANSWERING_RULE_CONFLICT : ANSWERING_RULE_MISMATCH,
         ...evidence,
       });
     }

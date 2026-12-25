@@ -20,6 +20,7 @@ import {
   prepareStructuralEvidence,
   prepareSupplementalStructuralEvidence,
   supplementalEntryMatchesExcerpt,
+  warningNote,
   type StructuralEntry,
   type StructuralEvidence,
   type SupplementalStructuralEntry,
@@ -482,8 +483,9 @@ export function buildGeminiBlueprintPrompt(
     const location = projectLocation(undefined, warning.locator);
     return {
       index,
-      code: warning.code,
-      message: warning.message,
+      ...(compatibleEntryLimit === undefined
+        ? { code: warning.code, message: warning.message }
+        : { message: warningNote(warning)("") }),
       ...(location ? { location } : {}),
     };
   });

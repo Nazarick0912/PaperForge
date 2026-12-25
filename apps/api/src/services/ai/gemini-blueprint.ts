@@ -592,6 +592,7 @@ const COMPATIBLE_RULES = [
   `Keep each title within ${limits.maxTitleChars} characters, instructions within ${limits.maxInstructionsChars}, message and note within ${limits.maxMessageChars}, excerpt and labelExcerpt within ${limits.maxExcerptChars}, printedLabel within ${limits.maxLabelChars} and marksText within ${limits.maxMarksTextChars}. List at most ${limits.maxAliasesPerEntity} evidenceAliases for one section or item.`,
   "A sameAs reference repeats the uncertainty or limitations of the named entry. Apply them to this entry too.",
   "Write each message and note for a lecturer. Name the question, section or page. Never mention evidence aliases, field names or this schema in them.",
+  "The lecturer already sees every sourceWarnings entry and each entry's uncertainty and limitations. Do not repeat them in uncertainties. Report only a problem with a named question, section or total.",
 ].join("\n");
 
 function logOutput(
