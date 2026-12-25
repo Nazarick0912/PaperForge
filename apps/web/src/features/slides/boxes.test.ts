@@ -78,8 +78,9 @@ it("never leaves a fractional edge outside the schema after moving, resizing or 
         }
       : {
           ...base,
-          layout: "titleAndContent",
-          body,
+          ...(["statement", "explanation"].includes(role)
+            ? { layout: "callout", statement: "Day one", explanation: body }
+            : { layout: "titleAndContent", body }),
           visual: { kind: "table", header: ["A", "B"], rows: [["C", "D"]] },
         };
     for (const handle of handles)

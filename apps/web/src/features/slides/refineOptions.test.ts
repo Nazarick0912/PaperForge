@@ -28,13 +28,22 @@ const diagram = (structure: SlideDiagram["structure"], labels = ["A", "B", "C"])
 });
 
 it("offers only conversions that the slide text can support", () => {
-  expect(offered(points).labels).toEqual(["Turn into a table"]);
+  expect(offered(points).labels).toEqual(["Turn into a table", "Turn into a chart"]);
   expect(offered(list(["Draft", "Review"], "orderedList")).labels).toEqual([
     "Turn into a table",
     "Turn into a diagram",
   ]);
   expect(offered(list(["Draft then review then publish"])).labels).toEqual(["Turn into a diagram"]);
   expect(offered(list(["Colours vary"])).labels).toEqual([]);
+  expect(offered(list(["Trials began in 1998", "The method was adopted in 2004"])).labels).toEqual([
+    "Turn into a table",
+    "Turn into a chart",
+    "Turn into a timeline",
+  ]);
+  expect(offered(list(["Node A connects to node B"])).labels).toEqual(["Turn into a network"]);
+  expect(offered(list(["A queue holds nodes, whereas a stack holds a path"])).labels).toContain(
+    "Turn into a comparison",
+  );
 });
 
 it("points at the visual instead of replacing it when the text is selected", () => {
@@ -60,9 +69,56 @@ it.each<[string, SlideVisual, string[]]>([
     ["Diagram", "Bullet points", "Simplify"],
   ],
   ["table", { kind: "table", header: ["Step", "Task"], rows: [["", ""]] }, []],
-  ["diagram", diagram("process"), ["Table", "Bullet points", "Hierarchy", "Cycle", "Simplify"]],
-  ["diagram", diagram("cycle"), ["Table", "Bullet points", "Process", "Hierarchy", "Simplify"]],
-  ["diagram", diagram("process", ["A", "B"]), ["Bullet points", "Hierarchy"]],
+  [
+    "table",
+    {
+      kind: "table",
+      header: ["Colour", "Count"],
+      rows: [
+        ["Red", "12"],
+        ["Blue", "about 14"],
+      ],
+    },
+    ["Diagram", "Bullet points", "Simplify"],
+  ],
+  [
+    "table",
+    {
+      kind: "table",
+      header: ["Colour", "Count"],
+      rows: [
+        ["Red", "12"],
+        ["Blue", "~14"],
+      ],
+    },
+    ["Chart", "Diagram", "Bullet points", "Simplify"],
+  ],
+  [
+    "chart",
+    {
+      kind: "chart",
+      chartType: "bar",
+      categories: ["Red", "Blue", "Green"],
+      series: [{ name: "Count", values: [12, 14, 9] }],
+    },
+    ["Table", "Bullet points", "Simplify"],
+  ],
+  [
+    "diagram",
+    diagram("process"),
+    ["Table", "Bullet points", "Hierarchy", "Cycle", "Network", "Timeline", "Simplify"],
+  ],
+  [
+    "diagram",
+    diagram("cycle"),
+    ["Table", "Bullet points", "Process", "Hierarchy", "Network", "Simplify"],
+  ],
+  [
+    "diagram",
+    diagram("network", ["A", "B", "C", "D"]),
+    ["Table", "Bullet points", "Process", "Hierarchy", "Cycle", "Comparison", "Simplify"],
+  ],
+  ["diagram", diagram("process", ["A", "B"]), ["Bullet points", "Hierarchy", "Timeline"]],
   [
     "code",
     { kind: "code", block: { type: "codeBlock", text: "a()\nb()" } },

@@ -870,6 +870,17 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(screen.getByRole("button", { name: "Visual" })).toBeEnabled();
+
+    // A layout without room for the figure releases the citation too.
+    fireEvent.click(screen.getByRole("button", { name: "Layout" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Section" }));
+    fireEvent.click(screen.getByRole("button", { name: "Change layout" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(3));
+    expect(saved[2]!.sections[0]!.slides[0]).toMatchObject({
+      layout: "sectionDivider",
+      sourceReferences: [{ documentId: docA, segmentId: segA }],
+    });
   });
 
   it.each(["the Visual menu", "Replace figure"])(

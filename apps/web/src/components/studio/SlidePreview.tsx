@@ -22,12 +22,11 @@ const scaled = (points: number) => `${(100 * points) / width}cqw`;
 function PreviewText({ area, paragraph }: { area: SlideTextArea; paragraph: SlideParagraph }) {
   const { lines, list, indent } = paragraph;
   const title = area.role === "title" || area.role === "continuation";
+  const bold = title || area.role === "statement" || paragraph.heading;
   const Tag = list ? "li" : title ? "h3" : paragraph.heading ? "h4" : "p";
   return (
     <Tag
-      className={
-        "absolute m-0 whitespace-pre " + (title || paragraph.heading ? "font-bold" : "font-normal")
-      }
+      className={"absolute m-0 whitespace-pre " + (bold ? "font-bold" : "font-normal")}
       style={{
         left: horizontal(area.x + indent),
         top: vertical(paragraph.y),
@@ -185,10 +184,9 @@ export function SlidePreview({
           <div
             key={area.role}
             style={{
-              fontFamily:
-                area.role === "title" || area.role === "continuation"
-                  ? page.heading.family
-                  : undefined,
+              fontFamily: ["title", "continuation", "statement"].includes(area.role)
+                ? page.heading.family
+                : undefined,
             }}
           >
             {groupListItems(area.paragraphs).map((group, index) => {

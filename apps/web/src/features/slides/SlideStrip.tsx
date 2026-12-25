@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
+  layoutHoldsVisual,
   SlideSchema,
+  slideVisual,
   type SlideBoxRole,
   type SlideThemeId,
   type SourceReference,
@@ -75,7 +77,12 @@ export function SlideStrip({
         ),
     );
   const canonical = SlideSchema.safeParse(previewSlide(slide));
-  const summary = slide.layout === "titleAndContent" ? plain(slide.body) : slide.subtitle;
+  const summary =
+    slide.layout === "titleAndContent"
+      ? plain(slide.body)
+      : slide.layout === "callout"
+        ? plain(slide.explanation ?? "")
+        : slide.subtitle;
   const [checked, setChecked] = useState<{ key: string; available: boolean; error?: string }>();
   const [requested, setRequested] = useState<string>();
   const [wordingAttempt, retryWording] = useState(0);
@@ -116,7 +123,7 @@ export function SlideStrip({
   ) : !canonical.success ? (
     "This slide has missing or invalid content. Check the title and text before refining."
   ) : undefined;
-  const visual = slide.layout === "titleAndContent" ? slide.visual : undefined;
+  const visual = slideVisual(slide);
   const selection = selectedRole === "visual" && visual ? "visual" : "text";
   const canImprove = summary?.trim() && summary.trim().length <= 1200;
   return (
@@ -163,6 +170,8 @@ export function SlideStrip({
                         );
                         if (slide.layout === "titleAndContent")
                           return { ...slide, body: literal(answer.summary) };
+                        if (slide.layout === "callout")
+                          return { ...slide, explanation: literal(answer.summary) };
                         return { ...slide, subtitle: answer.summary };
                       }, "Improved wording");
                     }
@@ -192,16 +201,16 @@ export function SlideStrip({
                     );
                   if (slide.boxes) next.boxes = slide.boxes;
                   else delete next.boxes;
-                  if (refine && next.layout === "titleAndContent") {
+                  if (refine && layoutHoldsVisual(next.layout)) {
                     // The server keeps the visual unless the request asked to change it. The
                     // editor fits the old rectangle to a new visual, or drops it with the visual.
                     const changed = editableSlide(next);
-                    return next.visual ? changed : withBox(changed, "visual");
+                    return slideVisual(next) ? changed : withBox(changed, "visual");
                   }
                   if (visual) {
-                    if (next.layout !== "titleAndContent")
+                    if (next.layout === "title" || next.layout === "sectionDivider")
                       throw new Error(
-                        "The rewrite would remove your visual. Try keeping the content layout.",
+                        "The rewrite would remove your visual. Try keeping the same layout.",
                       );
                     return editableSlide({
                       ...next,

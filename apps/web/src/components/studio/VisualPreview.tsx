@@ -1,6 +1,7 @@
-import { useEffect, useId, useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import katex from "katex";
 import {
+  chartLayout,
   slidePresentation,
   tableLayout,
   diagramLayout,
@@ -12,12 +13,9 @@ import {
 } from "@paperforge/shared";
 import { requestSource } from "../../lib/api/sources";
 import { SourceFigure } from "./SourceFigure";
+import { box, ChartPicture, DiagramLines, pt } from "./DrawnVisual";
 
 type Area = NonNullable<SlidePage["visual"]>;
-const pt = (n: number) => n / 9.6 + "cqw";
-function box({ x, y, width, height }: VisualRect): CSSProperties {
-  return { position: "absolute", left: pt(x), top: pt(y), width: pt(width), height: pt(height) };
-}
 export function measureEquation({ block }: SlideMaths) {
   return slidePresentation.readEquation(block.latex, katex.renderToString, (xml) =>
     new DOMParser()
@@ -127,7 +125,6 @@ function Credit({
 }
 
 function Picture({ area, theme }: { area: Area; theme: SlideThemeId }) {
-  const id = useId();
   const { visual, size } = area;
   const { accent, tint, background, foreground, body } = slidePresentation.themes[theme];
   const centered: CSSProperties = {
@@ -216,48 +213,20 @@ function Picture({ area, theme }: { area: Area; theme: SlideThemeId }) {
         </table>
       );
     }
+    case "chart":
+      return (
+        <ChartPicture
+          chart={visual}
+          layout={chartLayout(visual, area, body.label)!}
+          theme={theme}
+        />
+      );
     case "diagram": {
-      const { boxes } = diagramLayout(visual, area, body.label)!;
-      const both = visual.structure === "cycle" && boxes.length === 2;
-      const marker = "url(#" + id + ")";
+      const layout = diagramLayout(visual, area, body.label)!;
       return (
         <>
-          <svg
-            aria-hidden
-            className="pointer-events-none absolute inset-0 size-full"
-            viewBox="0 0 960 540"
-          >
-            <defs>
-              <marker
-                id={id}
-                markerWidth="5"
-                markerHeight="5"
-                refX="5"
-                refY="2.5"
-                orient="auto-start-reverse"
-              >
-                <path d="M0 0 L5 2.5 L0 5Z" fill={accent} />
-              </marker>
-            </defs>
-            {visual.links.map(({ from, to }, i) => {
-              if (both && i) return null;
-              const { x1, y1, x2, y2 } = slidePresentation.connection(boxes[from]!, boxes[to]!);
-              return (
-                <line
-                  key={i}
-                  x1={x1}
-                  x2={x2}
-                  y1={y1}
-                  y2={y2}
-                  stroke={accent}
-                  strokeWidth={3}
-                  markerEnd={marker}
-                  markerStart={both ? marker : undefined}
-                />
-              );
-            })}
-          </svg>
-          {boxes.map((rect, i) => (
+          <DiagramLines diagram={visual} layout={layout} theme={theme} />
+          {layout.boxes.map((rect, i) => (
             <div
               key={i}
               style={{

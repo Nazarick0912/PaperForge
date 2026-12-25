@@ -253,6 +253,11 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
             report(field, "needs text in " + name + " and each list item");
         }
         if (slide.layout === "titleAndContent") body("body", slide.body, "the slide body");
+        if (slide.layout === "callout") {
+          if (!slide.statement.trim()) report("statement", "needs a callout statement");
+          if (slide.explanation !== undefined)
+            body("explanation", slide.explanation, "the explanation");
+        }
         if (slide.layout === "twoColumn") {
           for (const side of ["left", "right"] as const) {
             const column = slide[side === "left" ? "leftColumn" : "rightColumn"];

@@ -155,7 +155,14 @@ export async function downloadSlideDeck(id: string, signal: AbortSignal) {
 /** What is selected on the slide and how to change it. Without an action the server reads the request. */
 export interface SlideRefinement {
   selection: "text" | "visual";
-  action?: "to-table" | "to-diagram" | "diagram-style" | "to-text" | "simplify-visual" | "custom";
+  action?:
+    | "to-table"
+    | "to-chart"
+    | "to-diagram"
+    | "diagram-style"
+    | "to-text"
+    | "simplify-visual"
+    | "custom";
   diagramStructure?: SlideDiagram["structure"];
 }
 

@@ -1,4 +1,10 @@
-import type { Slide, SlideContent, SlideDiagram, SlideVisual } from "@paperforge/shared";
+import {
+  slideVisual,
+  type Slide,
+  type SlideContent,
+  type SlideDiagram,
+  type SlideVisual,
+} from "@paperforge/shared";
 import type { SlideRefinement } from "../../lib/api/slides";
 
 export type RefineSelection = SlideRefinement["selection"];
@@ -17,6 +23,7 @@ export interface RefineMenu {
 
 const subjects: Record<SlideVisual["kind"], string> = {
   table: "table",
+  chart: "chart",
   diagram: "diagram",
   code: "code",
   maths: "formula",
@@ -26,6 +33,9 @@ const structures: Record<SlideDiagram["structure"], string> = {
   process: "Process",
   hierarchy: "Hierarchy",
   cycle: "Cycle",
+  network: "Network",
+  timeline: "Timeline",
+  comparison: "Comparison",
 };
 // Words that suggest an order or a parent and its parts. The server still checks the source.
 const connected =
@@ -39,23 +49,38 @@ function bodyLines(body: SlideContent) {
   );
 }
 
+// Each needs its own kind of evidence, so it is only offered when the wording points to it.
+const relations =
+  /\b(?:connect(?:s|ed)?|link(?:s|ed)?|sends?|calls?|depends? on|routes?|nodes?|edges?|weights?|network)\b/iu;
+const contrasts = /\b(?:whereas|while|unlike|compared|versus|vs|in contrast)\b/iu;
+const dated = /\b(?:1\d|20)\d{2}\b/u;
+
+function slideLines(slide: Slide): string[] {
+  if (slide.layout === "titleAndContent") return bodyLines(slide.body);
+  if (slide.layout === "callout" && slide.explanation) return bodyLines(slide.explanation);
+  return [];
+}
+
 function textConversions(slide: Slide): RefineChoice[] {
-  if (slide.layout !== "titleAndContent" || slide.visual) return [];
-  const lines = bodyLines(slide.body).filter((line) => line.trim());
-  const ordered = slide.body.blocks.some((b) => b.type === "orderedList" && b.items.length > 1);
+  if (slideVisual(slide)) return [];
+  const lines = slideLines(slide).filter((line) => line.trim());
+  const content = slide.layout === "callout" ? slide.explanation : undefined;
+  const { blocks } = slide.layout === "titleAndContent" ? slide.body : (content ?? { blocks: [] });
+  const ordered = blocks.some((b) => b.type === "orderedList" && b.items.length > 1);
+  const count = (pattern: RegExp) => lines.filter((line) => pattern.test(line)).length;
   const choices: RefineChoice[] = [];
-  if (lines.length > 1)
-    choices.push({
-      label: "Turn into a table",
-      instruction: "Turn into a table",
-      refine: { selection: "text", action: "to-table" },
-    });
-  if (ordered || lines.some((line) => connected.test(line)))
-    choices.push({
-      label: "Turn into a diagram",
-      instruction: "Turn into a diagram",
-      refine: { selection: "text", action: "to-diagram" },
-    });
+  function offer(name: string, refine: Omit<SlideRefinement, "selection">) {
+    const label = "Turn into a " + name;
+    choices.push({ label, instruction: label, refine: { selection: "text", ...refine } });
+  }
+  if (lines.length > 1) offer("table", { action: "to-table" });
+  if (count(/\d/u) > 1) offer("chart", { action: "to-chart" });
+  if (ordered || count(connected)) offer("diagram", { action: "to-diagram" });
+  const diagram = (diagramStructure: SlideDiagram["structure"]) =>
+    offer(diagramStructure, { action: "to-diagram", diagramStructure });
+  if (count(dated) > 1) diagram("timeline");
+  if (count(relations)) diagram("network");
+  if (count(contrasts)) diagram("comparison");
   return choices;
 }
 
@@ -67,6 +92,7 @@ function visualChoice(label: string, refine: Omit<SlideRefinement, "selection">,
 function visualTargets(visual: SlideVisual) {
   const table = visualChoice("Table", { action: "to-table" }, "Change to a table");
   const diagram = visualChoice("Diagram", { action: "to-diagram" }, "Change to a diagram");
+  const chart = visualChoice("Chart", { action: "to-chart" }, "Change to a chart");
   const bullets = visualChoice("Bullet points", { action: "to-text" }, "Change to bullet points");
   switch (visual.kind) {
     case "table": {
@@ -74,13 +100,21 @@ function visualTargets(visual: SlideVisual) {
       const names = visual.rows.map(([name = ""]) => name.trim());
       const labels = new Set(names.filter((name) => name && name.length <= 40));
       const filled = visual.rows.flat().some((cell) => cell.trim());
+      const distinct = names.length > 1 && labels.size === names.length;
+      const plotted = visual.header.some(
+        (_, column) =>
+          column > 0 && visual.rows.every((row) => /^[^\d\p{L}]*\d/u.test(row[column] ?? "")),
+      );
       return [
-        ...(names.length > 1 && labels.size === names.length ? [diagram] : []),
+        ...(distinct && plotted ? [chart] : []),
+        ...(distinct ? [diagram] : []),
         ...(filled ? [bullets] : []),
       ];
     }
     case "diagram":
       return [...(visual.labels.length > 2 ? [table] : []), bullets];
+    case "chart":
+      return [table, bullets];
     case "code":
     case "maths":
       return [bullets];
@@ -95,6 +129,8 @@ function canSimplify(visual: SlideVisual) {
       return visual.rows.length > 1 || visual.header.length > 2;
     case "diagram":
       return visual.labels.length > 2;
+    case "chart":
+      return visual.categories.length > 2 || visual.series.length > 1;
     case "code":
       return visual.block.text.split("\n").filter((line) => line.trim()).length > 1;
     case "maths":
@@ -103,8 +139,24 @@ function canSimplify(visual: SlideVisual) {
   }
 }
 
+/** Whether a diagram could plausibly take another style. The server checks the source. */
+function suitsStyle({ structure, labels }: SlideDiagram, style: SlideDiagram["structure"]) {
+  switch (style) {
+    case "process":
+    case "hierarchy":
+      return true;
+    case "cycle":
+    case "network":
+      return labels.length > 2;
+    case "timeline":
+      return structure === "process" || labels.every((label) => /\d/u.test(label));
+    case "comparison":
+      return labels.length > 2 && labels.length % 2 === 0;
+  }
+}
+
 export function refineMenu(slide: Slide, selection: RefineSelection): RefineMenu {
-  const visual = slide.layout === "titleAndContent" ? slide.visual : undefined;
+  const visual = slideVisual(slide);
   if (selection === "text" || !visual) {
     const choices = textConversions(slide);
     return {
@@ -117,9 +169,7 @@ export function refineMenu(slide: Slide, selection: RefineSelection): RefineMenu
   const styles =
     visual.kind === "diagram"
       ? (Object.keys(structures) as SlideDiagram["structure"][])
-          .filter(
-            (key) => key !== visual.structure && (key !== "cycle" || visual.labels.length > 2),
-          )
+          .filter((key) => key !== visual.structure && suitsStyle(visual, key))
           .map((diagramStructure) =>
             visualChoice(
               structures[diagramStructure],

@@ -9,6 +9,7 @@ import { useLocation, useParams, useSearchParams } from "react-router";
 import {
   ArrowLeft,
   ArrowRight,
+  ChartColumn,
   Check,
   ChevronDown,
   Code2,
@@ -26,6 +27,7 @@ import {
 import {
   MAX_DECK_SLIDES,
   slidePresentation,
+  slideVisual,
   type SlideLayoutKind,
   type SlideVisual,
 } from "@paperforge/shared";
@@ -49,7 +51,7 @@ import {
 } from "../../lib/workspace";
 import { Citation } from "../../components/studio/Citation";
 import { Canvas } from "./Canvas";
-import { changeLayout, moveSlide, positions, previewSlide } from "./deck";
+import { changeLayout, holdsVisual, moveSlide, positions, previewSlide } from "./deck";
 import { Filmstrip } from "./Filmstrip";
 import { FooterMenu, LayoutMenu, Themes } from "./Tools";
 import { SlideStrip } from "./SlideStrip";
@@ -60,6 +62,18 @@ function refreshReferences(deck: SlidesDoc) {
   for (const section of deck.sections)
     section.sourceReferences = unique(section.slides.flatMap((slide) => slide.sourceReferences));
   deck.sourceReferences = unique(deck.sections.flatMap((section) => section.sourceReferences));
+}
+
+/** What changing to a title or section layout takes off the slide. */
+function removedContent(slide: SlideDoc) {
+  const content = {
+    twoColumn: "both columns and their headings",
+    titleAndContent: "the slide body",
+    callout: "the statement and its explanation",
+  };
+  return holdsVisual(slide)
+    ? `This removes ${content[slide.layout]}${slide.visual ? ", and the visual" : ""}. `
+    : null;
 }
 
 export function SlidesEditor() {
@@ -121,8 +135,8 @@ function Studio({ id }: { id: string }) {
         if (!found) return;
         const next = change(found.slide);
         d.sections[found.s]!.slides[found.i] = next;
-        const before = found.slide.layout === "titleAndContent" && found.slide.visual;
-        const after = next.layout === "titleAndContent" && next.visual;
+        const before = slideVisual(found.slide);
+        const after = slideVisual(next);
         if ((before || after) && before !== after) refreshReferences(d);
       },
       { coalesceKey: field && slideId + field },
@@ -281,17 +295,16 @@ function Studio({ id }: { id: string }) {
     );
   };
   const locked = busy || !!value;
-  const hasVisual = slide.layout === "titleAndContent" && !!slide.visual;
-  const currentVisualKind = slide.layout === "titleAndContent" ? slide.visual?.kind : undefined;
+  const currentVisual = slideVisual(slide);
+  const hasVisual = !!currentVisual;
+  const currentVisualKind = currentVisual?.kind;
   const removesContent = layout === "title" || layout === "sectionDivider";
   const full = rows.length >= MAX_DECK_SLIDES;
   const pickingFigure = pickingFigureSlide === slide.id;
   const theme = deck.theme;
   function insertVisual(visual: SlideVisual) {
     updateSlide((current) =>
-      current.layout === "titleAndContent"
-        ? applyVisualToSlide(current, visual, theme, credits.citation)
-        : current,
+      holdsVisual(current) ? applyVisualToSlide(current, visual, theme, credits.citation) : current,
     );
     setVisualFocusToken((n) => n + 1);
   }
@@ -305,9 +318,7 @@ function Studio({ id }: { id: string }) {
   function removeVisual() {
     setPickingFigureSlide(undefined);
     updateSlide((current) =>
-      current.layout === "titleAndContent"
-        ? applyVisualToSlide(current, undefined, theme)
-        : current,
+      holdsVisual(current) ? applyVisualToSlide(current, undefined, theme) : current,
     );
   }
   return (
@@ -445,15 +456,14 @@ function Studio({ id }: { id: string }) {
           }
           onChoose={(kind) => {
             if (
-              ((hasVisual || slide.boxes) && kind !== slide.layout) ||
-              ((kind === "title" || kind === "sectionDivider") &&
-                (slide.layout === "twoColumn" || slide.layout === "titleAndContent"))
+              (slide.boxes && kind !== slide.layout) ||
+              ((kind === "title" || kind === "sectionDivider") && holdsVisual(slide))
             )
               setLayout(kind);
             else updateSlide((current) => changeLayout(current, kind));
           }}
         />
-        {slide.layout === "titleAndContent" && (
+        {holdsVisual(slide) && (
           <Menu
             label={hasVisual ? "Visual" : "Add visual"}
             trigger={
@@ -470,6 +480,11 @@ function Studio({ id }: { id: string }) {
               </Button>
             }
             items={[
+              {
+                label: "Chart",
+                icon: currentVisualKind === "chart" ? <Check /> : <ChartColumn />,
+                onSelect: () => chooseVisual("chart"),
+              },
               {
                 label: "Table",
                 icon: currentVisualKind === "table" ? <Check /> : <Table2 />,
@@ -634,7 +649,7 @@ function Studio({ id }: { id: string }) {
           </div>
         </div>
       </div>
-      {pickingFigure && slide.layout === "titleAndContent" && visualTriggerRef.current && (
+      {pickingFigure && holdsVisual(slide) && visualTriggerRef.current && (
         <AnchoredPanel
           anchor={visualTriggerRef.current}
           label="Choose a figure"
@@ -644,7 +659,7 @@ function Studio({ id }: { id: string }) {
         >
           <Figures
             deck={deck}
-            value={slide.visual?.kind === "figure" ? slide.visual : undefined}
+            value={currentVisual?.kind === "figure" ? currentVisual : undefined}
             hideAltText
             onSource={credits.addSource}
             onChange={(figure) => {
@@ -662,23 +677,16 @@ function Studio({ id }: { id: string }) {
           onClose={() => setLayout(undefined)}
           onConfirm={() =>
             updateSlide((current) =>
+              // A figure takes the citation it added with it.
               changeLayout(
-                current.layout === "titleAndContent" ? withVisual(current) : current,
+                removesContent && holdsVisual(current) ? withVisual(current) : current,
                 layout,
               ),
             )
           }
         >
           {slide.boxes && "This resets the positions and sizes of all boxes. "}
-          {removesContent &&
-            slide.layout === "twoColumn" &&
-            "This removes both columns and their headings. "}
-          {removesContent &&
-            slide.layout === "titleAndContent" &&
-            (hasVisual
-              ? "This removes the slide body and visual. "
-              : "This removes the slide body. ")}
-          {!removesContent && hasVisual && "This removes the visual. "}
+          {removesContent && removedContent(slide)}
           The title, subtitle and notes stay. You can undo this change.
         </ConfirmDialog>
       )}
