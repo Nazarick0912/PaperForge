@@ -16,6 +16,7 @@ import { sameValue, type SlideDoc, type SlidesDoc } from "../../lib/workspace";
 import { BoxFrame, Guides, handleHoles, type Drag } from "./BoxFrame";
 import { sameBox, withBox } from "./boxes";
 import { previewSlide } from "./deck";
+import { inRefineArea } from "./refineSelection";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
 import {
@@ -250,6 +251,8 @@ export function Canvas({
     if (!isEditingVisual) return;
     function insideVisual(target: EventTarget | null) {
       if (!(target instanceof Element)) return false;
+      // Refine acts on this visual. On a phone its panel would cover the editing sheet.
+      if (!narrow && inRefineArea(target)) return true;
       return Boolean(
         target.closest(
           '[data-visual-overlay],[data-visual-toolbar],[data-visual-panel],[data-visual-grip],.slide-visual-tap,.slide-frame[data-role="visual"]',
@@ -268,7 +271,7 @@ export function Canvas({
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside, true);
     };
-  }, [isEditingVisual]);
+  }, [isEditingVisual, narrow]);
 
   const preview = previewSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
   const pages = slidePresentation.layout(preview, theme, measureEquation);
@@ -316,6 +319,7 @@ export function Canvas({
       selectionCallback.current?.(active);
     }
   }, [active]);
+  useEffect(() => () => selectionCallback.current?.(undefined), []);
 
   function activateVisual(focusInside = false) {
     setEditing(undefined);

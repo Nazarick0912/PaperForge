@@ -183,26 +183,3 @@ it("keeps the instruction when a preset would exceed the limit", () => {
   expect(screen.getByRole("alert")).toHaveTextContent("Shorten");
   expect(form.text).toHaveValue("Keep answers");
 });
-
-it("offers slide actions and replaces them with an unavailable reason", () => {
-  const run = vi.fn(),
-    improve = vi.fn();
-  const { rerender } = render(<RewritePopover slide run={run} improve={improve} />);
-  const trigger = screen.getByRole("button", { name: "Rewrite" });
-  fireEvent.click(trigger);
-  expect(screen.queryByRole("combobox")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Improve wording" }));
-  expect(improve).toHaveBeenCalledOnce();
-  fireEvent.click(trigger);
-  change(screen.getByRole("textbox"), "Use gravity");
-  fireEvent.click(screen.getByRole("button", { name: "Add an example" }));
-  expect(run).toHaveBeenCalledWith({
-    label: "Add an example",
-    instruction: "Add an example\nUse gravity",
-  });
-  rerender(<RewritePopover slide run={run} unavailable="Add a source first" />);
-  fireEvent.click(trigger);
-  expect(screen.getByRole("dialog")).toHaveTextContent("Add a source first");
-  expect(screen.queryByRole("textbox")).toBeNull();
-  expect(screen.queryByText("Shorten")).toBeNull();
-});

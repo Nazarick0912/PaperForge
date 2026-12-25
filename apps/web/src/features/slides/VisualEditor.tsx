@@ -273,7 +273,10 @@ export function VisualCanvasOverlay({
                       return (
                         <Cell
                           key={j}
+                          // The field is one line tall, so most of a cell is padding around it.
+                          onClick={(e) => e.currentTarget.querySelector("textarea")?.focus()}
                           style={{
+                            cursor: "text",
                             background: i ? tint : accent,
                             color: i ? foreground : background,
                             paddingInline: pt(padX),

@@ -4,7 +4,7 @@
 
 ## Decision
 
-Only `titleAndContent` has an optional `visual`. One slot leaves room for the explanation and a visible citation in both preview and PowerPoint. The body stays text-only. An outline row can suggest a figure or describe another visual. The lecturer can replace or remove the suggestion before generation. Removing it keeps the slide text-only. A rewrite keeps the visual and its citations unless the lecturer changes them.
+Only `titleAndContent` has an optional `visual`. One slot leaves room for the explanation and a visible citation in both preview and PowerPoint. The body stays text-only. An outline row can suggest a figure or describe another visual. The lecturer can replace or remove the suggestion before generation. Removing it keeps the slide text-only. A wording change keeps the visual and its citations. Only a refinement that names a visual, such as "turn this into a table", replaces it, and it passes the same source checks as a generated visual.
 
 - A figure uses a stored ingestion image, its asset ID, a segment citation with the document ID, and alt text. No generated images, URLs, or bytes enter deck JSON. Export embeds a copy, so the lecturer must check what the image reveals and whether they can share it.
 - Plain-text tables have two to five columns and one to eight body rows. Cells allow 80 characters. Cells may be empty if at least one header contains text. Export native PowerPoint tables. Diagrams allow up to eight labels of 40 characters each. PaperForge draws processes, hierarchies, and cycles as editable shapes and connectors.

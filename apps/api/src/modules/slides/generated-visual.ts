@@ -5,6 +5,7 @@ import {
   type Slide,
   type SlideFigure,
   type SlideThemeId,
+  type SlideVisual,
   type SlideVisualSuggestion,
 } from "@paperforge/shared";
 import { z } from "zod";
@@ -89,7 +90,11 @@ export const visualRules = [
   "Code: code is one short continuous excerpt of complete lines copied verbatim from a cited passage including indentation and newlines. No fences, no rewriting. Maths: latex is one short formula copied from evidence without delimiters.",
 ];
 
-export function checkedVisual(
+/** Why a drafted visual was turned down. */
+export type VisualProblem = "missing" | "excerpt" | "numbers" | "relationships" | "size";
+
+/** Checks a drafted visual against the cited passages and the slide, and names what failed. */
+export function inspectVisual(
   slide: Extract<Slide, { layout: "titleAndContent" }>,
   plan: SlideVisualSuggestion,
   draft: z.infer<typeof draftVisual>,
@@ -98,7 +103,7 @@ export function checkedVisual(
   figure?: SlideFigure,
   sources?: VisualSources,
   summary?: string,
-) {
+): { visual: SlideVisual; problem?: undefined } | { visual?: undefined; problem: VisualProblem } {
   const { kind } = plan;
   const candidate =
     kind === "figure"
@@ -115,25 +120,25 @@ export function checkedVisual(
               }
             : { ...draft, kind };
   const parsed = SlideVisualSchema.safeParse(candidate);
-  if (!parsed.success) return;
+  if (!parsed.success) return { problem: "missing" };
   const visual = parsed.data;
   if (visual.kind === "figure" && !slide.sourceReferences.some((r) => covers(r, visual.citation)))
-    return;
+    return { problem: "missing" };
   if (
     visual.kind === "figure" &&
     sources?.readVisualAsset &&
     sources.readVisualAsset(visual.citation.documentId, visual.assetId).kind !== "ok"
   )
-    return;
+    return { problem: "missing" };
   if (visual.kind === "table" && [...visual.header, ...visual.rows.flat()].join("").length > 1100)
-    return;
+    return { problem: "size" };
   if (
     visual.kind === "code" &&
     !cited.some((p) => ("\n" + p.text + "\n").includes("\n" + visual.block.text + "\n"))
   )
-    return;
+    return { problem: "excerpt" };
   if (visual.kind === "maths" && !cited.some((p) => containsFormula(p.text, visual.block.latex)))
-    return;
+    return { problem: "excerpt" };
   if (
     (visual.kind === "table" || visual.kind === "diagram") &&
     !visualMeasurementsSupported(
@@ -147,14 +152,14 @@ export function checkedVisual(
       })),
     )
   )
-    return;
+    return { problem: "numbers" };
   // Literal terms keep invented entities out of generated cells and nodes.
   // Numeric precision and units are checked separately above.
   if (visual.kind === "table" || visual.kind === "diagram") {
     // The structured source also carries units, precision and uncertainty that
     // may be absent from an abbreviated passage.
     const evidence = sources ? slideEvidence(slide.sourceReferences, sources, true) : [];
-    if (sources && !visualMeasurementsSupported(visual, evidence)) return;
+    if (sources && !visualMeasurementsSupported(visual, evidence)) return { problem: "numbers" };
     if (
       !relationshipsSupported(visual, cited, evidence, [
         slide.title,
@@ -162,8 +167,13 @@ export function checkedVisual(
         plan.kind === "figure" ? "" : plan.description,
       ])
     )
-      return;
+      return { problem: "relationships" };
   }
   const pages = slidePresentation.layout({ ...slide, visual }, theme, equationTree);
-  if (pages.some((page) => page.visual && !page.visual.error)) return visual;
+  if (pages.some((page) => page.visual && !page.visual.error)) return { visual };
+  return { problem: "size" };
+}
+
+export function checkedVisual(...args: Parameters<typeof inspectVisual>) {
+  return inspectVisual(...args).visual;
 }

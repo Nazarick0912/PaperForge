@@ -559,7 +559,7 @@ it("preserves associations, supports undo and moves a duplicate into another sec
   enabled = false;
   open();
   await screen.findByLabelText("Speaker notes");
-  expect(screen.queryByRole("button", { name: "Rewrite" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Refine" })).toBeNull();
   click("Layout");
   fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
   click("Change layout");
@@ -610,7 +610,7 @@ it("keeps both kinds of refinement separate from the draft until Keep", async ()
   });
   click("Revert");
   expect(saved).toEqual([]);
-  click("Rewrite");
+  click("Refine");
   click("Add an example");
   await screen.findByText("A shorter path");
   expect(saved).toEqual([]);
@@ -774,8 +774,8 @@ it("counts physical PowerPoint slides for a local edit before saving", async () 
 it("offers wording for long sources and saves before attempting a download", async () => {
   evidence = "a".repeat(1601);
   open();
-  await screen.findByRole("button", { name: "Rewrite" });
-  click("Rewrite");
+  await screen.findByRole("button", { name: "Refine" });
+  click("Refine");
   await waitFor(() => expect(calls("sources/" + documentId)).toHaveLength(1));
   expect(await screen.findByText("Improve wording")).toBeVisible();
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
@@ -796,14 +796,14 @@ it("releases a cancelled slide request and ignores its late result during a new 
       : fallback(url, init),
   );
   open();
-  await screen.findByRole("button", { name: "Rewrite" });
+  await screen.findByRole("button", { name: "Refine" });
   click("Duplicate slide");
   click("Slide 1, Finding a path");
   await improve();
   await waitFor(() => expect(requests).toHaveLength(1));
   click("Slide 2, Finding a path");
   click("Slide 1, Finding a path");
-  expect(button("Rewrite")).toBeEnabled();
+  expect(button("Refine")).toBeEnabled();
   expect(button("Undo")).toBeEnabled();
   await improve();
   await waitFor(() => expect(requests).toHaveLength(2));
@@ -827,7 +827,7 @@ it("locks history shortcuts and buttons during refinement but still saves", asyn
     String(url).endsWith("/refine-wording") ? refinement : fallback(url, init),
   );
   open();
-  await screen.findByRole("button", { name: "Rewrite" });
+  await screen.findByRole("button", { name: "Refine" });
   fill("Speaker notes", "Edited notes");
   fill("Document title", "Later title");
   click("Undo");
@@ -943,7 +943,7 @@ it("refreshes the slide count and theme when a save detects a newer deck", async
 });
 
 async function improve() {
-  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
   fireEvent.click(await screen.findByRole("button", { name: "Improve wording" }));
 }
 
@@ -955,7 +955,7 @@ it("compares the full slide and speaker notes, and blocks download until review"
       : fallback(url, init),
   );
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
   fireEvent.click(await screen.findByRole("button", { name: "Shorten" }));
   await screen.findByText("Changed");
   expect(screen.getByLabelText("Speaker notes")).toHaveValue("New notes");
@@ -1008,7 +1008,7 @@ it("keeps custom instructions and presets through a failed wording check and ret
     String(url).endsWith("/sources/" + documentId) && ++tries === 1 ? check : fallback(url, init),
   );
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
   await screen.findByLabelText("Or describe the change");
   fill("Or describe the change", "Keep all place names.");
   failCheck(error("Evidence unavailable."));
@@ -1035,7 +1035,7 @@ it("pages through a readable original slide without opening editors", async () =
     String(url).endsWith("/slides/" + deckId) ? Response.json(long) : fallback(url, init),
   );
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
   click("Shorten");
   fireEvent.click(await screen.findByRole("radio", { name: "Original" }));
   const page = screen.getByRole("article", { name: "Finding a path" });
@@ -1067,20 +1067,20 @@ it("explains missing source text and retries failed slide options", async () => 
     return fallback(url, init);
   });
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   await screen.findByRole("button", { name: "Shorten" });
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   click("Add slide");
   fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
-  click("Rewrite");
+  click("Refine");
   expect(await screen.findByText(/no usable linked text/)).toBeVisible();
 });
 
 it("does not offer to rewrite a slide linked only to ineligible material", async () => {
   generationEligible = false;
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
   expect(await screen.findByText(/no usable linked text/)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Shorten" })).toBeNull();
 });
@@ -1239,7 +1239,7 @@ it("keeps code and citations across undo, redo, a rewrite and a warned layout ch
   expect(screen.getByText(/This removes the visual/)).toBeInTheDocument();
   click("Cancel");
   fireEvent.keyDown(button("Move Slide title"), { key: "ArrowRight" });
-  click("Rewrite");
+  click("Refine");
   click("Add an example");
   await screen.findByText("A shorter path");
   click("Keep");
