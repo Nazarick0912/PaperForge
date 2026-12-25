@@ -9,6 +9,9 @@ export const boxLimits = {
   leftColumn: column,
   rightColumn: column,
   visual: { ...bounds, width: 120, height: 60 },
+  // The tinted panel reaches past the statement on every side.
+  statement: { left: 22, top: 14, right: 942, bottom: 480, width: 144, height: 48 },
+  explanation: { ...bounds, width: 144, height: 40 },
 };
 export type SlideBoxRole = keyof typeof boxLimits;
 
@@ -36,6 +39,8 @@ export const SlideBoxesSchema = z
     leftColumn: rectangle("leftColumn"),
     rightColumn: rectangle("rightColumn"),
     visual: rectangle("visual"),
+    statement: rectangle("statement"),
+    explanation: rectangle("explanation"),
   })
   .refine((boxes) => Object.values(boxes).some(Boolean), "Omit unchanged slide boxes");
 

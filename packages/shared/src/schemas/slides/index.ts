@@ -18,13 +18,17 @@ export {
 } from "./content.js";
 export { SlideDeckSchema, SlideSectionSchema, type SlideDeck, type SlideSection } from "./deck.js";
 export {
+  CalloutSlideSchema,
+  layoutHoldsVisual,
   SectionDividerSlideSchema,
   SlideColumnSchema,
   SlideLayoutKindSchema,
   SlideSchema,
+  slideVisual,
   TitleAndContentSlideSchema,
   TitleSlideSchema,
   TwoColumnSlideSchema,
+  type CalloutSlide,
   type SectionDividerSlide,
   type Slide,
   type SlideColumn,
@@ -62,6 +66,7 @@ export {
   type SlideSectionReplacementResult,
 } from "./validation.js";
 export {
+  SlideChartSchema,
   SlideDiagramSchema,
   SlideCodeSchema,
   SlideFigureSchema,
@@ -69,6 +74,7 @@ export {
   SlideTableSchema,
   SlideVisualSchema,
   SlideVisualSuggestionSchema,
+  type SlideChart,
   type SlideDiagram,
   type SlideCode,
   type SlideFigure,

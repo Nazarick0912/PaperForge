@@ -1,7 +1,12 @@
 import { boxLimits, type SlideBoxes } from "./schemas/slides/boxes.js";
 import type { TextInlineNode } from "./schemas/portable-content.js";
 import type { SlideContent, SlideThemeId } from "./schemas/slides/content.js";
-import type { Slide, SlideColumn, SlideLayoutKind } from "./schemas/slides/layouts.js";
+import {
+  slideVisual,
+  type Slide,
+  type SlideColumn,
+  type SlideLayoutKind,
+} from "./schemas/slides/layouts.js";
 import { measureText, unwrapText, wrapText, type SlideFont } from "./slide-text.js";
 import {
   citationLines,
@@ -22,6 +27,7 @@ const trebuchet: ThemeFont = {
 };
 const segoe: ThemeFont = { label: "Segoe UI", family: '"Segoe UI", Arial, sans-serif' };
 
+// `series` holds the chart colours in order. Neighbouring colours stay apart for colour-blind readers.
 const slideThemes = {
   "academic-clean": {
     label: "Academic Clean",
@@ -29,6 +35,7 @@ const slideThemes = {
     foreground: "#152346",
     accent: "#4338ca",
     tint: "#eeedfc",
+    series: ["#4338ca", "#c2410c", "#0284a8", "#8a6d00"],
     divider: "#1d2b53",
     dividerText: "#ffffff",
     heading: georgia,
@@ -40,6 +47,7 @@ const slideThemes = {
     foreground: "#253438",
     accent: "#2d746d",
     tint: "#d8e8e5",
+    series: ["#008566", "#c2571a", "#5b55b8", "#b03a66"],
     divider: "#294640",
     dividerText: "#effaf7",
     heading: arial,
@@ -51,6 +59,7 @@ const slideThemes = {
     foreground: "#492719",
     accent: "#b75035",
     tint: "#f7e0cd",
+    series: ["#b75035", "#1c6fb0", "#8a7a12", "#8a4bb0"],
     divider: "#67352a",
     dividerText: "#fff4e3",
     heading: georgia,
@@ -62,6 +71,7 @@ const slideThemes = {
     foreground: "#edf5ff",
     accent: "#86d7fa",
     tint: "#1b3353",
+    series: ["#3aa5d8", "#d9822b", "#9385ee", "#2f9e6e"],
     divider: "#142b52",
     dividerText: "#edf5ff",
     heading: trebuchet,
@@ -75,6 +85,7 @@ const slideThemes = {
     foreground: string;
     accent: string;
     tint: string;
+    series: [string, string, string, string];
     divider: string;
     dividerText: string;
     heading: ThemeFont;
@@ -104,7 +115,15 @@ export type SlideParagraph = {
 };
 /** One text box. The preview, the PowerPoint export and any editor read the same areas. */
 export type SlideTextArea = Rect & {
-  role: "title" | "subtitle" | "body" | "leftColumn" | "rightColumn" | "continuation";
+  role:
+    | "title"
+    | "subtitle"
+    | "body"
+    | "leftColumn"
+    | "rightColumn"
+    | "statement"
+    | "explanation"
+    | "continuation";
   anchor: "top" | "bottom";
   pointSize: number;
   lineHeight: number;
@@ -118,7 +137,7 @@ export type SlidePage = {
   heading: ThemeFont;
   body: ThemeFont;
   artwork: SlideArtwork[];
-  /** Lines that move with the text, such as the rule above each column. */
+  /** Artwork that moves with the text, such as the rule above each column or a callout's panel. */
   rules: SlideArtwork[];
   areas: SlideTextArea[];
 };
@@ -146,6 +165,12 @@ const titleSizes: Sizes = { largest: 40, preferred: 40, smallest: 26 };
 const subtitleSizes: Sizes = { largest: 24, preferred: 24, smallest: 16 };
 const bodySizes: Sizes = { largest: 32, preferred: 24, smallest: 16 };
 const columnSizes: Sizes = { largest: 28, preferred: 24, smallest: 16 };
+const explanationSizes: Sizes = { largest: 24, preferred: 24, smallest: 16 };
+const statementSizes: Sizes = { largest: 36, preferred: 30, smallest: 18 };
+/** The tinted panel around a callout statement, with a solid bar on its left edge. */
+const PANEL = { left: 22, right: 18, y: 14, bar: 6 };
+/** The least height kept for a visual that shares its page with text. */
+const VISUAL_HEIGHT = 180;
 
 type SourceParagraph = {
   heading?: boolean;
@@ -355,6 +380,138 @@ function layoutBody(
   }
 }
 
+type Placement = { index: number; area: VisualArea };
+type CheckVisual = (rect: Rect) => VisualArea;
+
+/** Puts a visual below or beside its text, or on a page of its own when neither has room. */
+function layoutVisual(
+  block: Block | undefined,
+  start: Position,
+  check: CheckVisual,
+  pages: SlideTextArea[][],
+  layoutText: () => void,
+): Placement {
+  const top = start.y;
+  const available = BOTTOM - top;
+  const candidates: { text?: FittedBlock; area: VisualArea }[] = [];
+  if (!block) {
+    const area = check({ ...BODY, y: top, height: available });
+    if (!area.error) candidates.push({ area });
+  } else
+    for (const width of [BODY.width, 310, LEFT_COLUMN.width]) {
+      const below = width === BODY.width;
+      const text = fit([{ ...block, width }], available - (below ? VISUAL_HEIGHT : 0), {
+        largest: 24,
+        preferred: 24,
+        smallest: 18,
+      });
+      if (text.spare < 0) continue;
+      const fitted = text.blocks[0]!;
+      const y = below ? top + blockHeight(fitted) + 16 : top;
+      const area = check({
+        x: below ? BODY.x : BODY.x + width + 32,
+        width: below ? BODY.width : BODY.width - width - 32,
+        y,
+        height: BOTTOM - y,
+      });
+      if (area.error) continue;
+      candidates.push({ text: fitted, area });
+    }
+  // Prefer readable type, then the largest available rectangle.
+  const best = candidates.sort(
+    (a, b) =>
+      b.area.size - a.area.size ||
+      b.area.width * b.area.height - a.area.width * a.area.height ||
+      (b.text?.pointSize ?? 0) - (a.text?.pointSize ?? 0),
+  )[0];
+  if (!best) {
+    layoutText();
+    return visualPage(check, pages);
+  }
+  if (best.text) {
+    if (block?.role === "body") endBoxAt(start, pages);
+    flow(best.text, start, pages);
+    endBoxAt({ ...start, y: best.area.y > top ? best.area.y - 8 : BOTTOM }, pages);
+  }
+  return { index: start.page, area: best.area };
+}
+
+function visualPage(check: CheckVisual, pages: SlideTextArea[][]): Placement {
+  const area = check({ ...BODY, y: CONTINUED_TOP, height: BOTTOM - CONTINUED_TOP });
+  pages.push([]);
+  return { index: pages.length - 1, area };
+}
+
+/** Keeps both columns above the visual, or gives the visual the next page. */
+function layoutColumnsAndVisual(
+  columns: Block[],
+  header: ReturnType<typeof layoutHeader>,
+  check: CheckVisual,
+  pages: SlideTextArea[][],
+): Placement {
+  const top = header.end.y + HEADER_GAP + RULE_GAP;
+  const text = fit(columns, BOTTOM - top - VISUAL_HEIGHT - 16, {
+    largest: 20,
+    preferred: 20,
+    smallest: 16,
+  });
+  if (text.spare >= 0) {
+    const y = top + Math.max(...text.blocks.map(blockHeight)) + 16;
+    const area = check({ ...BODY, y, height: BOTTOM - y });
+    if (!area.error) {
+      const start = { page: header.end.page, y: top };
+      endBoxAt({ ...start, y: top - RULE_GAP }, pages);
+      for (const block of text.blocks) {
+        flow(block, start, pages);
+        endBoxAt({ ...start, y: y - 8 }, pages);
+      }
+      return { index: start.page, area };
+    }
+  }
+  layoutBody(columns, header, pages);
+  return visualPage(check, pages);
+}
+
+/** Sets the statement in a panel and gives the space below it to the explanation and the visual. */
+function layoutCallout(
+  statement: Block,
+  explanation: Block | undefined,
+  { end }: ReturnType<typeof layoutHeader>,
+  check: CheckVisual | undefined,
+  pages: SlideTextArea[][],
+): Placement | undefined {
+  const top = end.y + HEADER_GAP + PANEL.y;
+  const available = BOTTOM - top - PANEL.y;
+  const alone = !explanation && !check;
+  const share = alone ? 1 : check ? 0.34 : 0.5;
+  const fitted = fit([statement], available * share, statementSizes);
+  const block = fitted.blocks[0]!;
+  const gap = block.paragraphs.at(-1)!.gapAfter;
+  const start = { page: end.page, y: top + (alone ? Math.max(0, fitted.spare) * 0.4 : 0) };
+  endBoxAt({ ...start, y: top - PANEL.y }, pages);
+  const after = flow(block, start, pages);
+  endBoxAt({ ...after, y: after.y - gap }, pages);
+  const next = { page: after.page, y: after.y - gap + PANEL.y + HEADER_GAP };
+  const layoutText = () => {
+    if (explanation)
+      flow(fit([explanation], BOTTOM - next.y, explanationSizes).blocks[0]!, next, pages);
+  };
+  if (check) return layoutVisual(explanation, next, check, pages, layoutText);
+  layoutText();
+}
+
+/** The panel follows its statement onto every page the statement reaches. */
+function textArtwork({ role, x, y, width, height }: SlideTextArea): SlideArtwork[] {
+  if (role === "leftColumn" || role === "rightColumn")
+    return [{ x: x - 10, y: y - RULE_GAP, width: width + 20, height: 2 }];
+  if (role !== "statement") return [];
+  const panel = { x: x - PANEL.left, y: y - PANEL.y, height: height + 2 * PANEL.y };
+  return [
+    { ...panel, width: width + PANEL.left + PANEL.right, opacity: 0.12 },
+    { ...panel, width: PANEL.bar },
+  ];
+}
+
 function continuationArea(title: SourceParagraph, font: ThemeFont) {
   const heading = (paragraph: SourceParagraph): Block => ({
     role: "continuation",
@@ -448,59 +605,20 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
     : undefined;
   const pages: SlideTextArea[][] = [[]];
   const blocks: Block[] = subtitle ? [title, subtitle] : [title];
-  let placement: { index: number; area: VisualArea } | undefined;
+  let placement: Placement | undefined;
+  const visual = slideVisual(slide);
+  const cited = slide.sourceReferences.length > 0;
+  const check = visual && ((rect: Rect) => visualArea(visual, rect, body.label, cited, measure));
   if (slide.layout === "titleAndContent") {
     const paragraphs = contentParagraphs(slide.body, body);
     const header = layoutHeader(title, subtitle, pages);
     const block: Block = { role: "body", ...BODY, paragraphs };
     blocks.push(block);
-    if (!slide.visual) layoutBody([block], header, pages);
+    const layoutText = () => layoutBody([block], header, pages);
+    if (!check) layoutText();
     else {
-      const { visual } = slide;
-      const top = header.end.y + HEADER_GAP;
-      const available = BOTTOM - top;
-      const cited = slide.sourceReferences.length > 0;
-      const check = (rect: Rect) => visualArea(visual, rect, body.label, cited, measure);
-      const candidates: { text: FittedBlock; area: VisualArea }[] = [];
-      for (const width of [BODY.width, 310, LEFT_COLUMN.width]) {
-        const below = width === BODY.width;
-        const text = fit([{ ...block, width }], available - (below ? 180 : 0), {
-          largest: 24,
-          preferred: 24,
-          smallest: 18,
-        });
-        if (text.spare < 0) continue;
-        const fitted = text.blocks[0]!;
-        const y = below ? top + blockHeight(fitted) + 16 : top;
-        const area = check({
-          x: below ? BODY.x : BODY.x + width + 32,
-          width: below ? BODY.width : BODY.width - width - 32,
-          y,
-          height: BOTTOM - y,
-        });
-        if (area.error) continue;
-        candidates.push({ text: fitted, area });
-      }
-      // Prefer readable type, then the largest available rectangle.
-      const best = candidates.sort(
-        (a, b) =>
-          b.area.size - a.area.size ||
-          b.area.width * b.area.height - a.area.width * a.area.height ||
-          b.text.pointSize - a.text.pointSize,
-      )[0];
-      if (best) {
-        const start = { page: header.end.page, y: top };
-        endBoxAt(start, pages);
-        flow(best.text, start, pages);
-        endBoxAt({ ...start, y: best.area.y > top ? best.area.y - 8 : BOTTOM }, pages);
-        placement = { index: start.page, area: best.area };
-      } else {
-        layoutBody([block], header, pages);
-        const area = check({ ...BODY, y: CONTINUED_TOP, height: BOTTOM - CONTINUED_TOP });
-        placement = { index: pages.length, area };
-        pages.push([]);
-      }
-      if (slide.boxes?.visual) placement.area = check(slide.boxes.visual);
+      const start = { page: header.end.page, y: header.end.y + HEADER_GAP };
+      placement = layoutVisual(block, start, check, pages, layoutText);
     }
   } else if (slide.layout === "twoColumn") {
     const left = columnParagraphs(slide.leftColumn, body);
@@ -510,8 +628,27 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
       { role: "rightColumn", ...RIGHT_COLUMN, paragraphs: right },
     ];
     blocks.push(...columns);
-    layoutBody(columns, layoutHeader(title, subtitle, pages), pages);
+    const header = layoutHeader(title, subtitle, pages);
+    if (check) placement = layoutColumnsAndVisual(columns, header, check, pages);
+    else layoutBody(columns, header, pages);
+  } else if (slide.layout === "callout") {
+    const x = BODY.x + PANEL.left;
+    const statement: Block = {
+      role: "statement",
+      x,
+      width: BODY.width - PANEL.left - PANEL.right,
+      paragraphs: [plainText(slide.statement, heading, true)],
+    };
+    const explanation: Block | undefined = slide.explanation && {
+      role: "explanation",
+      ...BODY,
+      paragraphs: contentParagraphs(slide.explanation, body),
+    };
+    blocks.push(statement, ...(explanation ? [explanation] : []));
+    const header = layoutHeader(title, subtitle, pages);
+    placement = layoutCallout(statement, explanation, header, check, pages);
   } else layoutIntro(title, subtitle, pages);
+  if (placement && check && slide.boxes?.visual) placement.area = check(slide.boxes.visual);
 
   if (slide.boxes) {
     for (const block of blocks) {
@@ -533,9 +670,7 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
     heading,
     body,
     artwork: layoutArtwork(slide.layout),
-    rules: areas
-      .filter(({ role }) => role === "leftColumn" || role === "rightColumn")
-      .map(({ x, y, width }) => ({ x: x - 10, y: y - RULE_GAP, width: width + 20, height: 2 })),
+    rules: areas.flatMap(textArtwork),
     areas:
       index === 0 ||
       (slide.boxes &&

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { SourceReferenceListSchema } from "../assessment.js";
 import { SlideThemeIdSchema } from "./content.js";
 import { UuidV4Schema, nonWhitespaceString, normalizeUuid } from "./internal.js";
-import { SlideLayoutKindSchema } from "./layouts.js";
+import { layoutHoldsVisual, SlideLayoutKindSchema } from "./layouts.js";
 import { hasVisualEvidence, SlideVisualSuggestionSchema } from "./visual.js";
 
 /** The most slides a new deck can have. Saved decks with more still open. */
@@ -63,10 +63,10 @@ export const SlideOutlineSlideSchema = z
     sourceReferences: SourceReferenceListSchema,
   })
   .refine(
-    ({ visualSuggestion, layout }) => !visualSuggestion || !layout || layout === "titleAndContent",
+    ({ visualSuggestion, layout }) => !visualSuggestion || !layout || layoutHoldsVisual(layout),
     {
       path: ["visualSuggestion"],
-      message: "Only title and content slides can have a visual",
+      message: "Title and section slides cannot have a visual",
     },
   )
   .refine(

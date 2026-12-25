@@ -106,6 +106,7 @@ export function validateSlideFields(
     subtitle?: string;
     layout: string;
     visual?: unknown;
+    explanation?: unknown;
   },
   ctx: z.RefinementCtx,
 ): void {
@@ -115,6 +116,8 @@ export function validateSlideFields(
       (role === "subtitle" && slide.subtitle) ||
       (role === "body" && slide.layout === "titleAndContent") ||
       (role === "visual" && slide.visual) ||
+      (role === "statement" && slide.layout === "callout") ||
+      (role === "explanation" && slide.explanation) ||
       ((role === "leftColumn" || role === "rightColumn") && slide.layout === "twoColumn");
     if (!present)
       ctx.addIssue({

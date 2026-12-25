@@ -2,7 +2,9 @@ import type { SlideMaths, SlideVisual } from "./schemas/slides/visual.js";
 import type { SourceReference } from "./schemas/source-primitives.js";
 import type { SourceDocument } from "./schemas/source-document.js";
 import { measureText, wrapText, type SlideFont } from "./slide-text.js";
-import { codeLayout, diagramLayout, tableLayout, type VisualRect } from "./slide-visual-layout.js";
+import { chartLayout } from "./slide-chart-layout.js";
+import { diagramLayout } from "./slide-diagram-layout.js";
+import { codeLayout, tableLayout, type VisualRect } from "./slide-visual-layout.js";
 
 export type MeasureEquation = (visual: SlideMaths) => { width: number; height: number };
 export type VisualArea = VisualRect & {
@@ -32,6 +34,9 @@ export function visualArea(
     case "diagram":
       size = diagramLayout(visual, box, font)?.size;
       break;
+    case "chart":
+      size = chartLayout(visual, box, font)?.size;
+      break;
     case "code":
       size = codeLayout(visual.block.text, box)?.size;
       break;
@@ -47,24 +52,45 @@ export function visualArea(
       }
     }
   }
-  const strings =
-    visual.kind === "table"
-      ? [...visual.header, ...visual.rows.flat()]
-      : visual.kind === "code"
-        ? [visual.block.text]
-        : visual.kind === "maths"
-          ? [visual.block.latex]
-          : visual.kind === "diagram"
-            ? visual.labels
-            : [visual.altText];
+  const strings = visualStrings(visual);
   if (strings.some((text) => /[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u.test(text)))
     error = "Remove the hidden control characters in the visual.";
   if (!size)
     error ??=
       "Shorten the " +
-      (visual.kind === "maths" ? "equation" : visual.kind) +
+      (visual.kind === "maths"
+        ? "equation"
+        : visual.kind === "chart"
+          ? "chart labels"
+          : visual.kind === "diagram" && visual.links.some(({ label }) => label)
+            ? "diagram or its link labels"
+            : visual.kind) +
       " to fit a page at 12 pt.";
   return { ...box, visual, citation, size: size ?? 0, error };
+}
+
+/** Every piece of text a visual shows. */
+function visualStrings(visual: SlideVisual): string[] {
+  switch (visual.kind) {
+    case "table":
+      return [...visual.header, ...visual.rows.flat()];
+    case "code":
+      return [visual.block.text];
+    case "maths":
+      return [visual.block.latex];
+    case "diagram":
+      return [...visual.labels, ...visual.links.flatMap(({ label }) => label ?? [])];
+    case "chart":
+      return [
+        visual.title ?? "",
+        visual.xLabel ?? "",
+        visual.yLabel ?? "",
+        ...visual.categories,
+        ...visual.series.map(({ name }) => name),
+      ];
+    case "figure":
+      return [visual.altText];
+  }
 }
 
 export function citationLines(

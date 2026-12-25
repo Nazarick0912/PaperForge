@@ -743,10 +743,16 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "ExamBlueprintExtractionCapabilitiesResponseSchema",
         "ExamBlueprintExtractionProvenanceSchema",
         "ExamBlueprintExtractionRecoveryRequestSchema",
+        "CalloutSlideSchema",
+        "SlideChartSchema",
+        "chartLayout",
+        "chartSeriesLabel",
+        "layoutHoldsVisual",
+        "slideVisual",
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(313);
+      expect(Object.keys(SharedExports)).toHaveLength(319);
       expect("Assessment" in SharedExports).toBe(false);
     });
 
