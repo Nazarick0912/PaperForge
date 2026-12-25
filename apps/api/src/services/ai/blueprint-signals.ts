@@ -24,6 +24,8 @@ export interface Signal {
   page?: number;
   /** A question number accepted from its neighbours because its own line prints no mark. */
   inferred?: boolean;
+  /** Part of an inferred run of numbers that ends its section, so it may be instructions. */
+  trailingInferred?: boolean;
 }
 
 // Match structural tokens, never free-form question prose. Order matters: consume
@@ -103,13 +105,40 @@ export function readAnsweringRule(text: string): AnsweringRule | undefined {
 const section = /\b(?:section|part)\s+(?:[a-z]|\d+|[ivx]+)\b/;
 const explicit = /\b(?:question|q)\s*\.?\s*\d{1,6}\b(?:\s*\([a-z]{1,5}\))*/;
 const numbered = /(?:^|(?<=\s))\d{1,6}(?:[.)](?=\s|$)|(?:\s*\([a-z]{1,5}\))+)/;
+const parenNumber = /^\(\d{1,6}\)(?=\s|$)/;
 const subpart = /(?:^|(?<=\s))(?:\([a-z]{1,5}\))+/;
 const allocation =
   /(?:\[\s*(?:[+-]?\d+(?:\.\d+)?|[^\s\]]{1,32}\s+marks?)\s*\]|\(\s*[^\s()]{1,32}\s+marks?\s*\)|(?<![\w.])[+-]?\d+(?:\.\d+)?\s+marks?\b)/i;
 const unsupported = /\b(?:either|or)(?=\s*(?:(?:question|q)\s*\d|\(|$))/;
-const patterns = { total, policy, unsupported, section, explicit, numbered, subpart, allocation };
-const tokens = new RegExp(
-  Object.entries(patterns)
+const literalPatterns = {
+  total,
+  policy,
+  unsupported,
+  section,
+  explicit,
+  numbered,
+  subpart,
+  allocation,
+};
+const localPatterns = {
+  total,
+  policy,
+  unsupported,
+  section,
+  explicit,
+  numbered,
+  parenNumber,
+  subpart,
+  allocation,
+};
+const literalTokens = new RegExp(
+  Object.entries(literalPatterns)
+    .map(([name, pattern]) => "(?<" + name + ">" + pattern.source + ")")
+    .join("|"),
+  "gi",
+);
+const localTokens = new RegExp(
+  Object.entries(localPatterns)
     .map(([name, pattern]) => "(?<" + name + ">" + pattern.source + ")")
     .join("|"),
   "gi",
@@ -165,7 +194,7 @@ function* scan(
   );
   let lastBoundary = 0;
   let hasLabel = false;
-  const scanner = new RegExp(tokens);
+  const scanner = new RegExp(literalRules ? literalTokens : localTokens);
   for (let match = scanner.exec(visible); match; match = scanner.exec(visible)) {
     let token = match[0].trim();
     if (match.groups!.policy) {
@@ -261,13 +290,14 @@ function* scan(
       }
       yield { ...event, kind: "allocation" };
     } else {
+      if (group.parenNumber && (prefix || !/^\s+\S/.test(suffix))) continue;
       if (!atBoundary && !(/[.?!]$/.test(prefix) && group.explicit && /^\s*[[(]/.test(suffix)))
         continue;
       if (group.explicit && /^\s+(?:refers|mentions|above|below|is|was|appears)\b/i.test(suffix))
         continue;
       if (
-        group.numbered &&
-        !token.includes("(") &&
+        (group.numbered || group.parenNumber) &&
+        !/\([a-z]+\)/i.test(token) &&
         !fraction &&
         !allocation.test(
           suffix.split(/\s+(?:q(?:uestion)?\s*\d|\d+[.)]\s)/i, 1)[0]!.replace(/\w\[\d+\]/g, ""),
@@ -415,10 +445,17 @@ function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
   let last = 0;
   let sectionStart = true;
   let sectionSeen = !hasHeadings;
+  let sectionHasTotal = false;
   let insideList = false;
+  let currentSection: string | undefined;
   for (let i = 0; i < events.length; i++) {
     const event = events[i]!;
-    if (event.kind === "section") sectionSeen = sectionStart = true;
+    if (event.kind === "section") {
+      currentSection = sectionKey(event.text);
+      sectionSeen = sectionStart = true;
+      sectionHasTotal = false;
+    }
+    if (event.kind === "total" && sectionSeen) sectionHasTotal = true;
     if (event.kind === "section" || event.kind === "label") insideList = false;
     if (event.kind === "label" && /\d/.test(event.text)) {
       last = printedNumber(event);
@@ -426,43 +463,62 @@ function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
     }
     if (event.kind !== "uncertainNumber" || !sectionSeen || insideList) continue;
 
-    const run: Signal[] = [];
+    const run: { line: Signal; section: string | undefined }[] = [];
+    let runSection = currentSection;
     let previous = last;
     let restart = sectionStart;
     let end = i;
+    let sawTotalInRun = sectionHasTotal;
     for (; end < events.length; end++) {
       const next = events[end]!;
-      if (next.kind === "section") restart = true;
+      if (next.kind === "section") {
+        restart = true;
+        // A repeated heading, such as "Section A (continued)", keeps the same section open.
+        runSection = sectionKey(next.text);
+      }
+      if (next.kind === "total") sawTotalInRun = true;
       if (next.kind === "uncertainNumber") {
         const number = printedNumber(next);
         if (number !== previous + 1 && !(restart && number === 1)) break;
-        run.push(next);
+        run.push({ line: next, section: runSection });
         previous = number;
         restart = false;
       } else if (!betweenQuestions.has(next.kind)) break;
     }
     const after = events[end];
     insideList = !run.length;
-    if (!run.length || after?.kind !== "label") continue;
-    const number = printedNumber(after);
-    const startsParts =
-      /\((?:a|i)\)/i.test(after.text) && (Number.isNaN(number) || number === previous);
-    const startsNext = number === previous + 1 || (restart && number === 1);
-    if (!startsParts && !startsNext) continue;
-    // A number that comes round again belongs to a list, or to a second reading of the page.
-    const sectionEnd = events.findIndex(({ kind }, at) => at > end && kind === "section");
-    const repeated = events
-      .slice(end + 1, sectionEnd < 0 ? undefined : sectionEnd)
-      .some(
-        ({ kind, text }) =>
-          (kind === "uncertainNumber" || (kind === "label" && !text.includes("("))) &&
-          Number.parseInt(text, 10) <= previous,
-      );
-    if (repeated) continue;
-    for (const line of run) {
+    if (!run.length) continue;
+
+    const trailingSectionRun =
+      after === undefined && hasHeadings && run.length >= 2 && (last >= 2 || sawTotalInRun);
+
+    if (!trailingSectionRun) {
+      if (after?.kind !== "label") continue;
+      const number = printedNumber(after);
+      const startsParts =
+        /\((?:a|i)\)/i.test(after.text) && (Number.isNaN(number) || number === previous);
+      const startsNext = number === previous + 1 || (restart && number === 1);
+      if (!startsParts && !startsNext) continue;
+      // A number that comes round again belongs to a list, or to a second reading of the page.
+      const sectionEnd = events.findIndex(({ kind }, at) => at > end && kind === "section");
+      const repeated = events
+        .slice(end + 1, sectionEnd < 0 ? undefined : sectionEnd)
+        .some(
+          ({ kind, text }) =>
+            (kind === "uncertainNumber" || (kind === "label" && !/\([a-z]+\)/i.test(text))) &&
+            Number.parseInt(text.replace(/^\(/, ""), 10) <= previous,
+        );
+      if (repeated) continue;
+    }
+    for (const { line, section } of run) {
       line.kind = "label";
       line.inferred = true;
+      // One unmarked line before the next section is most likely a question missing its mark.
+      const endsSection =
+        section !== runSection && run.filter((other) => other.section === section).length >= 2;
+      if (trailingSectionRun || endsSection) line.trailingInferred = true;
     }
+    currentSection = runSection;
     last = previous;
     sectionStart = false;
     i = end - 1;

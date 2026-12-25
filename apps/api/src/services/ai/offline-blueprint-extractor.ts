@@ -6,9 +6,11 @@ import {
   type ExamBlueprintCandidate,
   type ExamBlueprintCandidateSection,
   type ExamBlueprintExtractionIssue,
+  type SourceTable,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
 import type { SourceContext } from "../source-context.js";
+import { observeStructuralEvidence } from "./blueprint-observations.js";
 import {
   allocationValue,
   readAnsweringRule,
@@ -16,10 +18,22 @@ import {
   sectionKey,
   type Signal,
 } from "./blueprint-signals.js";
-import { validateBlueprintCandidate } from "./blueprint-validation.js";
+import {
+  validateBlueprintCandidate,
+  type BlueprintValidationTrustContext,
+  type MandatorySupplementalDependency,
+} from "./blueprint-validation.js";
+import { getActiveBlueprintExtractionSupplementalOverride } from "./gemini-blueprint.js";
 import type { ExamBlueprintExtractor } from "./index.js";
 import { checkGenerationCancellation } from "./operation.js";
-import { prepareStructuralEvidence, type StructuralEvidence } from "./structural-evidence.js";
+import {
+  prepareStructuralEvidence,
+  prepareSupplementalStructuralEvidence,
+  supplementalEntryMatchesExcerpt,
+  type StructuralEntry,
+  type StructuralEvidence,
+  type SupplementalStructuralEntry,
+} from "./structural-evidence.js";
 
 interface Node {
   id: string;
@@ -35,6 +49,12 @@ type Section = Omit<ExamBlueprintCandidateSection, "items"> & {
 };
 const romans = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 
+const offlineExtractors = new WeakSet<ExamBlueprintExtractor>();
+
+export function isOfflineBlueprintExtractor(extractor: ExamBlueprintExtractor): boolean {
+  return offlineExtractors.has(extractor);
+}
+
 // The public candidate has no printed question identifiers. Keep the interpreter's
 // associations private to the issued context and the exact section trees it produced.
 const offlineGroups = new WeakMap<
@@ -42,6 +62,8 @@ const offlineGroups = new WeakMap<
   {
     sections: ExamBlueprintCandidate["sections"];
     labels: Map<string, number>;
+    supplementalEntries?: Map<string, SupplementalStructuralEntry>;
+    mandatorySupplementalDependencies?: MandatorySupplementalDependency[];
   }
 >();
 
@@ -51,7 +73,191 @@ export function offlineGroupLabels(context: SourceContext, candidate: ExamBluepr
     return new Map(binding.labels);
 }
 
-function interpret(evidence: StructuralEvidence, allocate: () => string, signal?: AbortSignal) {
+export function resolveOfflineValidationTrust(
+  context: SourceContext,
+  candidate: ExamBlueprintCandidate,
+): BlueprintValidationTrustContext | undefined {
+  const binding = offlineGroups.get(context);
+  if (!binding) return undefined;
+  const intact = isDeepStrictEqual(binding.sections, candidate.sections);
+  const trust: BlueprintValidationTrustContext = {
+    ...(intact && binding.labels.size ? { groupLabels: new Map(binding.labels) } : {}),
+    strictTopLevelGroups: false,
+    ...(binding.supplementalEntries
+      ? { supplementalEntries: new Map(binding.supplementalEntries) }
+      : {}),
+    ...(binding.mandatorySupplementalDependencies?.length
+      ? {
+          mandatorySupplementalDependencies: binding.mandatorySupplementalDependencies.map(
+            (dep) => ({
+              ...dep,
+            }),
+          ),
+        }
+      : {}),
+  };
+  return trust.groupLabels || trust.supplementalEntries || trust.mandatorySupplementalDependencies
+    ? trust
+    : undefined;
+}
+
+const MARKS_COLUMN_HEADER =
+  /^[[(]?(?:marks?(?:\(s\))?|markah|marks?\s+allocated|mark\s+allocation)[\])]?$/i;
+
+const SUBPART_LINE = /^(?:(?:(?:question|q)\s*\.?\s*)?\d{1,6}[.)]?\s*)?\([a-z]{1,5}\)/i;
+const NUMBERED_LINE = /^(?:(?:question|q)\s*\.?\s*\d{1,6}\b|\d{1,6}[.)](?=\s|$))/i;
+const QUESTION_LABEL_CELL =
+  /^(?:(?:question|q)\s*\.?\s*)?\d{1,6}[.)]?(?:\s*\([a-z]{1,5}\))*$|^(?:\([a-z]{1,5}\)\s*)+$/i;
+const SUBPART_LABEL_CELL = /^(?:\([a-z]{1,5}\)\s*)+$/i;
+
+interface MultilineCell {
+  column: number;
+  text: string;
+  lines: string[];
+  subparts: number;
+  numbers: number;
+}
+
+/**
+ * Picks the multiline cell whose lines pair with the printed marks. Question markers win over
+ * plain text, so a "Topic" column never displaces the prompts. Returns nothing when the cell that
+ * holds the markers does not line up with the marks.
+ */
+function selectPromptCell(
+  cells: readonly { column: number; text: string; rawText: string }[],
+  markLineCount: number,
+): MultilineCell | undefined {
+  const [best] = cells
+    .filter((cell) => cell.rawText.includes("\n"))
+    .map(({ column, text, rawText }) => {
+      const lines = rawText.split(/\r?\n/).map((line) => line.trim());
+      return {
+        column,
+        text,
+        lines,
+        subparts: lines.filter((line) => SUBPART_LINE.test(line)).length,
+        numbers: lines.filter((line) => NUMBERED_LINE.test(line)).length,
+      };
+    })
+    .filter(
+      ({ lines, subparts, numbers }) => lines.length === markLineCount || subparts + numbers > 0,
+    )
+    .sort(
+      (a, b) =>
+        b.subparts - a.subparts ||
+        b.numbers - a.numbers ||
+        (a.subparts + a.numbers > 0 ? 0 : b.text.length - a.text.length),
+    );
+  return best?.lines.length === markLineCount ? best : undefined;
+}
+
+function tableToStructuralText(table: SourceTable): string {
+  const marksColumns = new Set<number>();
+  const rowsByNumber = new Map<number, typeof table.cells>();
+  for (const cell of table.cells) {
+    if (
+      cell.role === "header" &&
+      cell.content.state === "text" &&
+      MARKS_COLUMN_HEADER.test(cell.content.text.trim())
+    ) {
+      marksColumns.add(cell.column);
+    }
+    const existing = rowsByNumber.get(cell.row);
+    if (existing) existing.push(cell);
+    else rowsByNumber.set(cell.row, [cell]);
+  }
+
+  const lines: string[] = [];
+  const sortedRows = [...rowsByNumber.entries()].sort((a, b) => a[0] - b[0]);
+  for (const [, rowCells] of sortedRows) {
+    const ordered = [...rowCells].sort((a, b) => a.column - b.column);
+    const textCells = ordered
+      .filter((cell) => cell.content.state === "text" && cell.content.text.trim().length > 0)
+      .map((cell) => ({
+        column: cell.column,
+        role: cell.role,
+        rawText: cell.content.state === "text" ? cell.content.text : "",
+        text: cell.content.state === "text" ? cell.content.text.trim() : "",
+      }));
+    if (textCells.length === 0) continue;
+    const isPureHeader =
+      textCells.every((cell) => cell.role === "header") &&
+      !textCells.some((cell) => /\b(?:q|question)\s*\d|\d+[.)]|\([a-z]\)|\d/i.test(cell.text));
+    if (isPureHeader) continue;
+
+    const formatCell = (cell: (typeof textCells)[number]): string => {
+      if (marksColumns.has(cell.column) && /^\d+(?:\.\d+)?$/.test(cell.text)) {
+        return `[${cell.text} marks]`;
+      }
+      return cell.text;
+    };
+
+    const hasMultiline = textCells.some((cell) => cell.rawText.includes("\n"));
+    if (!hasMultiline) {
+      lines.push(textCells.map(formatCell).join(" "));
+      continue;
+    }
+
+    const markCell = textCells.find((cell) => marksColumns.has(cell.column));
+    const nonMarkCells = textCells.filter((cell) => cell !== markCell);
+    const markLines = markCell
+      ? markCell.rawText.split(/\r?\n/).map((line) => {
+          const trimmed = line.trim();
+          return /^\d+(?:\.\d+)?$/.test(trimmed) ? `[${trimmed} marks]` : trimmed;
+        })
+      : [];
+    const primary = markCell && selectPromptCell(nonMarkCells, markLines.length);
+
+    if (primary) {
+      const primaryLines = primary.lines;
+      const labelCells: string[] = [];
+      const metadata: string[] = [];
+      nonMarkCells
+        .filter((cell) => cell.column < primary.column)
+        .forEach((cell, index) => {
+          const text = cell.text.replace(/\s+/g, " ");
+          const isLabel = (index === 0 ? QUESTION_LABEL_CELL : SUBPART_LABEL_CELL).test(text);
+          const isRule =
+            /^(?:answer|attempt|choose|select)\s/i.test(text) && readAnsweringRule(text);
+          (isLabel || isRule ? labelCells : metadata).push(text);
+        });
+      let emittedFirst = false;
+      for (let i = 0; i < primaryLines.length; i += 1) {
+        const mainLine = primaryLines[i]!;
+        const markLine = markLines[i] ?? "";
+        if (!mainLine && !markLine) continue;
+        // A label only counts at the start of a line or right after another label, so other
+        // columns follow the prompt. The bar keeps their text from reading as structure.
+        const parts = [
+          ...(!emittedFirst ? labelCells : []),
+          ...(mainLine ? [mainLine] : []),
+          ...(!emittedFirst ? metadata.map((text) => `| ${text}`) : []),
+          ...(markLine ? [markLine] : []),
+        ];
+        emittedFirst = true;
+        lines.push(parts.join(" "));
+      }
+    } else {
+      for (const cell of nonMarkCells) {
+        for (const subLine of cell.rawText.split(/\r?\n/)) {
+          const trimmed = subLine.trim();
+          if (trimmed) lines.push(trimmed);
+        }
+      }
+      for (const ml of markLines) {
+        if (ml) lines.push(ml);
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+function interpret(
+  evidence: StructuralEvidence,
+  allocate: () => string,
+  signal?: AbortSignal,
+  supplementalMap?: ReadonlyMap<string, SupplementalStructuralEntry>,
+) {
   const id = allocate();
   let title: string | undefined;
   const events = readSignals(evidence.entries);
@@ -62,9 +268,17 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
   let registerSegment: string | undefined;
   const sections: Section[] = [];
   const issues: ExamBlueprintExtractionIssue[] = [];
+  const sectionsBySegmentId = new Map<string, Set<string>>();
+  const trailingInferredSections = new Set<string>();
   let current: Section | undefined;
   let stack: Node[] = [];
   let previousNumber = 0;
+  const recordSegmentSection = (segmentId: string, sectionId: string) => {
+    const key = segmentId.toLowerCase();
+    const existing = sectionsBySegmentId.get(key);
+    if (existing) existing.add(sectionId);
+    else sectionsBySegmentId.set(key, new Set([sectionId]));
+  };
   const problem = (
     event: Signal,
     message: string,
@@ -72,6 +286,11 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     code: ExamBlueprintExtractionIssue["code"] = "UNREADABLE_STRUCTURE",
     resolution?: ExamBlueprintExtractionIssue["resolution"],
   ) => {
+    const supp = supplementalMap?.get(event.segmentId.toLowerCase());
+    const validExcerpt =
+      event.excerpt && (!supp || supplementalEntryMatchesExcerpt(supp, event.excerpt))
+        ? event.excerpt
+        : undefined;
     issues.push({
       code,
       severity: "blocking",
@@ -79,7 +298,7 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
       targetId,
       ...(resolution ? { resolution } : {}),
       sourceReference: { documentId: evidence.documentId, segmentId: event.segmentId },
-      ...(event.excerpt ? { evidenceText: event.excerpt } : {}),
+      ...(validExcerpt ? { evidenceText: validExcerpt } : {}),
     });
   };
   function section(title?: string) {
@@ -204,6 +423,15 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
       const forwardGap = level === 0 && siblings.length > 0 && Number(key) > previousNumber + 1;
       if (key !== expected && !restart && !forwardGap) {
         problem(event, "Question numbering is incomplete or out of sequence.", node.id);
+      }
+      if (level === 0 && event.trailingInferred && !trailingInferredSections.has(part.id)) {
+        trailingInferredSections.add(part.id);
+        problem(
+          event,
+          "Unmarked numbered lines at the end of this section were treated as questions. Confirm they are real questions rather than instructions or notes.",
+          part.id,
+          "UNREADABLE_STRUCTURE",
+        );
       }
       if (level === 0) previousNumber = Number(key);
       siblings.push(node);
@@ -362,6 +590,9 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
         // Source observations own all explicitly scoped totals.
         break;
     }
+    if (event.kind !== "gap" && current) {
+      recordSegmentSection(event.segmentId, current.id);
+    }
   }
   applyRegisters();
 
@@ -411,26 +642,120 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
   for (const part of sections)
     for (const node of part.nodes)
       if (node.children.length) labels.set(node.id, Number(node.label));
-  return { candidate: candidate.data, labels };
+  return { candidate: candidate.data, labels, sectionsBySegmentId };
 }
 
 export function createOfflineBlueprintExtractor(
   allocateId: () => string = randomUUID,
 ): ExamBlueprintExtractor {
-  return {
+  const extractor: ExamBlueprintExtractor = {
     async extractBlueprintCandidate(input, options) {
       const signal = options?.signal;
       checkGenerationCancellation(signal);
       const evidence = prepareStructuralEvidence(input?.structuralSources);
-      const { candidate, labels } = interpret(evidence, allocateId, signal);
+      const allowSupplemental =
+        getActiveBlueprintExtractionSupplementalOverride(input?.structuralSources) !== false;
+      const allSupplemental = allowSupplemental
+        ? prepareSupplementalStructuralEvidence(input?.structuralSources)
+        : [];
+      const usableSupplemental = allSupplemental.filter(
+        (entry) =>
+          (entry.kind === "structured-table" &&
+            entry.origin === "native" &&
+            entry.provenance.kind === "docx") ||
+          (entry.kind === "recovered-text" && evidence.entries.length === 0),
+      );
+
+      let workingEvidence = evidence;
+      let supplementalEntries: Map<string, SupplementalStructuralEntry> | undefined;
+      let mandatorySupplementalDependencies: MandatorySupplementalDependency[] | undefined;
+
+      if (usableSupplemental.length > 0) {
+        supplementalEntries = new Map(
+          usableSupplemental.map((entry) => [entry.segmentId.toLowerCase(), entry]),
+        );
+        const synthesized: StructuralEntry[] = [];
+        for (const supp of usableSupplemental) {
+          const text =
+            supp.kind === "recovered-text" ? supp.recoveredText : tableToStructuralText(supp.table);
+          if (!text.trim()) continue;
+          synthesized.push({
+            position: supp.position,
+            breakBefore: supp.breakBefore,
+            segment: { id: supp.segmentId, text },
+          });
+        }
+        if (synthesized.length > 0) {
+          const mergedEntries = [...evidence.entries, ...synthesized].sort(
+            (a, b) => a.position - b.position,
+          );
+          workingEvidence = {
+            ...evidence,
+            entries: mergedEntries,
+          };
+        }
+      }
+
+      const { candidate, labels, sectionsBySegmentId } = interpret(
+        workingEvidence,
+        allocateId,
+        signal,
+        supplementalEntries,
+      );
       checkGenerationCancellation(signal);
-      const result = validateBlueprintCandidate(candidate, evidence, undefined, () => labels);
-      if (labels.size)
+
+      if (supplementalEntries && workingEvidence !== evidence) {
+        const resolvePrecedingSectionId = (position: number): string | undefined => {
+          for (let i = workingEvidence.entries.length - 1; i >= 0; i -= 1) {
+            const entry = workingEvidence.entries[i]!;
+            if (entry.position >= position) continue;
+            const touched = sectionsBySegmentId.get(entry.segment.id.toLowerCase());
+            if (touched && touched.size > 0) {
+              return [...touched].at(-1);
+            }
+          }
+          return undefined;
+        };
+
+        mandatorySupplementalDependencies = [];
+        for (const supp of usableSupplemental) {
+          const touched = sectionsBySegmentId.get(supp.segmentId.toLowerCase());
+          if (touched && touched.size > 0) {
+            for (const sectionId of touched) {
+              mandatorySupplementalDependencies.push({
+                targetId: sectionId,
+                segmentId: supp.segmentId,
+              });
+            }
+          } else {
+            mandatorySupplementalDependencies.push({
+              targetId: resolvePrecedingSectionId(supp.position) ?? candidate.id,
+              segmentId: supp.segmentId,
+            });
+          }
+        }
+      }
+
+      const observations =
+        workingEvidence === evidence ? undefined : observeStructuralEvidence(workingEvidence);
+
+      const result = validateBlueprintCandidate(candidate, evidence, observations, () => ({
+        ...(labels.size ? { groupLabels: labels } : {}),
+        strictTopLevelGroups: false,
+        ...(supplementalEntries ? { supplementalEntries } : {}),
+        ...(mandatorySupplementalDependencies?.length ? { mandatorySupplementalDependencies } : {}),
+      }));
+      if (labels.size || supplementalEntries) {
         offlineGroups.set(input.structuralSources, {
           sections: structuredClone(result.sections),
           labels,
+          ...(supplementalEntries ? { supplementalEntries } : {}),
+          ...(mandatorySupplementalDependencies ? { mandatorySupplementalDependencies } : {}),
         });
+      }
       return result;
     },
   };
+  offlineExtractors.add(extractor);
+  return extractor;
 }

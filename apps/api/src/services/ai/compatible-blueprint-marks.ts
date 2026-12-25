@@ -22,7 +22,9 @@ function entries(record: Citation): StructuralEntry[] {
         (cell) =>
           cell.role === "header" &&
           cell.content.state === "text" &&
-          /^(?:marks?|markah)$/i.test(cell.content.text.trim()),
+          /^[[(]?(?:marks?(?:\(s\))?|markah|marks?\s+allocated|mark\s+allocation)[\])]?$/i.test(
+            cell.content.text.trim(),
+          ),
       )
       .map((cell) => cell.column),
   );

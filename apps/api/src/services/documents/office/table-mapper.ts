@@ -23,6 +23,8 @@ export interface RawOfficeTableCell {
   readonly text: string;
   /** The source cell contained content the canonical cell cannot faithfully represent. */
   readonly unreadable?: boolean;
+  /** The source cell also contained an embedded visual (drawing/picture/object) not read as text. */
+  readonly hasOmittedVisual?: boolean;
 }
 
 export interface RawOfficeTableRow {
@@ -74,6 +76,7 @@ interface PlacedRawCell {
   readonly horizontalContinue: boolean;
   readonly text: string;
   readonly unreadable?: boolean;
+  readonly hasOmittedVisual?: boolean;
 }
 
 function buildFallbackText(rows: readonly RawOfficeTableRow[]): string | undefined {
@@ -150,6 +153,7 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
         horizontalContinue: cell.horizontalContinue === true,
         text: cell.text,
         unreadable: cell.unreadable,
+        hasOmittedVisual: cell.hasOmittedVisual,
       });
       colCursor += colSpan;
     }
@@ -243,6 +247,7 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
   let hasReadableTextCell = false;
   let hasOverlapConflict = false;
   let unreadableCells = 0;
+  let visualLossCells = 0;
 
   for (let r = 0; r < rowCount; r += 1) {
     for (const cell of placedByRow[r]!) {
@@ -304,6 +309,9 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
       }
       if (isText) {
         hasReadableTextCell = true;
+        if (cell.hasOmittedVisual) {
+          visualLossCells += 1;
+        }
       }
 
       cells.push({
@@ -349,6 +357,14 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
       reason: "unreadable-content",
       warningCode: "UNREADABLE_CONTENT",
       explanation: `${unreadableCells} native table cell(s) contain unsupported content; marked unreadable.`,
+    });
+  }
+
+  if (visualLossCells > 0) {
+    extractionLosses.push({
+      reason: "omitted-content",
+      warningCode: "OMITTED_VISUAL_CONTENT",
+      explanation: `${visualLossCells} native table cell(s) contained embedded visuals that were not read.`,
     });
   }
 

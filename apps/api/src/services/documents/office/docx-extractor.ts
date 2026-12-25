@@ -75,14 +75,19 @@ interface StyleMeta {
   readonly outlineLevel?: number;
 }
 
+const MAX_LIST_START = 9999;
+const MAX_LVL_TEXT_LENGTH = 32;
+
 interface NumberingLevelInfo {
   readonly numFmt: string;
   readonly lvlText: string;
+  readonly start: number;
 }
 
 const xmlSerializer = new XMLSerializer();
 
 const OMML_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const MC_NAMESPACE = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const WORD_PARAGRAPH_CONTAINERS = new Set([
   "p",
   "r",
@@ -159,6 +164,7 @@ function readWordParagraph(paragraph: XmlElement): {
   readonly hasUnsupportedContent: boolean;
   readonly hasOmittedMath: boolean;
   readonly hasOmittedText: boolean;
+  readonly hasVisualContent: boolean;
 } {
   const parts: ParagraphPart[] = [];
   let runs: string[] = [];
@@ -166,6 +172,7 @@ function readWordParagraph(paragraph: XmlElement): {
   let hasUnsupportedContent = false;
   let hasOmittedMath = false;
   let hasOmittedText = false;
+  let hasVisualContent = false;
 
   const flushText = (): void => {
     if (runs.length > 0) {
@@ -187,6 +194,34 @@ function readWordParagraph(paragraph: XmlElement): {
       flushText();
       parts.push({ kind: "equation", element: el });
       return;
+    }
+    if (el.namespaceURI === MC_NAMESPACE && name === "AlternateContent") {
+      const children = getDirectChildElements(el);
+      const fallback = children.find(
+        (child) => child.namespaceURI === MC_NAMESPACE && child.localName === "Fallback",
+      );
+      const choice = children.find(
+        (child) => child.namespaceURI === MC_NAMESPACE && child.localName === "Choice",
+      );
+      const hasReadableWordNode = (branch: XmlElement | undefined): boolean =>
+        branch !== undefined &&
+        (getCurrentWordElements(branch, "t").some(
+          (node) => node.namespaceURI === WORDPROCESSING_NAMESPACE,
+        ) ||
+          getCurrentWordElements(branch, "oMath").some(
+            (node) => node.namespaceURI === OMML_NAMESPACE,
+          ));
+      const branch = hasReadableWordNode(fallback)
+        ? fallback
+        : hasReadableWordNode(choice)
+          ? choice
+          : (choice ?? fallback);
+      if (branch) {
+        for (const child of getDirectChildElements(branch)) {
+          walk(child, depth + 1);
+        }
+        return;
+      }
     }
     if (
       (el.namespaceURI === OMML_NAMESPACE && name === "oMathPara") ||
@@ -211,7 +246,9 @@ function readWordParagraph(paragraph: XmlElement): {
       runs.push("-");
     } else if (el.namespaceURI !== WORDPROCESSING_NAMESPACE || !WORD_PARAGRAPH_METADATA.has(name)) {
       hasUnsupportedContent = true;
-      if (name !== "drawing" && name !== "pict" && name !== "object") {
+      if (name === "drawing" || name === "pict" || name === "object") {
+        hasVisualContent = true;
+      } else {
         // Drawings and objects have their own recovery path. Other unsupported
         // runs must not join operands across a missing symbol.
         hasOmittedText = true;
@@ -225,7 +262,7 @@ function readWordParagraph(paragraph: XmlElement): {
 
   walk(paragraph);
   flushText();
-  return { parts, hasUnsupportedContent, hasOmittedMath, hasOmittedText };
+  return { parts, hasUnsupportedContent, hasOmittedMath, hasOmittedText, hasVisualContent };
 }
 
 function extractParagraphRunText(paragraph: XmlElement): string {
@@ -447,21 +484,111 @@ function serializeOmmlNode(el: XmlElement): SerializedOmml {
   return mergeOmmlChildren(children);
 }
 
-function formatListMarker(numFmt: string, count: number): string {
-  switch (numFmt.toLowerCase()) {
-    case "bullet":
-      return "•";
+const ROMAN_NUMERALS: readonly (readonly [number, string])[] = [
+  [1000, "M"],
+  [900, "CM"],
+  [500, "D"],
+  [400, "CD"],
+  [100, "C"],
+  [90, "XC"],
+  [50, "L"],
+  [40, "XL"],
+  [10, "X"],
+  [9, "IX"],
+  [5, "V"],
+  [4, "IV"],
+  [1, "I"],
+];
+
+function toRomanNumeral(count: number): string {
+  if (count < 1 || count > 3999) return String(count);
+  let remaining = count;
+  let out = "";
+  for (const [value, symbol] of ROMAN_NUMERALS) {
+    while (remaining >= value) {
+      out += symbol;
+      remaining -= value;
+    }
+  }
+  return out;
+}
+
+function formatListMarker(numFmt: string, count: number, lvlText?: string): string {
+  const normalized = numFmt.toLowerCase();
+  if (normalized === "bullet") return "•";
+  let token: string;
+  switch (normalized) {
     case "lowerletter": {
-      const code = ((count - 1) % 26) + 97;
-      return `${String.fromCharCode(code)}.`;
+      if (count < 1) {
+        token = String(count);
+      } else {
+        const code = ((count - 1) % 26) + 97;
+        token = String.fromCharCode(code);
+      }
+      break;
     }
     case "upperletter": {
-      const code = ((count - 1) % 26) + 65;
-      return `${String.fromCharCode(code)}.`;
+      if (count < 1) {
+        token = String(count);
+      } else {
+        const code = ((count - 1) % 26) + 65;
+        token = String.fromCharCode(code);
+      }
+      break;
     }
+    case "lowerroman":
+      token = toRomanNumeral(count).toLowerCase();
+      break;
+    case "upperroman":
+      token = toRomanNumeral(count);
+      break;
     default:
-      return `${count}.`;
+      token = String(count);
+      break;
   }
+  const trimmedLvlText = lvlText?.trim() ?? "";
+  if (
+    trimmedLvlText.length > 0 &&
+    trimmedLvlText.length <= MAX_LVL_TEXT_LENGTH &&
+    /^[^%]*%\d+[^%]*$/.test(trimmedLvlText)
+  ) {
+    return trimmedLvlText.replace(/%\d+/, token);
+  }
+  return `${token}.`;
+}
+
+function resolveParagraphListPrefix(
+  paragraph: XmlElement,
+  stylesMap: ReadonlyMap<string, StyleMeta>,
+  numFormats: ReadonlyMap<string, NumberingLevelInfo>,
+  listCounters: Map<string, number>,
+): string {
+  const pPr = getDirectChildElements(paragraph, "pPr")[0];
+  const pStyleEl = getDirectChildElements(pPr ?? null, "pStyle")[0];
+  const styleId = getAttrByLocalName(pStyleEl ?? null, "val") ?? "";
+  const styleMeta = stylesMap.get(styleId);
+  const numPrEl = getDirectChildElements(pPr ?? null, "numPr")[0];
+  const styleLower = (styleMeta?.name ?? styleId).toLowerCase();
+  const isHeadingStyle =
+    styleLower === "title" ||
+    styleLower.startsWith("heading") ||
+    styleMeta?.outlineLevel !== undefined;
+  if (isHeadingStyle || !numPrEl) return "";
+  const ilvlEl = getDirectChildElements(numPrEl, "ilvl")[0];
+  const numIdEl = getDirectChildElements(numPrEl, "numId")[0];
+  const ilvl = getAttrByLocalName(ilvlEl ?? null, "val") ?? "0";
+  const numId = getAttrByLocalName(numIdEl ?? null, "val") ?? "0";
+  if (numId === "0") return "";
+  const fmt = numFormats.get(`${numId}:${ilvl}`) ?? {
+    numFmt: "decimal",
+    lvlText: "•",
+    start: 1,
+  };
+  const counterKey = `${numId}:${ilvl}`;
+  const current = listCounters.get(counterKey);
+  const nextCount = current === undefined ? fmt.start : current + 1;
+  listCounters.set(counterKey, nextCount);
+  return `${formatListMarker(fmt.numFmt, nextCount, fmt.lvlText)} `;
 }
 
 function parseStylesMap(
@@ -540,9 +667,20 @@ function parseNumberingFormats(
       const ilvl = getAttrByLocalName(lvl, "ilvl") ?? "0";
       const fmtEl = getDirectChildElements(lvl, "numFmt")[0];
       const txtEl = getDirectChildElements(lvl, "lvlText")[0];
+      const startEl = getDirectChildElements(lvl, "start")[0];
+      const rawStart = getAttrByLocalName(startEl ?? null, "val")?.trim();
+      const parsedStart =
+        rawStart !== undefined && /^\d+$/.test(rawStart) ? Number.parseInt(rawStart, 10) : 1;
+      const start =
+        Number.isInteger(parsedStart) && parsedStart >= 0 && parsedStart <= MAX_LIST_START
+          ? parsedStart
+          : 1;
+      const rawLvlText = (getAttrByLocalName(txtEl ?? null, "val") ?? "•").trim();
+      const lvlText = rawLvlText.length <= MAX_LVL_TEXT_LENGTH ? rawLvlText : "";
       lvls.set(ilvl, {
         numFmt: getAttrByLocalName(fmtEl ?? null, "val") ?? "decimal",
-        lvlText: getAttrByLocalName(txtEl ?? null, "val") ?? "•",
+        lvlText,
+        start,
       });
     }
     abstractMap.set(abId, lvls);
@@ -559,8 +697,24 @@ function parseNumberingFormats(
     if (!lvls) {
       continue;
     }
+    const startOverrides = new Map<string, number>();
+    for (const ov of getDirectChildElements(num, "lvlOverride")) {
+      const ovIlvl = getAttrByLocalName(ov, "ilvl");
+      const soEl = getDirectChildElements(ov, "startOverride")[0];
+      const rawSo = getAttrByLocalName(soEl ?? null, "val")?.trim();
+      if (ovIlvl !== null && rawSo !== undefined && /^\d+$/.test(rawSo)) {
+        const val = Number.parseInt(rawSo, 10);
+        if (Number.isInteger(val) && val >= 0 && val <= MAX_LIST_START) {
+          startOverrides.set(ovIlvl, val);
+        }
+      }
+    }
     for (const [ilvl, info] of lvls.entries()) {
-      result.set(`${numId}:${ilvl}`, info);
+      const overrideStart = startOverrides.get(ilvl);
+      result.set(
+        `${numId}:${ilvl}`,
+        overrideStart !== undefined ? { ...info, start: overrideStart } : info,
+      );
     }
   }
 
@@ -614,7 +768,13 @@ function getWordChildrenNamed(container: XmlElement, localName: string): XmlElem
   );
 }
 
-function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
+function parseRawDocxTable(
+  tblEl: XmlElement,
+  stylesMap: ReadonlyMap<string, StyleMeta>,
+  numFormats: ReadonlyMap<string, NumberingLevelInfo>,
+  listCounters: Map<string, number>,
+  onExtractedChars?: (delta: number) => void,
+): RawOfficeTableRow[] {
   const trEls = getWordChildrenNamed(tblEl, "tr").filter(currentRow);
   const rows: RawOfficeTableRow[] = [];
 
@@ -648,6 +808,7 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
       }
 
       let unreadable = false;
+      let hasOmittedVisual = false;
       const cellParagraphs: string[] = [];
       for (const block of getWordChildren(tc)) {
         // A nested table is read as its own segment.
@@ -663,27 +824,57 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
           unreadable = true;
           continue;
         }
-        const { parts, hasUnsupportedContent } = readWordParagraph(block);
-        unreadable ||= hasUnsupportedContent;
-        const text = parts
-          .map((part) => {
-            if (part.kind === "text") {
-              return part.preserveSpace || part.text.trim() ? part.text : "";
-            }
+        const { parts, hasOmittedText, hasOmittedMath, hasVisualContent } =
+          readWordParagraph(block);
+        if (hasOmittedText || hasOmittedMath) {
+          unreadable = true;
+        }
+        if (hasVisualContent) {
+          hasOmittedVisual = true;
+        }
+        const rawChunks: string[] = [];
+        for (const part of parts) {
+          let chunk: string;
+          if (part.kind === "text") {
+            chunk = part.preserveSpace || part.text.trim() ? part.text : "";
+          } else {
             const equation = serializeOmmlNode(part.element);
             unreadable ||= equation.complex || !equation.display.trim();
-            return equation.complex ? "" : equation.display;
-          })
-          .join("");
+            chunk = equation.complex ? "" : equation.display;
+          }
+          if (chunk.length > 0) {
+            onExtractedChars?.(chunk.length);
+            rawChunks.push(chunk);
+          }
+        }
+        const rawText = rawChunks.join("");
+        let text = rawText;
+        if (rawText.trim().length > 0) {
+          const listPrefix = resolveParagraphListPrefix(block, stylesMap, numFormats, listCounters);
+          if (listPrefix && !rawText.trimStart().startsWith(listPrefix.trim())) {
+            onExtractedChars?.(listPrefix.length);
+            text = `${listPrefix}${rawText}`;
+          }
+        }
+        if (parts.length === 0 && hasVisualContent) {
+          continue;
+        }
+        if (cellParagraphs.length > 0) {
+          onExtractedChars?.(1);
+        }
         cellParagraphs.push(text);
       }
       const text = cellParagraphs.some((line) => line.length > 0) ? cellParagraphs.join("\n") : "";
+      if (!unreadable && text.trim().length === 0 && hasOmittedVisual) {
+        unreadable = true;
+      }
 
       cells.push({
         colSpan,
         verticalMerge,
         text,
         unreadable,
+        ...(hasOmittedVisual ? { hasOmittedVisual: true } : {}),
       });
     }
 
@@ -972,7 +1163,17 @@ export function extractNativeDocxDocument(
           sourcePart: mainEntry.path,
         };
 
-        const rawRows = parseRawDocxTable(child);
+        let pendingTableCharacters = 0;
+        const onTableChars = (delta: number): void => {
+          pendingTableCharacters += delta;
+          if (totalExtractedCharacters + pendingTableCharacters > cfg.maxExtractedCharacters) {
+            throw new OoxmlSecurityError(
+              "EXTRACTION_LIMIT_EXCEEDED",
+              `Extracted content exceeds the ${cfg.maxExtractedCharacters}-character limit.`,
+            );
+          }
+        };
+        const rawRows = parseRawDocxTable(child, stylesMap, numFormats, listCounters, onTableChars);
         const grid = getDirectChildElements(child, "tblGrid")[0];
         const mapped = mapOfficeTableToSourceTable({
           rows: rawRows,
@@ -1053,7 +1254,6 @@ export function extractNativeDocxDocument(
       const pStyleEl = getDirectChildElements(pPr ?? null, "pStyle")[0];
       const styleId = getAttrByLocalName(pStyleEl ?? null, "val") ?? "";
       const styleMeta = stylesMap.get(styleId);
-      const numPrEl = getDirectChildElements(pPr ?? null, "numPr")[0];
 
       const styleLower = (styleMeta?.name ?? styleId).toLowerCase();
       const isHeadingStyle =
@@ -1061,20 +1261,7 @@ export function extractNativeDocxDocument(
         styleLower.startsWith("heading") ||
         styleMeta?.outlineLevel !== undefined;
 
-      let listPrefix = "";
-      if (!isHeadingStyle && numPrEl) {
-        const ilvlEl = getDirectChildElements(numPrEl, "ilvl")[0];
-        const numIdEl = getDirectChildElements(numPrEl, "numId")[0];
-        const ilvl = getAttrByLocalName(ilvlEl ?? null, "val") ?? "0";
-        const numId = getAttrByLocalName(numIdEl ?? null, "val") ?? "0";
-        if (numId !== "0") {
-          const fmt = numFormats.get(`${numId}:${ilvl}`) ?? { numFmt: "decimal", lvlText: "•" };
-          const counterKey = `${numId}:${ilvl}`;
-          const nextCount = (listCounters.get(counterKey) ?? 0) + 1;
-          listCounters.set(counterKey, nextCount);
-          listPrefix = `${formatListMarker(fmt.numFmt, nextCount)} `;
-        }
-      }
+      const listPrefix = resolveParagraphListPrefix(child, stylesMap, numFormats, listCounters);
 
       const { parts, hasOmittedMath, hasOmittedText } = readWordParagraph(child);
       if (hasOmittedText && !hasOmittedMath) reportOmission(elementId, paragraphNumber);
@@ -1103,10 +1290,15 @@ export function extractNativeDocxDocument(
             }
             continue;
           }
-          const finalText =
-            prefixPending && !plainText.startsWith(listPrefix.trim())
-              ? `${listPrefix}${plainText}`
-              : plainText;
+          const needsPrefix = prefixPending && !plainText.startsWith(listPrefix.trim());
+          const expectedLength = plainText.length + (needsPrefix ? listPrefix.length : 0);
+          if (totalExtractedCharacters + expectedLength > cfg.maxExtractedCharacters) {
+            throw new OoxmlSecurityError(
+              "EXTRACTION_LIMIT_EXCEEDED",
+              `Extracted content exceeds the ${cfg.maxExtractedCharacters}-character limit.`,
+            );
+          }
+          const finalText = needsPrefix ? `${listPrefix}${plainText}` : plainText;
           prefixPending = false;
           textIndex += 1;
           bodyOrderIndex += 1;

@@ -859,4 +859,258 @@ describe("Exam structure review editor", () => {
       "Printed answering rule needs confirmation.",
     );
   });
+
+  it("shows calculated single missing mark with arithmetic explanation, applies in one click, and clears tag on manual edit", () => {
+    const sourceId = uid();
+    const groupId = uid();
+    const partBId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Calculated Mark Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: groupId,
+              kind: "group",
+              statedTotals: [{ basis: "required", marksHundredths: 2000 }],
+              children: [
+                { id: uid(), kind: "question", marksHundredths: 1500 },
+                { id: partBId, kind: "question" },
+              ],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [
+        {
+          code: "MISSING_MARKS",
+          severity: "blocking",
+          targetId: partBId,
+          message: "No mark printed for Q1(b).",
+          resolution: "enter-mark",
+        },
+      ],
+    });
+
+    let latestState: ReturnType<typeof useReview> | undefined;
+    renderReview(detail, (state) => {
+      latestState = state;
+    });
+
+    // Does not auto-save or auto-fill the missing mark before lecturer clicks
+    const markInput = screen.getByLabelText("Section A · Q1(b) marks");
+    expect(markInput).toHaveValue("");
+    expect(latestState?.dirty).toBe(false);
+    expect(screen.getByText("Calculated: 5 marks (printed total 20 − 15 assigned)")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply calculated mark (5)" }));
+    expect(markInput).toHaveValue("5");
+    expect(screen.getByText("Calculated")).toBeVisible();
+    expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
+    expect(SaveExamBlueprintDraftRequestSchema.safeParse(latestState?.input).success).toBe(true);
+    // Original candidate remains untouched (never saved as a printed mark)
+    const origGroup = detail.draft.originalCandidate.sections[0]!.items[0]!;
+    if (origGroup.kind === "group") {
+      expect("marksHundredths" in origGroup.children[1]!).toBe(false);
+    }
+
+    // Manual edit removes the Calculated badge
+    fireEvent.change(markInput, { target: { value: "6" } });
+    expect(screen.queryByText("Calculated")).toBeNull();
+  });
+
+  it("lets lecturer adjust a suggested split inline and apply all parts in one step while keeping blocking findings open", () => {
+    const sourceId = uid();
+    const groupId = uid();
+    const partAId = uid();
+    const partBId = uid();
+    const partCId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Suggested Split Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: groupId,
+              kind: "group",
+              statedTotals: [{ basis: "required", marksHundredths: 1500 }],
+              children: [
+                { id: partAId, kind: "question" },
+                { id: partBId, kind: "question" },
+                { id: partCId, kind: "question" },
+              ],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [
+        {
+          code: "UNREADABLE_STRUCTURE",
+          severity: "blocking",
+          targetId: groupId,
+          message: "Verify table layout for Q1.",
+        },
+      ],
+    });
+
+    let latestState: ReturnType<typeof useReview> | undefined;
+    renderReview(detail, (state) => {
+      latestState = state;
+    });
+
+    const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Q1" });
+    expect(within(splitPanel).getByText("Suggested (not printed)")).toBeVisible();
+    expect(within(splitPanel).getByText("Split total: 15 of 15 marks")).toBeVisible();
+
+    // Adjust parts inline before applying all at once (4 + 5 + 6 = 15)
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1(a)"), {
+      target: { value: "4" },
+    });
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1(c)"), {
+      target: { value: "6" },
+    });
+    expect(within(splitPanel).getByText("Split total: 15 of 15 marks")).toBeVisible();
+
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Apply all (3 parts)" }));
+
+    expect(screen.getByLabelText("Section A · Q1(a) marks")).toHaveValue("4");
+    expect(screen.getByLabelText("Section A · Q1(b) marks")).toHaveValue("5");
+    expect(screen.getByLabelText("Section A · Q1(c) marks")).toHaveValue("6");
+    expect(screen.getAllByText("Suggested (not printed)")).toHaveLength(3);
+    expect(SaveExamBlueprintDraftRequestSchema.safeParse(latestState?.input).success).toBe(true);
+
+    // Blocking structural finding still requires explicit review
+    expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+    expect(screen.getByLabelText(/How did you resolve/)).toBeVisible();
+  });
+
+  it("supports one-step suggested fill for a 15-question unmarked section with expandable part adjustment", () => {
+    const sourceId = uid();
+    const items = Array.from({ length: 15 }, () => ({ id: uid(), kind: "question" as const }));
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic 15-Question Scan Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          statedTotals: [{ basis: "required", marksHundredths: 6000 }],
+          items,
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Section A" });
+    expect(within(splitPanel).getByText("4 marks each across 15 parts")).toBeVisible();
+
+    // Expanding shows all 15 editable inputs
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Adjust parts" }));
+    expect(within(splitPanel).getByLabelText("Suggested mark for Q15")).toHaveValue("4");
+
+    // Apply all 15 marks in one click
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Apply all (15 parts)" }));
+    expect(screen.getByLabelText("Section A · Q1 marks")).toHaveValue("4");
+    expect(screen.getByLabelText("Section A · Q15 marks")).toHaveValue("4");
+    expect(screen.queryByRole("group", { name: "Suggested mark split for Section A" })).toBeNull();
+  });
+
+  it("keeps edited preview, mismatch warning, and disabled Apply all when collapsing an edited split", () => {
+    const sourceId = uid();
+    const items = Array.from({ length: 15 }, () => ({ id: uid(), kind: "question" as const }));
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Collapsed Edit Warning Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          statedTotals: [{ basis: "required", marksHundredths: 6000 }],
+          items,
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Section A" });
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Adjust parts" }));
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
+      target: { value: "14" },
+    });
+
+    // Collapse edited panel: must show edited summary + mismatch warning and keep Apply all disabled
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Hide parts" }));
+    expect(within(splitPanel).queryByText("4 marks each across 15 parts")).toBeNull();
+    expect(within(splitPanel).getByText(/Q1: 14 · Q2: 4/)).toBeVisible();
+    expect(within(splitPanel).getByText("Split total: 70 marks (target 60 marks)")).toBeVisible();
+    expect(within(splitPanel).getByRole("button", { name: "Apply all (15 parts)" })).toBeDisabled();
+  });
+
+  it("blocks unequal choose-N edits and handles aggregate safe-integer overflow without throwing", () => {
+    const sourceId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Choose-2-of-3 Validation Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "choose", requiredCount: 2 },
+          statedTotals: [{ basis: "required", marksHundredths: 2000 }],
+          items: [
+            { id: uid(), kind: "question" },
+            { id: uid(), kind: "question" },
+            { id: uid(), kind: "question" },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Section A" });
+    const applyBtn = within(splitPanel).getByRole("button", { name: "Apply all (3 parts)" });
+    expect(applyBtn).toBeEnabled();
+
+    // Edit to 9, 11, 10 (same sum 30, but unequal per-question totals!)
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
+      target: { value: "9" },
+    });
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q2"), {
+      target: { value: "11" },
+    });
+    expect(
+      within(splitPanel).getByText(/Each optional question must total 10 marks/),
+    ).toBeVisible();
+    expect(applyBtn).toBeDisabled();
+
+    // Entering MAX_SAFE_INTEGER hundredths beside positive marks must render safely without RangeError
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
+      target: { value: "90071992547409.91" },
+    });
+    expect(
+      within(splitPanel).getByText(/Split total exceeds the maximum supported value/i),
+    ).toBeVisible();
+    expect(applyBtn).toBeDisabled();
+  });
 });
