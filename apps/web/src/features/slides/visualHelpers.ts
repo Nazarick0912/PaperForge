@@ -328,24 +328,24 @@ export function starterVisual(kind: DirectVisualKind): SlideVisual {
   }
 }
 
+/** Looks up the credit after the visual changes, since a figure can add or drop a source. */
+export type CitationFor = (slide: SlideDoc) => string | undefined;
+
 export function applyVisualToSlide(
   slide: ContentSlide,
   visual: SlideVisual | undefined,
   theme: SlideThemeId,
-  citation?: string,
+  citationFor?: CitationFor,
 ): ContentSlide {
-  return fitVisualBox(
-    withVisual(visual ? slide : withBox(slide, "visual"), visual),
-    theme,
-    citation,
-  );
+  const changed = withVisual(visual ? slide : withBox(slide, "visual"), visual);
+  return fitVisualBox(changed, theme, citationFor?.(changed));
 }
 
 export function validateVisualDraft(
   slide: ContentSlide,
   draft: SlideVisual,
   theme: SlideThemeId,
-  citation?: string,
+  citationFor?: CitationFor,
 ): { ok: true; slide: ContentSlide; visual: SlideVisual } | { ok: false; error: string } {
   const parsed = SlideVisualSchema.safeParse(draft);
   if (!parsed.success) {
@@ -381,8 +381,7 @@ export function validateVisualDraft(
       error: parsed.error.issues[0]?.message ?? "Check the visual content.",
     };
   }
-  const changed = withVisual(slide, parsed.data);
-  const fitted = fitVisualBox(changed, theme, citation);
+  const fitted = applyVisualToSlide(slide, parsed.data, theme, citationFor);
   const pages = slidePresentation.layout(previewSlide(fitted), theme, measureEquation);
   const area = pages.find((page) => page.visual)?.visual;
   if (area?.error) return { ok: false, error: area.error };

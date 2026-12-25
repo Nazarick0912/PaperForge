@@ -1,6 +1,6 @@
 import { fitVisualBox, useBoxCitations } from "./visualBoxes";
 import { unique } from "./writeDeck";
-import { applyVisualToSlide, starterVisual, withVisual } from "./visualHelpers";
+import { applyVisualToSlide, starterVisual, withVisual, type VisualKind } from "./visualHelpers";
 import { AnchoredPanel, Figures } from "./FigurePicker";
 import { measureEquation } from "../../components/studio/VisualPreview";
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
@@ -283,16 +283,23 @@ function Studio({ id }: { id: string }) {
   function insertVisual(visual: SlideVisual) {
     updateSlide((current) =>
       current.layout === "titleAndContent"
-        ? applyVisualToSlide(current, visual, theme, credits.citation(current))
+        ? applyVisualToSlide(current, visual, theme, credits.citation)
         : current,
     );
     setVisualFocusToken((n) => n + 1);
+  }
+  function chooseVisual(kind: VisualKind) {
+    const existing = kind === currentVisualKind;
+    setPickingFigureSlide(kind === "figure" && !existing ? slide?.id : undefined);
+    // Choosing the checked type goes to that visual. Replacing it would erase its content.
+    if (existing) setVisualFocusToken((n) => n + 1);
+    else if (kind !== "figure") insertVisual(starterVisual(kind));
   }
   function removeVisual() {
     setPickingFigureSlide(undefined);
     updateSlide((current) =>
       current.layout === "titleAndContent"
-        ? applyVisualToSlide(current, undefined, theme, credits.citation(current))
+        ? applyVisualToSlide(current, undefined, theme)
         : current,
     );
   }
@@ -459,39 +466,27 @@ function Studio({ id }: { id: string }) {
               {
                 label: "Table",
                 icon: currentVisualKind === "table" ? <Check /> : <Table2 />,
-                onSelect: () => {
-                  setPickingFigureSlide(undefined);
-                  insertVisual(starterVisual("table"));
-                },
+                onSelect: () => chooseVisual("table"),
               },
               {
                 label: "Diagram",
                 icon: currentVisualKind === "diagram" ? <Check /> : <Network />,
-                onSelect: () => {
-                  setPickingFigureSlide(undefined);
-                  insertVisual(starterVisual("diagram"));
-                },
+                onSelect: () => chooseVisual("diagram"),
               },
               {
                 label: "Code",
                 icon: currentVisualKind === "code" ? <Check /> : <Code2 />,
-                onSelect: () => {
-                  setPickingFigureSlide(undefined);
-                  insertVisual(starterVisual("code"));
-                },
+                onSelect: () => chooseVisual("code"),
               },
               {
                 label: "Maths",
                 icon: currentVisualKind === "maths" ? <Check /> : <Sigma />,
-                onSelect: () => {
-                  setPickingFigureSlide(undefined);
-                  insertVisual(starterVisual("maths"));
-                },
+                onSelect: () => chooseVisual("maths"),
               },
               {
                 label: "Figure",
                 icon: currentVisualKind === "figure" ? <Check /> : <Image />,
-                onSelect: () => setPickingFigureSlide(slide.id),
+                onSelect: () => chooseVisual("figure"),
               },
               ...(hasVisual
                 ? [
@@ -580,7 +575,8 @@ function Studio({ id }: { id: string }) {
                 theme={deck.theme}
                 number={numbers?.get(original.id)}
                 footer={deck.footer}
-                citation={credits.citation(slide)}
+                citationFor={credits.citation}
+                onSource={credits.addSource}
                 update={updateSlide}
                 focus={focusSection ? undefined : (field ?? undefined)}
                 visualFocusToken={visualFocusToken}
@@ -635,6 +631,7 @@ function Studio({ id }: { id: string }) {
             deck={deck}
             value={slide.visual?.kind === "figure" ? slide.visual : undefined}
             hideAltText
+            onSource={credits.addSource}
             onChange={(figure) => {
               insertVisual(figure);
               setPickingFigureSlide(undefined);

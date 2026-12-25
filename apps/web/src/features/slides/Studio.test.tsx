@@ -1304,6 +1304,56 @@ it("explains unsupported formulae on the slide and accepts a fraction", async ()
   });
 });
 
+it("keeps an invalid formula and its warning while notes are edited, saved and undone", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Maths" }));
+  fill("LaTeX", "\\hat{x}");
+  const kept = () => {
+    expect(screen.getByLabelText("LaTeX")).toHaveValue("\\hat{x}");
+    expect(screen.getByRole("alert")).toHaveTextContent(/accents.*This edit isn’t saved/);
+  };
+  fill("Speaker notes", "Explain the hat");
+  kept();
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  await waitFor(() => expect(button("Save")).toBeDisabled());
+  kept();
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({
+    speakerNotes: "Explain the hat",
+    visual: { block: { latex: "x = y" } },
+  });
+  click("Undo");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("Ask for examples");
+  kept();
+  click("Revert");
+  expect(screen.getByLabelText("LaTeX")).toHaveValue("x = y");
+});
+
+it("goes to the current visual when its type is chosen again, and Undo restores a replaced one", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Table" }));
+  fill("Header 1", "City");
+  fill("Row 1, column 1", "Ipoh");
+  act(() => screen.getByLabelText("Speaker notes").focus());
+  expect(screen.queryByRole("button", { name: "Add row" })).toBeNull();
+
+  click("Visual");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Table" }));
+  expect(screen.getByLabelText("Header 1")).toHaveValue("City");
+  expect(screen.getByLabelText("Header 1")).toHaveFocus();
+  expect(screen.getByLabelText("Row 1, column 1")).toHaveValue("Ipoh");
+  expect(button("Add row")).toBeVisible();
+
+  click("Visual");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Diagram" }));
+  expect(screen.queryByLabelText("Header 1")).toBeNull();
+  click("Undo");
+  expect(screen.getByLabelText("Header 1")).toHaveValue("City");
+  expect(screen.getByLabelText("Row 1, column 1")).toHaveValue("Ipoh");
+});
+
 it("names the slide and disables download when saved maths fails preflight", async () => {
   const original = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (url, init) => {

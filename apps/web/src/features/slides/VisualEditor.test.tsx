@@ -6,16 +6,31 @@ import {
   SlideDeckSchema,
   SourceRetrievalSchema,
   projectSourceSegmentText,
+  slidePresentation,
   type SlideDeck,
   type SlideVisual,
+  type SourceDocument,
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { setWorkspaceUser, type SlideDoc } from "../../lib/workspace";
 import { UploadProvider } from "../../components/studio/Upload";
 import { Canvas } from "./Canvas";
+import slideStyles from "./slideText.css?raw";
 import { SlidesEditor } from "./index";
 
 const uuid = () => crypto.randomUUID();
+
+function stubNarrowScreen() {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("639px"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  );
+}
 
 function renderCanvas(initial: SlideDoc) {
   let current = initial;
@@ -247,15 +262,7 @@ it("coexists with BoxFrame keyboard move/resize and Enter-to-edit", () => {
 });
 
 it("provides a docked mobile inline edit sheet on narrow viewports (390x844)", () => {
-  vi.stubGlobal(
-    "matchMedia",
-    vi.fn().mockImplementation((query: string) => ({
-      matches: query.includes("639px"),
-      media: query,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    })),
-  );
+  stubNarrowScreen();
 
   const read = renderCanvas(
     baseSlide({
@@ -314,15 +321,7 @@ it.each([
 ] as const)(
   "edits %s comfortably in the docked mobile sheet on narrow viewports",
   (_kind, regionName, visual, fieldLabel, nextValue) => {
-    vi.stubGlobal(
-      "matchMedia",
-      vi.fn().mockImplementation((query: string) => ({
-        matches: query.includes("639px"),
-        media: query,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      })),
-    );
+    stubNarrowScreen();
     const read = renderCanvas(baseSlide(visual));
     fireEvent.click(screen.getByRole("button", { name: regionName }));
     const sheet = screen.getByRole("region", { name: regionName });
@@ -335,6 +334,235 @@ it.each([
   },
 );
 
+it.each([
+  [
+    "table",
+    ["Header 1", "Row 1, column 1"],
+    {
+      kind: "table",
+      header: ["Average running time on nearly sorted input", "Space"],
+      rows: [["Anunbrokenidentifierthatstillhastowrapinsidethecell", "O(1)"]],
+    },
+  ],
+  [
+    "diagram",
+    ["Label 1"],
+    {
+      kind: "diagram",
+      structure: "process",
+      labels: ["Split the list into halves repeatedly", "Merge"],
+      links: [{ from: 0, to: 1 }],
+    },
+  ],
+] as [string, string[], SlideVisual][])(
+  "sizes %s fields by their wrapped text so no line is clipped",
+  (_kind, names, visual) => {
+    renderCanvas(baseSlide(visual));
+    for (const name of names) {
+      const field = screen.getByLabelText<HTMLTextAreaElement>(name);
+      const mirror = field.previousElementSibling!;
+      // Both share one grid cell. The mirror sets its height and the field fills it.
+      expect(field.parentElement).toHaveClass("grid");
+      expect(mirror).toHaveTextContent(field.value);
+      expect(mirror).toHaveClass("col-start-1", "row-start-1", "whitespace-pre-wrap");
+      expect(field).toHaveClass("col-start-1", "row-start-1", "h-full", "w-full");
+      // Different breaking rules would give the two a different number of lines.
+      expect(mirror).toHaveClass("wrap-anywhere");
+      expect(field).toHaveClass("wrap-anywhere");
+    }
+  },
+);
+
+it("wraps a valid long code line while it is edited", () => {
+  const line = `const total = ${"value + ".repeat(10)}1;`.padEnd(97, "/");
+  renderCanvas(baseSlide({ kind: "code", block: { type: "codeBlock", text: line } }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit code" }));
+  const input = screen.getByLabelText("Code");
+  expect(input).toHaveValue(line);
+  expect(input).toHaveClass("whitespace-pre-wrap", "break-all");
+  expect(input).not.toHaveClass("whitespace-pre");
+  expect(input.style.overflow).toBe("auto");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("keeps Tab moving from the last cell through the toolbar and on to the slide text", () => {
+  renderCanvas(
+    baseSlide({
+      kind: "table",
+      header: ["A", "B", "C", "D", "E"],
+      rows: Array.from({ length: 8 }, () => ["1", "2", "3", "4", "5"]),
+    }),
+  );
+  const cell = screen.getByLabelText("Row 8, column 5");
+  act(() => cell.focus());
+  // A full table has no insert buttons, so this cell is the last control on the visual.
+  expect(fireEvent.keyDown(cell, { key: "Tab" })).toBe(false);
+  const first = screen.getByRole("button", { name: "Move row 8 up" });
+  expect(first).toHaveFocus();
+  expect(screen.getByRole("button", { name: "Remove column 5" })).toBeEnabled();
+
+  fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+  expect(cell).toHaveFocus();
+
+  const last = screen.getByRole("button", { name: "Remove visual" });
+  act(() => last.focus());
+  expect(last).toBeInTheDocument();
+  fireEvent.keyDown(last, { key: "Tab" });
+  expect(screen.getByLabelText("Slide title")).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "Remove visual" })).toBeNull();
+});
+
+it("tabs from the insert buttons to the toolbar", () => {
+  renderCanvas(baseSlide({ kind: "table", header: ["A", "B"], rows: [["1", "2"]] }));
+  const cell = screen.getByLabelText("Row 1, column 2");
+  act(() => cell.focus());
+  expect(fireEvent.keyDown(cell, { key: "Tab" })).toBe(true);
+  const insert = screen.getByRole("button", { name: "Insert row at bottom edge" });
+  act(() => insert.focus());
+  fireEvent.keyDown(insert, { key: "Tab" });
+  expect(screen.getByRole("button", { name: "Add row" })).toHaveFocus();
+});
+
+it.each([
+  ["Edit table", "Header 1", { kind: "table", header: ["A", "B"], rows: [["1", "2"]] }],
+  [
+    "Edit diagram",
+    "Structure",
+    { kind: "diagram", structure: "process", labels: ["A", "B"], links: [{ from: 0, to: 1 }] },
+  ],
+] as [string, string, SlideVisual][])(
+  "moves keyboard focus into the phone sheet from %s and keeps it open",
+  (name, field, visual) => {
+    stubNarrowScreen();
+    renderCanvas(baseSlide(visual));
+    const tap = screen.getByRole("button", { name });
+    act(() => tap.focus());
+    // Enter reaches the button as a click with no click count.
+    fireEvent.click(tap, { detail: 0 });
+    const sheet = screen.getByRole("region", { name });
+    expect(screen.getByLabelText(field)).toHaveFocus();
+    for (const control of sheet.querySelectorAll<HTMLElement>(
+      "input:enabled, select:enabled, button:enabled",
+    )) {
+      act(() => control.focus());
+      expect(sheet).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(tap).toHaveFocus();
+
+    // A tap leaves focus alone, but Tab still leads into the open sheet.
+    fireEvent.click(tap, { detail: 1 });
+    expect(tap).toHaveFocus();
+    fireEvent.keyDown(tap, { key: "Tab" });
+    expect(screen.getByLabelText(field)).toHaveFocus();
+  },
+);
+
+/** Measures an insert button in slide points, on a slide drawn at one pixel per point. */
+function insertRect(button: HTMLElement) {
+  const size = Number(/\.slide-visual-edge \{[^}]*?width: (\d+)px/.exec(slideStyles)![1]);
+  const [, x, y] = /translate(?:Y)?\((?:(-?\d+)%, )?(-?\d+)%\)/.exec(button.style.transform) ?? [];
+  const left = parseFloat(button.style.left) * 9.6 + (Number(x ?? 0) / 100) * size;
+  const top = parseFloat(button.style.top) * 9.6 + (Number(y ?? 0) / 100) * size;
+  return { left, top, right: left + size, bottom: top + size };
+}
+
+it.each([
+  [
+    "table",
+    ["Header 1"],
+    { kind: "table", header: ["A", "B"], rows: [["1", "2"]] },
+    { x: 300, y: 200, width: 120, height: 60 },
+  ],
+  [
+    "diagram",
+    ["Label 1", "Label 2", "Label 3"],
+    {
+      kind: "diagram",
+      structure: "process",
+      labels: ["A", "B", "C"],
+      links: [
+        { from: 0, to: 1 },
+        { from: 1, to: 2 },
+      ],
+    },
+    { x: 60, y: 170, width: 840, height: 300 },
+  ],
+] as [string, string[], SlideVisual, { x: number; y: number; width: number; height: number }][])(
+  "keeps %s insert buttons off every resize handle",
+  (_kind, fields, visual, box) => {
+    renderCanvas({ ...baseSlide(visual), boxes: { visual: box } });
+    for (const field of fields) {
+      act(() => screen.getByLabelText(field).focus());
+      const buttons = screen.getAllByRole("button", { name: /^Insert / });
+      expect(buttons).toHaveLength(visual.kind === "table" ? 2 : 1);
+      for (const button of buttons) {
+        const edge = insertRect(button);
+        for (const row of [0, 0.5, 1])
+          for (const column of [0, 0.5, 1]) {
+            if (row === 0.5 && column === 0.5) continue;
+            // Handles are 24px squares centred 12px outside the frame.
+            const x = box.x + column * box.width + column * 24 - 12;
+            const y = box.y + row * box.height + row * 24 - 12;
+            const apart =
+              edge.right <= x - 12 ||
+              edge.left >= x + 12 ||
+              edge.bottom <= y - 12 ||
+              edge.top >= y + 12;
+            expect(apart, `${button.ariaLabel} over handle ${column},${row}`).toBe(true);
+          }
+      }
+    }
+  },
+);
+
+it("lists and moves phone diagram labels in reading order", () => {
+  stubNarrowScreen();
+  const read = renderCanvas(
+    baseSlide({
+      kind: "diagram",
+      structure: "process",
+      labels: ["Second", "First", "Third"],
+      links: [
+        { from: 1, to: 0 },
+        { from: 0, to: 2 },
+      ],
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Edit diagram" }));
+  const values = () => screen.getAllByLabelText<HTMLInputElement>(/^Label \d$/).map((e) => e.value);
+  expect(values()).toEqual(["First", "Second", "Third"]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Move label 1 down" }));
+  expect(values()).toEqual(["Second", "First", "Third"]);
+  expect(read.visual()).toMatchObject({
+    labels: ["Second", "First", "Third"],
+    links: [
+      { from: 0, to: 1 },
+      { from: 1, to: 2 },
+    ],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Remove label 2" }));
+  expect(values()).toEqual(["Second", "Third"]);
+});
+
+it("numbers diagram labels on the slide in reading order", () => {
+  const read = renderCanvas(
+    baseSlide({
+      kind: "diagram",
+      structure: "process",
+      labels: ["Second", "First", "Third"],
+      links: [
+        { from: 1, to: 0 },
+        { from: 0, to: 2 },
+      ],
+    }),
+  );
+  expect(screen.getByLabelText("Label 1")).toHaveValue("First");
+  fireEvent.change(screen.getByLabelText("Label 1"), { target: { value: "Start" } });
+  expect(read.visual()).toMatchObject({ labels: ["Start", "Second", "Third"] });
+});
+
 describe("figure picking, replacement, alt-text editing and citation sync", () => {
   const docA = uuid();
   const docB = uuid();
@@ -345,11 +573,13 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
   const deckId = uuid();
   const slideId = uuid();
   let saved: SlideDeck[];
+  let deck: SlideDeck;
+  let sourceA: SourceDocument, sourceB: SourceDocument;
 
   beforeEach(() => {
     setWorkspaceUser(uuid());
     saved = [];
-    const deck = SlideDeckSchema.parse({
+    deck = SlideDeckSchema.parse({
       id: deckId,
       title: "Optics",
       theme: "academic-clean",
@@ -453,7 +683,7 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
         },
       }).source;
     };
-    const sourceA = makeSource(
+    sourceA = makeSource(
       docA,
       "OpticsA.pdf",
       segA,
@@ -461,7 +691,7 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
       "Convex lens ray diagram",
       "a".repeat(64),
     );
-    const sourceB = makeSource(
+    sourceB = makeSource(
       docB,
       "OpticsB.pdf",
       segB,
@@ -600,6 +830,98 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(screen.getByRole("button", { name: "Visual" })).toBeEnabled();
+  });
+
+  it.each(["the Visual menu", "Replace figure"])(
+    "widens a moved box for the citation of a figure chosen from %s",
+    async (from) => {
+      sourceB = { ...sourceB, fileName: `Notes on ${"concave mirrors and ".repeat(5)}light.pdf` };
+      const [section] = deck.sections;
+      const [slide, ...others] = section!.slides;
+      const figure = {
+        kind: "figure",
+        assetId: assetA,
+        citation: { documentId: docA, segmentId: segA },
+        altText: "Lens",
+      };
+      deck = SlideDeckSchema.parse({
+        ...deck,
+        sections: [
+          {
+            ...section,
+            slides: [
+              {
+                ...slide,
+                visual:
+                  from === "Replace figure"
+                    ? figure
+                    : { kind: "table", header: ["A", "B"], rows: [["1", "2"]] },
+                boxes: { visual: { x: 300, y: 150, width: 165, height: 240 } },
+              },
+              ...others,
+            ],
+          },
+        ],
+      });
+      render(
+        <MemoryRouter initialEntries={["/slides/" + deckId]}>
+          <UploadProvider>
+            <Routes>
+              <Route path="/slides/:id" element={<SlidesEditor />} />
+            </Routes>
+          </UploadProvider>
+        </MemoryRouter>,
+      );
+      if (from === "Replace figure") {
+        fireEvent.click(await screen.findByRole("button", { name: "Edit figure: Lens" }));
+      } else {
+        fireEvent.click(await screen.findByRole("button", { name: "Visual" }));
+        fireEvent.click(screen.getByRole("menuitem", { name: "Figure" }));
+      }
+      fireEvent.click(await screen.findByRole("button", { name: /Notes on concave/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(saved).toHaveLength(1));
+
+      const next = saved[0]!.sections[0]!.slides[0]!;
+      expect(next).toMatchObject({ visual: { kind: "figure", assetId: assetB } });
+      // The export check wraps the same credit and allows it two lines.
+      const lines = (width: number) =>
+        slidePresentation.citationLines(
+          next.sourceReferences,
+          [sourceA, sourceB],
+          width,
+          slidePresentation.themes[deck.theme].body.label,
+        )!.length;
+      expect(next.sourceReferences).toHaveLength(2);
+      expect(lines(165)).toBeGreaterThan(2);
+      expect(next.boxes?.visual).toMatchObject({ x: 300, y: 150 });
+      expect(lines(next.boxes!.visual!.width)).toBeLessThanOrEqual(2);
+    },
+  );
+
+  it("tabs from the figure options to the toolbar and returns to the figure on Escape", async () => {
+    render(
+      <MemoryRouter initialEntries={["/slides/" + deckId]}>
+        <UploadProvider>
+          <Routes>
+            <Route path="/slides/:id" element={<SlidesEditor />} />
+          </Routes>
+        </UploadProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Figure" }));
+    fireEvent.click(await screen.findByRole("button", { name: /OpticsA\.pdf/ }));
+    const options = await screen.findByRole("region", { name: "Figure options" });
+    const last = await screen.findByRole("button", { name: /OpticsB\.pdf/ });
+    act(() => last.focus());
+    fireEvent.keyDown(last, { key: "Tab" });
+    const replace = screen.getByRole("button", { name: "Replace figure" });
+    expect(replace).toHaveFocus();
+    act(() => last.focus());
+    fireEvent.keyDown(options, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "Figure options" })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Edit figure/ })).toHaveFocus();
   });
 
   it("does not switch slides when pressing Arrow keys inside visual inputs or controls", async () => {

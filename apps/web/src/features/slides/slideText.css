@@ -201,3 +201,9 @@
   outline: 2px solid #2563eb;
   outline-offset: 2px;
 }
+/* On a small slide these would crowd the resize handles. The toolbar has the same actions. */
+@container (width < 560px) {
+  .slide-visual-edge {
+    display: none;
+  }
+}

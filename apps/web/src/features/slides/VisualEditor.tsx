@@ -6,6 +6,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type RefObject,
 } from "react";
 import {
   ArrowDown,
@@ -27,6 +28,7 @@ import {
   type SlideTable,
   type SlideThemeId,
   type SlideVisual,
+  type SourceDocument,
   type VisualRect,
 } from "@paperforge/shared";
 import { Button, IconButton, Select, TextArea, TextField } from "../../components/studio";
@@ -90,6 +92,8 @@ function fallbackDiagramBoxes(count: number, area: VisualRect): VisualRect[] {
   }));
 }
 
+const FOCUSABLE = "button:enabled,input:enabled,select:enabled,textarea:enabled,[tabindex='0']";
+
 function cleanSingleLine(value: string, max: number) {
   return value.replace(/[\r\n\u2028\u2029]+/gu, " ").slice(0, max);
 }
@@ -114,6 +118,9 @@ export function VisualCanvasOverlay({
   onAddColumn,
   onAddNode,
   onFigureAnchor,
+  onOpenSheet,
+  onTabOut,
+  tapRef,
 }: {
   area: Area;
   visual: SlideVisual;
@@ -134,6 +141,11 @@ export function VisualCanvasOverlay({
   onAddColumn: () => void;
   onAddNode: () => void;
   onFigureAnchor: (el: HTMLDivElement | null) => void;
+  /** Opens the phone sheet. Keyboard users also move into it. */
+  onOpenSheet: (focusInside: boolean) => void;
+  /** Moves focus past the visual and reports whether there was a control to take it. */
+  onTabOut: () => boolean;
+  tapRef: RefObject<HTMLButtonElement | null>;
 }) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -163,6 +175,7 @@ export function VisualCanvasOverlay({
     };
     return (
       <button
+        ref={tapRef}
         type="button"
         className="slide-visual-tap"
         data-active={active || undefined}
@@ -175,7 +188,13 @@ export function VisualCanvasOverlay({
           border: active ? "2px solid #2563eb" : "none",
           cursor: "pointer",
         }}
-        onClick={onActivate}
+        // A click from the keyboard or a screen reader has no click count.
+        onClick={(e) => onOpenSheet(e.detail === 0)}
+        onKeyDown={(e) => {
+          if (e.key !== "Tab" || e.shiftKey || !active) return;
+          e.preventDefault();
+          onOpenSheet(true);
+        }}
       />
     );
   }
@@ -199,6 +218,19 @@ export function VisualCanvasOverlay({
     }
   }
 
+  // The toolbar sits after the whole slide, so Tab from the visual's last control
+  // would otherwise reach the slide title and close the toolbar first.
+  const overlay = {
+    ref: root,
+    className: "contents",
+    "data-visual-overlay": "",
+    onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+      if (e.key !== "Tab" || e.shiftKey) return;
+      const last = Array.from(e.currentTarget.querySelectorAll(FOCUSABLE)).at(-1);
+      if (e.target === last && onTabOut()) e.preventDefault();
+    },
+  };
+
   switch (visual.kind) {
     case "table": {
       const layout =
@@ -209,7 +241,7 @@ export function VisualCanvasOverlay({
       const fontSize = layout ? layout.size : 12;
       const padX = layout ? layout.padX : 6;
       return (
-        <div ref={root} className="contents" data-visual-overlay="">
+        <div {...overlay}>
           <table
             className="slide-visual-table"
             style={{
@@ -248,7 +280,7 @@ export function VisualCanvasOverlay({
                           <div className="grid w-full items-center">
                             <span
                               aria-hidden="true"
-                              className="invisible col-start-1 row-start-1 whitespace-pre-wrap break-anywhere"
+                              className="invisible col-start-1 row-start-1 whitespace-pre-wrap wrap-anywhere"
                             >
                               {cell || "\u00a0"}
                             </span>
@@ -262,7 +294,7 @@ export function VisualCanvasOverlay({
                                 i === activeCell.row && j === activeCell.col ? "" : undefined
                               }
                               value={cell}
-                              className="col-start-1 row-start-1 m-0 block w-full resize-none overflow-hidden border-0 bg-transparent p-0 text-left font-inherit text-inherit outline-none placeholder:text-current placeholder:opacity-55"
+                              className="col-start-1 row-start-1 m-0 block h-full w-full resize-none wrap-anywhere overflow-hidden border-0 bg-transparent p-0 text-left font-inherit text-inherit outline-none placeholder:text-current placeholder:opacity-55"
                               style={{ fontWeight: i ? 400 : 700, lineHeight: "inherit" }}
                               onFocus={() => {
                                 onFocusCell(i, j);
@@ -306,10 +338,11 @@ export function VisualCanvasOverlay({
               className="slide-visual-edge"
               aria-label="Insert column at right edge"
               title="Add column"
+              // Above the last column, clear of the handles on the frame's sides and corners.
               style={{
-                left: pt(tableRect.x + tableRect.width + 4),
-                top: pt(tableRect.y + tableRect.height / 2),
-                transform: "translateY(-50%)",
+                left: pt(tableRect.x + tableRect.width),
+                top: pt(tableRect.y),
+                transform: "translate(-100%, -100%)",
               }}
               onMouseDown={(e) => e.preventDefault()}
               onClick={onAddColumn}
@@ -324,9 +357,8 @@ export function VisualCanvasOverlay({
               aria-label="Insert row at bottom edge"
               title="Add row"
               style={{
-                left: pt(tableRect.x + tableRect.width / 2),
-                top: pt(tableRect.y + tableRect.height + 4),
-                transform: "translateX(-50%)",
+                left: pt(tableRect.x),
+                top: pt(tableRect.y + tableRect.height),
               }}
               onMouseDown={(e) => e.preventDefault()}
               onClick={onAddRow}
@@ -350,8 +382,11 @@ export function VisualCanvasOverlay({
       const marker = "url(#" + id + ")";
       const rootIndex = visual.structure === "hierarchy" ? diagramRoot(visual) : 0;
       const selectedBox = boxes[activeNode];
+      // Beside the frame's edge the button moves onto the label's corner, off the resize handle.
+      const edgeOfFrame =
+        !!selectedBox && area.x + area.width - selectedBox.x - selectedBox.width < 40;
       return (
-        <div ref={root} className="contents" data-visual-overlay="">
+        <div {...overlay}>
           <svg
             aria-hidden
             className="pointer-events-none absolute inset-0 size-full"
@@ -398,6 +433,9 @@ export function VisualCanvasOverlay({
                 key={i}
                 style={{
                   ...box(rect),
+                  // A draft that no longer fits grows its label instead of spilling out.
+                  height: "auto",
+                  minHeight: pt(rect.height),
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
@@ -419,7 +457,7 @@ export function VisualCanvasOverlay({
                 <div className="grid w-full items-center">
                   <span
                     aria-hidden="true"
-                    className="invisible col-start-1 row-start-1 whitespace-pre-wrap break-anywhere text-center"
+                    className="invisible col-start-1 row-start-1 whitespace-pre-wrap wrap-anywhere text-center"
                   >
                     {visual.labels[i] || "\u00a0"}
                   </span>
@@ -433,7 +471,7 @@ export function VisualCanvasOverlay({
                     data-node={String(i)}
                     data-visual-focus={i === activeNode ? "" : undefined}
                     value={visual.labels[i] ?? ""}
-                    className="col-start-1 row-start-1 m-0 block w-full resize-none overflow-hidden border-0 bg-transparent p-0 text-center font-inherit text-inherit outline-none placeholder:text-current placeholder:opacity-60"
+                    className="col-start-1 row-start-1 m-0 block h-full w-full resize-none wrap-anywhere overflow-hidden border-0 bg-transparent p-0 text-center font-inherit text-inherit outline-none placeholder:text-current placeholder:opacity-60"
                     style={{ lineHeight: "inherit" }}
                     onFocus={() => {
                       onFocusNode(i);
@@ -475,9 +513,9 @@ export function VisualCanvasOverlay({
               aria-label={`Insert step beside label ${activeNode + 1}`}
               title="Add step"
               style={{
-                left: pt(Math.min(area.x + area.width - 10, selectedBox.x + selectedBox.width + 3)),
-                top: pt(selectedBox.y + selectedBox.height / 2),
-                transform: "translateY(-50%)",
+                left: pt(edgeOfFrame ? area.x + area.width : selectedBox.x + selectedBox.width + 3),
+                top: pt(selectedBox.y + (edgeOfFrame ? 0 : selectedBox.height / 2)),
+                transform: edgeOfFrame ? "translate(-100%, -50%)" : "translateY(-50%)",
               }}
               onMouseDown={(e) => e.preventDefault()}
               onClick={onAddNode}
@@ -506,7 +544,7 @@ export function VisualCanvasOverlay({
       const lineHeight = layout ? layout.lineHeight : 15;
       if (!active && !hasError && layout) {
         return (
-          <div ref={root} className="contents" data-visual-overlay="">
+          <div {...overlay}>
             <pre
               role="button"
               tabIndex={0}
@@ -539,13 +577,14 @@ export function VisualCanvasOverlay({
       }
       const editorRect = hasError || !layout ? area : codeRect;
       return (
-        <div ref={root} className="contents" data-visual-overlay="">
+        <div {...overlay}>
           <textarea
             aria-label="Code"
             data-visual-focus=""
             spellCheck={false}
             value={visual.block.text}
-            className="whitespace-pre [tab-size:4] resize-none border-0 outline-none"
+            // Break between any two characters, as the preview and PowerPoint file do.
+            className="whitespace-pre-wrap break-all [tab-size:4] resize-none border-0 outline-none"
             style={{
               ...box(editorRect),
               fontFamily: "Consolas, monospace",
@@ -556,7 +595,7 @@ export function VisualCanvasOverlay({
               lineHeight: pt(lineHeight),
               margin: 0,
               zIndex: 5,
-              overflow: hasError || !layout ? "auto" : "hidden",
+              overflow: "auto",
               outline: hasError ? "2px solid var(--color-ed-danger)" : undefined,
             }}
             onFocus={onActivate}
@@ -575,7 +614,7 @@ export function VisualCanvasOverlay({
     case "maths": {
       if (!active && !hasError) {
         return (
-          <div ref={root} className="contents" data-visual-overlay="">
+          <div {...overlay}>
             <div
               role="button"
               tabIndex={0}
@@ -597,7 +636,7 @@ export function VisualCanvasOverlay({
       }
       const previewSize = Math.max(12, Math.min(area.size || 20, 22));
       return (
-        <div ref={root} className="contents" data-visual-overlay="">
+        <div {...overlay}>
           <div
             style={{
               ...box(area),
@@ -645,7 +684,7 @@ export function VisualCanvasOverlay({
 
     case "figure": {
       return (
-        <div ref={root} className="contents" data-visual-overlay="">
+        <div {...overlay}>
           <div
             ref={onFigureAnchor}
             role="button"
@@ -687,6 +726,8 @@ export function VisualToolbar({
   onToggleFigurePicker,
   onRevertDraft,
   onRemove,
+  onReturn,
+  onTabOut,
 }: {
   visual: SlideVisual;
   activeCell: { row: number; col: number };
@@ -699,11 +740,22 @@ export function VisualToolbar({
   onToggleFigurePicker: () => void;
   onRevertDraft: () => void;
   onRemove: () => void;
+  onReturn: () => void;
+  onTabOut: () => boolean;
 }) {
   return (
     <div
       data-visual-toolbar=""
       className="flex flex-wrap items-center justify-center gap-1.5 text-sm text-ed-ink-2"
+      onKeyDown={(e) => {
+        const controls = Array.from(e.currentTarget.querySelectorAll(FOCUSABLE));
+        if (e.key === "Escape" || (e.key === "Tab" && e.shiftKey && e.target === controls[0])) {
+          e.preventDefault();
+          onReturn();
+        } else if (e.key === "Tab" && !e.shiftKey && e.target === controls.at(-1) && onTabOut()) {
+          e.preventDefault();
+        }
+      }}
     >
       {visual.kind === "table" && (
         <TableControls
@@ -743,6 +795,7 @@ export function VisualToolbar({
           className="inline-flex items-center gap-1.5 text-xs font-medium text-ed-danger"
         >
           {error}
+          {hasDraft && " This edit isn’t saved."}
           {hasDraft && (
             <Button compact variant="ghost" onClick={onRevertDraft}>
               <RotateCcw size={13} />
@@ -984,6 +1037,8 @@ export function FigureInlinePopover({
   value,
   error,
   onChange,
+  onSource,
+  onTabOut,
   onClose,
 }: {
   anchor: HTMLElement;
@@ -991,6 +1046,8 @@ export function FigureInlinePopover({
   value: SlideFigure;
   error?: string;
   onChange: (next: SlideFigure, coalesceKey?: string) => void;
+  onSource?: (source: SourceDocument) => void;
+  onTabOut: (back: boolean) => boolean;
   onClose: () => void;
 }) {
   return (
@@ -999,6 +1056,7 @@ export function FigureInlinePopover({
       label="Figure options"
       placement="side"
       className="w-[340px] max-w-[calc(100vw-1rem)]"
+      onTabOut={onTabOut}
       onClose={onClose}
     >
       <div className="grid gap-3">
@@ -1014,13 +1072,20 @@ export function FigureInlinePopover({
             )
           }
         />
-        <Figures deck={deck} value={value} hideAltText onChange={(figure) => onChange(figure)} />
+        <Figures
+          deck={deck}
+          value={value}
+          hideAltText
+          onSource={onSource}
+          onChange={(figure) => onChange(figure)}
+        />
       </div>
     </AnchoredPanel>
   );
 }
 
 export function VisualMobileSheet({
+  ref,
   visual,
   deck,
   activeCell,
@@ -1030,10 +1095,12 @@ export function VisualMobileSheet({
   onFocusCell,
   onFocusNode,
   onChange,
+  onSource,
   onRevertDraft,
   onRemove,
   onClose,
 }: {
+  ref?: RefObject<HTMLElement | null>;
   visual: SlideVisual;
   deck?: SlidesDoc;
   activeCell: { row: number; col: number };
@@ -1043,6 +1110,7 @@ export function VisualMobileSheet({
   onFocusCell: (row: number, col: number) => void;
   onFocusNode: (index: number) => void;
   onChange: (next: SlideVisual, coalesceKey?: string) => void;
+  onSource?: (source: SourceDocument) => void;
   onRevertDraft: () => void;
   onRemove: () => void;
   onClose: () => void;
@@ -1056,6 +1124,7 @@ export function VisualMobileSheet({
   };
   return (
     <section
+      ref={ref}
       role="region"
       aria-label={titles[visual.kind]}
       data-visual-panel=""
@@ -1096,7 +1165,7 @@ export function VisualMobileSheet({
         <TextArea
           label="Code"
           rows={6}
-          className="font-mono whitespace-pre [tab-size:4]"
+          className="font-mono whitespace-pre-wrap break-all [tab-size:4]"
           spellCheck={false}
           value={visual.block.text}
           hint="Tabs span four spaces."
@@ -1147,7 +1216,13 @@ export function VisualMobileSheet({
               )
             }
           />
-          <Figures deck={deck} value={visual} hideAltText onChange={(fig) => onChange(fig)} />
+          <Figures
+            deck={deck}
+            value={visual}
+            hideAltText
+            onSource={onSource}
+            onChange={(fig) => onChange(fig)}
+          />
         </div>
       )}
 
@@ -1156,7 +1231,10 @@ export function VisualMobileSheet({
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 text-sm text-ed-danger"
         >
-          <span>{error}</span>
+          <span>
+            {error}
+            {hasDraft && " This edit isn’t saved."}
+          </span>
           {hasDraft && (
             <Button compact variant="ghost" onClick={onRevertDraft}>
               <RotateCcw size={14} />

@@ -625,3 +625,35 @@ it("notifies onSelectionChange as focus moves between text fields, visuals and d
   fireEvent.keyDown(screen.getByLabelText("Header 1"), { key: "Escape" });
   expect(seen.at(-1)).toBeUndefined();
 });
+
+it("keeps an unfinished visual through cloned slides and drops it when the visual changes", () => {
+  const maths = (latex: string): SlideDoc => ({
+    ...base,
+    layout: "titleAndContent",
+    body: "",
+    visual: { kind: "maths", block: { type: "blockMath", latex } },
+  });
+  const update = vi.fn();
+  const canvas = (slide: SlideDoc) => (
+    <Canvas slide={slide} theme="academic-clean" update={update} />
+  );
+  const { rerender } = render(canvas(maths("a + b")));
+  fireEvent.click(screen.getByRole("button", { name: "Edit equation" }));
+  fireEvent.change(screen.getByLabelText("LaTeX"), { target: { value: "\\hat{x}" } });
+  expect(screen.getByRole("alert")).toHaveTextContent(/accents.*This edit isn’t saved/);
+
+  // Saving and editing the notes both replace the slide with an equal copy.
+  rerender(canvas({ ...structuredClone(maths("a + b")), speakerNotes: "Pause here" }));
+  expect(screen.getByLabelText("LaTeX")).toHaveValue("\\hat{x}");
+  expect(screen.getByRole("alert")).toHaveTextContent("accents");
+  expect(update).not.toHaveBeenCalled();
+
+  rerender(canvas(maths("c")));
+  expect(screen.getByLabelText("LaTeX")).toHaveValue("c");
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // Returning to the first value does not bring the discarded text back.
+  rerender(canvas(maths("a + b")));
+  expect(screen.getByLabelText("LaTeX")).toHaveValue("a + b");
+  expect(screen.queryByRole("alert")).toBeNull();
+});

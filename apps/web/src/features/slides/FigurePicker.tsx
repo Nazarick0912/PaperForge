@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import {
   slideFigures,
   type SlideFigure,
+  type SourceDocument,
   type SourceReference,
   type SourceVisualAsset,
 } from "@paperforge/shared";
@@ -19,12 +20,15 @@ export function Figures({
   scope,
   value,
   hideAltText,
+  onSource,
   onChange,
 }: {
   deck?: SlidesDoc;
   scope?: SourceReference[];
   value?: SlideFigure;
   hideAltText?: boolean;
+  /** Reports each source as it loads, before its figures can be chosen. */
+  onSource?: (source: SourceDocument) => void;
   onChange: (figure: SlideFigure) => void;
 }) {
   const { sources } = useLibrary();
@@ -43,6 +47,8 @@ export function Figures({
   const key = JSON.stringify(ids.size ? [...ids] : sources.map((s) => s.id));
   const [choices, setChoices] = useState<Choice[]>();
   const [failed, setFailed] = useState(false);
+  const sourceRef = useRef(onSource);
+  sourceRef.current = onSource;
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
@@ -51,6 +57,8 @@ export function Figures({
         if (controller.signal.aborted) return;
         try {
           const { source } = await requestSource(id, controller.signal);
+          if (controller.signal.aborted) return;
+          sourceRef.current?.(source);
           for (const { asset, location, citation, reading } of slideFigures(source)) {
             rows.push({
               asset,
@@ -135,6 +143,7 @@ export function AnchoredPanel({
   placement = "below",
   className = "",
   onClose,
+  onTabOut,
   autoFocus = true,
   children,
 }: {
@@ -143,6 +152,8 @@ export function AnchoredPanel({
   placement?: "below" | "side";
   className?: string;
   onClose: () => void;
+  /** Takes focus past either end of the panel, which sits at the end of the page. */
+  onTabOut?: (back: boolean) => boolean;
   autoFocus?: boolean;
   children: ReactNode;
 }) {
@@ -233,6 +244,12 @@ export function AnchoredPanel({
           e.stopPropagation();
           e.preventDefault();
           onClose();
+        } else if (e.key === "Tab" && onTabOut) {
+          const controls = Array.from(
+            e.currentTarget.querySelectorAll("input:enabled,button:enabled"),
+          );
+          if (e.target === controls.at(e.shiftKey ? 0 : -1) && onTabOut(e.shiftKey))
+            e.preventDefault();
         }
       }}
     >
