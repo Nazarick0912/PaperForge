@@ -22,7 +22,6 @@ import {
   Metadata,
   Select,
   SourceField,
-  Stepper,
   TextArea,
   TextField,
   useEntryState,
@@ -41,6 +40,7 @@ import { newDeck, sourceTitle, rememberDoc, toCanonical, useLibrary } from "../.
 import { outlinePreview, positions } from "./deck";
 import { restoreParts, writeDeck } from "./writeDeck";
 import { Outline } from "./Outline";
+import { DeckLengthField } from "./DeckLengthField";
 import { ThemePicker } from "./Tools";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 
@@ -352,25 +352,14 @@ export function SlidesComposer() {
           <>
             <SourceField details={details} />
             <Details kind="Slide deck" details={details} disabled={!!step}>
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
-                <div>
-                  <span className="font-medium">Slide count</span>
-                  <Checkbox
-                    label={`Automatic · up to ${MAX_DECK_SLIDES} slides`}
-                    checked={automatic}
-                    onChange={(e) => setAutomatic(e.target.checked)}
-                  />
-                </div>
-                {!automatic && (
-                  <Stepper
-                    label="Slide count"
-                    value={requested}
-                    min={1}
-                    max={MAX_DECK_SLIDES}
-                    onChange={setCount}
-                  />
-                )}
-              </div>
+              <DeckLengthField
+                automatic={automatic}
+                onAutomaticChange={setAutomatic}
+                slideCount={requested}
+                onSlideCountChange={setCount}
+                max={MAX_DECK_SLIDES}
+                disabled={!!step}
+              />
               <Select
                 label="Audience"
                 value={audience}
