@@ -94,17 +94,19 @@ export function warningNote({ code, message }: ExtractionWarning) {
   return /\btables?\b/i.test(message) ? tableNote : warningNotes[code];
 }
 
-const MAX_LISTED_PLACES = 8;
 function describePlaces(format: SourceDocument["format"], places: ReadonlySet<number>) {
   if (!places.size) return "";
-  const numbers = [...places].sort((a, b) => a - b).map(String);
-  const listed = numbers.slice(0, MAX_LISTED_PLACES);
-  const rest = numbers.length - listed.length;
-  if (rest) listed.push(rest + " more");
+  const runs: [first: number, last: number][] = [];
+  for (const place of [...places].sort((a, b) => a - b)) {
+    const run = runs.at(-1);
+    if (run && place === run[1] + 1) run[1] = place;
+    else runs.push([place, place]);
+  }
+  const listed = runs.map(([first, last]) => (first === last ? `${first}` : `${first}–${last}`));
   return (
     (format === "docx" ? " at " : " on ") +
     units[format] +
-    (numbers.length > 1 ? "s " : " ") +
+    (places.size > 1 ? "s " : " ") +
     new Intl.ListFormat("en").format(listed)
   );
 }
@@ -280,26 +282,19 @@ export function resolveStructuralContext(
   if (!source.structuredContext)
     report("Legacy text has no detailed extraction provenance.", false);
   // Several warnings or segments often share one cause. Give it one note that lists every place.
+  // Required checks stay apart from optional ones, so neither hides where the other applies.
   interface Limitation {
     places: Set<number>;
     segmentIds: Set<string>;
-    blocking: boolean;
   }
-  const limitations = new Map<(where: string) => string, Limitation>();
-  function limit(
-    note: (where: string) => string,
-    blocking: boolean,
-    place?: number,
-    segmentId?: string,
-  ) {
-    const limitation: Limitation = limitations.get(note) ?? {
-      places: new Set(),
-      segmentIds: new Set(),
-      blocking: false,
-    };
+  type Note = (where: string) => string;
+  const required = new Map<Note, Limitation>();
+  const optional = new Map<Note, Limitation>();
+  function limit(note: Note, blocking: boolean, place?: number, segmentId?: string) {
+    const limitations = blocking ? required : optional;
+    const limitation = limitations.get(note) ?? { places: new Set(), segmentIds: new Set() };
     if (place !== undefined) limitation.places.add(place);
     if (segmentId !== undefined) limitation.segmentIds.add(segmentId);
-    limitation.blocking ||= blocking;
     limitations.set(note, limitation);
   }
   for (const warning of source.warnings) {
@@ -425,17 +420,18 @@ export function resolveStructuralContext(
     }
     entries.push({ position, breakBefore, segment, evidence, rows });
   }
-  issues.push(
-    ...Array.from(limitations, ([note, { places, segmentIds, blocking }]) => {
+  for (const limitations of [required, optional])
+    for (const [note, { places, segmentIds }] of limitations) {
+      const checked = limitations === optional ? required.get(note)?.places : undefined;
+      const left = new Set([...places].filter((place) => !checked?.has(place)));
+      if (checked && !left.size) continue;
       const [segmentId] = segmentIds.size === 1 ? segmentIds : [];
-      return {
-        code: blocking ? ("UNREADABLE_STRUCTURE" as const) : ("OTHER_EXTRACTION_ISSUE" as const),
-        severity: blocking ? ("blocking" as const) : ("warning" as const),
-        message: note(describePlaces(source.document.format, places)),
-        sourceReference: segmentId ? { documentId, segmentId } : { documentId },
-      };
-    }),
-  );
+      report(
+        note(describePlaces(source.document.format, left)),
+        limitations === required,
+        segmentId,
+      );
+    }
   for (const [key, count] of omitted) {
     report(
       "Excluded " + count + " " + key + " evidence entries. Review the original source.",

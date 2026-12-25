@@ -69,26 +69,41 @@ const PRINTED_MARK =
 
 type LocatedBlock = NativePdfTextBlock & { readonly bounds: SourceNormalizedBoundingBox };
 
-function onSameLine(a: LocatedBlock, b: LocatedBlock): boolean {
-  const overlap = Math.min(a.bounds.y1, b.bounds.y1) - Math.max(a.bounds.y0, b.bounds.y0);
-  const height = Math.min(a.bounds.y1 - a.bounds.y0, b.bounds.y1 - b.bounds.y0);
-  return overlap >= height / 2;
+function sharedHeight(a: LocatedBlock, b: LocatedBlock): number {
+  return Math.min(a.bounds.y1, b.bounds.y1) - Math.max(a.bounds.y0, b.bounds.y0);
 }
 
-/** A mark that ends its own line reads in order, however wide the gap before it. */
+function onSameLine(a: LocatedBlock, b: LocatedBlock): boolean {
+  const height = Math.min(a.bounds.y1 - a.bounds.y0, b.bounds.y1 - b.bounds.y0);
+  return sharedHeight(a, b) >= height / 2;
+}
+
+/**
+ * A mark that ends its own line reads in order, however wide the gap before it. When any mark sits
+ * between two lines, none are trusted, because it could belong to either.
+ */
 function marksEndingTheirLine(blocks: readonly LocatedBlock[]): ReadonlySet<LocatedBlock> {
-  return new Set(
-    blocks.filter((block, i) => {
-      const previous = blocks[i - 1];
-      return (
-        previous !== undefined &&
-        PRINTED_MARK.test(block.text.trim()) &&
-        onSameLine(previous, block) &&
-        previous.bounds.x1 <= block.bounds.x0 &&
-        !blocks.some((other) => other.bounds.x0 >= block.bounds.x1 && onSameLine(other, block))
-      );
-    }),
-  );
+  const marks = new Set<LocatedBlock>();
+  for (const [i, block] of blocks.entries()) {
+    const previous = blocks[i - 1];
+    if (
+      previous === undefined ||
+      !PRINTED_MARK.test(block.text.trim()) ||
+      !onSameLine(previous, block) ||
+      previous.bounds.x1 > block.bounds.x0 ||
+      blocks.some((other) => other.bounds.x0 >= block.bounds.x1 && onSameLine(other, block))
+    )
+      continue;
+    const betweenLines = blocks.some(
+      (other) =>
+        other !== block &&
+        !onSameLine(other, previous) &&
+        sharedHeight(other, block) >= sharedHeight(previous, block) / 2,
+    );
+    if (betweenLines) return new Set();
+    marks.add(block);
+  }
+  return marks;
 }
 
 function detectMaterialReadingOrderUncertainty(blocks: readonly NativePdfTextBlock[]): {

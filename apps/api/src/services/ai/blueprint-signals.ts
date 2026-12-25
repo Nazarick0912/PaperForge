@@ -22,6 +22,8 @@ export interface Signal {
   marks?: string;
   indent?: number;
   page?: number;
+  /** A question number accepted from its neighbours because its own line prints no mark. */
+  inferred?: boolean;
 }
 
 // Match structural tokens, never free-form question prose. Order matters: consume
@@ -457,7 +459,10 @@ function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
           Number.parseInt(text, 10) <= previous,
       );
     if (repeated) continue;
-    for (const line of run) line.kind = "label";
+    for (const line of run) {
+      line.kind = "label";
+      line.inferred = true;
+    }
     last = previous;
     sectionStart = false;
     i = end - 1;
