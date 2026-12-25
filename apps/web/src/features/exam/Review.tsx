@@ -1,10 +1,12 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   EXAM_BLUEPRINT_DRAFT_LIMITS as limits,
   SaveExamBlueprintDraftRequestSchema,
   computeExamBlueprintFindingContextFingerprint,
   computeExamBlueprintFindingKey,
   evaluateExamBlueprintFindingReview,
+  type ExamBlueprintCandidateNodeMarksSummary,
+  type ExamBlueprintCandidateSectionMarksSummary,
   type ExamBlueprintDraftDetailResponse as Detail,
 } from "@paperforge/shared";
 import {
@@ -16,7 +18,17 @@ import {
   useEntryState,
 } from "../../components/studio";
 import { count as describeCount } from "../../components/studio/documents";
-import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { formatMarks } from "../../lib/workspace";
 import { Levels } from "./Plan";
 import {
@@ -27,6 +39,7 @@ import {
   moveDraftGroupChild,
   moveDraftSection,
   moveDraftSectionItem,
+  normalizeId,
   removeDraftNode,
   removeDraftSection,
   serializeReviewDecisionsForSave,
@@ -37,11 +50,29 @@ import {
   updateDraftLeaf,
   updateDraftSection,
   DIFFICULTY_LEVEL_OPTIONS,
-  type DraftItem,
   type BlueprintWorkingDraft,
+  type DraftItem,
+  type DraftSubItem,
+  type LeafMarkParseState,
   type LocalReviewDecision,
   type WorkingDraftEvaluation,
 } from "./blueprint-draft";
+
+type MarkBadgeTone = "normal" | "warn" | "danger";
+
+interface MarkSummaryBadge {
+  readonly label: string;
+  readonly tone: MarkBadgeTone;
+}
+
+interface JumpTarget {
+  readonly key: string;
+  readonly kind: "mark" | "finding";
+  readonly elementId: string;
+  readonly fallbackId?: string;
+  readonly ancestorIds: readonly string[];
+  readonly label: string;
+}
 
 function savedChanges(raw: string) {
   try {
@@ -50,8 +81,123 @@ function savedChanges(raw: string) {
     return undefined;
   }
 }
+
+function sectionName(title: string, index: number) {
+  return title.trim() || `Section ${index + 1}`;
+}
+
+function formatSectionMarks(
+  summary: ExamBlueprintCandidateSectionMarksSummary | undefined,
+): MarkSummaryBadge {
+  if (!summary) return { label: "Marks incomplete", tone: "warn" };
+  if (summary.required.status === "exact") {
+    return { label: `${formatMarks(summary.required.marksHundredths)} marks`, tone: "normal" };
+  }
+  const assigned = summary.assignedMarksHundredths;
+  const assignedText = assigned && assigned > 0 ? `${formatMarks(assigned)} marks` : "";
+  if (summary.invalidLeafCount > 0) {
+    const invalidText = describeCount(summary.invalidLeafCount, "invalid mark");
+    return {
+      label: assignedText ? `${assignedText} · ${invalidText}` : invalidText,
+      tone: "danger",
+    };
+  }
+  if (summary.missingLeafCount > 0) {
+    return {
+      label: assignedText
+        ? `${assignedText} · ${summary.missingLeafCount} missing`
+        : `Marks incomplete (${summary.missingLeafCount} missing)`,
+      tone: "warn",
+    };
+  }
+  if (summary.offered.status === "exact") {
+    return {
+      label: `${formatMarks(summary.offered.marksHundredths)} offered · Check rule`,
+      tone: "warn",
+    };
+  }
+  return {
+    label: assignedText ? `${assignedText} · Incomplete` : "Marks incomplete",
+    tone: "warn",
+  };
+}
+
+function formatNodeMarks(
+  summary: ExamBlueprintCandidateNodeMarksSummary | undefined,
+  leafState: LeafMarkParseState | undefined,
+  isGroup: boolean,
+): MarkSummaryBadge {
+  if (!isGroup) {
+    if (leafState?.kind === "valid") {
+      return { label: `${formatMarks(leafState.units)} marks`, tone: "normal" };
+    }
+    if (leafState?.kind === "invalid") {
+      return { label: "Invalid mark", tone: "danger" };
+    }
+    return { label: "Mark missing", tone: "warn" };
+  }
+  if (!summary) return { label: "Marks incomplete", tone: "warn" };
+  if (summary.marks.status === "exact") {
+    return { label: `${formatMarks(summary.marks.marksHundredths)} marks`, tone: "normal" };
+  }
+  const assigned = summary.assignedMarksHundredths;
+  const assignedText = assigned && assigned > 0 ? `${formatMarks(assigned)} marks` : "";
+  if (summary.invalidLeafCount > 0) {
+    return {
+      label: assignedText
+        ? `${assignedText} · ${summary.invalidLeafCount} invalid`
+        : describeCount(summary.invalidLeafCount, "invalid mark"),
+      tone: "danger",
+    };
+  }
+  if (summary.missingLeafCount > 0) {
+    return {
+      label: assignedText
+        ? `${assignedText} · ${summary.missingLeafCount} missing`
+        : `Marks incomplete (${summary.missingLeafCount} missing)`,
+      tone: "warn",
+    };
+  }
+  return {
+    label: assignedText ? `${assignedText} · Incomplete` : "Marks incomplete",
+    tone: "warn",
+  };
+}
+
+function collectLeafAncestors(draft: BlueprintWorkingDraft) {
+  const leafAncestors = new Map<string, readonly string[]>();
+  const leafOrder: { id: string; ancestors: readonly string[] }[] = [];
+
+  function walkNode(
+    node: DraftItem | DraftSubItem,
+    ancestors: readonly string[],
+    isTopLevel: boolean,
+  ): void {
+    const key = normalizeId(node.id);
+    if (node.kind === "question") {
+      const expandIds = isTopLevel ? [...ancestors, key] : ancestors;
+      leafAncestors.set(key, expandIds);
+      leafOrder.push({ id: node.id, ancestors: expandIds });
+      return;
+    }
+    const nextAncestors = [...ancestors, key];
+    for (const child of node.children) {
+      walkNode(child, nextAncestors, false);
+    }
+  }
+
+  for (const section of draft.sections) {
+    const secKey = normalizeId(section.id);
+    for (const item of section.items) {
+      walkNode(item, [secKey], true);
+    }
+  }
+  return { leafAncestors, leafOrder };
+}
+
 export function useReview(detail: Detail, title: string) {
   const { draft: record } = detail;
+  const scopeId = useId();
   const [raw, setRaw] = useEntryState("review-" + record.id + "-" + record.revision, "");
   const edits = raw ? savedChanges(raw) : undefined;
   const draft = {
@@ -64,6 +210,16 @@ export function useReview(detail: Detail, title: string) {
     : toLocalReviewDecisionsMap(record.reviewDecisions);
   const dirty = !!raw || title !== record.workingDraft.title;
   const [notice, setNotice] = useState("");
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [openOptionalFields, setOpenOptionalFields] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pendingFocus, setPendingFocus] = useState<
+    { id: string; fallbackId?: string; seq: number } | undefined
+  >(undefined);
+  const lastJumpedKeyRef = useRef<string | null>(null);
+  const handledFocusSeqRef = useRef(0);
+
   function input(next: BlueprintWorkingDraft, values = decisions) {
     return {
       expectedRevision: record.revision,
@@ -92,6 +248,7 @@ export function useReview(detail: Detail, title: string) {
       }),
     );
   }
+
   const saveInput = input(draft);
   const findings = record.originalCandidate.extractionIssues.map((issue, i) => {
     const findingKey = computeExamBlueprintFindingKey(issue, i);
@@ -99,7 +256,7 @@ export function useReview(detail: Detail, title: string) {
       saveInput.workingDraft,
       issue.targetId,
       issue.resolution === "enter-mark" && issue.targetId
-        ? evaluation.markReviews.get(issue.targetId.toLowerCase())?.totalContext
+        ? evaluation.markReviews.get(normalizeId(issue.targetId))?.totalContext
         : undefined,
     );
     const decision = decisions.get(findingKey);
@@ -111,6 +268,179 @@ export function useReview(detail: Detail, title: string) {
     );
     return { issue, findingKey, currentFingerprint, decision, review };
   });
+
+  const markInputId = (nodeId: string) => `${scopeId}-mark-${normalizeId(nodeId)}`;
+  const optionalFieldId = (key: string) => `${scopeId}-opt-${key}`;
+  const findingCardId = (findingKey: string) => `${scopeId}-finding-${findingKey}`;
+  const findingInputId = (findingKey: string) => `${scopeId}-finding-input-${findingKey}`;
+
+  const { leafAncestors, leafOrder } = collectLeafAncestors(draft);
+
+  const unresolvedTargets: JumpTarget[] = [];
+  const seenMarkIds = new Set<string>();
+
+  for (const leaf of leafOrder) {
+    const leafKey = normalizeId(leaf.id);
+    const leafState = evaluation.leafMarkStates.get(leafKey);
+    if (leafState?.kind === "missing" || leafState?.kind === "invalid") {
+      seenMarkIds.add(leafKey);
+      unresolvedTargets.push({
+        key: `mark:${leafKey}`,
+        kind: "mark",
+        elementId: `${scopeId}-mark-${leafKey}`,
+        ancestorIds: leaf.ancestors,
+        label: evaluation.labelsById.get(leafKey)?.shortLabel ?? "Question",
+      });
+    }
+  }
+
+  for (const entry of findings) {
+    const { issue, findingKey, review } = entry;
+    if (review === "reviewed" || review === "mark-entered") continue;
+    if (review === "mark-needed") {
+      const targetKey = issue.targetId ? normalizeId(issue.targetId) : undefined;
+      if (targetKey && seenMarkIds.has(targetKey)) continue;
+      // Group-level missing-mark findings are already represented by their missing descendant leaves.
+      if (
+        targetKey &&
+        leafOrder.some((leaf) => {
+          const k = normalizeId(leaf.id);
+          return seenMarkIds.has(k) && leaf.ancestors.includes(targetKey);
+        })
+      ) {
+        continue;
+      }
+    }
+    const targetLabel = issue.targetId
+      ? evaluation.labelsById.get(normalizeId(issue.targetId))?.shortLabel
+      : undefined;
+    unresolvedTargets.push({
+      key: `finding:${findingKey}`,
+      kind: "finding",
+      elementId: `${scopeId}-finding-input-${findingKey}`,
+      fallbackId: `${scopeId}-finding-${findingKey}`,
+      ancestorIds: [],
+      label: targetLabel ?? "Finding",
+    });
+  }
+
+  useEffect(() => {
+    if (!pendingFocus || pendingFocus.seq === handledFocusSeqRef.current) return;
+    handledFocusSeqRef.current = pendingFocus.seq;
+    const el =
+      document.getElementById(pendingFocus.id) ??
+      (pendingFocus.fallbackId ? document.getElementById(pendingFocus.fallbackId) : null);
+    if (el) {
+      el.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      el.focus();
+    }
+  }, [pendingFocus]);
+
+  function scheduleFocus(id: string, fallbackId?: string) {
+    setPendingFocus((prev) => ({ id, fallbackId, seq: (prev?.seq ?? 0) + 1 }));
+  }
+
+  function expandIds(ids: readonly string[]) {
+    if (ids.length === 0) return;
+    setCollapsed((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const rawId of ids) {
+        const key = normalizeId(rawId);
+        if (next.delete(key)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }
+
+  function toggleCollapsed(id: string) {
+    const key = normalizeId(id);
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function collapseAllSections() {
+    setCollapsed(new Set(draft.sections.map((section) => normalizeId(section.id))));
+  }
+
+  function expandAll() {
+    setCollapsed(new Set());
+  }
+
+  function openOptionalField(fieldKey: string) {
+    setOpenOptionalFields((prev) => {
+      if (prev.has(fieldKey)) return prev;
+      const next = new Set(prev);
+      next.add(fieldKey);
+      return next;
+    });
+    scheduleFocus(optionalFieldId(fieldKey));
+  }
+
+  function jumpToTarget(target: JumpTarget) {
+    lastJumpedKeyRef.current = target.key;
+    expandIds(target.ancestorIds);
+    scheduleFocus(target.elementId, target.fallbackId);
+  }
+
+  function jumpNext() {
+    if (unresolvedTargets.length === 0) return;
+    const previousKey = lastJumpedKeyRef.current;
+    const previousIndex = previousKey
+      ? unresolvedTargets.findIndex((target) => target.key === previousKey)
+      : -1;
+    const nextTarget = unresolvedTargets[(previousIndex + 1) % unresolvedTargets.length]!;
+    jumpToTarget(nextTarget);
+  }
+
+  function jumpToMark(targetId: string) {
+    const targetKey = normalizeId(targetId);
+    const directAncestors = leafAncestors.get(targetKey);
+    if (directAncestors) {
+      jumpToTarget({
+        key: `mark:${targetKey}`,
+        kind: "mark",
+        elementId: markInputId(targetId),
+        ancestorIds: directAncestors,
+        label: evaluation.labelsById.get(targetKey)?.shortLabel ?? "Question",
+      });
+      return;
+    }
+    const descendant = leafOrder.find((leaf) => {
+      const leafKey = normalizeId(leaf.id);
+      const state = evaluation.leafMarkStates.get(leafKey);
+      return (
+        leaf.ancestors.includes(targetKey) &&
+        (state?.kind === "missing" || state?.kind === "invalid")
+      );
+    });
+    if (descendant) {
+      const leafKey = normalizeId(descendant.id);
+      jumpToTarget({
+        key: `mark:${leafKey}`,
+        kind: "mark",
+        elementId: markInputId(descendant.id),
+        ancestorIds: descendant.ancestors,
+        label: evaluation.labelsById.get(leafKey)?.shortLabel ?? "Question",
+      });
+    }
+  }
+
+  function jumpToFinding(findingKey: string) {
+    jumpToTarget({
+      key: `finding:${findingKey}`,
+      kind: "finding",
+      elementId: findingInputId(findingKey),
+      fallbackId: findingCardId(findingKey),
+      ancestorIds: [],
+      label: "Finding",
+    });
+  }
+
   return {
     draft,
     evaluation,
@@ -121,9 +451,43 @@ export function useReview(detail: Detail, title: string) {
     input: saveInput,
     detail,
     findings,
+    scopeId,
+    collapsed,
+    toggleCollapsed,
+    collapseAllSections,
+    expandAll,
+    openOptionalFields,
+    openOptionalField,
+    unresolvedTargets,
+    jumpNext,
+    jumpToMark,
+    jumpToFinding,
+    markInputId,
+    optionalFieldId,
+    findingCardId,
+    findingInputId,
   };
 }
+
 export type ReviewState = ReturnType<typeof useReview>;
+
+function MarkBadge({ summary }: { summary: MarkSummaryBadge }) {
+  const toneClass =
+    summary.tone === "danger"
+      ? "bg-ed-danger-soft text-ed-danger"
+      : summary.tone === "warn"
+        ? "bg-ed-warn-soft text-ed-warn"
+        : "bg-ed-sunken text-ed-ink-2";
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium ${toneClass}`}
+    >
+      {summary.tone !== "normal" && <AlertTriangle size={12} aria-hidden="true" />}
+      {summary.label}
+    </span>
+  );
+}
+
 function Tools({
   name,
   index,
@@ -138,7 +502,7 @@ function Tools({
   remove: () => void;
 }) {
   return (
-    <div className="ml-auto flex">
+    <div className="ml-auto flex shrink-0 items-center">
       <IconButton compact label={"Move " + name + " up"} disabled={!index} onClick={() => move(-1)}>
         <ArrowUp />
       </IconButton>
@@ -156,6 +520,7 @@ function Tools({
     </div>
   );
 }
+
 function Difficulty({
   value,
   onChange,
@@ -182,27 +547,257 @@ function Difficulty({
     </Select>
   );
 }
+
 function Stated({ evaluation, id }: { evaluation: WorkingDraftEvaluation; id: string }) {
   return evaluation.statedTotalChecksByOwnerId
-    .get(id.toLowerCase())
+    .get(normalizeId(id))
     ?.map(({ detail, status }, i) => (
-      <p key={i} className={status === "disagrees" ? "text-ed-warn" : "text-ed-ink-2"}>
+      <p
+        key={i}
+        className={`text-[13px] ${status === "disagrees" ? "text-ed-warn" : "text-ed-ink-2"}`}
+      >
         {detail}
       </p>
     ));
 }
+
+function FindingsSummary({ state }: { state: ReviewState }) {
+  const { evaluation, findings, unresolvedTargets, jumpNext } = state;
+  const required = findings.filter(({ issue }) => issue.severity === "blocking");
+  const reviewed = required.filter(
+    ({ review }) => review === "reviewed" || review === "mark-entered",
+  );
+  const missingCount = evaluation.marks.missingLeafCount;
+  const invalidCount = evaluation.marks.invalidLeafCount;
+  const openNonMarkCount = findings.filter(
+    ({ review }) => review === "open" || review === "outdated",
+  ).length;
+
+  const hasContent =
+    required.length > 0 ||
+    findings.length > 0 ||
+    missingCount > 0 ||
+    invalidCount > 0 ||
+    unresolvedTargets.length > 0;
+
+  if (!hasContent) return null;
+
+  const hasUnresolved = unresolvedTargets.length > 0;
+  const details: string[] = [];
+  if (missingCount > 0) details.push(describeCount(missingCount, "missing mark"));
+  if (invalidCount > 0) details.push(describeCount(invalidCount, "invalid mark"));
+  if (openNonMarkCount > 0) details.push(`${describeCount(openNonMarkCount, "finding")} to review`);
+
+  return (
+    <div
+      className={
+        "flex flex-wrap items-center justify-between gap-2.5 rounded-ed-control border px-3 py-2.5 text-sm " +
+        (hasUnresolved ? "border-ed-warn/35 bg-ed-warn-soft" : "border-ed-line bg-ed-ok-soft/60")
+      }
+    >
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+        {hasUnresolved ? (
+          <AlertTriangle size={16} className="shrink-0 text-ed-warn" aria-hidden="true" />
+        ) : (
+          <CheckCircle2 size={16} className="shrink-0 text-ed-ok" aria-hidden="true" />
+        )}
+        {required.length > 0 && (
+          <p role="status" className="font-medium text-ed-ink">
+            {reviewed.length} of {describeCount(required.length, "required check")} complete
+          </p>
+        )}
+        {details.length > 0 && (
+          <span className="text-[13px] text-ed-ink-2">
+            {required.length > 0 ? "· " : ""}
+            {details.join(" · ")}
+          </span>
+        )}
+        {required.length === 0 && details.length === 0 && (
+          <p role="status" className="font-medium text-ed-ink">
+            All checks complete
+          </p>
+        )}
+      </div>
+      {hasUnresolved && (
+        <Button
+          compact
+          variant="secondary"
+          className="shrink-0"
+          title={`Jump to next unresolved item (${unresolvedTargets[0]!.label})`}
+          onClick={jumpNext}
+        >
+          Next
+          <ArrowRight aria-hidden="true" />
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export function Structure({ state }: { state: ReviewState }) {
-  const { draft, evaluation, change, notice } = state;
-  function items(list: readonly DraftItem[], sid: string, parent?: string, depth = 0): ReactNode {
+  const {
+    draft,
+    evaluation,
+    change,
+    notice,
+    findings,
+    scopeId,
+    collapsed,
+    toggleCollapsed,
+    collapseAllSections,
+    expandAll,
+    openOptionalFields,
+    openOptionalField,
+    markInputId,
+    optionalFieldId,
+    jumpToFinding,
+  } = state;
+
+  const findingsByTargetId = useMemo(() => {
+    const map = new Map<string, ReviewState["findings"]>();
+    for (const entry of findings) {
+      if (!entry.issue.targetId) continue;
+      const key = normalizeId(entry.issue.targetId);
+      const list = map.get(key);
+      if (list) list.push(entry);
+      else map.set(key, [entry]);
+    }
+    return map;
+  }, [findings]);
+
+  const allSectionsCollapsed =
+    draft.sections.length > 0 &&
+    draft.sections.every((section) => collapsed.has(normalizeId(section.id)));
+
+  function renderItems(
+    list: readonly (DraftItem | DraftSubItem)[],
+    sid: string,
+    parent?: string,
+    depth = 0,
+    ancestorGroupIds: readonly string[] = [],
+  ): ReactNode {
     return list.map((item, index) => {
       const id = item.id;
-      const name = evaluation.labelsById.get(id.toLowerCase())!.fullLabel;
+      const key = normalizeId(id);
+      const info = evaluation.labelsById.get(key)!;
+      const fullName = info.fullLabel;
+      const shortName = info.shortLabel;
+      const isGroup = item.kind === "group";
+      const isCollapsible = depth === 0 || isGroup;
+      const isCollapsed = isCollapsible && collapsed.has(key);
+      const bodyId = `${scopeId}-node-${key}`;
+      const nodeSummary = formatNodeMarks(
+        evaluation.marksByNodeId.get(key),
+        evaluation.leafMarkStates.get(key),
+        isGroup,
+      );
+
+      const guidanceKey = `guidance:${key}`;
+      const showGuidance = item.guidance.length > 0 || openOptionalFields.has(guidanceKey);
+
+      const cardClass =
+        depth === 0
+          ? "grid min-w-0 gap-2.5 rounded-ed-control border border-ed-line bg-ed-canvas p-2.5 sm:p-3"
+          : depth === 1
+            ? "grid min-w-0 gap-2 rounded-ed-control border border-ed-line/90 bg-ed-surface p-2 sm:p-2.5"
+            : "grid min-w-0 gap-2 rounded-ed-control border border-ed-line/70 bg-ed-canvas/70 p-2";
+
+      const directFindings = findingsByTargetId.get(key) ?? [];
+      const groupMarkFindings = ancestorGroupIds.flatMap((gid) =>
+        (findingsByTargetId.get(gid) ?? []).filter(
+          ({ issue }) => issue.resolution === "enter-mark",
+        ),
+      );
+      const relevantMarkFindings = [
+        ...directFindings.filter(({ issue }) => issue.resolution === "enter-mark"),
+        ...groupMarkFindings,
+      ];
+
+      let markPrompt: { text: string; tone: "warn" | "danger" } | undefined;
+      if (!isGroup) {
+        const leafState = evaluation.leafMarkStates.get(key);
+        if (leafState?.kind === "missing") {
+          const hasExtractionFinding = relevantMarkFindings.some(
+            ({ review }) => review === "mark-needed",
+          );
+          markPrompt = {
+            text: hasExtractionFinding
+              ? "Missing mark — enter the printed mark."
+              : "Missing mark — enter a positive value.",
+            tone: "warn",
+          };
+        } else if (leafState?.kind === "invalid") {
+          markPrompt = {
+            text: "Invalid mark — enter a positive number with up to 2 decimal places.",
+            tone: "danger",
+          };
+        } else {
+          const conflictingEntry = relevantMarkFindings.find(({ issue, review }) => {
+            if (review === "reviewed" || review === "mark-entered" || !issue.targetId) return false;
+            const markReview = evaluation.markReviews.get(normalizeId(issue.targetId));
+            return !!markReview && markReview.conflicts.length > 0;
+          });
+          if (conflictingEntry?.issue.targetId) {
+            const conflicts =
+              evaluation.markReviews.get(normalizeId(conflictingEntry.issue.targetId))?.conflicts ??
+              [];
+            const ownerNames = conflicts
+              .map((ownerId) => evaluation.labelsById.get(ownerId)?.shortLabel)
+              .filter((value): value is string => !!value);
+            markPrompt = {
+              text: ownerNames.length
+                ? `Differs from printed total for ${ownerNames.join(", ")}. Adjust marks or add a note in Findings.`
+                : "Differs from the original printed total. Adjust marks or add a note in Findings.",
+              tone: "warn",
+            };
+          }
+        }
+      }
+
+      const openNonMarkFindings = directFindings.filter(
+        ({ issue, review }) =>
+          issue.resolution !== "enter-mark" && (review === "open" || review === "outdated"),
+      );
+
+      const inputId = markInputId(id);
+      const markPromptId = `${inputId}-status`;
+
       return (
-        <div key={id} className="grid min-w-0 gap-2 border-l-2 border-ed-line pl-2 sm:pl-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <b>{name}</b>
+        <div key={id} className={cardClass}>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isCollapsible ? (
+              <button
+                type="button"
+                aria-expanded={!isCollapsed}
+                aria-controls={isCollapsed ? undefined : bodyId}
+                className="-ml-1 flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 rounded-ed-control px-1.5 py-1 text-left hover:bg-ed-sunken/80 sm:min-h-8"
+                onClick={() => toggleCollapsed(id)}
+              >
+                {isCollapsed ? (
+                  <ChevronRight size={15} className="shrink-0 text-ed-ink-2" aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={15} className="shrink-0 text-ed-ink-2" aria-hidden="true" />
+                )}
+                <span
+                  className={depth === 0 ? "font-semibold text-ed-ink" : "font-medium text-ed-ink"}
+                >
+                  {shortName}
+                </span>
+                {isGroup && (
+                  <span className="text-xs text-ed-ink-2">
+                    {describeCount(item.children.length, "part")}
+                  </span>
+                )}
+                <MarkBadge summary={nodeSummary} />
+              </button>
+            ) : (
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="font-medium text-ed-ink">{shortName}</span>
+                <MarkBadge summary={nodeSummary} />
+              </div>
+            )}
             <Tools
-              name={name}
+              name={fullName}
               index={index}
               length={list.length}
               move={(d) =>
@@ -215,167 +810,352 @@ export function Structure({ state }: { state: ReviewState }) {
               remove={() => change(removeDraftNode(draft, sid, id))}
             />
           </div>
-          <Stated evaluation={evaluation} id={id} />
-          {item.kind === "group" ? (
-            <>
-              <TextField
-                label="Group guidance"
-                value={item.guidance}
-                onChange={(e) => change(updateDraftGroupGuidance(draft, sid, id, e.target.value))}
-              />
-              {items(item.children, sid, id, depth + 1)}
-              <Button
-                compact
-                onClick={() => change(addChildToDraftGroup(draft, sid, id, "question"))}
-              >
-                Add part
-              </Button>
-            </>
-          ) : (
-            <>
-              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-[6rem_1fr_1fr]">
-                <TextField
-                  label="Marks"
-                  aria-label={name + " marks"}
-                  inputMode="decimal"
-                  value={item.rawMarks}
-                  onChange={(e) =>
-                    change(
-                      updateDraftLeaf(draft, sid, id, (x) => ({ ...x, rawMarks: e.target.value })),
-                    )
-                  }
-                />
-                <Levels
-                  name={name}
-                  level={item.cognitiveLevel}
-                  difficulty={item.difficulty}
-                  change={(level, difficulty) =>
-                    change(
-                      updateDraftLeaf(draft, sid, id, (x) => ({
-                        ...x,
-                        cognitiveLevel: level,
-                        difficulty: difficulty === "balanced" ? undefined : difficulty,
-                      })),
-                    )
-                  }
-                />
-              </div>
-              <TextField
-                label="Question guidance"
-                aria-label={name + " guidance"}
-                value={item.guidance}
-                onChange={(e) =>
-                  change(
-                    updateDraftLeaf(draft, sid, id, (x) => ({ ...x, guidance: e.target.value })),
-                  )
-                }
-              />
-              {depth < 2 && (
-                <Button
-                  compact
-                  variant="ghost"
-                  className="justify-self-start"
-                  onClick={() => change(splitDraftLeafIntoGroup(draft, sid, id))}
-                >
-                  Split into parts
-                </Button>
+
+          {!isCollapsed && (
+            <div id={isCollapsible ? bodyId : undefined} className="grid min-w-0 gap-2.5">
+              <Stated evaluation={evaluation} id={id} />
+              {isGroup ? (
+                <>
+                  {showGuidance ? (
+                    <TextField
+                      id={optionalFieldId(guidanceKey)}
+                      label="Group guidance"
+                      aria-label={fullName + " guidance"}
+                      value={item.guidance}
+                      onChange={(e) =>
+                        change(updateDraftGroupGuidance(draft, sid, id, e.target.value))
+                      }
+                    />
+                  ) : (
+                    <Button
+                      compact
+                      variant="ghost"
+                      className="justify-self-start text-ed-ink-2"
+                      aria-label={`Add guidance for ${shortName}`}
+                      onClick={() => openOptionalField(guidanceKey)}
+                    >
+                      <Plus aria-hidden="true" />
+                      Add guidance
+                    </Button>
+                  )}
+                  <div
+                    className={
+                      depth === 0
+                        ? "ml-1 grid min-w-0 gap-2 border-l-2 border-ed-line-strong/80 pl-2.5 sm:pl-4"
+                        : "ml-1 grid min-w-0 gap-2 border-l border-ed-line pl-2 sm:pl-3.5"
+                    }
+                  >
+                    {renderItems(item.children, sid, id, depth + 1, [...ancestorGroupIds, key])}
+                    <Button
+                      compact
+                      variant="ghost"
+                      className="justify-self-start text-ed-ink-2"
+                      onClick={() => change(addChildToDraftGroup(draft, sid, id, "question"))}
+                    >
+                      <Plus aria-hidden="true" />
+                      Add part to {shortName}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="grid min-w-0 gap-2 sm:grid-cols-[6.5rem_minmax(0,1fr)_minmax(0,1fr)]">
+                    <TextField
+                      id={inputId}
+                      label="Marks"
+                      aria-label={fullName + " marks"}
+                      aria-invalid={markPrompt ? true : undefined}
+                      aria-describedby={markPrompt ? markPromptId : undefined}
+                      inputMode="decimal"
+                      value={item.rawMarks}
+                      onChange={(e) =>
+                        change(
+                          updateDraftLeaf(draft, sid, id, (x) => ({
+                            ...x,
+                            rawMarks: e.target.value,
+                          })),
+                        )
+                      }
+                    />
+                    <Levels
+                      name={fullName}
+                      level={item.cognitiveLevel}
+                      difficulty={item.difficulty}
+                      change={(level, difficulty) =>
+                        change(
+                          updateDraftLeaf(draft, sid, id, (x) => ({
+                            ...x,
+                            cognitiveLevel: level,
+                            difficulty: difficulty === "balanced" ? undefined : difficulty,
+                          })),
+                        )
+                      }
+                    />
+                  </div>
+                  {markPrompt && (
+                    <p
+                      id={markPromptId}
+                      className={`text-[13px] ${markPrompt.tone === "danger" ? "text-ed-danger" : "text-ed-warn"}`}
+                    >
+                      {markPrompt.text}
+                    </p>
+                  )}
+                  {openNonMarkFindings.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] text-ed-warn">
+                      <span>
+                        {describeCount(openNonMarkFindings.length, "check")} in Findings below
+                      </span>
+                      <Button
+                        compact
+                        variant="ghost"
+                        className="text-ed-warn"
+                        onClick={() => jumpToFinding(openNonMarkFindings[0]!.findingKey)}
+                      >
+                        Go to finding
+                      </Button>
+                    </div>
+                  )}
+                  {showGuidance && (
+                    <TextField
+                      id={optionalFieldId(guidanceKey)}
+                      label="Question guidance"
+                      aria-label={fullName + " guidance"}
+                      value={item.guidance}
+                      onChange={(e) =>
+                        change(
+                          updateDraftLeaf(draft, sid, id, (x) => ({
+                            ...x,
+                            guidance: e.target.value,
+                          })),
+                        )
+                      }
+                    />
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!showGuidance && (
+                      <Button
+                        compact
+                        variant="ghost"
+                        className="text-ed-ink-2"
+                        aria-label={`Add guidance for ${shortName}`}
+                        onClick={() => openOptionalField(guidanceKey)}
+                      >
+                        <Plus aria-hidden="true" />
+                        Add guidance
+                      </Button>
+                    )}
+                    {depth < 2 && (
+                      <Button
+                        compact
+                        variant="ghost"
+                        className="text-ed-ink-2"
+                        onClick={() => change(splitDraftLeafIntoGroup(draft, sid, id))}
+                      >
+                        Split into parts
+                      </Button>
+                    )}
+                  </div>
+                </>
               )}
-            </>
+            </div>
           )}
         </div>
       );
     });
   }
+
   return (
     <div className="grid min-w-0 gap-4 text-sm">
-      <Difficulty
-        name="Paper"
-        value={draft.targetDifficulty}
-        onChange={(targetDifficulty) => change({ ...draft, targetDifficulty })}
-      />
+      <FindingsSummary state={state} />
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-44 flex-1 sm:max-w-xs">
+          <Difficulty
+            name="Paper"
+            value={draft.targetDifficulty}
+            onChange={(targetDifficulty) => change({ ...draft, targetDifficulty })}
+          />
+        </div>
+        {(draft.sections.length > 1 || collapsed.size > 0) && (
+          <Button
+            compact
+            variant="ghost"
+            className="text-ed-ink-2"
+            onClick={allSectionsCollapsed ? expandAll : collapseAllSections}
+          >
+            {allSectionsCollapsed ? "Expand all" : "Collapse sections"}
+          </Button>
+        )}
+      </div>
       <Stated evaluation={evaluation} id={draft.id} />
-      {draft.sections.map((s, i) => {
-        const patch = (fields: Partial<typeof s>) =>
-          change(updateDraftSection(draft, s.id, (x) => ({ ...x, ...fields })));
-        return (
-          <div key={s.id} className="grid min-w-0 gap-3 border-t border-ed-line pt-3">
-            <div className="flex items-center gap-2">
-              <TextField
-                label={"Section " + (i + 1) + " name"}
-                value={s.title}
-                onChange={(e) => patch({ title: e.target.value })}
-              />
-              <Tools
-                name={"section " + (i + 1)}
-                index={i}
-                length={draft.sections.length}
-                move={(d) => change(moveDraftSection(draft, i, d))}
-                remove={() => change(removeDraftSection(draft, s.id))}
-              />
-            </div>
-            <Stated evaluation={evaluation} id={s.id} />
-            <TextArea
-              label="Instructions"
-              rows={2}
-              value={s.instructions}
-              onChange={(e) => patch({ instructions: e.target.value })}
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <Select
-                label="Answering rule"
-                value={s.policyMode}
-                onChange={(e) =>
-                  patch({ policyMode: e.target.value === "choose" ? "choose" : "all" })
+
+      <div className="grid min-w-0 gap-4">
+        {draft.sections.map((s, i) => {
+          const secKey = normalizeId(s.id);
+          const displayTitle = sectionName(s.title, i);
+          const isCollapsed = collapsed.has(secKey);
+          const panelId = `${scopeId}-section-${secKey}`;
+          const instructionsKey = `instructions:${secKey}`;
+          const showInstructions =
+            s.instructions.length > 0 || openOptionalFields.has(instructionsKey);
+          const sectionMarks = formatSectionMarks(evaluation.marksBySectionId.get(secKey));
+          const patch = (fields: Partial<typeof s>) =>
+            change(updateDraftSection(draft, s.id, (x) => ({ ...x, ...fields })));
+
+          return (
+            <section
+              key={s.id}
+              aria-label={displayTitle}
+              className="min-w-0 overflow-hidden rounded-ed-panel border border-ed-line-strong bg-ed-surface"
+            >
+              <div
+                className={
+                  "flex flex-wrap items-center gap-1.5 bg-ed-sunken/70 px-2.5 py-2 sm:px-3.5 " +
+                  (isCollapsed ? "" : "border-b border-ed-line")
                 }
               >
-                {s.policyMode === "unset" && <option value="unset">Choose a rule</option>}
-                <option value="all">Answer all</option>
-                <option value="choose">Answer any</option>
-              </Select>
-              <Difficulty
-                name="Section"
-                value={s.targetDifficulty}
-                onChange={(targetDifficulty) => patch({ targetDifficulty })}
-              />
-              {s.policyMode === "choose" && (
-                <TextField
-                  label="Questions to answer"
-                  inputMode="numeric"
-                  value={s.rawRequiredCount}
-                  onChange={(e) => patch({ rawRequiredCount: e.target.value })}
+                <button
+                  type="button"
+                  aria-expanded={!isCollapsed}
+                  aria-controls={isCollapsed ? undefined : panelId}
+                  className="-ml-1 flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 rounded-ed-control px-1.5 py-1 text-left hover:bg-ed-sunken sm:min-h-9"
+                  onClick={() => toggleCollapsed(s.id)}
+                >
+                  {isCollapsed ? (
+                    <ChevronRight size={16} className="shrink-0 text-ed-ink-2" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown size={16} className="shrink-0 text-ed-ink-2" aria-hidden="true" />
+                  )}
+                  <span className="min-w-0 font-semibold text-ed-ink wrap-anywhere">
+                    {displayTitle}
+                  </span>
+                  <span className="shrink-0 text-xs text-ed-ink-2">
+                    {describeCount(s.items.length, "question")}
+                  </span>
+                  <MarkBadge summary={sectionMarks} />
+                </button>
+                <Tools
+                  name={displayTitle}
+                  index={i}
+                  length={draft.sections.length}
+                  move={(d) => change(moveDraftSection(draft, i, d))}
+                  remove={() => change(removeDraftSection(draft, s.id))}
                 />
+              </div>
+
+              {!isCollapsed && (
+                <div id={panelId} className="grid min-w-0 gap-3 p-3 sm:p-4">
+                  <TextField
+                    label={"Section " + (i + 1) + " name"}
+                    value={s.title}
+                    onChange={(e) => patch({ title: e.target.value })}
+                  />
+                  <Stated evaluation={evaluation} id={s.id} />
+                  <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
+                    <Select
+                      label="Answering rule"
+                      value={s.policyMode}
+                      onChange={(e) =>
+                        patch({ policyMode: e.target.value === "choose" ? "choose" : "all" })
+                      }
+                    >
+                      {s.policyMode === "unset" && <option value="unset">Choose a rule</option>}
+                      <option value="all">Answer all</option>
+                      <option value="choose">Answer any</option>
+                    </Select>
+                    <Difficulty
+                      name="Section"
+                      value={s.targetDifficulty}
+                      onChange={(targetDifficulty) => patch({ targetDifficulty })}
+                    />
+                    {s.policyMode === "choose" && (
+                      <TextField
+                        label="Questions to answer"
+                        inputMode="numeric"
+                        value={s.rawRequiredCount}
+                        onChange={(e) => patch({ rawRequiredCount: e.target.value })}
+                      />
+                    )}
+                  </div>
+                  {showInstructions ? (
+                    <TextArea
+                      id={optionalFieldId(instructionsKey)}
+                      label="Instructions"
+                      rows={2}
+                      value={s.instructions}
+                      onChange={(e) => patch({ instructions: e.target.value })}
+                    />
+                  ) : (
+                    <Button
+                      compact
+                      variant="ghost"
+                      className="justify-self-start text-ed-ink-2"
+                      aria-label={`Add instructions for ${displayTitle}`}
+                      onClick={() => openOptionalField(instructionsKey)}
+                    >
+                      <Plus aria-hidden="true" />
+                      Add instructions
+                    </Button>
+                  )}
+
+                  <div className="grid min-w-0 gap-2.5">{renderItems(s.items, s.id)}</div>
+
+                  <Button
+                    compact
+                    variant="secondary"
+                    className="justify-self-start"
+                    onClick={() => patch({ items: [...s.items, createEmptyLeaf()] })}
+                  >
+                    <Plus aria-hidden="true" />
+                    Add question to {displayTitle}
+                  </Button>
+                </div>
               )}
-            </div>
-            {items(s.items, s.id)}
-            <Button compact onClick={() => patch({ items: [...s.items, createEmptyLeaf()] })}>
-              Add question
-            </Button>
-          </div>
-        );
-      })}
-      <Button onClick={() => change(addDraftSection(draft))}>Add section</Button>
+            </section>
+          );
+        })}
+      </div>
+
+      <div className="pt-1">
+        <Button variant="secondary" onClick={() => change(addDraftSection(draft))}>
+          <Plus aria-hidden="true" />
+          Add section
+        </Button>
+      </div>
+
       {notice && <p role="alert">{notice}</p>}
-      {evaluation.draftIssues.map((x) => (
-        <p key={x.id} className="text-ed-warn">
-          {x.message}
-        </p>
-      ))}
+      {evaluation.draftIssues
+        .filter((x) => x.code !== "MISSING_MARKS" && x.code !== "INVALID_MARKS")
+        .map((x) => (
+          <p key={x.id} className="text-ed-warn">
+            {x.message}
+          </p>
+        ))}
     </div>
   );
 }
+
 export function Findings({ state }: { state: ReviewState }) {
-  const { draft, change, detail, decisions, evaluation, dirty, findings } = state;
-  const required = findings.filter(({ issue }) => issue.severity === "blocking");
-  const reviewed = required.filter(
-    ({ review }) => review === "reviewed" || review === "mark-entered",
-  );
+  const {
+    draft,
+    change,
+    detail,
+    decisions,
+    evaluation,
+    dirty,
+    findings,
+    findingCardId,
+    findingInputId,
+    jumpToMark,
+  } = state;
+  const hasBlockers =
+    !dirty &&
+    !detail.eligibility.isCurrentRevisionConfirmed &&
+    detail.eligibility.blockers.length > 0;
+  if (findings.length === 0 && !hasBlockers) return null;
+
   return (
-    <div className="grid gap-3 text-sm wrap-anywhere">
-      {required.length > 0 && (
-        <p role="status">
-          {reviewed.length} of {describeCount(required.length, "required check")} complete
-        </p>
-      )}
+    <div className="grid gap-3 border-t border-ed-line pt-4 text-sm wrap-anywhere">
+      <h3 className="text-base font-semibold">Findings</h3>
       {findings.map(({ issue, findingKey, currentFingerprint, decision, review }) => {
         const blocking = issue.severity === "blocking";
         const markEntry = review === "mark-entered" || review === "mark-needed";
@@ -387,7 +1167,7 @@ export function Findings({ state }: { state: ReviewState }) {
           open: blocking ? "Needs review" : "Check this",
         }[review];
         const target =
-          issue.targetId && evaluation.labelsById.get(issue.targetId.toLowerCase())?.fullLabel;
+          issue.targetId && evaluation.labelsById.get(normalizeId(issue.targetId))?.fullLabel;
         function record(note: string) {
           const next = new Map(decisions);
           if (!note) next.delete(findingKey);
@@ -403,18 +1183,29 @@ export function Findings({ state }: { state: ReviewState }) {
         return (
           <div
             key={findingKey}
+            id={findingCardId(findingKey)}
+            tabIndex={-1}
             className={
-              "grid gap-2 rounded-ed-control p-3 " +
-              (review === "mark-entered" ? "bg-ed-surface" : "bg-ed-warn-soft")
+              "grid gap-2 rounded-ed-control border p-3 " +
+              (review === "mark-entered" || review === "reviewed"
+                ? "border-ed-line bg-ed-surface"
+                : "border-ed-warn/35 bg-ed-warn-soft")
             }
           >
-            <b>
-              {target} {status}
-            </b>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <b>
+                {target} {status}
+              </b>
+              {review === "mark-needed" && issue.targetId && (
+                <Button compact variant="ghost" onClick={() => jumpToMark(issue.targetId!)}>
+                  Go to mark
+                </Button>
+              )}
+            </div>
             <p>{issue.message}</p>
             {issue.resolution === "enter-mark" &&
               issue.targetId &&
-              evaluation.markReviews.get(issue.targetId.toLowerCase())?.conflicts.map((id) => {
+              evaluation.markReviews.get(normalizeId(issue.targetId))?.conflicts.map((id) => {
                 const owner = evaluation.labelsById.get(id);
                 return (
                   <p key={id}>
@@ -428,6 +1219,7 @@ export function Findings({ state }: { state: ReviewState }) {
             {issue.evidenceText && <blockquote>“{issue.evidenceText}”</blockquote>}
             {(!markEntry || decision) && (
               <TextField
+                id={findingInputId(findingKey)}
                 label={
                   blocking
                     ? "How did you resolve this? (at least 3 characters)"
@@ -446,8 +1238,7 @@ export function Findings({ state }: { state: ReviewState }) {
           </div>
         );
       })}
-      {!dirty &&
-        !detail.eligibility.isCurrentRevisionConfirmed &&
+      {hasBlockers &&
         detail.eligibility.blockers.map((x, i) => (
           <p className="text-ed-warn" key={i}>
             {x.message}
@@ -456,13 +1247,14 @@ export function Findings({ state }: { state: ReviewState }) {
     </div>
   );
 }
+
 export function ReviewPreview({ state }: { state: ReviewState }) {
   const { draft, evaluation } = state;
   return (
     <>
-      {draft.sections.map((s) => (
+      {draft.sections.map((s, i) => (
         <div className="my-4 border-t pt-2" key={s.id}>
-          <b>{s.title}</b>
+          <b>{sectionName(s.title, i)}</b>
           <p>
             {describeCount(s.items.length, "question")} ·{" "}
             {s.policyMode === "choose"
