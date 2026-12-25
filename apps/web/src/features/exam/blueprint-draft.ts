@@ -306,11 +306,16 @@ export function computeDerivedLabels(
     const section = root.sections[sectionIndex]!;
     const fallbackTitle = `Section ${sectionIndex + 1}`;
     const sectionTitle = section.title?.trim() || fallbackTitle;
+    const letter = formatAlphaLower(sectionIndex);
+    const ownLabel = new RegExp(
+      `^section\\s*(?:${letter}|${sectionIndex + 1})(?![\\p{L}\\p{N}])`,
+      "iu",
+    );
     labels.set(normalizeId(section.id), {
       id: section.id,
       kind: "section",
       shortLabel: sectionTitle,
-      fullLabel: section.title?.trim() ? `${fallbackTitle} · ${sectionTitle}` : fallbackTitle,
+      fullLabel: ownLabel.test(sectionTitle) ? sectionTitle : `${fallbackTitle} · ${sectionTitle}`,
       depth: 0,
     });
 

@@ -7,6 +7,7 @@ import {
   selectionDetail,
   selectionLabel,
 } from "./scope";
+import { readinessReason } from "./sourceStatus";
 
 const ids = Array.from({ length: 100 }, () => crypto.randomUUID());
 const documentId = crypto.randomUUID();
@@ -55,11 +56,13 @@ const detail: SourceRetrieval = {
 
 it("sends whole documents as a single reference and restricts gap confirmation to selected pages", () => {
   const doc = documentScope(detail);
+  const issues = (chosen: ReturnType<typeof chooseScope>) =>
+    chosen.documents[0]!.gaps.map((reason) => readinessReason(reason));
   const all = chooseScope([doc], {});
   expect(all.references).toEqual([{ documentId }]);
-  expect(all.documents[0]?.gaps).toEqual(["Pages 2 to 3, 7"]);
+  expect(issues(all)).toEqual(["Some text is missing. Pages 2 to 3 and 7."]);
   const subset = chooseScope([doc], { [documentId]: ids.slice(0, 50) });
-  expect(subset.documents[0]?.gaps).toEqual(["Pages 2 to 3"]);
+  expect(issues(subset)).toEqual(["Some text is missing. Pages 2 to 3."]);
   expect(selectionLabel(doc, subset.documents[0]!.selected)).toBe("1 of 2 sections");
   expect(subset.references).toEqual(
     ids.slice(0, 50).map((segmentId) => ({ documentId, segmentId })),

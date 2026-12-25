@@ -12,5 +12,7 @@ export const HANDWRITING_REMOVED =
   "Text matching handwriting was left out. Some handwriting may still be included.";
 export const SCAN_INCOMPLETE =
   "The page could not be read in full. Its text layer was left out because it may include handwriting.";
-export const QUESTION_ORDER = "The questions may be mixed up. Check their reading order.";
+export const READING_ORDER = "Some text may be out of order. Check the reading order.";
+// Sources saved earlier hold this wording.
+export const OLD_READING_ORDER = "The questions may be mixed up. Check their reading order.";
 export const DOCX_HEADING_SUFFIX = "/heading";

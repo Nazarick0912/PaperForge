@@ -171,10 +171,13 @@ export function printHtml(
       .map((s, i) => {
         const en = "Section " + letters(i),
           ms = "Bahagian " + letters(i);
-        const normalize = (text: string) => text.replace(/\s+/g, "").toLowerCase();
-        const repeatsLabel = [en, ms, en + "/" + ms].some(
-          (title) => normalize(s.title) === normalize(title),
-        );
+        const title = s.title.trim();
+        const ownLabel = `(?:Section|Bahagian)\\s*${letters(i)}`;
+        const repeated = new RegExp(
+          `^${ownLabel}(?:\\s*/\\s*${ownLabel})?(?![\\p{L}\\p{N}])`,
+          "iu",
+        ).exec(title);
+        const name = repeated ? title.slice(repeated[0].length) : " · " + title;
         const first = s.instructions?.blocks[0];
         const inlines =
           first?.type === "paragraph"
@@ -200,7 +203,7 @@ export function printHtml(
         return (
           "<header><h2>" +
           pair(en, ms) +
-          (repeatsLabel ? "" : " · " + escapeText(s.title)) +
+          escapeText(name) +
           "</h2>" +
           rule +
           render(s.instructions) +

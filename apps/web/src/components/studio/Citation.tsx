@@ -58,9 +58,9 @@ function citedPassages(source: SourceDocument, references: SourceReference[]) {
   return { passages, missing: wanted.size };
 }
 
-function PassageText({ text }: { text: string }) {
+function CitedPassage({ location, blocks }: { location: string; blocks: Passage["blocks"] }) {
   const [open, setOpen] = useState(false);
-  const long = text.length > LONG_PASSAGE;
+  const long = blocks.some((block) => block.kind === "text" && block.text.length > LONG_PASSAGE);
   const passageId = useId();
   const toggle = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -69,25 +69,48 @@ function PassageText({ text }: { text: string }) {
   }, [open]);
   return (
     <div>
-      {long && (
-        <button
-          ref={toggle}
-          type="button"
-          aria-controls={passageId}
-          aria-expanded={open}
-          className="min-h-11 font-medium text-ed-accent hover:underline sm:min-h-8"
-          onClick={() => setOpen(!open)}
-        >
-          {open ? "Show less" : "Show full passage"}
-        </button>
-      )}
-      <p
+      <div className="flex flex-wrap items-center justify-between gap-x-3">
+        <p className="text-[13px] font-medium text-ed-ink-2">{location}</p>
+        {long && (
+          <button
+            ref={toggle}
+            type="button"
+            aria-controls={passageId}
+            aria-expanded={open}
+            className="min-h-11 font-medium text-ed-accent hover:underline sm:min-h-8"
+            onClick={() => setOpen(!open)}
+          >
+            {open ? "Show less" : "Show full passage"}
+          </button>
+        )}
+      </div>
+      <div
         id={passageId}
+        role={open ? "group" : undefined}
+        aria-label={open ? location : undefined}
         tabIndex={open ? 0 : undefined}
-        className={"whitespace-pre-wrap" + (long && !open ? " line-clamp-6" : "")}
+        className="mt-1 grid min-w-0 gap-2 border-l-2 border-ed-line-strong pl-3"
       >
-        {text}
-      </p>
+        {blocks.map((block, i) => (
+          <div key={i} className="grid min-w-0 gap-1">
+            {(block.kind === "text" ? block.fromImage : block.origin === "ai") && (
+              <ImageReadingLabel />
+            )}
+            {block.kind === "text" ? (
+              <p
+                className={
+                  "whitespace-pre-wrap" +
+                  (block.text.length > LONG_PASSAGE && !open ? " line-clamp-6" : "")
+                }
+              >
+                {block.text}
+              </p>
+            ) : (
+              <StructuredContent entry={block} />
+            )}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -109,25 +132,11 @@ function CitedSource({
         <p className="text-ed-ink-2">Whole document</p>
       )}
       {passages.map(({ positions, blocks }, index) => (
-        <div key={index}>
-          <p className="text-[13px] font-medium text-ed-ink-2">
-            {locationLabel(locationUnit(source.format), positions) || "Location unavailable"}
-          </p>
-          <div className="mt-1 grid min-w-0 gap-2 border-l-2 border-ed-line-strong pl-3">
-            {blocks.map((block, i) => (
-              <div key={i} className="grid min-w-0 gap-1">
-                {(block.kind === "text" ? block.fromImage : block.origin === "ai") && (
-                  <ImageReadingLabel />
-                )}
-                {block.kind === "text" ? (
-                  <PassageText text={block.text} />
-                ) : (
-                  <StructuredContent entry={block} />
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
+        <CitedPassage
+          key={index}
+          location={locationLabel(locationUnit(source.format), positions) || "Location unavailable"}
+          blocks={blocks}
+        />
       ))}
       {missing > 0 && (
         <p className="text-ed-warn">

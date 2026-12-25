@@ -13,6 +13,7 @@ import {
   MoodlePreflightSchema,
   ApiErrorResponseSchema,
   AssessmentListSchema,
+  DEFAULT_PRESENTATION_PROFILE,
   type PortableContent,
 } from "@paperforge/shared";
 import { createApp } from "../src/app.js";
@@ -215,6 +216,33 @@ it("prints a section label once and appends an actual section title", () => {
     expect(headings).toEqual(["Section A", "Section B · Graph theory"]);
   }
 });
+
+it.each([
+  ["Section A: Foundations", "Section A: Foundations"],
+  ["SECTION A – Foundations", "Section A – Foundations"],
+  ["Section A Foundations", "Section A Foundations"],
+  ["Section Analysis", "Section A · Section Analysis"],
+  ["Section B: Foundations", "Section A · Section B: Foundations"],
+])("prints the heading of a section named %s", (title, heading) => {
+  const exam = sampleExam();
+  exam.sections[0]!.title = title;
+  expect(printHtml(exam, "questionPaper")).toContain(`<h2>${heading}</h2>`);
+});
+
+it.each(["Section A: Foundations", "Section A / Bahagian A: Foundations"])(
+  "prints both languages once in the heading of a bilingual section named %s",
+  (title) => {
+    const exam = sampleExam();
+    exam.sections[0]!.title = title;
+    exam.presentationProfile = {
+      ...DEFAULT_PRESENTATION_PROFILE,
+      languageMode: "bilingual-en-ms",
+    };
+    expect(printHtml(exam, "questionPaper")).toContain(
+      '<h2>Section A / <i lang="ms">Bahagian A</i>: Foundations</h2>',
+    );
+  },
+);
 
 const brokenMath = { type: "inlineMath", latex: "\\unknownCommand{" } as const;
 const invalidContent: PortableContent = {

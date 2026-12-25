@@ -101,7 +101,7 @@ export function requireGapConfirmation(context: SourceContext, accepted: boolean
   if (!accepted && gaps.length)
     throw new ServiceError(
       "SOURCE_UNUSABLE",
-      "Some material could not be read in " +
+      "Some source material needs checking: " +
         gaps.join(", ") +
         ". Confirm use of the available material or choose other parts.",
     );

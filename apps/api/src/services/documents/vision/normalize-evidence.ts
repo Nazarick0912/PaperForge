@@ -46,7 +46,7 @@ import {
 import {
   SCAN_INCOMPLETE,
   HANDWRITING_OVERLAP,
-  QUESTION_ORDER,
+  READING_ORDER,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
 } from "../source-markers.js";
@@ -2371,7 +2371,7 @@ export function normalizeHybridDocument(
     )
       finalWarnings.push({
         code: "LAYOUT_UNCERTAIN",
-        message: QUESTION_ORDER,
+        message: READING_ORDER,
         locator: { kind: "pdf-page", pageNumber: group },
       });
   }

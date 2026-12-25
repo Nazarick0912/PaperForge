@@ -208,7 +208,7 @@ it("asks only for gaps on selected pages", () => {
   const doc = save([["Clear page"], ["Lost ".repeat(20) + "\uFFFD\uE000\uE000"]]);
   const all = resolveInstructionalContext(whole(doc), db.repositories.sources);
   expect(all.hasPartialSources).toBe(true);
-  expect(() => requireGapConfirmation(all, false)).toThrow(/page 2/);
+  expect(() => requireGapConfirmation(all, false)).toThrow(/needs checking.*page 2/);
   const clear = resolveInstructionalContext(
     [{ documentId: doc.id, segmentId: doc.segments[0]!.id }],
     db.repositories.sources,

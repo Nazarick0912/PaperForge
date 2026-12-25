@@ -596,6 +596,43 @@ it("puts a recovered choice after skipped native choices and flags the gap", () 
   });
 });
 
+const notes = [
+  "Harbour pilots",
+  "The boat sends its length to the",
+  "pilot, who checks the dock list.",
+  "Small boat",
+  "A reservation ends with its limit.",
+];
+
+it("asks for the order of a page to be checked when recovered text has no clear place", () => {
+  const { understanding } = readPage(notes, {
+    newlyRecoveredText: [notes[0]!, "Boats queue by size.", notes[4]!],
+  });
+  expect(understanding.readiness).toEqual({
+    state: "needs-check",
+    reasons: [
+      {
+        code: "order",
+        severity: "gap",
+        message: "Some text may be out of order. Check the reading order.",
+        location: { unit: "page", numbers: [1] },
+      },
+    ],
+  });
+});
+
+it("rewords the order warning of a source saved earlier", () => {
+  const { document } = readPage(notes, { newlyRecoveredText: notes });
+  document.warnings.push({
+    code: "LAYOUT_UNCERTAIN",
+    message: "The questions may be mixed up. Check their reading order.",
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  });
+  expect(buildSourceUnderstanding(document).readiness.reasons).toMatchObject([
+    { code: "order", message: "Some text may be out of order. Check the reading order." },
+  ]);
+});
+
 it.each(["(17)", "17:", "17)", "Q17", "Question 17"])(
   "repairs columns starting with %s",
   (label) => {

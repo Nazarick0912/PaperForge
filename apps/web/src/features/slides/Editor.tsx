@@ -59,9 +59,7 @@ function Studio({ id }: { id: string }) {
   const { key, state } = useLocation();
   const selected = params.get("slide"),
     field = params.get("field");
-  const [missingVisuals, clearMissing] = useState<string>(() =>
-    typeof state?.missingVisuals === "string" ? state.missingVisuals : "",
-  );
+  const missingVisuals = typeof state?.missingVisuals === "string" ? state.missingVisuals : "";
   const [editingVisual, setEditingVisual] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [layout, setLayout] = useState<SlideLayoutKind>();
@@ -272,8 +270,17 @@ function Studio({ id }: { id: string }) {
           role="status"
           className="flex shrink-0 items-center justify-between gap-2 bg-ed-surface px-4 py-1 text-sm text-ed-warn"
         >
-          <span>Visuals could not be verified on slides {missingVisuals}. The text was kept.</span>
-          <Button compact variant="ghost" onClick={() => clearMissing("")}>
+          <span>
+            Visuals could not be verified on {missingVisuals.includes(",") ? "slides" : "slide"}{" "}
+            {missingVisuals}. The text was kept.
+          </span>
+          <Button
+            compact
+            variant="ghost"
+            onClick={() =>
+              setParams(params, { replace: true, state: { ...state, missingVisuals: undefined } })
+            }
+          >
             Dismiss
           </Button>
         </div>
