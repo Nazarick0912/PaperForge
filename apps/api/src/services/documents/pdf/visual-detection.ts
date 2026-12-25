@@ -435,7 +435,12 @@ export function clusterPageVectorPrimitives(params: {
       !isGridLike &&
       overlappingText.length >= 2 &&
       area >= 0.02;
-    if (isSingleShadedBox) {
+    // Only a band running off both page edges is safe to call a background. A smaller filled box
+    // can be a labelled figure.
+    const isPageWideBand = isSingleShadedBox && hasFill && !hasStroke && w >= 0.98 && h <= 0.25;
+    if (isPageWideBand) {
+      notes.push("page-wide-band-behind-text");
+    } else if (isSingleShadedBox) {
       notes.push("shaded-text-box-or-callout");
     }
 
@@ -470,7 +475,7 @@ export function clusterPageVectorPrimitives(params: {
       hasCurves,
       isGridLike,
       ...(contentHash ? { contentHash } : {}),
-      isDecorativeCandidate: false,
+      isDecorativeCandidate: isPageWideBand,
       notes,
     });
 

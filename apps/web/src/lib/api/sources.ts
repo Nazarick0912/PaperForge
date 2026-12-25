@@ -14,23 +14,43 @@ export function requestSources(signal: AbortSignal, cursor?: string) {
   return apiRequest({ path: "/api/v1/sources" + query, schema: SourceListSchema, signal });
 }
 
-export function deleteUploadedSource(id: string) {
-  return apiRequestWithReader(
-    {
-      path: "/api/v1/sources/" + encodeURIComponent(IngestionIdSchema.parse(id)),
-      method: "DELETE",
-      headers: { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE },
-    },
-    async (response) => {
-      if (response.status !== 204) {
-        throw new ApiClientError({
-          kind: "validation",
-          message: "Could not confirm source deletion.",
-        });
-      }
-      return { cleanupComplete: response.headers.get("X-PaperForge-Cleanup") !== "incomplete" };
-    },
-  );
+const UNCONFIRMED_PLANS_HEADER = "X-PaperForge-Unconfirmed-Plans";
+
+export interface UnconfirmedPlans {
+  message: string;
+  confirmation: string;
+}
+
+export async function deleteUploadedSource(
+  id: string,
+  confirmation?: string,
+): Promise<{ cleanupComplete: boolean } | { unconfirmed: UnconfirmedPlans }> {
+  try {
+    return await apiRequestWithReader(
+      {
+        path: "/api/v1/sources/" + encodeURIComponent(IngestionIdSchema.parse(id)),
+        method: "DELETE",
+        headers: {
+          [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+          ...(confirmation ? { [UNCONFIRMED_PLANS_HEADER]: confirmation } : {}),
+        },
+      },
+      async (response) => {
+        if (response.status !== 204) {
+          throw new ApiClientError({
+            kind: "validation",
+            message: "Could not confirm source deletion.",
+          });
+        }
+        return { cleanupComplete: response.headers.get("X-PaperForge-Cleanup") !== "incomplete" };
+      },
+    );
+  } catch (error) {
+    const required =
+      error instanceof ApiClientError && error.headers?.get(UNCONFIRMED_PLANS_HEADER);
+    if (!required) throw error;
+    return { unconfirmed: { message: error.message, confirmation: required } };
+  }
 }
 
 export async function requestSource(id: string, signal: AbortSignal) {

@@ -1,6 +1,7 @@
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionIssueCodeSchema,
+  ExtractionWarningCodeSchema,
   parseMarkUnits,
   type ExamAnsweringPolicy,
   type ExamBlueprintCandidate,
@@ -421,6 +422,15 @@ const technicalTerm = new RegExp(
     ")\\b",
   "gi",
 );
+const plainWarningNames: Record<z.infer<typeof ExtractionWarningCodeSchema>, string> = {
+  LAYOUT_UNCERTAIN: "uncertain layout",
+  OMITTED_VISUAL_CONTENT: "unread pictures",
+  UNREADABLE_CONTENT: "unreadable text",
+  NO_USABLE_TEXT: "no readable text",
+  PROVENANCE_UNAVAILABLE: "unknown text position",
+  OTHER_LIMITATION: "a reading problem",
+};
+const warningCode = new RegExp(`\\b(?:${ExtractionWarningCodeSchema.options.join("|")})\\b`, "gi");
 const PLAIN_FINDINGS: Partial<Record<ExamBlueprintExtractionIssueCode, string>> = {
   MISSING_MARKS: "Check the marks here. Some could not be read from the paper.",
   INVALID_MARKS: "Check the marks here. They could not be read clearly.",
@@ -636,10 +646,17 @@ export function convertGeminiBlueprintResponse(
     return resolved;
   }
 
-  /** Lecturers read these notes, so one that names internals becomes a plain message. */
+  /** Lecturers read these notes. Warning codes are put in words, other internals get a plain message. */
   function plainNote(note: string, code: ExamBlueprintExtractionIssueCode, path: AnswerPath) {
-    const terms = note.match(technicalTerm);
-    if (!terms) return note;
+    const plain = note
+      .replace(
+        warningCode,
+        (code) => plainWarningNames[code.toUpperCase() as keyof typeof plainWarningNames],
+      )
+      .replace(/^[a-z]/, (letter) => letter.toUpperCase());
+    const technical = plain.match(technicalTerm) ?? [];
+    const terms = [...(note.match(warningCode) ?? []), ...technical];
+    if (!terms.length) return note;
     rewordedNotes.push({
       field: path.join("."),
       code: "technical-wording",
@@ -647,7 +664,9 @@ export function convertGeminiBlueprintResponse(
         (term) => !/^[er]\d+$/i.test(term) || plan.aliases.has(term),
       ),
     });
-    return PLAIN_FINDINGS[code] ?? "Check this part against the paper.";
+    return technical.length
+      ? (PLAIN_FINDINGS[code] ?? "Check this part against the paper.")
+      : plain;
   }
 
   /** Returns null for an unsupported quotation, so the caller cannot use it as evidence. */
@@ -1105,6 +1124,34 @@ export function convertGeminiBlueprintResponse(
     };
   });
 
+  /**
+   * Drops the question's own label from a quotation, along with ordinary question marks. The cited
+   * entry must open with that label, and nothing after it may be a printed or doubtful mark. A
+   * number without punctuation is a label only when words follow it.
+   */
+  function withoutOwnLabel(
+    { excerpt, evidenceAlias }: GeminiBlueprintResponsePayload["uncertainties"][number],
+    labelAlias: string | null,
+    number: number | undefined,
+  ) {
+    const quoted = excerpt?.trim() ?? "";
+    const record = evidenceAlias === labelAlias ? plan.aliases.get(evidenceAlias ?? "") : undefined;
+    if (!record || record.isSupplemental) return quoted;
+    const source = record.entry.segment.text.trim();
+    const label = /^\d+(?:[.)](?=\s|$)|(?=\s+\p{L}))/u.exec(source)?.[0];
+    if (
+      !label ||
+      Number.parseInt(label, 10) !== number ||
+      !quoted.startsWith(label) ||
+      !source.startsWith(quoted) ||
+      /\p{N}|(?<!\p{L})[?？]|[?？]\s*[\])]|\b(?:marks?|markah|mks?|points?|pts?)\b/iu.test(
+        source.slice(label.length),
+      )
+    )
+      return quoted;
+    return quoted.slice(label.length).replace(/[?？]/g, "");
+  }
+
   // The wire format can only identify a top-level item, even for a part-level report.
   function reportsAbsentMark(report: GeminiBlueprintResponsePayload["uncertainties"][number]) {
     if (
@@ -1124,7 +1171,7 @@ export function convertGeminiBlueprintResponse(
     if (!missing.length) return false;
 
     const number = parseTopLevelPrintedQuestionNumber(item.printedLabel);
-    const text = report.message + " " + (report.excerpt ?? "");
+    const text = report.message + " | " + withoutOwnLabel(report, item.labelEvidenceAlias, number);
     const label = /\b(?:question|q)\s*\.?\s*(\d+)\b/gi;
     for (const match of text.matchAll(label)) {
       if (Number(match[1]) !== number) return false;

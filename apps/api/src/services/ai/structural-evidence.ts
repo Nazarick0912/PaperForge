@@ -2,10 +2,13 @@ import { isDeepStrictEqual } from "node:util";
 import {
   SourceReferenceListSchema,
   type ExamBlueprintExtractionIssue,
+  type ExtractionWarning,
+  type SourceDocument,
   type SourceReference,
   type SourceSegment,
   type SourceTable,
 } from "@paperforge/shared";
+import { position as placeOf, units } from "../documents/understanding/readiness.js";
 import { ServiceError } from "../errors.js";
 import {
   resolveSourceContext,
@@ -64,6 +67,47 @@ function visualOnly(message: string) {
     /\b(?:decorative|diagrams?|figures?|logos?|illustrations?|images?)\b/i.test(message) &&
     !structuralContent.test(message) &&
     !/\b(?:blocks?|paragraphs?|lines?|page content)\b/i.test(message)
+  );
+}
+
+const warningNotes: Record<ExtractionWarning["code"], (where: string) => string> = {
+  LAYOUT_UNCERTAIN: (where) =>
+    `The text may be out of order${where}. Check that each question has its own wording and marks.`,
+  OMITTED_VISUAL_CONTENT: (where) =>
+    `Some pictures or shaded areas were not read${where}. Check them for questions and marks.`,
+  UNREADABLE_CONTENT: (where) =>
+    `Some text could not be read${where}. Check it against the original paper.`,
+  NO_USABLE_TEXT: (where) => `No readable text was found${where}. Check the original paper.`,
+  PROVENANCE_UNAVAILABLE: (where) =>
+    `The exact position of some text is not known${where}. Its wording was still read.`,
+  OTHER_LIMITATION: (where) =>
+    `Some content may not have been read in full${where}. Check it against the original paper.`,
+};
+const tableNote = (where: string) =>
+  `Some table content may not have been read in full${where}. Check it against the original paper.`;
+const unclearTextNote = (where: string) =>
+  `Some text may be missing or wrong${where}. Check it against the original paper.`;
+const smallDoubtNote = (where: string) => `Small details may be missing or uncertain${where}.`;
+
+/** The extractor's own code and message are for developers, so lecturers and models get this. */
+export function warningNote({ code, message }: ExtractionWarning) {
+  return /\btables?\b/i.test(message) ? tableNote : warningNotes[code];
+}
+
+function describePlaces(format: SourceDocument["format"], places: ReadonlySet<number>) {
+  if (!places.size) return "";
+  const runs: [first: number, last: number][] = [];
+  for (const place of [...places].sort((a, b) => a - b)) {
+    const run = runs.at(-1);
+    if (run && place === run[1] + 1) run[1] = place;
+    else runs.push([place, place]);
+  }
+  const listed = runs.map(([first, last]) => (first === last ? `${first}` : `${first}–${last}`));
+  return (
+    (format === "docx" ? " at " : " on ") +
+    units[format] +
+    (places.size > 1 ? "s " : " ") +
+    new Intl.ListFormat("en").format(listed)
   );
 }
 
@@ -237,23 +281,30 @@ export function resolveStructuralContext(
   };
   if (!source.structuredContext)
     report("Legacy text has no detailed extraction provenance.", false);
+  // Several warnings or segments often share one cause. Give it one note that lists every place.
+  // Required checks stay apart from optional ones, so neither hides where the other applies.
+  interface Limitation {
+    places: Set<number>;
+    segmentIds: Set<string>;
+  }
+  type Note = (where: string) => string;
+  const required = new Map<Note, Limitation>();
+  const optional = new Map<Note, Limitation>();
+  function limit(note: Note, blocking: boolean, place?: number, segmentId?: string) {
+    const limitations = blocking ? required : optional;
+    const limitation = limitations.get(note) ?? { places: new Set(), segmentIds: new Set() };
+    if (place !== undefined) limitation.places.add(place);
+    if (segmentId !== undefined) limitation.segmentIds.add(segmentId);
+    limitations.set(note, limitation);
+  }
   for (const warning of source.warnings) {
-    const location = warning.locator;
-    const suffix =
-      location?.kind === "pdf-page"
-        ? " on page " + location.pageNumber
-        : location?.kind === "pptx-slide"
-          ? " on slide " + location.slideNumber
-          : location
-            ? " at paragraph " + location.paragraphNumber
-            : "";
     const structural =
       warning.code === "NO_USABLE_TEXT" ||
       warning.code === "LAYOUT_UNCERTAIN" ||
       structuralContent.test(warning.message) ||
       (!visualOnly(warning.message) &&
         (warning.code === "UNREADABLE_CONTENT" || loss.test(warning.message)));
-    report("Review source warning " + warning.code + suffix + ". " + warning.message, structural);
+    limit(warningNote(warning), structural, placeOf(warning.locator));
   }
   for (const [position, segment] of source.selectedSegments.entries()) {
     const evidence = source.structuredContext?.segmentEvidence[position];
@@ -351,10 +402,36 @@ export function resolveStructuralContext(
             /order/i.test(note) ||
             (loss.test(note) && !visualOnly(note)),
         );
-      report("Review extraction limitations on this segment.", Boolean(blocking), segment.id);
+      const place = placeOf(segment.locator ?? evidence.provenance);
+      const notes = [...(evidence.uncertainty?.notes ?? []), ...(evidence.limitations ?? [])];
+      const causes = notes.map((note) =>
+        source.warnings.find(
+          (warning) =>
+            warning.message === note && (!warning.locator || placeOf(warning.locator) === place),
+        ),
+      );
+      for (const { warningIndex } of evidence.extractionLosses ?? [])
+        causes.push(source.warnings[warningIndex]);
+      if (causes.length && causes.every((cause) => cause !== undefined)) {
+        for (const cause of causes) limit(warningNote(cause), Boolean(blocking), place, segment.id);
+      } else {
+        limit(blocking ? unclearTextNote : smallDoubtNote, Boolean(blocking), place, segment.id);
+      }
     }
     entries.push({ position, breakBefore, segment, evidence, rows });
   }
+  for (const limitations of [required, optional])
+    for (const [note, { places, segmentIds }] of limitations) {
+      const checked = limitations === optional ? required.get(note)?.places : undefined;
+      const left = new Set([...places].filter((place) => !checked?.has(place)));
+      if (checked && !left.size) continue;
+      const [segmentId] = segmentIds.size === 1 ? segmentIds : [];
+      report(
+        note(describePlaces(source.document.format, left)),
+        limitations === required,
+        segmentId,
+      );
+    }
   for (const [key, count] of omitted) {
     report(
       "Excluded " + count + " " + key + " evidence entries. Review the original source.",

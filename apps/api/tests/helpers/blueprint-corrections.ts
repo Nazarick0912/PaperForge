@@ -121,10 +121,10 @@ export const corrections: Example[] = [
       "2. Explain the discrepancy",
       "3. Infer [5 marks]",
     ]),
-    tree: [[400, 500]],
+    tree: [[400, null, 500]],
     policies: ["all"],
     printed: [],
-    issues: ["B:UNREADABLE_STRUCTURE"],
+    issues: ["B:MISSING_MARKS"],
   },
   {
     key: "C1",

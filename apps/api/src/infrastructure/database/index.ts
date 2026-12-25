@@ -1,4 +1,5 @@
 import { owned } from "./ownership.js";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   SourceDocumentSchema,
@@ -11,6 +12,7 @@ import {
   createRepositories,
   verifyVisualAssetBytesAgainstDescriptor,
   type OwnedVisualAssetWrite,
+  type SourceUse,
   type SourceVisualAssetMapping,
 } from "./repositories.js";
 import {
@@ -141,7 +143,25 @@ export interface PersistableVisualAsset {
 }
 
 export type SourceDeletionResult =
-  "deleted" | "cleanup-incomplete" | "missing" | "protected" | "in-use" | "accounting";
+  | "deleted"
+  | "cleanup-incomplete"
+  | "missing"
+  | "protected"
+  | "accounting"
+  | {
+      readonly kind: "in-use";
+      readonly uses: readonly SourceUse[];
+      readonly otherRecords: boolean;
+      readonly usageRecords: boolean;
+    }
+  | {
+      readonly kind: "unconfirmed-plans";
+      readonly titles: readonly string[];
+      /** Identifies these exact plans. Repeat the deletion with it to delete them too. */
+      readonly confirmation: string;
+      /** The caller confirmed a different set of plans. */
+      readonly changed: boolean;
+    };
 
 export interface PersistPdfWithVisualAssetsInput {
   readonly document: SourceDocument;
@@ -170,7 +190,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       "SELECT 1 FROM source_visual_assets WHERE storage_key = ? AND source_id != ? LIMIT 1",
     );
 
-    function deleteUploadedSource(id: string): SourceDeletionResult {
+    function deleteUploadedSource(id: string, confirmedPlans?: string): SourceDeletionResult {
       const removals: (() => boolean)[] = [];
       database.exec("BEGIN IMMEDIATE");
       try {
@@ -178,21 +198,14 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
         if (!saved) return "missing";
         if (!saved.originalFileKey) return "protected";
 
-        // Saved authoring references are scoped to the source owner. Blueprint confirmations
-        // and AI usage ledger links are checked across all accounts.
-        const references = repositories.sources.countReferences(saved.document.id);
-        if (
-          references.blueprintDraftCount > 0 ||
-          references.blueprintConfirmationCount > 0 ||
-          references.standaloneBlueprintCount > 0 ||
-          references.assessmentCount > 0 ||
-          references.slideDeckCount > 0
-        ) {
-          return "in-use";
+        // Only the source owner's records are named or deleted. Records in other accounts and
+        // AI usage ledger links still block.
+        const { uses, otherRecords, usageRecords, unconfirmedPlans } =
+          repositories.sources.deletionContext(saved.document.id, saved.document.fileName);
+        if (uses.length > 0 || otherRecords) {
+          return { kind: "in-use", uses, otherRecords, usageRecords };
         }
-        if (references.usageAttemptCount > 0) {
-          return "accounting";
-        }
+        if (usageRecords) return "accounting";
 
         if (otherOriginalKeyOwner.get(saved.originalFileKey, saved.document.id) !== undefined) {
           return "protected";
@@ -210,6 +223,26 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
           ) {
             return "protected";
           }
+        }
+
+        if (unconfirmedPlans.length > 0) {
+          const confirmation = createHash("sha256")
+            .update(
+              unconfirmedPlans
+                .map((plan) => `${plan.id}:${plan.revision}`)
+                .sort()
+                .join(),
+            )
+            .digest("hex");
+          if (confirmedPlans !== confirmation) {
+            return {
+              kind: "unconfirmed-plans",
+              titles: unconfirmedPlans.map((plan) => plan.title),
+              confirmation,
+              changed: confirmedPlans !== undefined,
+            };
+          }
+          repositories.examBlueprintLifecycle.deleteUnconfirmedDrafts(saved.document.id);
         }
 
         const original = storage.prepareOriginalRemoval(saved.originalFileKey);
