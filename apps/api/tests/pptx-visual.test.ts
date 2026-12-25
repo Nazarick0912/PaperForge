@@ -22,13 +22,13 @@ const equation = (latex: string): SlideMaths => ({
   block: { type: "blockMath", latex },
 });
 
-async function render(visual: SlideVisual) {
+async function render(visual: SlideVisual, box = rect) {
   const PowerPoint = PptxGenJS as unknown as typeof PptxGenJS.default;
   const pptx = new PowerPoint();
   pptx.layout = "LAYOUT_WIDE";
   const page = pptx.addSlide();
   page.addText("Title", { objectName: "Title" });
-  const finish = addSlideVisual(page, visual, rect, {
+  const finish = addSlideVisual(page, visual, box, {
     kind: "ok",
     bytes: createCanvas(200, 100).toBuffer("image/png"),
     mimeType: "image/png",
@@ -274,6 +274,14 @@ it("keeps a chart's axis steps exact and starts bars at zero", async () => {
   expect(xml).toContain('<c:min val="0"/>');
   expect(xml).toMatch(/<c:majorUnit val="0\.5"\/>/u);
   expect(xml).not.toContain('formatCode="#,##0"');
+});
+
+it("exports the widest range of numbers in a short chart", async () => {
+  const series = [{ name: "Time", values: [-1.7e308, 1.7e308] }];
+  for (const chartType of ["bar", "line", "curve"] as const) {
+    const xml = await render({ ...chart, title: undefined, chartType, series }, { ...rect, height: 190 }); // prettier-ignore
+    expect(xml).toContain("<p:graphicFrame");
+  }
 });
 
 const network: SlideDiagram = {

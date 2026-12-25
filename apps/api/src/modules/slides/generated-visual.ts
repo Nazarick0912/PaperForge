@@ -268,7 +268,7 @@ function chartTable(
   readings: { text: string; unit?: string }[][],
 ): SlideVisual | undefined {
   const header = chart.series.map(({ name }, s) => {
-    const unit = readings[s]![0]!.unit;
+    const unit = readings[s]?.[0]?.unit;
     return unit && !name.includes(unit) ? `${name} (${unit})` : name;
   });
   const table = SlideTableSchema.safeParse({
@@ -378,6 +378,8 @@ export function settleVisual(
     const { categories, series } = chart;
     const names = series.map(({ name }) => normalize(name));
     if (
+      !names.length ||
+      !categories.length ||
       new Set(names).size !== names.length ||
       [...names, ...categories].some((name) => !name.trim()) ||
       series.some(({ values }) => values.length !== categories.length)

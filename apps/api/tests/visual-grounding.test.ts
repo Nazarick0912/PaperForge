@@ -953,6 +953,38 @@ const chartCases: [boolean, SlideChart, string][] = [
     plot(["A1", "B1"], { "Dose 5 mg": [1, 2], "Dose 9 mg": [3, 4] }, { yLabel: "Yield (g)" }),
     "Yield in g\nPlot | Dose 5 mg | Dose 9 mg\nA1 | 1 g | 3 g\nB1 | 2 g | 4 g",
   ],
+  [
+    true,
+    plot(["A1", "B1"], { "Dose 5 mg": [1, 2], "Dose 3 g": [3, 4] }),
+    "Plot | Dose 5 mg | Dose 3 g\nA1 | 1 | 3\nB1 | 2 | 4",
+  ],
+  // Two units never share one axis, whether the chart, a heading or a sentence spells them out.
+  ...[
+    ["Wait (hours)", "Travel (minutes)"],
+    ["Wait", "Travel"],
+  ].map(([wait, travel]): [boolean, SlideChart, string] => [
+    false,
+    plot(["A1", "B1"], { [wait!]: [10, 30], [travel!]: [20, 40] }),
+    "Sample | Wait (hours) | Travel (minutes)\nA1 | 10 | 20\nB1 | 30 | 40",
+  ]),
+  [
+    false,
+    plot(["A1", "B1"], { Wait: [10, 30], Travel: [20, 40] }),
+    "A1 wait 10 hours. A1 travel 20 minutes. B1 wait 30 hours. B1 travel 40 minutes.",
+  ],
+  [
+    false,
+    plot(["A1", "B1"], { "Seed (grams)": [10, 30], "Husk (milligrams)": [20, 40] }),
+    "Sample | Seed (grams) | Husk (milligrams)\nA1 | 10 | 20\nB1 | 30 | 40",
+  ],
+  [
+    true,
+    plot(["A1", "B1"], { Wait: [10, 30], Travel: [20, 40] }, { yLabel: "Wait (minutes)" }),
+    "Sample | Wait (minutes) | Travel (min)\nA1 | 10 | 20\nB1 | 30 | 40",
+  ],
+  [false, plot(["A1", "B1"], { Wait: [] }), measured],
+  [false, plot([], { Mass: [] }), measured],
+  [false, plot(["A1", "B1"], {}), measured],
   [false, plot(years, { "Wholesale revenue": [10, 20] }), partial],
   [true, plot(years, { "Retail revenue": [10, 20] }), partial],
   [false, plot(years, { "Retail revenue": [10, 20], "Wholesale revenue": [10, 20] }), partial],
@@ -1057,6 +1089,39 @@ const chartCases: [boolean, SlideChart, string][] = [
 it("never plots a value in another unit or for a series the source has no value for", () => {
   const wrong = chartCases.filter(([accepted, c, source]) => !problem(c, source) !== accepted);
   expect(wrong).toEqual([]);
+});
+
+it("draws no direct link for one that the source calls indirect or routes through a label", () => {
+  const drawn = (source: string, labels = ["Alpha", "Beta", "Gamma"], to = 1) =>
+    supported(
+      diagram(
+        "network",
+        labels,
+        labels.length === 2
+          ? [[0, 1]]
+          : [
+              [0, to],
+              [1, 2],
+            ],
+      ),
+      source + " Beta connects to Gamma.",
+    );
+  for (const source of [
+    "Alpha connects to Beta only indirectly via Gamma.",
+    "There is an indirect link from Alpha to Beta.",
+  ]) {
+    expect(drawn(source), source).toBe(false);
+    expect(drawn(source, ["Alpha", "Beta"]), source).toBe(false);
+  }
+  for (const source of ["Alpha connects to Beta via Gamma.", "Alpha connects via Gamma to Beta."])
+    expect(drawn(source), source).toBe(false);
+  for (const source of [
+    "Alpha connects to Beta via port 80.",
+    "Alpha connects to Beta directly, not indirectly.",
+    "Alpha connects to Beta and indirectly to Gamma.",
+  ])
+    expect(drawn(source), source).toBe(true);
+  expect(drawn("Alpha connects via Beta and to Gamma.", undefined, 2)).toBe(true);
 });
 
 it("keeps every fallback for a chart or a diagram to the pairs the source states", () => {

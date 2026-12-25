@@ -152,6 +152,7 @@ async function writeFunded(kind: "chart" | "diagram", text: string, visual: obje
     createGeminiSlideGeneration(transport, sources),
   ).generateSlideDeck(request(kind));
   expect(transport).toHaveBeenCalledOnce();
+  expect(SlideDeckSchema.safeParse(deck).success).toBe(true);
   const slide = deck.sections[0]!.slides[0]!;
   expect(slide).toHaveProperty("body");
   return visualOf(slide) as SlideVisual | undefined;
@@ -198,6 +199,13 @@ it("falls back to a plainer visual on the metered path without a second request"
       labels: ["root", "plant", "shoot"],
     }),
   ).toBeUndefined();
+});
+
+it("keeps the deck and drops a chart drafted without any values", async () => {
+  const sales = "Region | Sales\nEast | 10\nWest | 20";
+  const empty = { chartType: "bar", categories: [], series: [{ name: "Sales", values: [] }] };
+  for (const draft of [empty, { ...empty, series: [] }, { ...empty, categories: ["East", "West"] }])
+    expect(await writeFunded("chart", sales, draft)).toBeUndefined();
 });
 
 it("asks for alternatives once and keeps the slide's text when none is supported", async () => {

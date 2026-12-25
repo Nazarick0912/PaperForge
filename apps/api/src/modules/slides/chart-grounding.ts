@@ -6,7 +6,14 @@ import { aside, knownUnit, normalize, words } from "./source-text.js";
 
 type Item = { data: Partial<Evidence["data"]> };
 /** One value the source states, with the unit and precision written beside it. */
-type Reading = { value: number; text: string; unit?: string; approximate: boolean };
+type Reading = {
+  value: number;
+  text: string;
+  unit?: string;
+  /** The word straight after the value, which may be a spelled-out unit. */
+  next?: string;
+  approximate: boolean;
+};
 type Series = SlideChart["series"][number];
 
 const number = "[-+−]?(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?";
@@ -40,13 +47,14 @@ function unitOf(text: string | undefined) {
 
 // prettier-ignore
 const spelled: Record<string, string> = {
-  second: "s", sec: "s", minute: "min", hour: "h", hr: "h", day: "d", week: "wk", month: "mo", year: "yr",
-  gram: "g", kilogram: "kg", metre: "m", meter: "m", kilometre: "km", kilometer: "km", litre: "L", liter: "L", percent: "%",
+  second: "s", sec: "s", millisecond: "ms", microsecond: "µs", nanosecond: "ns", minute: "min", min: "min", hour: "h", hr: "h", day: "d", week: "wk", month: "mo", year: "yr",
+  gram: "g", kilogram: "kg", milligram: "mg", microgram: "µg", tonne: "t", pound: "lb", ounce: "oz", metre: "m", meter: "m", kilometre: "km", kilometer: "km", centimetre: "cm", centimeter: "cm",
+  millimetre: "mm", millimeter: "mm", foot: "ft", feet: "ft", inch: "in", mile: "mi", litre: "L", liter: "L", millilitre: "mL", milliliter: "mL", percent: "%",
 };
 /** One name for each unit, so "minutes" and "min" agree and "minutes" and "hours" do not. */
 function unitName(unit: string | undefined) {
   if (!unit) return;
-  const word = spelled[unit.toLowerCase().replace(/(?<=\p{L}{2})s$/u, "")];
+  const word = spelled[unit.toLowerCase().replace(/(?<=ch)es$|(?<=\p{L}{2})s$/u, "")];
   return word ?? (isUnit(unit) ? unit : undefined);
 }
 
@@ -77,6 +85,7 @@ export function readings(text: string, approximate = false, inherited?: string) 
       value: toNumber(digits!),
       text: digits!,
       unit: own ?? inherited,
+      next: unit,
       approximate: approximate || !!mark || hedge.test(text.slice(0, match.index)),
     };
   });
@@ -513,6 +522,11 @@ function chartUnit(chart: SlideChart, series: Series) {
   return unitOf(chart.yLabel) ?? unitOf(series.name) ?? unitOf(chart.title);
 }
 
+/** "Dose 5 mg" names a series by its size, which is not what the axis measures. */
+function measuredUnit({ name }: Series) {
+  return /\d\s*\S+$/u.test(name) ? undefined : unitOf(name);
+}
+
 export type ChartCheck =
   | { problem: "numbers" | "relationships"; readings?: undefined }
   /** The source's own spelling of every value, by series and then category. */
@@ -530,12 +544,18 @@ export function checkChart(
   /** The columns of a table can have units of their own. A chart has one axis for all of them. */
   separateUnits = false,
 ): ChartCheck {
+  const { categories, series: plotted } = chart;
+  // Without a value there is nothing the source could support.
+  if (
+    !plotted.length ||
+    !categories.length ||
+    plotted.some(({ values }) => values.length !== categories.length)
+  )
+    return { problem: "relationships" };
   if (!separateUnits) {
-    // "Dose 5 mg" names a series by its size, which is not what the axis measures.
-    const own = chart.series.map(({ name }) =>
-      /\d\s*\S+$/u.test(name) ? undefined : unitOf(name),
+    const used = [unitOf(chart.yLabel), ...chart.series.map(measuredUnit)].flatMap(
+      (unit) => unitName(unit) ?? [],
     );
-    const used = [unitOf(chart.yLabel), ...own].flatMap((unit) => unitName(unit) ?? []);
     if (new Set(used).size > 1) return { problem: "numbers" };
   }
   const items: Item[] = evidence.length
@@ -591,7 +611,23 @@ export function checkChart(
         return fitting.find((r) => !r.approximate || series.approximate);
       });
     });
-    if (chosen.every((row): row is Reading[] => row.every(Boolean))) return { readings: chosen };
+    if (!chosen.every((row): row is Reading[] => row.every(Boolean))) return;
+    // The names can leave out units that the source writes, as in "Wait (hours)" and "Travel (minutes)".
+    const units = chosen.map((row, s) => {
+      const series = chart.series[s]!;
+      const own = measuredUnit(series);
+      // The heading "Dose 5 mg" hands its size down to the values below it.
+      const sized = !own && !!unitOf(series.name);
+      return [
+        unitOf(chart.yLabel) ?? own ?? unitOf(chart.title),
+        ...row.map((r) => unitName(r.next) ?? (sized ? undefined : r.unit)),
+      ].flatMap((unit) => unitName(unit) ?? []);
+    });
+    if ((separateUnits ? units : [units.flat()]).some((all) => new Set(all).size > 1)) {
+      wrongUnit = true;
+      return;
+    }
+    return { readings: chosen };
   }
 
   const each = (read: (series: Series, category: string) => Reading[]) =>

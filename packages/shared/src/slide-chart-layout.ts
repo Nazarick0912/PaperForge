@@ -41,6 +41,8 @@ function scale(chart: SlideChart, target: number) {
   const raw = high / target - low / target;
   const power = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 2.5, 5, 10].find((n) => n * power >= raw * 0.999)! * power;
+  // A step this large needs values near both ends of the number range, so zero lies between them.
+  if (!Number.isFinite(step)) return [low, 0, high];
   const first = Math.floor(low / step + 1e-9);
   const last = Math.ceil(high / step - 1e-9);
   const limit = Number.MAX_VALUE;

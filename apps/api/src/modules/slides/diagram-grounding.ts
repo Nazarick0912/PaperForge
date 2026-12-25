@@ -312,6 +312,12 @@ function nodeMentions(text: string, labels: string[]): Mention[] {
 /** A link the source states, the values given for it and the words around it. */
 type Found = { directed: boolean; weights: string[]; wording?: string };
 
+const indirect = /(?<!\bnot\s)\bindirect(?:ly)?\b/iu;
+/** Stands before the label that a link passes through, as in "to Beta via Gamma". */
+const passes = /\b(?:via|through)\s+(?:(?:the|an?)\s+)?(?:\p{L}+\s+)?$/iu;
+/** Starts a new target after such a label, as in "via Gamma and to Delta". */
+const newTarget = /(?:,|\b(?:and|or)\b)\s+(?!(?:and|or|then|the|an?)\b)\p{L}/iu;
+
 /** Reads one statement for a link from one label to another. */
 function statedLink(text: string, labels: string[], from: number, to: number): Found[] {
   const at = nodeMentions(text, labels);
@@ -380,6 +386,16 @@ function statedLink(text: string, labels: string[], from: number, to: number): F
         .slice(at[i - 1]?.end ?? 0)
         .split(/\b(?:and|or)\b/iu)
         .at(-1)!;
+      const through = parts
+        .slice(0, -1)
+        .map((part) => passes.test(part))
+        .lastIndexOf(true);
+      if (
+        [opening, whole, following].some((words) => indirect.test(words)) ||
+        (through >= 0 && !parts.slice(through + 1).some((part) => newTarget.test(part))) ||
+        (at[j + 1] && passes.test(following))
+      )
+        continue;
       const before =
         opening.includes(",") && hasVerb.test(opening.slice(0, opening.lastIndexOf(",")))
           ? opening.slice(opening.lastIndexOf(",") + 1)

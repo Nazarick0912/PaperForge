@@ -141,13 +141,22 @@ describe("values an axis cannot separate", () => {
     [1e15, 1e15 + 1],
     [Number.MAX_VALUE, 1],
     [-Number.MAX_VALUE, Number.MAX_VALUE],
+    [-1.7e308, 1.7e308],
   ];
   it.each(["bar", "line", "curve"] as const)(
     "draws every mark of a %s chart in the plot",
     (type) => {
-      for (const values of extremes) {
+      // A short plot has fewer and larger steps.
+      const short = { ...page, height: 210 };
+      for (const [values, rect] of extremes.flatMap(
+        (v) =>
+          [
+            [v, page],
+            [v, short],
+          ] as const,
+      )) {
         const visual = { ...chart, chartType: type, categories: ["a", "b"], series: [{ name: "A", values }] }; // prettier-ignore
-        const layout = chartLayout(visual, page)!;
+        const layout = chartLayout(visual, rect)!;
         const { plot, ticks, series, zero } = layout;
         expect(ticks.length, String(values)).toBeGreaterThanOrEqual(2);
         const steps = ticks.map((tick) => tick.value);
