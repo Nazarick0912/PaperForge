@@ -78,6 +78,7 @@ type PillProps =
       onRevert: () => void;
       onKeep: () => void;
       keepDisabled?: boolean;
+      note?: ReactNode;
     }
   | { phase: "error"; message: string; onRetry?: () => void; onDismiss: () => void };
 
@@ -100,6 +101,7 @@ function actions(props: PillProps) {
     case "review":
       return (
         <>
+          {props.note && <span className="ed-item-review-note">{props.note}</span>}
           <SegmentedControl<ReviewView>
             label="Compare"
             value={props.view}

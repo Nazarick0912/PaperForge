@@ -164,9 +164,11 @@ export function useProposal<T extends ProposalItem>(
 type Proposal<T extends ProposalItem> = ReturnType<typeof useProposal<T>>;
 export function ProposalPill<T extends ProposalItem>({
   proposal: p,
+  reviewNote,
   children,
 }: {
   proposal: Proposal<T>;
+  reviewNote?: ReactNode;
   children: ReactNode;
 }) {
   switch (p.phase) {
@@ -181,6 +183,7 @@ export function ProposalPill<T extends ProposalItem>({
           onRevert={p.revert}
           onKeep={p.keep}
           keepDisabled={p.keepDisabled}
+          note={reviewNote}
         />
       );
     case "error":
@@ -188,6 +191,22 @@ export function ProposalPill<T extends ProposalItem>({
     case "rest":
       return <ItemPill phase="rest" trigger={children} />;
   }
+}
+
+function cognitiveLevelChange(original: Labels, proposed?: Labels): ReactNode {
+  if (!proposed || original.cognitiveLevel === proposed.cognitiveLevel) return undefined;
+  const before = capitalize(original.cognitiveLevel ?? "any");
+  const after = capitalize(proposed.cognitiveLevel ?? "any");
+  return (
+    <>
+      <span aria-hidden="true">
+        Cognitive level: {before} → {after}
+      </span>
+      <span className="sr-only">
+        Cognitive level: {before} to {after}
+      </span>
+    </>
+  );
 }
 
 export function QuestionStrip<T extends ExamLeaf | QuizQuestionDoc>({
@@ -204,12 +223,14 @@ export function QuestionStrip<T extends ExamLeaf | QuizQuestionDoc>({
   rewrite: (input: QuestionRewriteRequest, signal: AbortSignal) => Promise<T>;
 }) {
   const displayed = proposal.view === "original" ? original : (proposal.value ?? original);
+  const reviewNote =
+    proposal.phase === "review" ? cognitiveLevelChange(original, proposal.value) : undefined;
   return (
     <ItemStrip
       visible={active}
       sources={<Citation references={displayed.sourceReferences} />}
       pill={
-        <ProposalPill proposal={proposal}>
+        <ProposalPill proposal={proposal} reviewNote={reviewNote}>
           <RewritePopover
             current={original}
             trigger={
@@ -248,39 +269,27 @@ export function QuestionStrip<T extends ExamLeaf | QuizQuestionDoc>({
   );
 }
 
-const labelFields = [
-  ["difficulty", "Difficulty"],
-  ["cognitiveLevel", "Cognitive level"],
-] as const;
-
 export function QuestionLabels({ current, previous }: { current: Labels; previous?: Labels }) {
-  const fields = labelFields.filter(([field]) => current[field] || previous?.[field]);
-  if (!fields.length) return null;
+  if (!current.difficulty && !previous?.difficulty) return null;
+  const after = capitalize(current.difficulty ?? "any");
 
   return (
     <div className="relative mt-1 text-right font-sans text-[12.5px] leading-snug text-ed-ink-3 print:hidden [.ed-original_&]:text-ed-ink-2">
-      {fields.map(([field, label]) => {
-        const after = capitalize(current[field] ?? "any");
-        if (previous && previous[field] !== current[field]) {
-          const before = capitalize(previous[field] ?? "any");
-          return (
-            <p key={field}>
-              <span aria-hidden="true">
-                {before} → {after}
-              </span>
-              <span className="sr-only">
-                {label}: {before} to {after}
-              </span>
-            </p>
-          );
-        }
-        return (
-          <p key={field}>
-            <span className="sr-only">{label}: </span>
-            {after}
-          </p>
-        );
-      })}
+      {previous && previous.difficulty !== current.difficulty ? (
+        <p>
+          <span aria-hidden="true">
+            {capitalize(previous.difficulty ?? "any")} → {after}
+          </span>
+          <span className="sr-only">
+            Difficulty: {capitalize(previous.difficulty ?? "any")} to {after}
+          </span>
+        </p>
+      ) : (
+        <p>
+          <span className="sr-only">Difficulty: </span>
+          {after}
+        </p>
+      )}
     </div>
   );
 }

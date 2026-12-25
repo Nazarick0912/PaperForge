@@ -182,3 +182,29 @@ it("reveals the focused review controls above a previous Undo without moving the
   expect(scroller.scrollTop).toBeGreaterThanOrEqual(20);
   expect(window.scrollY).toBe(0);
 });
+
+it("renders an optional review note inside the review pill without affecting review controls", () => {
+  const { container, rerender } = render(
+    <ItemPill phase="review" view="suggested" onView={noop} onKeep={noop} onRevert={noop} />,
+  );
+  expect(container.querySelector(".ed-item-review-note")).toBeNull();
+  rerender(
+    <ItemPill
+      phase="review"
+      view="suggested"
+      onView={noop}
+      onKeep={noop}
+      onRevert={noop}
+      note={
+        <>
+          <span aria-hidden="true">Cognitive level: Understand → Apply</span>
+          <span className="sr-only">Cognitive level: Understand to Apply</span>
+        </>
+      }
+    />,
+  );
+  expect(screen.getByText("Cognitive level: Understand → Apply")).toBeVisible();
+  expect(screen.getByText("Cognitive level: Understand to Apply")).toBeInTheDocument();
+  expect(screen.getByRole("radio", { name: "Suggested", checked: true })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Keep" })).toBeVisible();
+});
