@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { slidePresentation } from "@paperforge/shared";
 import type { SlideDoc } from "../../lib/workspace";
+import { handleHoles } from "./BoxFrame";
 import { Canvas } from "./Canvas";
 import { previewSlide } from "./deck";
 import { copyRows, pasteRows, plainRow, rowsOf, serialize, spliceRows, text } from "./slideEditing";
@@ -77,10 +78,11 @@ it.each([
       expect(el).toHaveAttribute("contenteditable", "true");
       expect(el).toHaveFocus();
       expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
-      const geometry = el.getAttribute("style");
+      const geometry = () => [el.style.left, el.style.top, el.style.width, el.style.fontSize];
+      const focused = geometry();
       fireEvent.keyDown(el, { key: "Escape" });
       expect(el).not.toHaveFocus();
-      expect(el.getAttribute("style")).toBe(geometry);
+      expect(geometry()).toEqual(focused);
       focus(label);
       type(el, "xyz");
       expect(el).toHaveTextContent("xyz");
@@ -508,40 +510,87 @@ it("offers a drag point outside the slide even when text covers every edge", () 
 });
 
 it.each([
-  ["Slide body", content, ["Subtitle"]],
-  ["Left column", columns, ["Subtitle", "Left heading", "Right heading"]],
-  ["Right column", columns, ["Subtitle", "Left heading", "Right heading"]],
-  ["Slide title", { ...base, layout: "title" }, ["Subtitle"]],
-] as [string, SlideDoc, string[]][])(
-  "stacks the %s resize handles over empty hints but under text",
-  (label, slide, hints) => {
+  [
+    "a raised column",
+    { ...columns, boxes: { rightColumn: { x: 500, y: 108, width: 390, height: 346 } } },
+    "Right column",
+    "Right heading",
+  ],
+  [
+    "a lowered title",
+    { ...content, boxes: { title: { x: 60, y: 446, width: 840, height: 48 } } },
+    "Slide title",
+    "Subtitle",
+  ],
+] as [string, SlideDoc, string, string][])(
+  "keeps an empty hint above the title with %s and lets handles through",
+  (_, slide, label, name) => {
     const sheet = document.head.appendChild(document.createElement("style"));
     sheet.textContent = slideStyles;
-    // The outermost z-index inside the slide decides which element gets the pointer.
-    function layer(el: Element) {
-      let z = 0;
-      for (let e = el; e.tagName !== "ARTICLE"; e = e.parentElement!) {
-        const value = parseInt(getComputedStyle(e).zIndex);
-        if (!isNaN(value)) z = value;
-      }
-      return z;
-    }
+    const layer = (el: Element) => parseInt(getComputedStyle(el).zIndex);
     try {
       open(slide);
-      const frame = screen.getByRole("button", { name: "Move " + label });
-      act(() => frame.focus());
-      const handles = screen.getAllByRole("button", { name: /^Resize / }).map(layer);
-      expect(handles).toHaveLength(8);
-      const lowest = Math.min(...handles);
-      const highest = Math.max(...handles);
-      for (const hint of hints) {
-        const empty = layer(screen.getByLabelText(hint));
-        expect(lowest).toBeGreaterThan(empty);
-        expect(empty).toBeGreaterThan(layer(frame.firstElementChild!));
+      const hint = screen.getByLabelText(name);
+      const title = screen.getByLabelText("Slide title");
+      function expectHintOnTop() {
+        expect(layer(hint)).toBe(layer(title));
+        expect(title.compareDocumentPosition(hint)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       }
-      expect(layer(screen.getByLabelText("Slide title"))).toBeGreaterThan(highest);
+      expectHintOnTop();
+      expect(hint.style.getPropertyValue("--handle-holes")).toBe("");
+      const move = screen.getByRole("button", { name: "Move " + label });
+      act(() => move.focus());
+      expectHintOnTop();
+      expect(layer(move.parentElement!)).toBeLessThan(layer(title));
+      expect(hint.style.getPropertyValue("--handle-holes")).toContain("polygon");
+      expect(getComputedStyle(hint.firstElementChild!).clipPath).toContain("polygon");
+      expect(title.style.getPropertyValue("--handle-holes")).toBe("");
+      act(() => move.blur());
+      expect(hint.style.getPropertyValue("--handle-holes")).toBe("");
     } finally {
       sheet.remove();
     }
   },
 );
+
+it("cuts a hole for each visible handle and none for the side handles of a small box", () => {
+  // At 960 pixels wide, one slide point is one pixel.
+  function holes(width: number, height: number) {
+    const edges = handleHoles({ x: 100, y: 200, width, height }, 60, 150)
+      .slice(0, -1)
+      .split("calc")
+      .filter((part) => part.startsWith("(") && !part.includes("%"))
+      .map((part) => {
+        const css = part.slice(0, part.lastIndexOf(")") + 1);
+        const js = css.replaceAll("cqw", " * 9.6").replaceAll("px", "");
+        const clamp = (low: number, n: number, high: number) => Math.min(high, Math.max(low, n));
+        return Math.round(
+          (new Function("clamp", "return " + js) as (c: typeof clamp) => number)(clamp),
+        );
+      });
+    return Array.from({ length: edges.length / 10 }, (_, i) => {
+      const hole = edges.slice(i * 10, i * 10 + 10);
+      const xs = hole.filter((_, n) => n % 2 === 0);
+      const ys = hole.filter((_, n) => n % 2 === 1);
+      return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    }).filter(([left, , right]) => right! > left!);
+  }
+  const corners = (right: number, bottom: number) => [
+    [16, 26, 40, 50],
+    [right, 26, right + 24, 50],
+    [16, bottom, 40, bottom + 24],
+    [right, bottom, right + 24, bottom + 24],
+  ];
+  const all = holes(300, 100);
+  expect(all).toHaveLength(8);
+  expect(all).toEqual(
+    expect.arrayContaining([
+      ...corners(340, 150),
+      [178, 26, 202, 50],
+      [178, 150, 202, 174],
+      [16, 88, 40, 112],
+      [340, 88, 364, 112],
+    ]),
+  );
+  expect(holes(20, 20)).toEqual(corners(60, 70));
+});

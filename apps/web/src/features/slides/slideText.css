@@ -33,13 +33,17 @@
   display: none;
 }
 @media (min-width: 640px) {
-  /* Text selection takes precedence over every frame, including its neighbours.
-     An empty hint covers frame edges but yields to the resize handles. */
+  /* Text selection takes precedence over every frame, including its neighbours. */
   .slide-text {
     z-index: 5;
   }
+  /* The hint stays whole. Only its clickable line has holes for the resize handles. */
   .slide-text[data-placeholder] {
-    z-index: 2;
+    pointer-events: none;
+  }
+  .slide-text[data-placeholder] > * {
+    pointer-events: auto;
+    clip-path: var(--handle-holes, none);
   }
   .ed-root .slide-text:focus {
     outline: none;
@@ -53,11 +57,6 @@
     position: absolute;
     pointer-events: none;
     --frame: #2563eb;
-  }
-  .slide-handles {
-    position: absolute;
-    inset: 0;
-    z-index: 4;
     container: slide-frame / size;
   }
   .slide-move {
@@ -68,13 +67,13 @@
     touch-action: none;
   }
   .slide-frame[data-selected] {
+    z-index: 4;
     outline: 1.5px solid var(--frame);
     box-shadow:
       0 0 0 2px white,
       inset 0 0 0 1px white;
   }
   .slide-frame[data-selected] .slide-move {
-    z-index: 1;
     pointer-events: none;
   }
   .slide-frame .edge {

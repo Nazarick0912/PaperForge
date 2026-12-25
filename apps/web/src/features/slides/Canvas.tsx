@@ -11,7 +11,7 @@ import { Bold, Italic, List, ListOrdered } from "lucide-react";
 import { IconButton } from "../../components/studio";
 import { EditableText, scale, type TextTools } from "./EditableText";
 import type { SlideDoc } from "../../lib/workspace";
-import { BoxFrame, Guides, type Drag } from "./BoxFrame";
+import { BoxFrame, Guides, handleHoles, type Drag } from "./BoxFrame";
 import { sameBox, withBox } from "./boxes";
 import { previewSlide } from "./deck";
 import { SlidePreview } from "../../components/studio/SlidePreview";
@@ -253,6 +253,7 @@ export function Canvas({
         toolbar={toolbar}
         title={key === "title"}
         rich={key === "body" || key.endsWith("Column")}
+        holes={current && handleHoles(current, box.x, box.paragraphs[0]!.y)}
         style={{
           left: scale(box.x),
           width: scale(box.width),

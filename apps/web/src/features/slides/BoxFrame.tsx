@@ -9,6 +9,38 @@ const handles = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
 type Motion = ReturnType<typeof adjustBox>;
 export type Drag = Motion & { role: SlideBoxRole };
 
+/**
+ * Clips the active frame's handles out of an empty hint at x, y, so they work through it.
+ * The sizes match .slide-handle, including the side handles that hide on small frames.
+ */
+export function handleHoles(frame: VisualRect, x: number, y: number) {
+  const half = (side: number) => `clamp(0px, (${scale(side)} - 23.99px) * 999, 12px)`;
+  // The outline passes the box so that rounding cannot shave a row off its edge.
+  const start = "-9px -9px";
+  const far = "calc(100% + 9px)";
+  const points = [start, `${far} -9px`, `${far} ${far}`, `-9px ${far}`, start];
+  for (const row of [0, 0.5, 1])
+    for (const column of [0, 0.5, 1]) {
+      if (row === 0.5 && column === 0.5) continue;
+      const size = row === 0.5 ? half(frame.height) : column === 0.5 ? half(frame.width) : "12px";
+      const centerX = `${scale(frame.x + column * frame.width - x)} + ${column * 24 - 12}px`;
+      const centerY = `${scale(frame.y + row * frame.height - y)} + ${row * 24 - 12}px`;
+      const left = `calc(${centerX} - ${size})`;
+      const right = `calc(${centerX} + ${size})`;
+      const top = `calc(${centerY} - ${size})`;
+      const bottom = `calc(${centerY} + ${size})`;
+      points.push(
+        `${left} ${top}`,
+        `${left} ${bottom}`,
+        `${right} ${bottom}`,
+        `${right} ${top}`,
+        `${left} ${top}`,
+        start,
+      );
+    }
+  return `polygon(evenodd, ${points.join(", ")})`;
+}
+
 export function BoxFrame({
   role,
   label,
@@ -167,20 +199,17 @@ export function BoxFrame({
           </span>,
           gripSlot,
         )}
-      {active && (
-        <div className="slide-handles">
-          {handles.map((handle) => (
-            <button
-              key={handle}
-              type="button"
-              className={"slide-handle " + handle}
-              data-handle={handle}
-              tabIndex={-1}
-              aria-label={"Resize " + label + " " + handle}
-            />
-          ))}
-        </div>
-      )}
+      {active &&
+        handles.map((handle) => (
+          <button
+            key={handle}
+            type="button"
+            className={"slide-handle " + handle}
+            data-handle={handle}
+            tabIndex={-1}
+            aria-label={"Resize " + label + " " + handle}
+          />
+        ))}
     </div>
   );
 }
