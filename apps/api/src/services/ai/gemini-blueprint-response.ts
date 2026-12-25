@@ -1105,6 +1105,34 @@ export function convertGeminiBlueprintResponse(
     };
   });
 
+  /**
+   * Drops the question's own label from a quotation, along with ordinary question marks. The cited
+   * entry must open with that label, and nothing after it may be a printed or doubtful mark. A
+   * number without punctuation is a label only when words follow it.
+   */
+  function withoutOwnLabel(
+    { excerpt, evidenceAlias }: GeminiBlueprintResponsePayload["uncertainties"][number],
+    labelAlias: string | null,
+    number: number | undefined,
+  ) {
+    const quoted = excerpt?.trim() ?? "";
+    const record = evidenceAlias === labelAlias ? plan.aliases.get(evidenceAlias ?? "") : undefined;
+    if (!record || record.isSupplemental) return quoted;
+    const source = record.entry.segment.text.trim();
+    const label = /^\d+(?:[.)](?=\s|$)|(?=\s+\p{L}))/u.exec(source)?.[0];
+    if (
+      !label ||
+      Number.parseInt(label, 10) !== number ||
+      !quoted.startsWith(label) ||
+      !source.startsWith(quoted) ||
+      /\p{N}|(?<!\p{L})[?？]|[?？]\s*[\])]|\b(?:marks?|markah|mks?|points?|pts?)\b/iu.test(
+        source.slice(label.length),
+      )
+    )
+      return quoted;
+    return quoted.slice(label.length).replace(/[?？]/g, "");
+  }
+
   // The wire format can only identify a top-level item, even for a part-level report.
   function reportsAbsentMark(report: GeminiBlueprintResponsePayload["uncertainties"][number]) {
     if (
@@ -1124,7 +1152,7 @@ export function convertGeminiBlueprintResponse(
     if (!missing.length) return false;
 
     const number = parseTopLevelPrintedQuestionNumber(item.printedLabel);
-    const text = report.message + " " + (report.excerpt ?? "");
+    const text = report.message + " | " + withoutOwnLabel(report, item.labelEvidenceAlias, number);
     const label = /\b(?:question|q)\s*\.?\s*(\d+)\b/gi;
     for (const match of text.matchAll(label)) {
       if (Number(match[1]) !== number) return false;

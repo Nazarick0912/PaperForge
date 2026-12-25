@@ -1298,6 +1298,108 @@ describe("checking model answers against the paper", () => {
       expect(eligibility.structuralValid).toBe(true);
       expect(eligibility.eligible).toBe(absent);
     });
+    const absentMark = "No mark is printed for Question 2.";
+    it.each<[string, string, string, string, boolean]>([
+      // printed line, printed label, quoted excerpt, message, cleared by entering the mark
+      ["2. Describe a cold front.", "2.", "2.", absentMark, true],
+      ["2. Describe a cold front.", "2.", "2. Describe a cold front.", absentMark, true],
+      ["2) Describe a cold front.", "2)", "2) Describe a cold front.", absentMark, true],
+      ["2 Describe a cold front.", "2", "2", absentMark, true],
+      ["2 Describe a cold front.", "2", "2 Describe a cold front.", absentMark, true],
+      ["Question 2 Describe a cold front.", "Question 2", "Question 2", absentMark, true],
+      ["2. What is a cold front?", "2.", "2.", absentMark, true],
+      ["2) What is a cold front?", "2)", "2) What is a cold front?", absentMark, true],
+      ["Question 2 What is a cold front?", "Question 2", "Question 2", absentMark, true],
+      ["2. Explain. Marks: 4", "2.", "2.", absentMark, false],
+      ["2. Explain. [4?]", "2.", "2. Explain.", absentMark, false],
+      ["2. Explain. Marks: \u0664", "2.", "2.", absentMark, false],
+      ["2. Explain. (\uff14)", "2.", "2.", absentMark, false],
+      ["2. Explain. [?]", "2.", "2.", absentMark, false],
+      ["2. Explain. [four?]", "2.", "2.", absentMark, false],
+      ["2. Explain. Marks:", "2.", "2.", absentMark, false],
+      ["2\nmarks", "2", "2\nmarks", absentMark, false],
+      ["2 points", "2", "2 points", absentMark, false],
+      ["Marks:\n2", "2", "2", absentMark, false],
+      ["2", "2", "2", absentMark, false],
+      ["2. Name 3 clouds.", "2.", "2. Name 3 clouds.", absentMark, false],
+      ["2. Name 2 clouds.", "2.", "2.", absentMark, false],
+      ["2. Describe a cold front. Worth 2.", "2.", "2.", absentMark, false],
+      ["2 Describe a cold front.\n2 points", "2", "2 points", absentMark, false],
+      ["2 marks", "2", "2 marks", absentMark, false],
+      ["2 or 3", "2", "2 or 3", absentMark, false],
+      ["2 possible", "2", "2 possible", absentMark, false],
+      ["2? Describe a cold front.", "2", "2", absentMark, false],
+      ["2.5 Describe a cold front.", "2.", "2.", absentMark, false],
+      ["2. Describe a cold front. [2]", "2.", "[2]", absentMark, false],
+      ["2. Describe a cold front. (2)", "2.", "2)", absentMark, false],
+      ["2. Describe a cold front.", "2.", "2.", "Question 2 has 2 marks.", false],
+      ["2. Describe a cold front.", "2.", "2.", "Question 2 is worth 2.", false],
+      ["2. Describe a cold front.", "2.", "2.", "Question 2 has 2?", false],
+      ["2. Describe a cold front.", "2.", "2.", "Question 2 has [2].", false],
+      ["2. Describe a cold front.", "2.", "2.", "Question 2 has (2).", false],
+      ["2. Describe a cold front.", "2.", "2.", "Question 2 has 2.5.", false],
+      ["2. Describe a cold front.", "2.", "2.", "No mark is printed for Question 3.", false],
+    ])(
+      "reads %j labelled %j and quoted as %j: %s",
+      async (line, label, excerpt, message, clears) => {
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        payload.sections[0]!.items = [
+          topLeaf("1.", "6", "e3", "1."),
+          topLeaf(label, null, "e4", label),
+        ];
+        payload.uncertainties = [
+          {
+            category: "missing-marks",
+            severity: "blocking",
+            targetSectionIndex: 0,
+            targetItemIndex: 1,
+            evidenceAlias: "e4",
+            excerpt,
+            message,
+          },
+        ];
+        const candidate = await extractWith(
+          kind,
+          paper(["Section A", "Answer all questions.", "1. Explain a sea breeze. [6 marks]", line]),
+          payload,
+        );
+        const reports = candidate.extractionIssues.filter(({ code }) => code === "MISSING_MARKS");
+        expect(reports.map(({ targetId }) => targetId)).toEqual([
+          candidate.sections[0]!.items[1]!.id,
+        ]);
+        expect(reports[0]!.resolution).toBe(clears ? "enter-mark" : undefined);
+      },
+    );
+
+    it.each([
+      ["another line than the label", "2", "2", "e4", "2 Describe a cold front.", "2"],
+      ["part of the label", "12.", "1", "e3", "12. Compare. [1?]", "End"],
+    ])(
+      "keeps a note when the quoted number is %s",
+      async (_name, label, excerpt, evidenceAlias, question, after) => {
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        payload.sections[0]!.items = [topLeaf(label, null, "e3", label)];
+        payload.uncertainties = [
+          {
+            category: "missing-marks",
+            severity: "blocking",
+            targetSectionIndex: 0,
+            targetItemIndex: 0,
+            evidenceAlias,
+            excerpt,
+            message: "No mark is printed for this question.",
+          },
+        ];
+        const source = paper(["Section A", "Answer all questions.", question, after]);
+        const candidate = await extractWith(kind, source, payload);
+        const report = candidate.extractionIssues.find(({ code }) => code === "MISSING_MARKS");
+        expect(report).toBeDefined();
+        expect(report?.resolution).toBeUndefined();
+      },
+    );
+
     it.each(["one", "several", "doubt", "withheld", "excerpt"] as const)(
       "reviews a group report about Q1(b) with %s",
       async (scenario) => {

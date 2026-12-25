@@ -43,7 +43,9 @@ import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import {
   evaluationCorpus,
   irregularInterpretablePaper,
+  topLeaf,
 } from "./helpers/blueprint-ai-evaluation.js";
+import { paper } from "./helpers/exam-structural-sources.js";
 import {
   buildSyntheticPdf,
   makePatternedRgbImage,
@@ -1227,6 +1229,92 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
   });
   expect(calls).toHaveLength(3);
 });
+
+it.each(["Question 2", "2.", "2)", "2"])(
+  "clears a missing mark labelled %s once it is entered and reopens it when cleared",
+  async (label) => {
+    await using harness = setup();
+    const { app, local, send } = harness;
+    const line = label + " Describe a cold front.";
+    const source = paper([
+      "Section A",
+      "Answer all questions.",
+      label.replace("2", "1") + " Explain a sea breeze. [6 marks]",
+      line,
+    ]);
+    asTestOwner(local, () => local.repositories.sources.save(source));
+    const payload = structuredClone(evaluationCorpus.find((f) => f.key === "E1")!.response);
+    payload.title = "Marine Weather Basics";
+    payload.statedTotals = [];
+    payload.sections[0]!.items = [
+      topLeaf(label.replace("2", "1"), "6", "e3", label.replace("2", "1")),
+      topLeaf(label, null, "e4", label),
+    ];
+    payload.uncertainties = [
+      {
+        category: "missing-marks",
+        severity: "blocking",
+        targetSectionIndex: 0,
+        targetItemIndex: 1,
+        evidenceAlias: "e4",
+        excerpt: line,
+        message: "No mark allocation is printed for Question 2 in Section A.",
+      },
+    ];
+    respond = (res) => answer(res, JSON.stringify(payload));
+    const extracted = await send(
+      "exams/blueprint-candidates/extract",
+      EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      {
+        documentId: source.id,
+        requestId: randomUUID(),
+        mode,
+        externalProviderAcknowledged: true,
+      },
+    );
+    const { stagedCandidateId } = ExamBlueprintExtractionResponseSchema.parse(
+      await extracted.json(),
+    );
+    const created = await send("exams/blueprint-drafts", EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE, {
+      mode,
+      documentId: source.id,
+      stagedCandidateId,
+    });
+    let { draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(await created.json());
+    expect(eligibility).toMatchObject({ eligible: false, resolvedBlockingCount: 0 });
+    const { workingDraft } = draft;
+    const question = workingDraft.sections[0]!.items[1]!;
+    if (question.kind !== "question") throw new Error("Expected a question");
+    for (const [rawMarks, cleared] of [
+      ["5", true],
+      ["", false],
+      ["4", true],
+    ] as const) {
+      question.rawMarks = rawMarks;
+      const saved = await app.request("/api/v1/exams/blueprint-drafts/" + draft.id, {
+        method: "PUT",
+        headers: {
+          host,
+          origin,
+          "content-type": "application/json",
+          "X-PaperForge-Intent": EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+        },
+        body: JSON.stringify({
+          expectedRevision: draft.revision,
+          workingDraft,
+          reviewDecisions: [],
+        }),
+      });
+      expect(saved.status).toBe(200);
+      ({ draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(await saved.json()));
+      expect(eligibility).toMatchObject({
+        eligible: cleared,
+        resolvedBlockingCount: cleared ? 1 : 0,
+      });
+    }
+  },
+);
+
 it.each([
   { provider: "openai-compatible", requestedGenerator: "mock" },
   { provider: "openai-compatible", requestedGenerator: undefined },
