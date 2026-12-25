@@ -104,6 +104,53 @@ export function resolveOfflineValidationTrust(
 const MARKS_COLUMN_HEADER =
   /^[[(]?(?:marks?(?:\(s\))?|markah|marks?\s+allocated|mark\s+allocation)[\])]?$/i;
 
+const SUBPART_LINE = /^(?:(?:(?:question|q)\s*\.?\s*)?\d{1,6}[.)]?\s*)?\([a-z]{1,5}\)/i;
+const NUMBERED_LINE = /^(?:(?:question|q)\s*\.?\s*\d{1,6}\b|\d{1,6}[.)](?=\s|$))/i;
+const QUESTION_LABEL_CELL =
+  /^(?:(?:question|q)\s*\.?\s*)?\d{1,6}[.)]?(?:\s*\([a-z]{1,5}\))*$|^(?:\([a-z]{1,5}\)\s*)+$/i;
+const SUBPART_LABEL_CELL = /^(?:\([a-z]{1,5}\)\s*)+$/i;
+
+interface MultilineCell {
+  column: number;
+  text: string;
+  lines: string[];
+  subparts: number;
+  numbers: number;
+}
+
+/**
+ * Picks the multiline cell whose lines pair with the printed marks. Question markers win over
+ * plain text, so a "Topic" column never displaces the prompts. Returns nothing when the cell that
+ * holds the markers does not line up with the marks.
+ */
+function selectPromptCell(
+  cells: readonly { column: number; text: string; rawText: string }[],
+  markLineCount: number,
+): MultilineCell | undefined {
+  const [best] = cells
+    .filter((cell) => cell.rawText.includes("\n"))
+    .map(({ column, text, rawText }) => {
+      const lines = rawText.split(/\r?\n/).map((line) => line.trim());
+      return {
+        column,
+        text,
+        lines,
+        subparts: lines.filter((line) => SUBPART_LINE.test(line)).length,
+        numbers: lines.filter((line) => NUMBERED_LINE.test(line)).length,
+      };
+    })
+    .filter(
+      ({ lines, subparts, numbers }) => lines.length === markLineCount || subparts + numbers > 0,
+    )
+    .sort(
+      (a, b) =>
+        b.subparts - a.subparts ||
+        b.numbers - a.numbers ||
+        (a.subparts + a.numbers > 0 ? 0 : b.text.length - a.text.length),
+    );
+  return best?.lines.length === markLineCount ? best : undefined;
+}
+
 function tableToStructuralText(table: SourceTable): string {
   const marksColumns = new Set<number>();
   const rowsByNumber = new Map<number, typeof table.cells>();
@@ -159,23 +206,32 @@ function tableToStructuralText(table: SourceTable): string {
           return /^\d+(?:\.\d+)?$/.test(trimmed) ? `[${trimmed} marks]` : trimmed;
         })
       : [];
-    const primaryMulti = nonMarkCells.find((cell) => cell.rawText.includes("\n"));
-    const primaryLines = primaryMulti
-      ? primaryMulti.rawText.split(/\r?\n/).map((l) => l.trim())
-      : [];
+    const primary = markCell && selectPromptCell(nonMarkCells, markLines.length);
 
-    if (primaryMulti && markCell && markLines.length === primaryLines.length) {
-      const prefixCells = nonMarkCells
-        .filter((cell) => cell.column < primaryMulti.column)
-        .map((cell) => cell.text);
+    if (primary) {
+      const primaryLines = primary.lines;
+      const labelCells: string[] = [];
+      const metadata: string[] = [];
+      nonMarkCells
+        .filter((cell) => cell.column < primary.column)
+        .forEach((cell, index) => {
+          const text = cell.text.replace(/\s+/g, " ");
+          const isLabel = (index === 0 ? QUESTION_LABEL_CELL : SUBPART_LABEL_CELL).test(text);
+          const isRule =
+            /^(?:answer|attempt|choose|select)\s/i.test(text) && readAnsweringRule(text);
+          (isLabel || isRule ? labelCells : metadata).push(text);
+        });
       let emittedFirst = false;
       for (let i = 0; i < primaryLines.length; i += 1) {
         const mainLine = primaryLines[i]!;
         const markLine = markLines[i] ?? "";
         if (!mainLine && !markLine) continue;
+        // A label only counts at the start of a line or right after another label, so other
+        // columns follow the prompt. The bar keeps their text from reading as structure.
         const parts = [
-          ...(!emittedFirst ? prefixCells : []),
+          ...(!emittedFirst ? labelCells : []),
           ...(mainLine ? [mainLine] : []),
+          ...(!emittedFirst ? metadata.map((text) => `| ${text}`) : []),
           ...(markLine ? [markLine] : []),
         ];
         emittedFirst = true;

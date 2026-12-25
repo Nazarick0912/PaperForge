@@ -24,7 +24,7 @@ export interface Signal {
   page?: number;
   /** A question number accepted from its neighbours because its own line prints no mark. */
   inferred?: boolean;
-  /** A question number inferred from a trailing unmarked numbered run with no following marked label. */
+  /** Part of an inferred run of numbers that ends its section, so it may be instructions. */
   trailingInferred?: boolean;
 }
 
@@ -447,9 +447,11 @@ function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
   let sectionSeen = !hasHeadings;
   let sectionHasTotal = false;
   let insideList = false;
+  let currentSection: string | undefined;
   for (let i = 0; i < events.length; i++) {
     const event = events[i]!;
     if (event.kind === "section") {
+      currentSection = sectionKey(event.text);
       sectionSeen = sectionStart = true;
       sectionHasTotal = false;
     }
@@ -461,19 +463,24 @@ function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
     }
     if (event.kind !== "uncertainNumber" || !sectionSeen || insideList) continue;
 
-    const run: Signal[] = [];
+    const run: { line: Signal; section: string | undefined }[] = [];
+    let runSection = currentSection;
     let previous = last;
     let restart = sectionStart;
     let end = i;
     let sawTotalInRun = sectionHasTotal;
     for (; end < events.length; end++) {
       const next = events[end]!;
-      if (next.kind === "section") restart = true;
+      if (next.kind === "section") {
+        restart = true;
+        // A repeated heading, such as "Section A (continued)", keeps the same section open.
+        runSection = sectionKey(next.text);
+      }
       if (next.kind === "total") sawTotalInRun = true;
       if (next.kind === "uncertainNumber") {
         const number = printedNumber(next);
         if (number !== previous + 1 && !(restart && number === 1)) break;
-        run.push(next);
+        run.push({ line: next, section: runSection });
         previous = number;
         restart = false;
       } else if (!betweenQuestions.has(next.kind)) break;
@@ -503,11 +510,15 @@ function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
         );
       if (repeated) continue;
     }
-    for (const line of run) {
+    for (const { line, section } of run) {
       line.kind = "label";
       line.inferred = true;
-      if (trailingSectionRun) line.trailingInferred = true;
+      // One unmarked line before the next section is most likely a question missing its mark.
+      const endsSection =
+        section !== runSection && run.filter((other) => other.section === section).length >= 2;
+      if (trailingSectionRun || endsSection) line.trailingInferred = true;
     }
+    currentSection = runSection;
     last = previous;
     sectionStart = false;
     i = end - 1;

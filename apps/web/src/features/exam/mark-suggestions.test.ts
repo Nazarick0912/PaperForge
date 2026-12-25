@@ -329,6 +329,98 @@ describe("computeMarkFillPlans", () => {
     expect(summary.calculatedByLeafId.get(normalizeId(q2Id))?.allocation.formattedMarks).toBe("12");
   });
 
+  it("refuses wider section and paper suggestions over a child group with conflicting printed totals", () => {
+    const conflicting = [
+      { basis: "required", marksHundredths: 1000 },
+      { basis: "required", marksHundredths: 1200 },
+    ];
+    const total = [{ basis: "required", marksHundredths: 2000 }];
+    const plansFor = (mode: "section" | "paper" | "choose") => {
+      const { candidate, draft, evaluation } = buildFixture({
+        id: uid(),
+        title: "Synthetic Conflicting Child Total Exam",
+        structuralSourceReferences: [{ documentId: uid() }],
+        ...(mode === "paper" ? { statedTotals: total } : {}),
+        sections: [
+          {
+            id: uid(),
+            title: "Section A",
+            answeringPolicy:
+              mode === "choose" ? { mode: "choose", requiredCount: 1 } : { mode: "all" },
+            ...(mode === "paper" ? {} : { statedTotals: total }),
+            items: [
+              {
+                id: uid(),
+                kind: "group",
+                statedTotals: conflicting,
+                children: [
+                  { id: uid(), kind: "question" },
+                  { id: uid(), kind: "question" },
+                ],
+              },
+              { id: uid(), kind: "question" },
+            ],
+          },
+        ],
+        extractionIssues: [],
+      });
+      return computeMarkFillPlans(draft, candidate, evaluation).plansByOwnerId.size;
+    };
+    expect(plansFor("section")).toBe(0);
+    expect(plansFor("paper")).toBe(0);
+    expect(plansFor("choose")).toBe(0);
+  });
+
+  it("only offers a choose-N section split when subgroup printed totals reach the per-question mark", () => {
+    const plansFor = (siblingMarks: number, questionTotal?: number) => {
+      const sectionId = uid();
+      const subgroupId = uid();
+      const { candidate, draft, evaluation } = buildFixture({
+        id: uid(),
+        title: "Synthetic Nested Choose-N Exam",
+        structuralSourceReferences: [{ documentId: uid() }],
+        sections: [
+          {
+            id: sectionId,
+            title: "Section B",
+            answeringPolicy: { mode: "choose", requiredCount: 2 },
+            statedTotals: [{ basis: "required", marksHundredths: 2000 }],
+            items: [
+              {
+                id: uid(),
+                kind: "group",
+                ...(questionTotal
+                  ? { statedTotals: [{ basis: "required", marksHundredths: questionTotal }] }
+                  : {}),
+                children: [
+                  {
+                    id: subgroupId,
+                    kind: "group",
+                    statedTotals: [{ basis: "required", marksHundredths: 500 }],
+                    children: [
+                      { id: uid(), kind: "question" },
+                      { id: uid(), kind: "question" },
+                    ],
+                  },
+                  { id: uid(), kind: "question", marksHundredths: siblingMarks },
+                ],
+              },
+              { id: uid(), kind: "question" },
+              { id: uid(), kind: "question" },
+            ],
+          },
+        ],
+        extractionIssues: [],
+      });
+      const { plansByOwnerId } = computeMarkFillPlans(draft, candidate, evaluation);
+      expect(plansByOwnerId.has(normalizeId(subgroupId))).toBe(true);
+      return plansByOwnerId.get(normalizeId(sectionId))?.allocations.map((a) => a.marksHundredths);
+    };
+    expect(plansFor(200)).toBeUndefined();
+    expect(plansFor(200, 1000)).toBeUndefined();
+    expect(plansFor(500)).toEqual([1000, 1000]);
+  });
+
   it("includes sibling subtraction in grouped choose-N calculated explanation and validates choose-N edits + overflow safely", () => {
     const sectionId = uid();
     const missingPartId = uid();

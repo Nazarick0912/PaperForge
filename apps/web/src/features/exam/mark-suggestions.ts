@@ -155,6 +155,10 @@ function readUniqueStatedTotal(totals: readonly StatedMarkTotal[] | undefined): 
   return value !== undefined && value > 0 ? value : undefined;
 }
 
+function hasConflictingStatedTotals(totals: readonly StatedMarkTotal[] | undefined): boolean {
+  return new Set(totals?.map((t) => t.marksHundredths)).size > 1;
+}
+
 function readChooseSectionTarget(
   totals: readonly StatedMarkTotal[] | undefined,
   requiredCount: number,
@@ -316,7 +320,8 @@ function inspectScopedNodes(
       continue;
     }
 
-    const ownTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(node.id)));
+    const ownTotals = totalsByOwner.get(normalizeId(node.id));
+    const ownTotal = readUniqueStatedTotal(ownTotals);
     const rawStats = inspectLeaves(collectNodeLeaves(node, sectionId), evaluation);
     if (rawStats.invalidCount > 0) {
       invalidCount += rawStats.invalidCount;
@@ -324,6 +329,11 @@ function inspectScopedNodes(
     }
     if (rawStats.overflow) {
       overflow = true;
+      continue;
+    }
+    // No split of a wider total can satisfy a group that prints two different totals.
+    if (rawStats.missing.length > 0 && hasConflictingStatedTotals(ownTotals)) {
+      conflict = true;
       continue;
     }
 
@@ -373,7 +383,8 @@ function inspectScopedSections(
   let overflow = false;
 
   for (const section of sections) {
-    const secTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(section.id)));
+    const secTotals = totalsByOwner.get(normalizeId(section.id));
+    const secTotal = readUniqueStatedTotal(secTotals);
     const rawStats = inspectLeaves(collectSectionLeaves(section), evaluation);
     if (rawStats.invalidCount > 0) {
       invalidCount += rawStats.invalidCount;
@@ -381,6 +392,10 @@ function inspectScopedSections(
     }
     if (rawStats.overflow) {
       overflow = true;
+      continue;
+    }
+    if (rawStats.missing.length > 0 && hasConflictingStatedTotals(secTotals)) {
+      conflict = true;
       continue;
     }
 
@@ -534,22 +549,28 @@ function buildChooseSectionFillPlan(params: {
       continue;
     }
 
-    if (item.kind === "group") {
-      const ownTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(item.id)));
-      if (ownTotal !== undefined) {
-        if (ownTotal !== target.perItemHundredths) return undefined;
-        if (rawStats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))) {
-          continue;
-        }
-      }
-    }
+    const ownTotals = totalsByOwner.get(normalizeId(item.id));
+    if (hasConflictingStatedTotals(ownTotals)) return undefined;
+    const ownTotal = readUniqueStatedTotal(ownTotals);
+    if (ownTotal !== undefined && ownTotal !== target.perItemHundredths) return undefined;
 
     const itemStats: ScopedGroupStats =
       item.kind === "group"
         ? inspectScopedNodes(item.children, section.id, totalsByOwner, evaluation)
         : { ...rawStats, conflict: false };
     if (itemStats.invalidCount > 0 || itemStats.conflict || itemStats.overflow) return undefined;
-    if (itemStats.missing.length === 0) continue;
+    if (itemStats.missing.length === 0) {
+      // Subgroup totals reserve every missing part, so they already fix this question's total.
+      if (itemStats.assignedHundredths !== target.perItemHundredths) return undefined;
+      continue;
+    }
+    // The question's own printed total already produced a plan for these parts.
+    if (
+      ownTotal !== undefined &&
+      rawStats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))
+    ) {
+      continue;
+    }
 
     const itemRemaining = target.perItemHundredths - itemStats.assignedHundredths;
     if (itemRemaining <= 0) return undefined;

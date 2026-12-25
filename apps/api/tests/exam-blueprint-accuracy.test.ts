@@ -943,6 +943,104 @@ describe("synthetic past-paper accuracy benchmark", () => {
     expect(reviewState).toBe("open");
   });
 
+  it("flags trailing unmarked instructions at the end of a section that another section follows", async () => {
+    const extract = async (lines: string[]) => {
+      const source = paper(lines);
+      const reader = { get: () => ({ document: source, originalFileKey: null }) };
+      const candidate = await createExamBlueprintExtraction(reader)([{ documentId: source.id }]);
+      const targets = candidate.extractionIssues
+        .filter((issue) => /unmarked numbered lines/i.test(issue.message))
+        .map((issue) => [issue.severity, issue.resolution, issue.targetId]);
+      return { candidate, targets };
+    };
+    const sectionA = [
+      "Section A",
+      "Answer all questions.",
+      "1. Define a binary search tree. [5 marks]",
+      "2. Explain tree rotations. [5 marks]",
+    ];
+
+    const { candidate, targets } = await extract([
+      ...sectionA,
+      "(3) Use black ink.",
+      "(4) Show your work.",
+      "Section B",
+      "Answer all questions.",
+      "1. Compare stacks and queues. [10 marks]",
+    ]);
+    expect(candidate.sections).toHaveLength(2);
+    expect(targets).toEqual([["blocking", undefined, candidate.sections[0]!.id]]);
+
+    // A repeated heading keeps the section open, so question 4 still confirms question 3.
+    const continued = await extract([
+      ...sectionA,
+      "3. Explain tree balancing.",
+      "Section A (continued)",
+      "4. Compare stacks and queues. [10 marks]",
+    ]);
+    expect(continued.targets).toEqual([]);
+  });
+
+  it("keeps marked subparts when a Word table has another multiline column before the prompt", async () => {
+    const cell = (text: string) =>
+      `<w:tc>${text
+        .split("\n")
+        .map((line) => `<w:p><w:r><w:t>${line}</w:t></w:r></w:p>`)
+        .join("")}</w:tc>`;
+    const extractRows = async (...rows: string[][]) => {
+      const document = extractNativeDocxDocument({
+        fileName: "synthetic-topic-column.docx",
+        content: buildDocxArchive({
+          "[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`,
+          "_rels/.rels": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`,
+          "word/document.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Section A</w:t></w:r></w:p>
+<w:p><w:r><w:t>Answer all questions.</w:t></w:r></w:p>
+<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr>${["No", "Topic", "Prompt", "Marks"].map(cell).join("")}</w:tr>
+${rows.map((row) => `<w:tr>${row.map(cell).join("")}</w:tr>`).join("")}</w:tbl>
+</w:body></w:document>`,
+        }),
+      });
+      const reader = { get: () => ({ document, originalFileKey: null }) };
+      return createExamBlueprintExtraction(reader)([{ documentId: document.id }]);
+    };
+
+    for (const topic of ["Memory\nStorage", "Memory", "Part 1\nStorage"]) {
+      const candidate = await extractRows(
+        ["Q1", "Logic", "Explain gates.", "5"],
+        ["Q2", topic, "(a) Explain.\n(b) Discuss.", "4\n6"],
+      );
+      expect(candidate.sections).toHaveLength(1);
+      expect(candidate.sections[0]!.items.map(toMarkNode)).toEqual([500, [400, 600]]);
+    }
+
+    // A prompt that does not line up with the marks keeps its subparts and asks for a review.
+    const unaligned = await extractRows([
+      "Q1",
+      "Memory\nStorage",
+      "(a) Explain.\nUse a diagram.\n(b) Discuss.",
+      "4\n6",
+    ]);
+    expect(unaligned.sections[0]!.items.map(toMarkNode).map(toShapeNode)).toEqual([
+      toShapeNode([400, 600]),
+    ]);
+    expect(unaligned.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        severity: "blocking",
+        message: "Multiple allocations cannot be associated reliably.",
+      }),
+    );
+  });
+
   it("honors DOCX w:start on lowerRoman lists and bounds oversized lvlText templates before allocation", () => {
     const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
