@@ -2,6 +2,7 @@ import {
   candidates,
   checkedVisual,
   draftVisual,
+  visualEvidence,
   visualRules,
   type VisualSources,
 } from "./generated-visual.js";
@@ -104,6 +105,9 @@ function slideGeneration(
               : v;
           return { id: i + 1, ...slide, visual };
         });
+      const evidence = (
+        wantsVisual ? visualEvidence(passages, sources) : passages.map(describePassage)
+      ).map((passage, i) => ({ id: i + 1, ...passage }));
       type Row = z.infer<typeof bodiesSchema>["slides"][number];
       const missing = new Map<number, Row>();
       let canCorrect = false;
@@ -127,7 +131,7 @@ function slideGeneration(
             intendedAudience: outline.intendedAudience,
             otherSlides,
             slides,
-            evidence: passages.map((passage, i) => ({ id: i + 1, ...describePassage(passage) })),
+            evidence,
           },
           retries: funded ? 0 : 1,
           convert: (answer, canRetry) => {
@@ -159,9 +163,7 @@ function slideGeneration(
                   points,
                   allowedRefs: refs,
                 })),
-                evidence: passages.flatMap((p, i) =>
-                  refs.has(i + 1) ? [{ id: i + 1, ...describePassage(p) }] : [],
-                ),
+                evidence: evidence.filter(({ id }) => refs.has(id)),
               },
               retries: 0,
               convert: ({ slides }) => new Map(slides.map((row) => [row.id, row.visual])),
