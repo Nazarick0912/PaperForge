@@ -116,7 +116,11 @@ A configured Gemini slide transport can also plan and write reviewed outlines wi
 
 Open the document in the Source Library. Choose **Delete source**, then **Confirm deletion**.
 
-PaperForge pauses deletion during ingestion and slide generation, revision or saving. A saved presentation, quiz, examination, exam blueprint or usage record that refers to the document prevents deletion. SQLite commits the change before private files are removed, so a failed transaction leaves the files intact. A cleanup warning means a maintainer should check for unlinked private files. Unsaved work in other tabs is outside the saved-work check.
+PaperForge pauses deletion during ingestion and slide generation, revision or saving. A saved presentation, quiz, examination, confirmed exam plan or usage record that refers to the document prevents deletion. The error names up to three items the educator owns and counts the rest.
+
+Unconfirmed exam plans extracted from the document need a second confirmation. The first request returns `409` with an `X-PaperForge-Unconfirmed-Plans` header that identifies the plans and their revisions. Repeat the request with that header value to delete the document and those plans in one transaction. If the plans have changed, PaperForge deletes nothing and returns a new warning.
+
+SQLite commits the change before private files are removed, so a failed transaction leaves the files intact. A cleanup warning means a maintainer should check for unlinked private files. Unsaved work in other tabs is outside the saved-work check.
 
 Saving a deck checks its deck, section and slide citations in the same SQLite transaction as the save. If a cited document or segment is missing, PaperForge keeps your edits in the current view and asks you to regenerate the draft using sources from the Source library. Older saved decks with missing citations remain available to open and export.
 

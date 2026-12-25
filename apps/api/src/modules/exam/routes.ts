@@ -47,6 +47,7 @@ import {
   ExamBlueprintDraftNotFoundError,
   ExamBlueprintDraftRevisionConflictError,
   ExamBlueprintDuplicateConfirmationError,
+  SourceDocumentNotFoundError,
   type ExamBlueprintLifecycleRepository,
 } from "../../infrastructure/database/exam-blueprint-lifecycle.js";
 import type {
@@ -966,6 +967,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           if (error instanceof ExamBlueprintValidationError) {
             return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
           }
+          if (error instanceof SourceDocumentNotFoundError) {
+            return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
+          }
           const errorName = error instanceof Error ? error.name : "UnknownError";
           console.error(`[api] Unhandled ${errorName} saving AI blueprint draft`);
           return createErrorResponse(
@@ -1118,6 +1122,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
                 "Examination blueprint draft could not be created.",
               );
           }
+        }
+        if (error instanceof SourceDocumentNotFoundError) {
+          return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
         }
         const errorName = error instanceof Error ? error.name : "UnknownError";
         console.error(`[api] Unhandled ${errorName} during blueprint draft creation`);

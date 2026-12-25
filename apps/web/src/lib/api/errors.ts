@@ -8,6 +8,7 @@ export interface ApiClientErrorOptions {
   message: string;
   status?: number;
   apiCode?: ApiErrorCode;
+  headers?: Headers;
   cause?: unknown;
 }
 
@@ -15,6 +16,7 @@ export class ApiClientError extends Error {
   readonly kind: ApiClientErrorKind;
   readonly status?: number;
   readonly apiCode?: ApiErrorCode;
+  readonly headers?: Headers;
 
   constructor(options: ApiClientErrorOptions) {
     super(options.message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -22,6 +24,7 @@ export class ApiClientError extends Error {
     this.kind = options.kind;
     this.status = options.status;
     this.apiCode = options.apiCode;
+    this.headers = options.headers;
   }
 }
 

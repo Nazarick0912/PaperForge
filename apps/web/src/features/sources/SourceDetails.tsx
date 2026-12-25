@@ -14,7 +14,7 @@ import {
   TextField,
   toastWarning,
 } from "../../components/studio";
-import { requestSource } from "../../lib/api/sources";
+import { requestSource, type UnconfirmedPlans } from "../../lib/api/sources";
 import {
   canUseForStructure,
   deleteSource,
@@ -126,6 +126,7 @@ export function SourceDetails({
   const [category, setCategory] = useState(source.category ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedPlans | null>(null);
   const [departure, setDeparture] = useState<(() => void) | null>(null);
   const canCreate = detail && canCreateFrom(detail.source, detail.readiness);
   const readiness = detail?.readiness ?? source.readiness;
@@ -190,14 +191,18 @@ export function SourceDetails({
       setCategory(source.category ?? "");
     }
   }
-  async function submit(event: FormEvent) {
-    event.preventDefault();
+  async function submit(event?: FormEvent) {
+    event?.preventDefault();
     if (busy) return;
     setBusy(true);
     setError("");
     try {
       if (mode === "delete") {
-        const result = await deleteSource(source.id);
+        const result = await deleteSource(source.id, unconfirmed?.confirmation);
+        if ("unconfirmed" in result) {
+          setUnconfirmed(result.unconfirmed);
+          return;
+        }
         if (!result.cleanupComplete)
           toastWarning("Source removed. Some stored files could not be cleared.");
         close();
@@ -212,6 +217,7 @@ export function SourceDetails({
         setMode(null);
       }
     } catch (failure) {
+      setUnconfirmed(null);
       setError(errorMessage(failure));
     } finally {
       setBusy(false);
@@ -339,7 +345,7 @@ export function SourceDetails({
               </>
             )}
             {error && (
-              <p role="alert" className="text-ed-danger">
+              <p role="alert" className="text-ed-danger wrap-anywhere">
                 {error}
               </p>
             )}
@@ -411,6 +417,27 @@ export function SourceDetails({
   return (
     <>
       {drawer}
+      <Dialog
+        open={unconfirmed !== null}
+        title="Delete unconfirmed work too?"
+        onClose={() => {
+          if (!busy) setUnconfirmed(null);
+        }}
+        footer={
+          <>
+            <Button disabled={busy} onClick={() => setUnconfirmed(null)}>
+              Keep source
+            </Button>
+            <Button variant="danger" disabled={busy} onClick={() => void submit()}>
+              Delete source anyway
+            </Button>
+          </>
+        }
+      >
+        <p role="alert" className="text-ed-ink-2 wrap-anywhere">
+          {unconfirmed?.message}
+        </p>
+      </Dialog>
       <Dialog
         open={departure !== null}
         title={`Discard your changes to “${sourceTitle(source)}”?`}
