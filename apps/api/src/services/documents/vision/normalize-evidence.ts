@@ -176,17 +176,317 @@ function deduplicateNonEmptyStrings(values: readonly string[]): string[] {
 }
 
 function normalizeForComparison(text: string): string {
-  return text.trim().replace(/\s+/g, " ");
+  return text.trim().replace(/\s+/gu, " ");
+}
+
+function normalizeIgnoringPunctuation(text: string): string {
+  return (
+    text
+      .normalize("NFKC")
+      .replace(/['\u2018\u2019]/gu, "")
+      // Join thousands groups (1,000 = 1000) but keep decimals and lists (1.5, 1,2,3) apart.
+      .replace(/(?<=\p{N})[,.](?=\p{N}{3}(?!\p{N}))/gu, "")
+      .replace(/\p{P}+/gu, " ")
+      .trim()
+      .replace(/\s+/gu, " ")
+  );
+}
+
+function firstWord(text: string): string {
+  const space = text.indexOf(" ");
+  return space === -1 ? text : text.slice(0, space);
+}
+
+type LineAt = (offset: number) => string | undefined;
+
+/**
+ * Counts how many consecutive lines from each start hold the exact same word sequence.
+ * A printed paragraph arrives line by line while an image reading returns it whole;
+ * a table row can arrive the other way round.
+ */
+function matchingRun(
+  a: LineAt,
+  b: LineAt,
+  budget?: { steps: number },
+): readonly [number, number] | undefined {
+  let i = 0;
+  let j = 0;
+  let left = a(i++);
+  let right = b(j++);
+  let leftAt = 0;
+  let rightAt = 0;
+  while (left && right) {
+    if (budget && budget.steps-- <= 0) return undefined;
+    const leftRest = left.length - leftAt;
+    const rightRest = right.length - rightAt;
+    const shared = Math.min(leftRest, rightRest);
+    if (!left.startsWith(right.slice(rightAt, rightAt + shared), leftAt)) return undefined;
+    if (leftRest === rightRest) return [i, j];
+    if (leftRest < rightRest) {
+      if (right[rightAt + shared] !== " ") return undefined;
+      rightAt += shared + 1;
+      left = a(i++);
+      leftAt = 0;
+    } else {
+      if (left[leftAt + shared] !== " ") return undefined;
+      leftAt += shared + 1;
+      right = b(j++);
+      rightAt = 0;
+    }
+  }
+  return undefined;
 }
 
 function overlaps(a?: SourceNormalizedBoundingBox, b?: SourceNormalizedBoundingBox) {
   return !a || !b || (a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0);
 }
 
+/** Whether a line sits directly below another in the same column, as wrapped text does. */
+function continues(a?: SourceNormalizedBoundingBox, b?: SourceNormalizedBoundingBox): boolean {
+  if (!a || !b) return true;
+  const heightA = a.y1 - a.y0;
+  const heightB = b.y1 - b.y0;
+  // Neighbouring columns can graze each other, so require a real share of the narrower line.
+  const shared = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+  return (
+    shared > 0 &&
+    shared >= 0.25 * Math.min(a.x1 - a.x0, b.x1 - b.x0) &&
+    b.y0 >= a.y0 + 0.25 * heightA &&
+    b.y0 - a.y1 <= 2 * Math.max(heightA, heightB)
+  );
+}
+
+interface AlignableNativeLine {
+  readonly id: number;
+  readonly text: string;
+  readonly bounds?: SourceNormalizedBoundingBox;
+}
+
+interface AlignedBlock {
+  readonly nativeStart: number;
+  readonly nativeLen: number;
+  readonly readingStart: number;
+  readonly readingLen: number;
+  readonly words: number;
+}
+
+// Real pages stay well below these. They bound pages that repeat one line hundreds of times.
+const MAX_ALIGNMENT_CANDIDATES = 2_500;
+const MAX_ALIGNMENT_STEPS = 50_000;
+const MAX_ALIGNMENT_PASSES = 4;
+
+function isExactLine(block: AlignedBlock): boolean {
+  return block.nativeLen === 1 && block.readingLen === 1;
+}
+
+/**
+ * Picks the in-order blocks that explain the most words. Between equal explanations it
+ * prefers whole-line matches over split or joined ones, then the smallest native gaps, then
+ * the earliest lines.
+ */
+function selectMonotonicBlocks(blocks: readonly AlignedBlock[]): AlignedBlock[] {
+  if (blocks.length <= 1) return [...blocks];
+  const sorted = [...blocks].sort(
+    (a, b) => a.nativeStart - b.nativeStart || a.readingStart - b.readingStart,
+  );
+  const count = sorted.length;
+  const nativeEnd = Int32Array.from(sorted, (block) => block.nativeStart + block.nativeLen);
+  const readingEnd = Int32Array.from(sorted, (block) => block.readingStart + block.readingLen);
+  const words = new Int32Array(count);
+  const exact = new Int32Array(count);
+  const gap = new Int32Array(count);
+  const first = new Int32Array(count);
+  const prev = new Int32Array(count).fill(-1);
+
+  // Chains are compared as if each continued to the same native line.
+  const isBetter = (a: number, b: number, gapA: number, gapB: number) =>
+    b === -1 ||
+    (words[a]! - words[b]! ||
+      exact[a]! - exact[b]! ||
+      gapB - gapA ||
+      first[b]! - first[a]! ||
+      b - a) > 0;
+  const prefer = (a: number, b: number) =>
+    a !== -1 && isBetter(a, b, gap[a]! - nativeEnd[a]!, b === -1 ? 0 : gap[b]! - nativeEnd[b]!)
+      ? a
+      : b;
+
+  // Prefix maximum over reading ends, holding only chains that end before the current native line.
+  const tree = new Int32Array(Math.max(...readingEnd) + 1).fill(-1);
+  const byNativeEnd = sorted.map((_, i) => i).sort((a, b) => nativeEnd[a]! - nativeEnd[b]!);
+  let ended = 0;
+  let best = -1;
+  for (let i = 0; i < count; i += 1) {
+    const current = sorted[i]!;
+    while (nativeEnd[byNativeEnd[ended]!]! <= current.nativeStart) {
+      const prior = byNativeEnd[ended++]!;
+      for (let at = readingEnd[prior]!; at < tree.length; at += at & -at) {
+        tree[at] = prefer(prior, tree[at]!);
+      }
+    }
+    let prior = -1;
+    for (let at = current.readingStart; at > 0; at -= at & -at) prior = prefer(tree[at]!, prior);
+    prev[i] = prior;
+    words[i] = current.words;
+    exact[i] = isExactLine(current) ? 1 : 0;
+    first[i] = current.nativeStart;
+    if (prior !== -1) {
+      words[i]! += words[prior]!;
+      exact[i]! += exact[prior]!;
+      gap[i] = gap[prior]! + current.nativeStart - nativeEnd[prior]!;
+      first[i] = first[prior]!;
+    }
+    if (isBetter(i, best, gap[i]!, best === -1 ? 0 : gap[best]!)) best = i;
+  }
+
+  const chosen: AlignedBlock[] = [];
+  for (let cursor = best; cursor !== -1; cursor = prev[cursor]!) chosen.push(sorted[cursor]!);
+  return chosen.reverse();
+}
+
+/**
+ * Aligns native PDF text lines against visual reading lines one-to-one, preferring the
+ * highest-coverage monotonic alignment with minimal native gaps before matching any
+ * residual out-of-order blocks (so real reversals and interleaved columns are still caught
+ * while repeated words across columns do not cause false order inversions).
+ * Lines repeated too often to compare exhaustively fill the gaps between the other matches.
+ */
+function alignLines(
+  nativeLines: readonly AlignableNativeLine[],
+  readingTexts: readonly string[],
+): AlignedBlock[] {
+  const nativeByFirst = new Map<string, number[]>();
+  const nativeCopies = new Map<string, number>();
+  nativeLines.forEach(({ text }, i) => {
+    if (!text) return;
+    const starts = nativeByFirst.get(firstWord(text));
+    if (starts) starts.push(i);
+    else nativeByFirst.set(firstWord(text), [i]);
+    nativeCopies.set(text, (nativeCopies.get(text) ?? 0) + 1);
+  });
+  const readingByText = new Map<string, number[]>();
+  readingTexts.forEach((text, j) => {
+    if (!nativeByFirst.has(firstWord(text))) return;
+    const starts = readingByText.get(text);
+    if (starts) starts.push(j);
+    else readingByText.set(text, [j]);
+  });
+
+  const blockAt = (i: number, j: number, budget: { steps: number }): AlignedBlock | undefined => {
+    const run = matchingRun(
+      (offset) => {
+        const line = nativeLines[i + offset];
+        return offset > 0 && line && !continues(nativeLines[i + offset - 1]!.bounds, line.bounds)
+          ? undefined
+          : line?.text;
+      },
+      (offset) => readingTexts[j + offset],
+      budget,
+    );
+    if (!run) return undefined;
+    let words = 0;
+    for (let k = 0; k < run[0]; k += 1) words += nativeLines[i + k]!.text.split(" ").length;
+    return { nativeStart: i, nativeLen: run[0], readingStart: j, readingLen: run[1], words };
+  };
+
+  // Compare the rarest lines first and stop as soon as the page proves too repetitive.
+  const groups = [...readingByText]
+    .map(([text, readingStarts]) => {
+      const nativeStarts = nativeByFirst.get(firstWord(text))!;
+      return {
+        readingStarts,
+        nativeStarts,
+        pairs: readingStarts.length * nativeStarts.length,
+        exactPairs: readingStarts.length * (nativeCopies.get(text) ?? 0),
+      };
+    })
+    .sort((a, b) => a.pairs - b.pairs);
+  const candidates: AlignedBlock[] = [];
+  const repetitive: number[] = [];
+  const searchBudget = { steps: MAX_ALIGNMENT_STEPS };
+  let overflow = false;
+  for (const { readingStarts, nativeStarts, exactPairs } of groups) {
+    const kept = candidates.length;
+    overflow ||= kept + exactPairs > MAX_ALIGNMENT_CANDIDATES;
+    for (let r = 0; r < readingStarts.length && !overflow; r += 1) {
+      for (let n = 0; n < nativeStarts.length && !overflow; n += 1) {
+        const block = blockAt(nativeStarts[n]!, readingStarts[r]!, searchBudget);
+        if (block) candidates.push(block);
+        overflow = candidates.length > MAX_ALIGNMENT_CANDIDATES || searchBudget.steps <= 0;
+      }
+    }
+    if (overflow) {
+      candidates.length = kept;
+      repetitive.push(...readingStarts);
+    }
+  }
+  repetitive.sort((a, b) => a - b);
+
+  const usedNative = new Uint8Array(nativeLines.length);
+  const usedReading = new Uint8Array(readingTexts.length);
+  const chosen: AlignedBlock[] = [];
+  const take = (block: AlignedBlock) => {
+    chosen.push(block);
+    usedNative.fill(1, block.nativeStart, block.nativeStart + block.nativeLen);
+    usedReading.fill(1, block.readingStart, block.readingStart + block.readingLen);
+  };
+  const isFree = (block: AlignedBlock) => {
+    for (let k = 0; k < block.nativeLen; k += 1)
+      if (usedNative[block.nativeStart + k]) return false;
+    for (let k = 0; k < block.readingLen; k += 1)
+      if (usedReading[block.readingStart + k]) return false;
+    return true;
+  };
+  const fillBudget = { steps: MAX_ALIGNMENT_STEPS };
+  const firstFit = (j: number, from: number, to: number): AlignedBlock | undefined => {
+    if (usedReading[j]) return undefined;
+    const text = readingTexts[j]!;
+    let run: AlignedBlock | undefined;
+    for (const i of nativeByFirst.get(firstWord(text)) ?? []) {
+      if (i < from || usedNative[i]) continue;
+      if (i >= to || fillBudget.steps <= 0) break;
+      const block = blockAt(i, j, fillBudget);
+      if (!block || i + block.nativeLen > to || !isFree(block)) continue;
+      if (isExactLine(block) || !nativeCopies.has(text)) return block;
+      run ??= block;
+    }
+    return run;
+  };
+
+  const chain = selectMonotonicBlocks(candidates);
+  chain.forEach(take);
+  let from = 0;
+  let following = 0;
+  for (const j of repetitive) {
+    for (; following < chain.length && chain[following]!.readingStart <= j; following += 1) {
+      from = chain[following]!.nativeStart + chain[following]!.nativeLen;
+    }
+    const block = firstFit(j, from, chain[following]?.nativeStart ?? nativeLines.length);
+    if (!block) continue;
+    take(block);
+    from = block.nativeStart + block.nativeLen;
+  }
+
+  // Whatever is left crosses the main alignment, so it was read in another order.
+  let remaining = candidates.filter(isFree);
+  for (let pass = 1; pass < MAX_ALIGNMENT_PASSES && remaining.length > 0; pass += 1) {
+    selectMonotonicBlocks(remaining).forEach(take);
+    remaining = remaining.filter(isFree);
+  }
+  remaining.sort((a, b) => b.words - a.words || a.readingStart - b.readingStart);
+  for (const block of remaining) if (isFree(block)) take(block);
+  for (const j of repetitive) {
+    const block = firstFit(j, 0, nativeLines.length);
+    if (block) take(block);
+  }
+  return chosen.sort((a, b) => a.readingStart - b.readingStart || a.nativeStart - b.nativeStart);
+}
+
 interface VisualReading {
   assetId: string;
   bounds?: SourceNormalizedBoundingBox;
   lines: readonly string[];
+  suppressedIndices: ReadonlySet<number>;
 }
 
 function questionNumber(text: string) {
@@ -218,6 +518,42 @@ function interleaved(lines: SourceSegment[], items: SourceSegmentEvidence[]) {
   });
 }
 
+function hasPunctuationTolerantOrderInversion(
+  segments: readonly SourceSegment[],
+  evidence: readonly SourceSegmentEvidence[],
+  native: readonly number[],
+  readings: readonly VisualReading[],
+  body: ReadonlySet<string>,
+): boolean {
+  for (const reading of readings) {
+    const nativeBody: AlignableNativeLine[] = [];
+    for (const index of native) {
+      const segment = segments[index]!;
+      const item = evidence[index]!;
+      if (
+        item.kind !== "text" ||
+        item.provenance.kind !== "pdf" ||
+        !body.has(segment.id) ||
+        !overlaps(item.provenance.bounds, reading.bounds)
+      ) {
+        continue;
+      }
+      const text = normalizeIgnoringPunctuation(segment.text);
+      if (!text) continue;
+      nativeBody.push({ id: index, text, bounds: item.provenance.bounds });
+    }
+    if (nativeBody.length < 2) continue;
+    const readingTexts = reading.lines.map(normalizeIgnoringPunctuation).filter(Boolean);
+    const blocks = alignLines(nativeBody, readingTexts);
+    for (let i = 1; i < blocks.length; i += 1) {
+      if (blocks[i]!.nativeStart < blocks[i - 1]!.nativeStart) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Native order is authoritative unless the whole page corroborates a column repair.
 // AI-only equations still need placing where the reader saw their text.
 function applyReadingOrder(
@@ -235,16 +571,26 @@ function applyReadingOrder(
   if (!readings.length) return !repair;
   const positions = new Map<
     string,
-    { rank: number; reading: VisualReading; native: boolean; ai: boolean }[]
+    { rank: number; reading: VisualReading; suppressed: boolean; ai: boolean }[]
   >();
+  const readingMeta: { reading: VisualReading; baseRank: number; normalized: string[] }[] = [];
   let rank = 0;
   for (const reading of readings) {
-    for (const line of reading.lines) {
-      const key = normalizeForComparison(line);
+    const baseRank = rank;
+    const normalized: string[] = [];
+    for (let lineIdx = 0; lineIdx < reading.lines.length; lineIdx += 1) {
+      const key = normalizeForComparison(reading.lines[lineIdx]!);
+      normalized.push(key);
       const ranks = positions.get(key) ?? [];
-      ranks.push({ rank: rank++, reading, native: false, ai: false });
+      ranks.push({
+        rank: rank++,
+        reading,
+        suppressed: reading.suppressedIndices.has(lineIdx),
+        ai: false,
+      });
       positions.set(key, ranks);
     }
+    readingMeta.push({ reading, baseRank, normalized });
   }
   const matches: {
     index: number;
@@ -253,9 +599,65 @@ function applyReadingOrder(
     segment: SourceSegment;
     item: SourceSegmentEvidence;
   }[] = [];
+  const anchors = new Set<number>();
+  const claimedNative = new Set<number>();
+  for (const { reading, baseRank, normalized } of readingMeta) {
+    const candidates: AlignableNativeLine[] = [];
+    for (const index of native) {
+      if (claimedNative.has(index)) continue;
+      const item = evidence[index]!;
+      if (item.kind !== "text" || item.provenance.kind !== "pdf") continue;
+      if (!overlaps(item.provenance.bounds, reading.bounds)) continue;
+      candidates.push({
+        id: index,
+        text: normalizeForComparison(segments[index]!.text),
+        bounds: item.provenance.bounds,
+      });
+    }
+    const blocks = alignLines(candidates, normalized);
+    for (const block of blocks) {
+      const blockRank = baseRank + block.readingStart;
+      for (let k = 0; k < block.nativeLen; k += 1) {
+        const index = candidates[block.nativeStart + k]!.id;
+        claimedNative.add(index);
+        matches.push({
+          index,
+          rank: blockRank,
+          reading,
+          segment: segments[index]!,
+          item: evidence[index]!,
+        });
+      }
+      for (let k = 0; k < block.readingLen; k += 1) {
+        anchors.add(baseRank + block.readingStart + k);
+      }
+    }
+  }
   for (const index of indices) {
     const segment = segments[index]!;
     const item = evidence[index]!;
+    if (item.origin === "native") {
+      if (claimedNative.has(index) || item.kind === "text") continue;
+      const values =
+        item.kind === "equation" ? [item.equation.displayText, item.equation.latex?.source] : [];
+      for (const value of values) {
+        if (!value) continue;
+        const match = positions
+          .get(normalizeForComparison(value))
+          ?.find(
+            (candidate) =>
+              !anchors.has(candidate.rank) &&
+              item.provenance.kind === "pdf" &&
+              overlaps(item.provenance.bounds, candidate.reading.bounds),
+          );
+        if (!match) continue;
+        claimedNative.add(index);
+        anchors.add(match.rank);
+        matches.push({ index, rank: match.rank, reading: match.reading, segment, item });
+        break;
+      }
+      continue;
+    }
     const values =
       item.kind === "text"
         ? [item.recoveredText ?? segment.text]
@@ -266,21 +668,24 @@ function applyReadingOrder(
       if (!value) continue;
       const match = positions
         .get(normalizeForComparison(value))
-        ?.find((candidate) =>
-          item.origin === "ai"
-            ? !candidate.ai && item.visualAssetIds?.[0] === candidate.reading.assetId
-            : !candidate.native &&
-              item.provenance.kind === "pdf" &&
-              overlaps(item.provenance.bounds, candidate.reading.bounds),
+        ?.find(
+          (candidate) =>
+            !candidate.ai &&
+            (item.kind !== "text" || !candidate.suppressed) &&
+            item.visualAssetIds?.[0] === candidate.reading.assetId,
         );
       if (!match) continue;
-      if (item.origin === "ai") match.ai = true;
-      else match.native = true;
+      match.ai = true;
       matches.push({ index, rank: match.rank, reading: match.reading, segment, item });
       break;
     }
   }
-  const ordered = [...matches].sort((a, b) => a.rank - b.rank);
+  const ordered = [...matches].sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      (a.item.origin === "native" ? 0 : 1) - (b.item.origin === "native" ? 0 : 1) ||
+      a.index - b.index,
+  );
   const print = ordered.filter((m) => m.item.origin === "native");
   const numbers = print.map((m) => questionNumber(m.segment.text)).filter((n) => n !== undefined);
   const safe =
@@ -294,11 +699,17 @@ function applyReadingOrder(
     );
   // Keep native order unless a complete repair is justified. Only insert new
   // lines next to anchors from their own crop. Echoes remain available as evidence.
-  const anchors = new Set(print.map((m) => m.rank));
   const matched = new Set(print.map((m) => m.index));
   const skipped = native.filter((i) => !matched.has(i) && body.has(segments[i]!.id)).reverse();
+  const printedBody = print.filter((m) => body.has(m.segment.id));
   let cursor = 0;
-  let uncertain = false;
+  let uncertain =
+    !safe &&
+    (printedBody.some((m, i) => {
+      const previous = printedBody[i - 1];
+      return previous?.reading === m.reading && m.index < previous.index;
+    }) ||
+      hasPunctuationTolerantOrderInversion(segments, evidence, native, readings, body));
   const before = new Map<number, number[]>();
   const after = new Map<number, number[]>();
   const inserted = new Set<number>();
@@ -483,11 +894,13 @@ interface NormalizedTableResult {
   readonly missingCoords: readonly string[];
   readonly limitations: readonly string[];
   readonly structuredEchoStrings: readonly string[];
+  readonly structuredEchoRowTexts: readonly string[];
 }
 
 function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableResult {
   const limitations: string[] = [];
   const structuredEchoStrings: string[] = [];
+  const structuredEchoRowTexts: string[] = [];
 
   const hasHeaders = rawTable.headers.length > 0;
   const maxRowWidth = rawTable.rows.reduce((max, row) => Math.max(max, row.length), 0);
@@ -504,6 +917,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
         "Provider returned an empty table without columns or rows; omitted from canonical table evidence.",
       ],
       structuredEchoStrings,
+      structuredEchoRowTexts,
     };
   }
 
@@ -521,6 +935,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
         `Table dimensions (${rowCount}x${columnCount}) exceed canonical SourceTable contract limits (${MAX_SOURCE_TABLE_ROWS} rows, ${MAX_SOURCE_TABLE_COLUMNS} columns, ${MAX_SOURCE_TABLE_GRID_SLOTS} grid slots).`,
       ],
       structuredEchoStrings,
+      structuredEchoRowTexts,
     };
   }
 
@@ -569,7 +984,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       }
     }
     if (headerTokens.length >= 2) {
-      structuredEchoStrings.push(headerTokens.join(" "));
+      structuredEchoRowTexts.push(headerTokens.join(" "));
     }
   }
 
@@ -661,7 +1076,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
     }
 
     if (rowTextTokens.length >= 2) {
-      structuredEchoStrings.push(rowTextTokens.join(" "));
+      structuredEchoRowTexts.push(rowTextTokens.join(" "));
     }
   }
 
@@ -687,6 +1102,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       missingCoords,
       limitations,
       structuredEchoStrings: [],
+      structuredEchoRowTexts: [],
     };
   }
 
@@ -715,6 +1131,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       missingCoords,
       limitations,
       structuredEchoStrings: [],
+      structuredEchoRowTexts: [],
     };
   }
 
@@ -726,6 +1143,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
     missingCoords,
     limitations,
     structuredEchoStrings,
+    structuredEchoRowTexts,
   };
 }
 
@@ -1530,6 +1948,78 @@ export function normalizeHybridDocument(
   const readings = new Map<number | string, VisualReading[]>();
   let suppressedDuplicateTextCount = 0;
 
+  // Compute surviving native PDF text lines per page up front (excluding text that
+  // will be omitted by marked scan/mixed handwriting cleanup) so duplicate suppression
+  // never drops AI recovery against native OCR lines that are about to be removed.
+  const pdfLayers = new Map(input.pdfPages?.map((page) => [page.pageNumber, page.textLayer]));
+  const handwritingTextsByPdfPage = new Map<number, string[]>();
+  for (const nativeUnresolved of nativeIngestion.unresolvedVisuals) {
+    const entry = resultByUnresolvedKey.get(normalizeUuid(nativeUnresolved.id));
+    if (
+      !entry ||
+      entry.result.kind !== "observation" ||
+      entry.unresolved.provenance.kind !== "pdf"
+    ) {
+      continue;
+    }
+    const text = entry.result.observation.handwrittenText.filter((line) => line.trim()).join("\n");
+    if (!text) continue;
+    const page = entry.unresolved.provenance.pageNumber;
+    const notes = handwritingTextsByPdfPage.get(page) ?? [];
+    notes.push(text);
+    handwritingTextsByPdfPage.set(page, notes);
+  }
+  const survivingNativePdfTextByPage = new Map<number, AlignableNativeLine[]>();
+  {
+    const rawNativeByPage = new Map<
+      number,
+      { id: number; text: string; bounds?: SourceNormalizedBoundingBox }[]
+    >();
+    nativeIngestion.segmentEvidence.forEach((item, index) => {
+      if (item.origin !== "native" || item.kind !== "text" || item.provenance.kind !== "pdf") {
+        return;
+      }
+      const page = item.provenance.pageNumber;
+      const list = rawNativeByPage.get(page) ?? [];
+      list.push({
+        id: index,
+        text: nativeDocument.segments[index]!.text,
+        bounds: item.provenance.bounds,
+      });
+      rawNativeByPage.set(page, list);
+    });
+    for (const [page, entries] of rawNativeByPage) {
+      const notes = handwritingTextsByPdfPage.get(page);
+      const layer = pdfLayers.get(page);
+      if (notes && layer === "scan") {
+        continue;
+      }
+      if (notes && layer !== "digital") {
+        const filter = handwritingFilter(notes);
+        const parts = entries.map((e) => e.text.split(/\r?\n/));
+        const keep = filter.keepLines(parts.flat());
+        let offset = 0;
+        const surviving: AlignableNativeLine[] = [];
+        entries.forEach((e, i) => {
+          const lines = parts[i]!;
+          const kept = lines.filter(() => keep[offset++]);
+          const joined = kept.length === lines.length ? e.text : kept.join("\n");
+          if (joined.trim()) {
+            surviving.push({ id: e.id, text: normalizeForComparison(joined), bounds: e.bounds });
+          }
+        });
+        survivingNativePdfTextByPage.set(page, surviving);
+        continue;
+      }
+      survivingNativePdfTextByPage.set(
+        page,
+        entries
+          .filter((e) => e.text.trim().length > 0)
+          .map((e) => ({ id: e.id, text: normalizeForComparison(e.text), bounds: e.bounds })),
+      );
+    }
+  }
+
   // Process native unresolved visuals in their exact deterministic canonical order.
   for (const nativeUnresolved of nativeIngestion.unresolvedVisuals) {
     const key = normalizeUuid(nativeUnresolved.id);
@@ -1619,12 +2109,16 @@ export function normalizeHybridDocument(
         visualAssetIds,
       });
     }
+    // Blank entries carry no text. Drop them once so every later step shares the same indices.
+    const readingLines = observation.newlyRecoveredText.filter((line) => line.trim().length > 0);
+    const readingSuppressedIndices = new Set<number>();
     const group = location.kind === "pdf" ? location.pageNumber : entry.asset!.id;
     const groupReadings = readings.get(group) ?? [];
     groupReadings.push({
       assetId: entry.asset!.id,
       bounds: location.kind === "pdf" ? location.bounds : undefined,
-      lines: observation.newlyRecoveredText,
+      lines: readingLines,
+      suppressedIndices: readingSuppressedIndices,
     });
     readings.set(group, groupReadings);
     const interpretation =
@@ -1655,6 +2149,8 @@ export function normalizeHybridDocument(
             (item) => item.origin === "native" && sameOfficeOccurrence(item.provenance, location),
           );
     const structuredEchoSet = new Set<string>();
+    // Each table row accounts for one echo, whether it was read whole or cell by cell.
+    const structuredRowBudget = new Map<string, number>();
     let targetHasUnreadable = providerUnreadable.length > 0;
     let targetHasMissing = false;
     let targetHasUnsupportedOrInvalid = false;
@@ -1709,6 +2205,9 @@ export function normalizeHybridDocument(
       }
       for (const echo of normalizedTable.structuredEchoStrings) {
         structuredEchoSet.add(echo);
+      }
+      for (const rowText of normalizedTable.structuredEchoRowTexts) {
+        structuredRowBudget.set(rowText, (structuredRowBudget.get(rowText) ?? 0) + 1);
       }
 
       const tableLosses: PendingExtractionLoss[] = [];
@@ -1910,8 +2409,12 @@ export function normalizeHybridDocument(
       });
     }
 
-    // Equal lines can be distinct marks or choices. Only suppress single echoes
-    // already represented by structured or same-occurrence Office evidence.
+    // Equal single lines can be distinct marks or choices (OBS-P044-014). Suppress:
+    // 1. Single echoes already represented by structured or same-occurrence Office evidence.
+    // 2. Contiguous cell runs (>= 2 AI lines) echoing a validated structured table row one-to-one,
+    //    unless that row already accounted for a whole-row echo.
+    // 3. Multi-line / split-boundary runs (wrapped native paragraphs or cell-split native table
+    //    rows) matching surviving overlapping native PDF lines in the same column one-to-one.
     const authoritativeText = new Set(
       authoritativeEvidence
         .filter((item) => item.kind === "text")
@@ -1919,27 +2422,80 @@ export function normalizeHybridDocument(
           normalizeForComparison(nativeTextById.get(normalizeUuid(item.segmentId)) ?? ""),
         ),
     );
+    const normalizedLines = readingLines.map(normalizeForComparison);
     const occurrences = new Map<string, number>();
-    for (const line of observation.newlyRecoveredText) {
-      const norm = normalizeForComparison(line);
-      occurrences.set(norm, (occurrences.get(norm) ?? 0) + 1);
-    }
-    const keptRecoveredTexts: string[] = [];
+    for (const text of normalizedLines) occurrences.set(text, (occurrences.get(text) ?? 0) + 1);
+    const suppressLines = (start: number, length: number) => {
+      for (let k = 0; k < length; k += 1) readingSuppressedIndices.add(start + k);
+    };
 
-    for (const rawLine of observation.newlyRecoveredText) {
-      if (rawLine.trim().length === 0) {
-        continue;
+    normalizedLines.forEach((text, index) => {
+      if (occurrences.get(text) !== 1) return;
+      if (!authoritativeText.has(text) && !structuredEchoSet.has(text)) {
+        const rows = structuredRowBudget.get(text) ?? 0;
+        if (rows === 0) return;
+        structuredRowBudget.set(text, rows - 1);
       }
-      const norm = normalizeForComparison(rawLine);
-      if (
-        occurrences.get(norm) === 1 &&
-        (authoritativeText.has(norm) || structuredEchoSet.has(norm))
-      ) {
-        suppressedDuplicateTextCount += 1;
-        continue;
+      suppressLines(index, 1);
+    });
+
+    for (const [rowText, rows] of structuredRowBudget) {
+      let left = rows;
+      for (let start = 0; start < normalizedLines.length && left > 0; start += 1) {
+        const run = matchingRun(
+          (offset) => (offset === 0 ? rowText : undefined),
+          (offset) =>
+            readingSuppressedIndices.has(start + offset)
+              ? undefined
+              : normalizedLines[start + offset],
+        );
+        if (!run || run[1] < 2) continue;
+        suppressLines(start, run[1]);
+        left -= 1;
       }
-      keptRecoveredTexts.push(rawLine);
     }
+
+    if (location.kind === "pdf" && normalizedLines.length > 0) {
+      const overlappingNative = (
+        survivingNativePdfTextByPage.get(location.pageNumber) ?? []
+      ).filter((line) => overlaps(line.bounds, location.bounds));
+      const blocks = alignLines(
+        overlappingNative,
+        normalizedLines.map((text, index) => (readingSuppressedIndices.has(index) ? "" : text)),
+      );
+      // Source understanding later hides any reading line that equals a native line (ignoring
+      // case). Such a leftover line already accounts for its native copy, so a split or joined
+      // reading of the same copy is a second occurrence and must stay.
+      const leftover = new Map<string, number>();
+      const aligned = new Set(
+        blocks.flatMap((block) =>
+          Array.from({ length: block.readingLen }, (_, k) => block.readingStart + k),
+        ),
+      );
+      normalizedLines.forEach((text, index) => {
+        if (aligned.has(index) || readingSuppressedIndices.has(index)) return;
+        const key = text.toLowerCase();
+        leftover.set(key, (leftover.get(key) ?? 0) + 1);
+      });
+      for (const block of blocks) {
+        if (isExactLine(block)) continue;
+        const keys = overlappingNative
+          .slice(block.nativeStart, block.nativeStart + block.nativeLen)
+          .map((line) => line.text.toLowerCase());
+        const needed = (key: string) => keys.filter((other) => other === key).length;
+        if (keys.every((key) => (leftover.get(key) ?? 0) >= needed(key))) {
+          for (const key of keys) leftover.set(key, leftover.get(key)! - 1);
+          continue;
+        }
+        suppressLines(block.readingStart, block.readingLen);
+      }
+    }
+
+    const targetSuppressedCount = readingSuppressedIndices.size;
+    suppressedDuplicateTextCount += targetSuppressedCount;
+    const keptRecoveredTexts = readingLines.filter(
+      (_, index) => !readingSuppressedIndices.has(index),
+    );
 
     for (let idx = 0; idx < keptRecoveredTexts.length; idx += 1) {
       const recoveredText = keptRecoveredTexts[idx]!;
@@ -2108,8 +2664,7 @@ export function normalizeHybridDocument(
           ? NO_READING_NEEDED_PREFIX + " " + DECORATION_ONLY
           : handwrittenText
             ? NO_READING_NEEDED_PREFIX + " This image holds only handwriting."
-            : authoritativeText.size > 0 &&
-                observation.newlyRecoveredText.some((line) => line.trim())
+            : (authoritativeText.size > 0 || targetSuppressedCount > 0) && readingLines.length > 0
               ? NO_READING_NEEDED_PREFIX + " This image repeats text already available here."
               : "The image was checked but yielded no readable content.";
         warningRef = addNewWarning({

@@ -5,6 +5,7 @@ import {
   SourceDocumentSchema,
   projectSourceSegmentText,
   type SourceDocument,
+  type SourceNormalizedBoundingBox,
   type SourcePdfProvenance,
   type SourceVisualAsset,
 } from "@paperforge/shared";
@@ -219,12 +220,20 @@ function readPage(
   reading: Partial<VisualExtractionPayloadV2>,
   textLayer: "digital" | "scan" | "mixed" = "scan",
   secondPage: string[] = [],
+  boxes: SourceNormalizedBoundingBox[] = [],
+  cropBounds?: SourceNormalizedBoundingBox,
 ) {
   const { doc, jobId, target } = buildNativeMixedDoc();
-  const provenance = makePageProvenance(1);
-  const asset = makeVisualAsset(provenance);
+  const pageProvenance = makePageProvenance(1);
+  const targetProvenance = cropBounds
+    ? makeRegionProvenance(1, "p1-r1-crop", cropBounds)
+    : pageProvenance;
+  const asset = makeVisualAsset(targetProvenance);
   doc.ingestion!.visualAssets = [asset];
-  Object.assign(doc.ingestion!.unresolvedVisuals[0]!, { provenance, visualAssetIds: [asset.id] });
+  Object.assign(doc.ingestion!.unresolvedVisuals[0]!, {
+    provenance: targetProvenance,
+    visualAssetIds: [asset.id],
+  });
   if (!native.length) {
     doc.status = "unusable";
     doc.warnings.push({ code: "NO_USABLE_TEXT", message: "Scanned page." });
@@ -234,11 +243,13 @@ function readPage(
     text,
     locator: { kind: "pdf-page", pageNumber: 1 },
   }));
-  doc.ingestion!.segmentEvidence = doc.segments.map(({ id }) => ({
+  doc.ingestion!.segmentEvidence = doc.segments.map(({ id }, i) => ({
     kind: "text",
     origin: "native",
     segmentId: id,
-    provenance,
+    provenance: boxes[i]
+      ? { ...pageProvenance, granularity: "region", regionId: "line-" + i, bounds: boxes[i] }
+      : pageProvenance,
   }));
   for (const text of secondPage) {
     const id = randomUUID();
@@ -250,8 +261,13 @@ function readPage(
       provenance: makePageProvenance(2),
     });
   }
-  const page = { ...target, visualAsset: asset, expectedProvenance: provenance };
-  const document = normalizeHybridPdfDocument({
+  const page = {
+    ...target,
+    regionId: cropBounds ? "p1-r1-crop" : target.regionId,
+    visualAsset: asset,
+    expectedProvenance: targetProvenance,
+  };
+  const result = normalizeHybridPdfDocument({
     pdfPages: [{ pageNumber: 1, textLayer }],
     nativeDocument: doc,
     jobId,
@@ -266,10 +282,12 @@ function readPage(
         }),
       },
     ],
-  }).document;
+  });
+  const { document } = result;
   const understanding = buildSourceUnderstanding(document);
   return {
     doc,
+    result,
     document,
     understanding,
     text: understanding.passages.map((p) => p.text).join("\n"),
@@ -603,6 +621,729 @@ const notes = [
   "Small boat",
   "A reservation ends with its limit.",
 ];
+const paragraph = "The boat sends its length to the pilot, who checks the dock list.";
+
+it("suppresses a wrapped paragraph once at upload time and keeps recovered text anchored in place", () => {
+  const { result, document, understanding } = readPage(
+    notes,
+    { newlyRecoveredText: [notes[0]!, paragraph, "Arrow label", notes[3]!, notes[4]!] },
+    "digital",
+  );
+  expect(result.suppressedDuplicateTextCount).toBe(1);
+  expect(
+    document.ingestion!.segmentEvidence.filter(
+      (ev) => ev.origin === "ai" && ev.kind === "text" && ev.recoveredText === paragraph,
+    ),
+  ).toHaveLength(0);
+  expect(checkOutputs(document, "boat").split("\n")).toEqual([
+    notes[0],
+    notes[1],
+    notes[2],
+    "Arrow label",
+    notes[3],
+    notes[4],
+  ]);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  // Also verify recovered text immediately before the wrapped paragraph stays anchored before it.
+  const before = readPage(
+    notes,
+    { newlyRecoveredText: [notes[0]!, "Box heading", paragraph, notes[3]!, notes[4]!] },
+    "digital",
+  );
+  expect(before.result.suppressedDuplicateTextCount).toBe(1);
+  expect(checkOutputs(before.document, "boat").split("\n")).toEqual([
+    notes[0],
+    "Box heading",
+    notes[1],
+    notes[2],
+    notes[3],
+    notes[4],
+  ]);
+  expect(before.understanding.readiness).toEqual({ state: "ready", reasons: [] });
+});
+
+it("marks a crop holding only a wrapped native paragraph as benign without repeating it", async () => {
+  const content = buildSyntheticPdf([
+    {
+      width: 600,
+      height: 800,
+      operations: [
+        pdfRectOp({ x: 40, y: 580, width: 320, height: 110, strokeRgb: [0, 0, 0] }),
+        pdfTextOp("Harbour pilots", 50, 730, 14),
+        pdfTextOp("The boat sends its length to the", 55, 650, 12),
+        pdfTextOp("pilot, who checks the dock list.", 55, 632, 12),
+        pdfTextOp("A reservation ends with its limit.", 50, 520, 12),
+      ],
+    },
+  ]);
+  const { document: nativeDocument } = await extractNativePdfDocument({
+    fileName: "boxed-notes.pdf",
+    content,
+  });
+  const ingestion = nativeDocument.ingestion!;
+  expect(ingestion.unresolvedVisuals).toHaveLength(1);
+  const visual = ingestion.unresolvedVisuals[0]!;
+  const prov = visual.provenance;
+  if (prov.kind !== "pdf" || !prov.regionId) throw new Error("Expected PDF region visual");
+  const asset = makeVisualAsset(prov);
+  ingestion.visualAssets.push(asset);
+  visual.visualAssetIds = [asset.id];
+  const jobId = randomUUID();
+  const target: VerifiedVisualTargetDescriptor = {
+    jobId,
+    prospectiveSourceId: nativeDocument.id,
+    unresolvedVisualId: visual.id,
+    regionId: prov.regionId,
+    visualAsset: asset,
+    expectedProvenance: prov,
+  };
+  const result = normalizeHybridPdfDocument({
+    nativeDocument,
+    pdfPages: digitalPage,
+    jobId,
+    targetResults: [
+      {
+        kind: "observation",
+        target,
+        provenance: makeVisionProvenance(target),
+        observation: makeBaseObservation(target.regionId, {
+          contentClassification: "mixed-visual",
+          newlyRecoveredText: [paragraph],
+        }),
+      },
+    ],
+  });
+  expect(result.suppressedDuplicateTextCount).toBe(1);
+  expect(result.document.ingestion!.segmentEvidence.filter((e) => e.origin === "ai")).toHaveLength(
+    0,
+  );
+  expect(result.document.ingestion!.unresolvedVisuals[0]?.explanation).toMatch(
+    /^No reading needed\./,
+  );
+  expect(checkOutputs(result.document, "boat").split("\n")).toEqual([
+    "Harbour pilots",
+    "The boat sends its length to the",
+    "pilot, who checks the dock list.",
+    "A reservation ends with its limit.",
+  ]);
+  expect(buildSourceUnderstanding(result.document).readiness).toEqual({
+    state: "ready",
+    reasons: [],
+  });
+});
+
+it("suppresses table header and row cells echoed cell by cell without dropping real repeats", () => {
+  const native = ["Waiting times", "Slice (ms) Average wait (ms)", "5", "22"];
+  const { result, document, understanding } = readPage(
+    native,
+    {
+      newlyRecoveredText: [
+        "Waiting times",
+        "Slice (ms)",
+        "Average wait (ms)",
+        "Units note",
+        "5",
+        "22",
+      ],
+    },
+    "digital",
+  );
+  expect(result.suppressedDuplicateTextCount).toBe(2);
+  expect(checkOutputs(document, "Waiting").split("\n")).toEqual([
+    "Waiting times",
+    "Slice (ms) Average wait (ms)",
+    "Units note",
+    "5",
+    "22",
+  ]);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  // Structured table rows echoed cell-by-cell are suppressed one-to-one, keeping extra copies.
+  const { doc, jobId, target } = buildNativeMixedDoc();
+  const structured = normalizeHybridPdfDocument({
+    nativeDocument: doc,
+    pdfPages: digitalPage,
+    jobId,
+    targetResults: [
+      {
+        kind: "observation",
+        target,
+        provenance: makeVisionProvenance(target),
+        observation: makeBaseObservation(target.regionId, {
+          contentClassification: "table",
+          tables: [
+            {
+              caption: null,
+              headers: ["Header A", "Header B", "Header C"],
+              rows: [
+                [
+                  { displayText: "10", status: "present" },
+                  { displayText: "20", status: "present" },
+                  { displayText: "30", status: "present" },
+                ],
+              ],
+            },
+          ],
+          newlyRecoveredText: [
+            "Header A",
+            "Header B",
+            "Header C",
+            "10",
+            "20",
+            "30",
+            "Header A",
+            "Header B",
+            "Header C",
+            "Table footnote",
+          ],
+        }),
+      },
+    ],
+  });
+  expect(structured.suppressedDuplicateTextCount).toBe(6);
+  const aiTexts = structured.document
+    .ingestion!.segmentEvidence.filter((e) => e.origin === "ai" && e.kind === "text")
+    .map((e) => (e.kind === "text" ? e.recoveredText : ""));
+  expect(aiTexts).toEqual(["Header A", "Header B", "Header C", "Table footnote"]);
+});
+
+it("keeps real repeats across two columns, disjoint crops, tables, code, and lists", () => {
+  // 1. Both occurrences in native (wrapped in col 1, single line in col 2).
+  const bothNative = readPage(
+    ["Record the", "temperature.", "Record the temperature."],
+    { newlyRecoveredText: ["Record the temperature.", "Record the temperature."] },
+    "digital",
+    [],
+    [
+      { x0: 0.1, x1: 0.3, y0: 0.2, y1: 0.22 },
+      { x0: 0.1, x1: 0.3, y0: 0.23, y1: 0.25 },
+      { x0: 0.6, x1: 0.9, y0: 0.2, y1: 0.22 },
+    ],
+  );
+  expect(bothNative.result.suppressedDuplicateTextCount).toBe(1);
+  expect(bothNative.text.split("\n")).toEqual([
+    "Record the",
+    "temperature.",
+    "Record the temperature.",
+  ]);
+  expect(bothNative.understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  // 2. One wrapped occurrence in native, second identical occurrence only in raster image.
+  const oneNativeOneRaster = readPage(
+    ["Record the", "temperature.", "Closing line"],
+    {
+      newlyRecoveredText: [
+        "Record the temperature.",
+        "Middle diagram label",
+        "Record the temperature.",
+        "Closing line",
+      ],
+    },
+    "digital",
+    [],
+    [
+      { x0: 0.1, x1: 0.3, y0: 0.2, y1: 0.22 },
+      { x0: 0.1, x1: 0.3, y0: 0.23, y1: 0.25 },
+      { x0: 0.1, x1: 0.3, y0: 0.5, y1: 0.52 },
+    ],
+  );
+  expect(oneNativeOneRaster.result.suppressedDuplicateTextCount).toBe(1);
+  expect(checkOutputs(oneNativeOneRaster.document, "temperature").split("\n")).toEqual([
+    "Record the",
+    "temperature.",
+    "Middle diagram label",
+    "Record the temperature.",
+    "Closing line",
+  ]);
+  expect(oneNativeOneRaster.understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  // 3. Disjoint crop in column 2 does not suppress against column 1 native wrapped paragraph.
+  const disjointCrop = readPage(
+    ["Record the", "temperature."],
+    { newlyRecoveredText: ["Record the temperature."] },
+    "digital",
+    [],
+    [
+      { x0: 0.1, x1: 0.3, y0: 0.2, y1: 0.22 },
+      { x0: 0.1, x1: 0.3, y0: 0.23, y1: 0.25 },
+    ],
+    { x0: 0.6, x1: 0.9, y0: 0.18, y1: 0.3 },
+  );
+  expect(disjointCrop.result.suppressedDuplicateTextCount).toBe(0);
+  expect(checkOutputs(disjointCrop.document, "temperature").split("\n")).toEqual([
+    "Record the",
+    "temperature.",
+    "Record the temperature.",
+  ]);
+
+  // 4. Repeated table row cells: one native row + second identical row only in image.
+  const repeatedTableRow = readPage(
+    ["Pass Fail"],
+    { newlyRecoveredText: ["Pass", "Fail", "Pass", "Fail"] },
+    "digital",
+  );
+  expect(repeatedTableRow.result.suppressedDuplicateTextCount).toBe(2);
+  expect(checkOutputs(repeatedTableRow.document, "Pass").split("\n")).toEqual([
+    "Pass Fail",
+    "Pass",
+    "Fail",
+  ]);
+
+  // 5. Repeated code lines and list entries stay duplicated.
+  const repeatedCode = readPage(
+    ["if (ready) {", "return 0; }", "return 0;"],
+    {
+      newlyRecoveredText: ["if (ready) { return 0; }", "if (ready) { return 0; }", "return 0;"],
+    },
+    "digital",
+  );
+  expect(repeatedCode.result.suppressedDuplicateTextCount).toBe(1);
+  expect(checkOutputs(repeatedCode.document, "ready").split("\n")).toEqual([
+    "if (ready) {",
+    "return 0; }",
+    "if (ready) { return 0; }",
+    "return 0;",
+  ]);
+
+  const repeatedList = readPage(
+    ["- Reset the gauge", "before each trial", "- Inspect seal", "- Inspect seal"],
+    {
+      newlyRecoveredText: [
+        "- Reset the gauge before each trial",
+        "- Reset the gauge before each trial",
+        "- Inspect seal",
+        "- Inspect seal",
+      ],
+    },
+    "digital",
+  );
+  expect(repeatedList.result.suppressedDuplicateTextCount).toBe(1);
+  expect(checkOutputs(repeatedList.document, "gauge").split("\n")).toEqual([
+    "- Reset the gauge",
+    "before each trial",
+    "- Reset the gauge before each trial",
+    "- Inspect seal",
+    "- Inspect seal",
+  ]);
+});
+
+it("does not join native lines across columns or large vertical gaps", () => {
+  const acrossColumns = readPage(
+    ["Record the", "temperature.", "Rinse the probe."],
+    { newlyRecoveredText: ["Record the temperature.", "Rinse the probe."] },
+    "digital",
+    [],
+    [
+      { x0: 0.1, x1: 0.3, y0: 0.2, y1: 0.22 },
+      { x0: 0.6, x1: 0.8, y0: 0.23, y1: 0.25 },
+      { x0: 0.1, x1: 0.3, y0: 0.3, y1: 0.32 },
+    ],
+  );
+  expect(acrossColumns.result.suppressedDuplicateTextCount).toBe(0);
+  expect(acrossColumns.understanding.readiness.reasons).toMatchObject([{ code: "order" }]);
+
+  const acrossVerticalGap = readPage(
+    ["Record the", "temperature."],
+    { newlyRecoveredText: ["Record the temperature."] },
+    "digital",
+    [],
+    [
+      { x0: 0.1, x1: 0.3, y0: 0.1, y1: 0.12 },
+      { x0: 0.1, x1: 0.3, y0: 0.45, y1: 0.47 },
+    ],
+  );
+  expect(acrossVerticalGap.result.suppressedDuplicateTextCount).toBe(0);
+  expect(acrossVerticalGap.text).toContain("Record the temperature.");
+});
+
+it.each([
+  paragraph.replace("length", "width"),
+  paragraph.replace("boat", "Boat"),
+  paragraph + " It then replies.",
+  paragraph.replace("The boat sends", "The boat always sends"),
+])("never drops text that is only similar to a wrapped paragraph: %s", (similar) => {
+  const { result, text, understanding } = readPage(
+    notes,
+    { newlyRecoveredText: [notes[0]!, similar, ...notes.slice(3)] },
+    "digital",
+  );
+  expect(result.suppressedDuplicateTextCount).toBe(0);
+  expect(text).toContain(similar);
+  expect(text).toContain(notes[1]);
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order" }]);
+});
+
+it("never drops distinct values or prefix-similar lines", () => {
+  const { result, text } = readPage(
+    ["Rate =", "5", "Step 1:", "Init"],
+    { newlyRecoveredText: ["Rate = 6", "Step 1: Init cache"] },
+    "digital",
+  );
+  expect(result.suppressedDuplicateTextCount).toBe(0);
+  expect(text).toContain("Rate = 6");
+  expect(text).toContain("Step 1: Init cache");
+});
+
+it.each([
+  ["full reading", ["Step 1", "Check valve", "Step 1", "Open gate"]],
+  ["first column label omitted", ["Check valve", "Step 1", "Open gate"]],
+  ["first column wrapped", ["Step 1 Check valve", "Step 1", "Open gate"]],
+  ["second column with recovered label", ["Step 1", "Diagram note", "Open gate"]],
+])(
+  "does not flag a correctly ordered two-column page with repeated words (%s)",
+  (_, newlyRecoveredText) => {
+    const native = ["Step 1", "Check valve", "Step 1", "Open gate"];
+    const boxes: SourceNormalizedBoundingBox[] = [
+      { x0: 0.1, x1: 0.35, y0: 0.2, y1: 0.22 },
+      { x0: 0.1, x1: 0.35, y0: 0.23, y1: 0.25 },
+      { x0: 0.6, x1: 0.85, y0: 0.2, y1: 0.22 },
+      { x0: 0.6, x1: 0.85, y0: 0.23, y1: 0.25 },
+    ];
+    const { document, understanding } = readPage(
+      native,
+      { newlyRecoveredText: [...newlyRecoveredText] },
+      "digital",
+      [],
+      boxes,
+    );
+    expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+    if (newlyRecoveredText.includes("Diagram note")) {
+      expect(checkOutputs(document, "Diagram note").split("\n")).toEqual([
+        "Step 1",
+        "Check valve",
+        "Step 1",
+        "Diagram note",
+        "Open gate",
+      ]);
+    }
+  },
+);
+
+it.each([
+  ["before", ["Measure the distance.", "Start motor", "Add fuel"]],
+  ["around", ["Start motor", "Measure the distance.", "Add fuel"]],
+  ["without", ["Start motor", "Add fuel"]],
+])("flags lines read in another order %s a wrapped paragraph", (_, newlyRecoveredText) => {
+  const native = ["Measure the", "distance.", "Add fuel", "Start motor"];
+  const { document, understanding } = readPage(native, { newlyRecoveredText }, "digital");
+  expect(checkOutputs(document, "Measure").split("\n")).toEqual(native);
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "gap" }]);
+});
+
+it("still flags a page when the reading puts a wrapped paragraph elsewhere", () => {
+  const { document, understanding } = readPage(
+    notes,
+    { newlyRecoveredText: [notes[0]!, notes[3]!, paragraph, notes[4]!] },
+    "digital",
+  );
+  expect(checkOutputs(document, "boat").split("\n")).toEqual(notes);
+  expect(understanding.readiness).toEqual({
+    state: "needs-check",
+    reasons: [
+      {
+        code: "order",
+        severity: "gap",
+        message: "Some text may be out of order. Check the reading order.",
+        location: { unit: "page", numbers: [1] },
+      },
+    ],
+  });
+});
+
+it("flags a real reversal on a two-column page with repeated words", () => {
+  const native = ["Step 1", "Check valve", "Step 1", "Open gate"];
+  const { understanding } = readPage(
+    native,
+    { newlyRecoveredText: ["Step 1", "Open gate", "Step 1", "Check valve"] },
+    "digital",
+  );
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "gap" }]);
+});
+
+it.each([
+  ["dropped periods", ["Add fuel.", "Start motor."], ["Start motor", "Add fuel"]],
+  [
+    "quotes and dashes",
+    ["(1) Check the pilot's log — first.", "(2) Close the dock gate."],
+    ["2. Close the dock gate", "1. Check the pilot’s log - first"],
+  ],
+  [
+    "wrapped paragraph with punctuation change",
+    ["Measure the", "distance.", "Add fuel:", "Start motor!"],
+    ["Start motor", "Measure the distance", "Add fuel"],
+  ],
+])(
+  "flags a real reading-order reversal even when only punctuation differs (%s)",
+  (_, native, ai) => {
+    const { understanding } = readPage(native, { newlyRecoveredText: ai }, "digital");
+    expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "gap" }]);
+  },
+);
+
+const box = (x0: number, x1: number, y0: number): SourceNormalizedBoundingBox => ({
+  x0,
+  x1,
+  y0,
+  y1: y0 + 0.02,
+});
+
+it.each([
+  [["Pass Fail"], ["Pass Fail", "Pass", "Fail"], ["Pass Fail", "Pass", "Fail"]],
+  [["Pass Fail"], ["Pass", "Fail", "Pass Fail"], ["Pass Fail", "Pass", "Fail"]],
+  [["Pass Fail"], ["PASS FAIL", "Pass", "Fail"], ["Pass Fail", "Pass", "Fail"]],
+  [
+    ["Results", "Pass Fail"],
+    ["Pass Fail", "Results", "Pass", "Fail"],
+    ["Results", "Pass Fail", "Pass", "Fail"],
+  ],
+  [
+    ["Record the", "temperature."],
+    ["Record the temperature.", "Record the", "temperature."],
+    ["Record the", "temperature.", "Record the temperature."],
+  ],
+])("keeps the second occurrence when %j is read as %j", (native, newlyRecoveredText, expected) => {
+  const { result, text } = readPage(native, { newlyRecoveredText }, "digital");
+  expect(result.suppressedDuplicateTextCount).toBe(0);
+  expect(text.split("\n").sort()).toEqual([...expected].sort());
+});
+
+it("still suppresses a split echo when the page prints both occurrences", () => {
+  const { result, text } = readPage(
+    ["Pass Fail", "Pass Fail"],
+    { newlyRecoveredText: ["Pass Fail", "Pass", "Fail"] },
+    "digital",
+  );
+  expect(result.suppressedDuplicateTextCount).toBe(2);
+  expect(text.split("\n")).toEqual(["Pass Fail", "Pass Fail"]);
+});
+
+it.each([
+  ["header", ["Pass", "Fail"], [["1", "2"]], ["Pass Fail", "Pass", "Fail"], ["Pass", "Fail"]],
+  ["data row", ["1", "2"], [["Pass", "Fail"]], ["Pass Fail", "Pass", "Fail"], ["Pass", "Fail"]],
+  ["two equal rows", ["Pass", "Fail"], [["Pass", "Fail"]], ["Pass Fail", "Pass", "Fail"], []],
+])(
+  "lets each structured table row suppress one echo at most (%s)",
+  (_, headers, rows, newlyRecoveredText, expected) => {
+    const { document } = readPage([], {
+      tables: [
+        {
+          caption: null,
+          headers,
+          rows: rows.map((row) =>
+            row.map((displayText) => ({ displayText, status: "present" as const })),
+          ),
+        },
+      ],
+      newlyRecoveredText,
+    });
+    expect(
+      document.ingestion!.segmentEvidence.flatMap((e) =>
+        e.origin === "ai" && e.kind === "text" ? [e.recoveredText] : [],
+      ),
+    ).toEqual(expected);
+  },
+);
+
+it("does not join lines from columns that graze each other", () => {
+  const native = ["Record the", "temperature."];
+  const reading = { newlyRecoveredText: ["Record the temperature."] };
+  const grazing = readPage(
+    native,
+    reading,
+    "digital",
+    [],
+    [box(0.1, 0.502, 0.2), box(0.5, 0.9, 0.23)],
+  );
+  expect(grazing.result.suppressedDuplicateTextCount).toBe(0);
+  expect(grazing.text.split("\n")).toContain("Record the temperature.");
+
+  // A short last line still belongs to the column above it.
+  const wrapped = readPage(
+    native,
+    reading,
+    "digital",
+    [],
+    [box(0.1, 0.502, 0.2), box(0.1, 0.16, 0.23)],
+  );
+  expect(wrapped.result.suppressedDuplicateTextCount).toBe(1);
+});
+
+it("does not flag an ordered page when the other column holds a wrapped copy of a line", () => {
+  const native = ["Check valve and seal", "Open hatch", "Check", "valve", "and", "seal"];
+  const { document, understanding } = readPage(
+    native,
+    { newlyRecoveredText: ["Check valve and seal", "Open hatch"] },
+    "digital",
+    [],
+    [
+      box(0.1, 0.4, 0.2),
+      box(0.1, 0.4, 0.23),
+      box(0.6, 0.8, 0.2),
+      box(0.6, 0.8, 0.23),
+      box(0.6, 0.8, 0.26),
+      box(0.6, 0.8, 0.29),
+    ],
+  );
+  expect(checkOutputs(document, "hatch").split("\n")).toEqual(native);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+});
+
+it.each(["", " ", "\t\n"])("ignores blank entry %j when placing and ordering lines", (blank) => {
+  const anchored = readPage(
+    ["Pass Fail"],
+    { newlyRecoveredText: ["Chart label", "Pass", blank, "Fail"] },
+    "digital",
+  );
+  expect(anchored.result.suppressedDuplicateTextCount).toBe(2);
+  expect(anchored.text.split("\n")).toEqual(["Chart label", "Pass Fail"]);
+  expect(anchored.understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  const reversed = readPage(
+    ["Pass Fail", "Closing line"],
+    { newlyRecoveredText: ["Closing line", "Pass", blank, "Fail"] },
+    "digital",
+  );
+  expect(reversed.text.split("\n")).toEqual(["Pass Fail", "Closing line"]);
+  expect(reversed.understanding.readiness.reasons).toMatchObject([
+    { code: "order", severity: "gap" },
+  ]);
+});
+
+it("flags a reversal when only digit grouping differs and never drops the variant", () => {
+  const native = ["Add 1,000", "litres of water.", "Start motor."];
+  const reversed = readPage(
+    native,
+    { newlyRecoveredText: ["Start motor", "Add 1000 litres of water"] },
+    "digital",
+  );
+  expect(reversed.understanding.readiness.reasons).toMatchObject([
+    { code: "order", severity: "gap" },
+  ]);
+
+  const strict = readPage(
+    native.slice(0, 2),
+    { newlyRecoveredText: ["Add 1000 litres of water."] },
+    "digital",
+  );
+  expect(strict.result.suppressedDuplicateTextCount).toBe(0);
+  expect(strict.text).toContain("Add 1000 litres of water.");
+});
+
+function readRepetitivePage(native: string[], lines: string[], readings: number) {
+  const { doc, jobId } = buildNativeMixedDoc();
+  const provenance = makePageProvenance(1);
+  doc.segments = native.map((text) => ({
+    id: randomUUID(),
+    text,
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  }));
+  doc.ingestion!.segmentEvidence = doc.segments.map(({ id }) => ({
+    kind: "text",
+    origin: "native",
+    segmentId: id,
+    provenance,
+  }));
+  const template = doc.ingestion!.unresolvedVisuals[0]!;
+  const targets = Array.from({ length: readings }, (_, i): VerifiedVisualTargetDescriptor => {
+    const regionId = "crop-" + i;
+    const expectedProvenance = makeRegionProvenance(1, regionId, { x0: 0, y0: 0, x1: 1, y1: 1 });
+    return {
+      jobId,
+      prospectiveSourceId: doc.id,
+      unresolvedVisualId: randomUUID(),
+      regionId,
+      visualAsset: makeVisualAsset(expectedProvenance),
+      expectedProvenance,
+    };
+  });
+  doc.ingestion!.visualAssets = targets.map((target) => target.visualAsset);
+  doc.ingestion!.unresolvedVisuals = targets.map((target) => ({
+    ...template,
+    id: target.unresolvedVisualId,
+    provenance: target.expectedProvenance,
+    visualAssetIds: [target.visualAsset.id],
+  }));
+  const input = {
+    nativeDocument: doc,
+    pdfPages: digitalPage,
+    jobId,
+    targetResults: targets.map((target) => ({
+      kind: "observation" as const,
+      target,
+      provenance: makeVisionProvenance(target),
+      observation: makeBaseObservation(target.regionId, { newlyRecoveredText: lines }),
+    })),
+  };
+  const started = performance.now();
+  const { document } = normalizeHybridPdfDocument(input);
+  return { document, elapsed: performance.now() - started };
+}
+
+it("keeps alignment bounded when a page repeats one line hundreds of times", () => {
+  const native = Array.from({ length: 400 }, () => "A");
+  // Compare with the same volume of text that never aligns, so slow machines do not fail this.
+  const overhead = (line: string, unrelated: string, readings: number) => {
+    const [cost, baseline] = [line, unrelated].map((text) =>
+      Math.min(
+        ...[1, 2, 3].map(
+          () =>
+            readRepetitivePage(
+              native,
+              Array.from({ length: 50 }, () => text),
+              readings,
+            ).elapsed,
+        ),
+      ),
+    );
+    return cost! - baseline!;
+  };
+  expect(overhead("A", "B", 40)).toBeLessThan(150);
+  // Every native start nearly matches a long line that fails only on its last word.
+  const nearMiss = "A ".repeat(50) + "B";
+  expect(overhead(nearMiss, "B" + nearMiss, 4)).toBeLessThan(1000);
+});
+
+it("keeps order checks accurate on a page too repetitive to compare exhaustively", () => {
+  const zeros = Array.from({ length: 60 }, () => "0");
+  const ordered = ["Trial one", ...zeros, "Trial two", ...zeros, "Closing line"];
+  const complete = readPage(ordered, { newlyRecoveredText: ordered }, "digital");
+  expect(complete.understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  // Omitting zeros from the first block must not pull later zeros out of order.
+  const partial = readPage(
+    ordered,
+    { newlyRecoveredText: ["Trial one", ...zeros.slice(5), "Trial two", ...zeros, "Closing line"] },
+    "digital",
+  );
+  expect(partial.understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  const reversed = readPage(
+    ordered,
+    { newlyRecoveredText: ["Trial two", ...zeros, "Trial one", ...zeros, "Closing line"] },
+    "digital",
+  );
+  expect(reversed.understanding.readiness.reasons).toMatchObject([
+    { code: "order", severity: "gap" },
+  ]);
+});
+
+it("does not suppress AI recovery against native OCR that will be discarded on a marked scan", () => {
+  const { result, document, understanding } = readPage(
+    ["The boat sends its length to the", "pilot, who checks the dock list."],
+    {
+      handwrittenText: ["Student margin note"],
+      newlyRecoveredText: [paragraph],
+    },
+    "scan",
+  );
+  expect(result.suppressedDuplicateTextCount).toBe(0);
+  expect(checkOutputs(document, "boat", ["margin"]).split("\n")).toEqual([paragraph]);
+  expect(understanding.readiness).toMatchObject({
+    state: "ready",
+    reasons: [{ code: "handwriting", severity: "note" }],
+  });
+});
 
 it("asks for the order of a page to be checked when recovered text has no clear place", () => {
   const { understanding } = readPage(notes, {

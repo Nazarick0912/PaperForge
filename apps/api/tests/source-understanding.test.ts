@@ -767,3 +767,48 @@ it("scopes ranking to selected owned sources on claim and keeps FTS in sync on e
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("preserves already-saved builder_version 8 overviews and passage citations across startup migration", () => {
+  using db = new DatabaseSync(":memory:");
+  applyCanonicalUpTo(db, 16);
+  const saved = pdf(["Harbour pilots", "The boat sends its length to the", "pilot, who checks."]);
+  db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(
+    saved.id,
+    JSON.stringify(saved),
+  );
+  migrate(db);
+  const customOverview = JSON.stringify({
+    origin: "ai",
+    summary: "Custom saved AI overview that must stay intact.",
+    sections: [
+      {
+        title: "Harbour pilots",
+        characterCount: 60,
+        keyConcepts: ["harbour", "pilots"],
+        segmentIds: saved.segments.map((s) => s.id),
+        location: { unit: "page", from: 1, to: 1 },
+      },
+    ],
+  });
+  db.prepare("UPDATE source_understanding SET overview=? WHERE source_id=?").run(
+    customOverview,
+    saved.id,
+  );
+  const beforePassages = db
+    .prepare("SELECT ordinal, body, provenance FROM source_passages WHERE source_id=?")
+    .all(saved.id);
+  migrate(db);
+  expect(
+    db
+      .prepare("SELECT builder_version, overview FROM source_understanding WHERE source_id=?")
+      .get(saved.id),
+  ).toEqual({
+    builder_version: 8,
+    overview: customOverview,
+  });
+  expect(
+    db
+      .prepare("SELECT ordinal, body, provenance FROM source_passages WHERE source_id=?")
+      .all(saved.id),
+  ).toEqual(beforePassages);
+});
