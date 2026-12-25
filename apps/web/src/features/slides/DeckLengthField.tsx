@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { Minus, Plus } from "lucide-react";
-import { MAX_DECK_SLIDES } from "@paperforge/shared";
+import { MAX_DECK_SLIDES, MAX_SLIDES_PER_REQUEST } from "@paperforge/shared";
 import { IconButton } from "../../components/studio";
 
 export const LECTURE_LENGTH_PRESETS = [
@@ -11,12 +11,21 @@ export const LECTURE_LENGTH_PRESETS = [
   { slides: 60, label: "Workshop" },
 ] as const;
 
+export const SHORT_LENGTH_PRESETS = [
+  { slides: 6, label: "Summary" },
+  { slides: 8, label: "Short topic" },
+  { slides: 10, label: "Briefing" },
+  { slides: 12, label: "Short lecture" },
+] as const;
+
 type DeckLengthFieldProps = {
   automatic: boolean;
   onAutomaticChange: (automatic: boolean) => void;
   slideCount: number;
   onSlideCountChange: (count: number) => void;
   max?: number;
+  limitNote?: string;
+  automaticNote?: string;
   disabled?: boolean;
 };
 
@@ -37,6 +46,8 @@ export function DeckLengthField({
   slideCount,
   onSlideCountChange,
   max = MAX_DECK_SLIDES,
+  limitNote,
+  automaticNote,
   disabled = false,
 }: DeckLengthFieldProps) {
   const headingId = useId();
@@ -48,19 +59,32 @@ export function DeckLengthField({
   const hintId = useId();
   const radioGroupRef = useRef<HTMLDivElement>(null);
 
-  const safeCount = Number.isFinite(slideCount) ? clampSlideCount(slideCount, max) : 1;
+  const displayedCount = Number.isFinite(slideCount) ? Math.max(1, Math.round(slideCount)) : 1;
   const [draft, setDraft] = useState<{ raw: string; committed: number } | null>(null);
-  const activeDraft = draft && draft.committed === safeCount ? draft : null;
-  const inputValue = activeDraft ? activeDraft.raw : String(safeCount);
+  const activeDraft = draft && draft.committed === displayedCount ? draft : null;
+  const inputValue = activeDraft ? activeDraft.raw : String(displayedCount);
   const parsedDraft = activeDraft ? parseDraft(activeDraft.raw) : undefined;
-  const outOfRange =
+  const savedOverLimit = !activeDraft && displayedCount > max;
+  const draftOutOfRange =
     parsedDraft !== undefined && (parsedDraft < 1 || parsedDraft > max)
       ? parsedDraft > max
         ? `Maximum is ${max} slides. This will use ${max}.`
         : "Minimum is 1 slide. This will use 1."
       : undefined;
+  const draftNonInteger =
+    !draftOutOfRange && parsedDraft !== undefined && !Number.isInteger(parsedDraft)
+      ? `Enter a whole number. This will use ${clampSlideCount(parsedDraft, max)}.`
+      : undefined;
+  const warning =
+    draftOutOfRange ??
+    draftNonInteger ??
+    (savedOverLimit
+      ? `Saved count is ${displayedCount} slides, above the ${max}-slide limit. Lower it to ${max} or fewer, or switch to Automatic.`
+      : undefined);
 
-  const presets = LECTURE_LENGTH_PRESETS.filter((preset) => preset.slides <= max);
+  const presets = (
+    max <= MAX_SLIDES_PER_REQUEST ? SHORT_LENGTH_PRESETS : LECTURE_LENGTH_PRESETS
+  ).filter((preset) => preset.slides <= max);
 
   function selectMode(nextAutomatic: boolean) {
     setDraft(null);
@@ -103,6 +127,7 @@ export function DeckLengthField({
         aria-labelledby={headingId}
         className="grid grid-cols-2 gap-2.5"
         onKeyDown={(e) => {
+          if (e.altKey || e.ctrlKey || e.metaKey) return;
           const buttons = Array.from(
             radioGroupRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]:enabled') ??
               [],
@@ -167,7 +192,7 @@ export function DeckLengthField({
 
       {automatic ? (
         <p className="text-[13px] text-ed-ink-2">
-          Matches your material; you can add or remove slides in the outline.
+          {automaticNote ?? "Matches your material; you can add or remove slides in the outline."}
         </p>
       ) : (
         <div className="space-y-3.5 rounded-ed-control border border-ed-line bg-ed-surface p-3.5">
@@ -178,9 +203,10 @@ export function DeckLengthField({
               </label>
               <p
                 id={hintId}
-                className={`text-[13px] ${outOfRange ? "text-ed-warn" : "text-ed-ink-3"}`}
+                aria-live="polite"
+                className={`text-[13px] ${warning ? "text-ed-warn" : "text-ed-ink-3"}`}
               >
-                {outOfRange ?? `Sets an exact number of slides. Maximum ${max} slides.`}
+                {warning ?? limitNote ?? `Sets an exact number of slides. Maximum ${max} slides.`}
               </p>
             </div>
 
@@ -188,8 +214,8 @@ export function DeckLengthField({
               <IconButton
                 variant="secondary"
                 label="Decrease slide count"
-                disabled={disabled || safeCount <= 1}
-                onClick={() => commitCount(safeCount - 1)}
+                disabled={disabled || displayedCount <= 1}
+                onClick={() => commitCount(displayedCount - 1)}
               >
                 <Minus size={15} />
               </IconButton>
@@ -202,19 +228,19 @@ export function DeckLengthField({
                 step={1}
                 disabled={disabled}
                 aria-describedby={hintId}
-                aria-invalid={Boolean(outOfRange)}
+                aria-invalid={Boolean(warning)}
                 className="ed-input ed-number w-20 text-center font-medium"
                 value={inputValue}
                 onChange={(e) => {
                   const raw = e.target.value;
                   const parsed = parseDraft(raw);
                   if (parsed === undefined) {
-                    setDraft({ raw, committed: safeCount });
+                    setDraft({ raw, committed: displayedCount });
                     return;
                   }
                   const clamped = clampSlideCount(parsed, max);
                   setDraft({ raw, committed: clamped });
-                  if (clamped !== safeCount) onSlideCountChange(clamped);
+                  if (clamped !== displayedCount) onSlideCountChange(clamped);
                 }}
                 onBlur={() => setDraft(null)}
                 onKeyDown={(e) => {
@@ -227,12 +253,14 @@ export function DeckLengthField({
               <IconButton
                 variant="secondary"
                 label="Increase slide count"
-                disabled={disabled || safeCount >= max}
-                onClick={() => commitCount(safeCount + 1)}
+                disabled={disabled || displayedCount >= max}
+                onClick={() => commitCount(displayedCount + 1)}
               >
                 <Plus size={15} />
               </IconButton>
-              <span className="text-sm text-ed-ink-2">{safeCount === 1 ? "slide" : "slides"}</span>
+              <span className="text-sm text-ed-ink-2">
+                {displayedCount === 1 ? "slide" : "slides"}
+              </span>
             </div>
           </div>
 
@@ -245,7 +273,7 @@ export function DeckLengthField({
                 className="flex flex-wrap gap-2"
               >
                 {presets.map((preset) => {
-                  const active = safeCount === preset.slides;
+                  const active = displayedCount === preset.slides;
                   return (
                     <button
                       key={preset.slides}

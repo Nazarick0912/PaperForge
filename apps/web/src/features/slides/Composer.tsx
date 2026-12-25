@@ -5,6 +5,7 @@ import { readinessReason } from "../../components/studio/sourceStatus";
 import { useLocation, useNavigate } from "react-router";
 import {
   MAX_DECK_SLIDES,
+  MAX_SLIDES_PER_REQUEST,
   SlideDeckSchema,
   SlideOutlineSchema,
   SlideThemeIdSchema,
@@ -113,6 +114,8 @@ export function SlidesComposer() {
     return () => controller.abort();
   }, []);
   const gemini = provider === "funded" || provider === "free-tier" ? provider : undefined;
+  const funded = provider === "funded";
+  const maxSlides = funded ? MAX_SLIDES_PER_REQUEST : MAX_DECK_SLIDES;
   const [requested, setCount] = useEntryState("requestedCount", 8);
   const [savedAudience, setAudience] = useEntryState("audience", audiences[0]!);
   const audience = fourthYear(savedAudience);
@@ -202,9 +205,13 @@ export function SlidesComposer() {
           ? details.scope.problem
           : !title.trim()
             ? "Enter a title."
-            : active && !SlideOutlineSchema.safeParse(active).success
-              ? "Check the section and slide titles, summaries and visual descriptions."
-              : "";
+            : !active && !automatic && requested > maxSlides
+              ? funded
+                ? `Funded generation supports up to ${maxSlides} slides. Lower the slide count or switch to Automatic.`
+                : `A deck can have up to ${maxSlides} slides. Lower the slide count or switch to Automatic.`
+              : active && !SlideOutlineSchema.safeParse(active).success
+                ? "Check the section and slide titles, summaries and visual descriptions."
+                : "";
   const close = () => setStep(undefined);
   return (
     <>
@@ -357,7 +364,17 @@ export function SlidesComposer() {
                 onAutomaticChange={setAutomatic}
                 slideCount={requested}
                 onSlideCountChange={setCount}
-                max={MAX_DECK_SLIDES}
+                max={maxSlides}
+                limitNote={
+                  funded
+                    ? `Sets an exact number of slides. Funded generation supports up to ${MAX_SLIDES_PER_REQUEST} slides.`
+                    : undefined
+                }
+                automaticNote={
+                  funded
+                    ? `Matches your material, up to ${MAX_SLIDES_PER_REQUEST} slides for funded generation; you can adjust the outline afterwards.`
+                    : undefined
+                }
                 disabled={!!step}
               />
               <Select
