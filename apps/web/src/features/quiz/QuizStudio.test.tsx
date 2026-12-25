@@ -598,7 +598,7 @@ it("preserves prompt and explanation through a type change, reorders a choice, a
   expect(first.queryByText("Analyze")).toBeNull();
   click("Redo");
   expect(first.getByText("Hard")).toBeVisible();
-  expect(first.getByText("Analyze")).toBeVisible();
+  expect(first.queryByText("Analyze")).toBeNull();
   click("Save");
   await waitFor(() =>
     expect(draft.questions[0]).toMatchObject({
@@ -796,15 +796,16 @@ it("keeps a failed rewrite visible but drops retry after editing the question", 
   expect(question().getByRole("button", { name: "Rewrite" })).toBeEnabled();
 });
 
-it("places Sources and Rewrite together and shows labels under the quiz marks", async () => {
+it("places Sources and Rewrite together and shows only difficulty under the quiz marks", async () => {
   draft.questions[0] = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
-  draft.questions[1] = { ...exact, sourceReferences: [] };
+  draft.questions[1] = { ...exact, cognitiveLevel: "understand", sourceReferences: [] };
   await editor();
   const first = question();
   const marks = first.getByRole("textbox", { name: "Marks" });
   const score = within(marks.closest("label")!.parentElement!);
   expect(score.getByText("Medium")).toBeVisible();
-  expect(score.getByText("Apply")).toBeVisible();
+  expect(score.queryByText("Apply")).toBeNull();
+  expect(score.queryByText(/Cognitive level/)).toBeNull();
   expect(first.queryByRole("button", { name: /medium|apply/i })).toBeNull();
   const rewrite = first.getByRole("button", { name: "Rewrite" });
   expect(
@@ -814,10 +815,10 @@ it("places Sources and Rewrite together and shows labels under the quiz marks", 
   const second = question(2);
   expect(second.getByRole("button", { name: "Rewrite" })).toBeEnabled();
   expect(second.queryByRole("button", { name: /Sources/ })).toBeNull();
-  expect(second.queryByText(/Difficulty:|Cognitive level:/)).toBeNull();
+  expect(second.queryByText(/Difficulty:|Cognitive level:|Understand/)).toBeNull();
 });
 
-it("shows quiz labels and sources for the selected rewrite version", async () => {
+it("shows quiz difficulty and sources for the selected rewrite version without dropping cognitive level", async () => {
   const original = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
   draft.questions[0] = QuizAssessmentSchema.shape.questions.element.parse(original);
   const suggestedSource = crypto.randomUUID();
@@ -853,23 +854,66 @@ it("shows quiz labels and sources for the selected rewrite version", async () =>
   await editor();
   fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
   click("Make it harder + Hard");
-  await screen.findByRole("button", { name: "Keep" });
+  const keep = await screen.findByRole("button", { name: "Keep" });
   const visibleLayer = () =>
     within(question().getByRole("textbox", { name: "Marks" }).closest(".ed-review-layer")!);
   expect(visibleLayer().getByText("Medium → Hard")).toBeVisible();
-  expect(visibleLayer().getByText("Apply")).toBeVisible();
+  expect(visibleLayer().queryByText("Apply")).toBeNull();
+  expect(within(keep.closest(".ed-item-pill")!).queryByText(/Cognitive level/)).toBeNull();
   fireEvent.click(question().getByRole("button", { name: "Sources (1)" }));
   expect(await screen.findByText("route-comparison.pdf")).toBeVisible();
   fireEvent.keyDown(screen.getByRole("dialog", { name: "Sources" }), { key: "Escape" });
   fireEvent.click(screen.getByRole("radio", { name: "Original" }));
   expect(visibleLayer().getByText("Medium")).toBeVisible();
-  expect(visibleLayer().getByText("Apply")).toBeVisible();
+  expect(visibleLayer().queryByText("Apply")).toBeNull();
   expect(visibleLayer().queryByText(/→/)).toBeNull();
   fireEvent.click(question().getByRole("button", { name: "Sources (1)" }));
   const sources = within(screen.getByRole("dialog", { name: "Sources" }));
   expect(await sources.findByText("Page 9")).toBeVisible();
   expect(sources.getByText("Route planning notes")).toBeVisible();
   expect(sources.queryByText("route-comparison.pdf")).toBeNull();
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "Sources" }), { key: "Escape" });
+  click("Keep");
+  await waitFor(() =>
+    expect(draft.questions[0]).toMatchObject({ difficulty: "hard", cognitiveLevel: "apply" }),
+  );
+});
+
+it("mentions cognitive-level changes in quiz review controls when no difficulty is set", async () => {
+  const original = QuizAssessmentSchema.shape.questions.element.parse({
+    ...mcq,
+    difficulty: undefined,
+    cognitiveLevel: undefined,
+  });
+  draft.questions[0] = original;
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === rewriteUrl) {
+      return Response.json({
+        questionId,
+        originalQuestion: original,
+        proposedQuestion: { ...original, cognitiveLevel: "apply" },
+        provider: "mock",
+        modelId: "mock",
+      });
+    }
+    return fallback(url, init);
+  });
+  await editor();
+  const marksScore = () =>
+    within(question().getByRole("textbox", { name: "Marks" }).closest("label")!.parentElement!);
+  expect(marksScore().queryByText(/Difficulty:|Cognitive level:|Apply/)).toBeNull();
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  input("Cognitive level", "apply");
+  click("Rewrite to match Apply");
+  const keep = await screen.findByRole("button", { name: "Keep" });
+  const reviewBar = within(keep.closest(".ed-item-pill")!);
+  expect(reviewBar.getByText("Cognitive level: Any → Apply")).toBeVisible();
+  expect(reviewBar.getByText("Cognitive level: Any to Apply")).toBeInTheDocument();
+  expect(marksScore().queryByText(/Difficulty:|Cognitive level:|Apply|→/)).toBeNull();
+  click("Keep");
+  await waitFor(() => expect(draft.questions[0]?.cognitiveLevel).toBe("apply"));
+  expect(draft.questions[0]?.difficulty).toBeUndefined();
 });
 
 it("fetches source locations on demand and saves before offering a rewrite to keep or revert", async () => {
@@ -1006,7 +1050,7 @@ it("tries the unsaved draft with case and whitespace matching and excludes model
   draft.questions[0] = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
   await editor();
   expect(question().getByText("Medium")).toBeVisible();
-  expect(question().getByText("Apply")).toBeVisible();
+  expect(question().queryByText("Apply")).toBeNull();
   fireEvent.click(question(2).getByRole("checkbox", { name: "Trim whitespace" }));
   click("Try quiz");
   expect(await screen.findByText("Lecturer preview")).toBeVisible();

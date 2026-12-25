@@ -1614,17 +1614,20 @@ it("keeps the wrapping exam title to one line of text", async () => {
   expect(title).not.toHaveFocus();
 });
 
-it("places Sources and Rewrite together and shows labels under the exam marks", async () => {
+it("places Sources and Rewrite together and shows only difficulty under the exam marks", async () => {
   open();
   const marks = await screen.findByRole("textbox", { name: "Question 1 marks" });
   const score = within(marks.closest('[data-field="score"]')!);
   expect(score.getByText("Medium")).toBeVisible();
-  expect(score.getByText("Apply")).toBeVisible();
+  expect(score.queryByText("Apply")).toBeNull();
+  expect(score.queryByText(/Cognitive level/)).toBeNull();
   expect(screen.queryByRole("button", { name: /medium|apply/i })).toBeNull();
   const rewrite = screen.getByRole("button", { name: "Rewrite" });
   expect(
     within(rewrite.closest(".ed-item-strip")!).getByRole("button", { name: "Sources (1)" }),
   ).toBeVisible();
+  fireEvent.click(rewrite);
+  expect(screen.getByLabelText("Cognitive level")).toHaveValue("apply");
 });
 
 it("uses the displayed version's sources while comparing an exam rewrite", async () => {
@@ -1681,8 +1684,13 @@ it("uses the displayed version's sources while comparing an exam rewrite", async
   expect(currentSource().queryByText("Final.pdf")).toBeNull();
 });
 
-it("offers Rewrite on an exam question without labels or sources", async () => {
-  const item = { ...q, cognitiveLevel: undefined, difficulty: undefined, sourceReferences: [] };
+it("offers Rewrite on an exam question without difficulty or sources", async () => {
+  const item = {
+    ...q,
+    cognitiveLevel: "apply" as const,
+    difficulty: undefined,
+    sourceReferences: [],
+  };
   handle = (path) =>
     path === "/assessments/" + id
       ? json({ ...exam, sections: [{ ...exam.sections[0], items: [item] }] })
@@ -1690,7 +1698,7 @@ it("offers Rewrite on an exam question without labels or sources", async () => {
   open();
   const marks = await screen.findByRole("textbox", { name: "Question 1 marks" });
   const score = within(marks.closest('[data-field="score"]')!);
-  expect(score.queryByText(/Difficulty:|Cognitive level:/)).toBeNull();
+  expect(score.queryByText(/Difficulty:|Cognitive level:|Apply/)).toBeNull();
   expect(screen.queryByRole("button", { name: /Sources/ })).toBeNull();
   expect(screen.getByRole("button", { name: "Rewrite" })).toBeEnabled();
 });
@@ -1722,7 +1730,10 @@ it("targets a level without a preset, clears Any and reveals changed marking whi
   const suggested = within(answer.closest(".ed-review-layer")!);
   expect(suggested.getByText("Medium → Hard")).toBeVisible();
   expect(suggested.getByText("Difficulty: Medium to Hard")).toBeInTheDocument();
-  expect(suggested.getByText("Apply → Any")).toBeVisible();
+  expect(suggested.queryByText(/Apply/)).toBeNull();
+  const reviewBar = within(screen.getByRole("button", { name: "Keep" }).closest(".ed-item-pill")!);
+  expect(reviewBar.getByText("Cognitive level: Apply → Any")).toBeVisible();
+  expect(reviewBar.getByText("Cognitive level: Apply to Any")).toBeInTheDocument();
   expect(body(calls("/rewrite")[0]!)).toEqual({
     instruction: "Rewrite this question to match the target level.",
     targetDifficulty: "hard",
@@ -1733,7 +1744,7 @@ it("targets a level without a preset, clears Any and reveals changed marking whi
   const original = screen.getByRole("textbox", { name: "Question 1 model answer" });
   const originalLayer = within(original.closest(".ed-review-layer")!);
   expect(originalLayer.getByText("Medium")).toBeVisible();
-  expect(originalLayer.getByText("Apply")).toBeVisible();
+  expect(originalLayer.queryByText("Apply")).toBeNull();
   expect(originalLayer.queryByText(/→/)).toBeNull();
   expect(original.closest("[inert]")).toBeNull();
   expect(original).toHaveAttribute("aria-readonly", "true");
@@ -1753,6 +1764,45 @@ it("targets a level without a preset, clears Any and reveals changed marking whi
   expect(saved.difficulty).toBe("hard");
   expect(saved.cognitiveLevel).toBeUndefined();
   expect(saved.marking.modelAnswer).toEqual(text("An edited answer"));
+});
+
+it("mentions a cognitive-level-only rewrite in the review controls and preserves it on keep", async () => {
+  const start = { ...q, difficulty: "medium" as const, cognitiveLevel: "understand" as const };
+  handle = (path) => {
+    if (path === "/assessments/" + id)
+      return json({ ...exam, sections: [{ ...exam.sections[0], items: [start] }] });
+    if (path.endsWith("/rewrite"))
+      return json({
+        questionId: q.id,
+        provider: "mock",
+        modelId: "test",
+        originalQuestion: start,
+        proposedQuestion: { ...start, cognitiveLevel: "apply" },
+      });
+    return undefined;
+  };
+  open();
+  const marks = await screen.findByRole("textbox", { name: "Question 1 marks" });
+  const score = within(marks.closest('[data-field="score"]')!);
+  expect(score.getByText("Medium")).toBeVisible();
+  expect(score.queryByText("Understand")).toBeNull();
+  click("Rewrite");
+  change("Cognitive level", "apply");
+  click("Rewrite to match Apply");
+  const keep = await screen.findByRole("button", { name: "Keep" });
+  const reviewBar = within(keep.closest(".ed-item-pill")!);
+  expect(reviewBar.getByText("Cognitive level: Understand → Apply")).toBeVisible();
+  expect(reviewBar.getByText("Cognitive level: Understand to Apply")).toBeInTheDocument();
+  const suggestedScore = within(
+    screen.getByRole("textbox", { name: "Question 1 marks" }).closest('[data-field="score"]')!,
+  );
+  expect(suggestedScore.getByText("Medium")).toBeVisible();
+  expect(suggestedScore.queryByText(/Understand|Apply|→/)).toBeNull();
+  click("Keep");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const saved = body(writes()[0]!).sections[0].items[0];
+  expect(saved.difficulty).toBe("medium");
+  expect(saved.cognitiveLevel).toBe("apply");
 });
 
 it.each(["Section A", "Question 1", "Question 1(a)"])(

@@ -78,6 +78,7 @@ type PillProps =
       onRevert: () => void;
       onKeep: () => void;
       keepDisabled?: boolean;
+      note?: ReactNode;
     }
   | { phase: "error"; message: string; onRetry?: () => void; onDismiss: () => void };
 
@@ -100,22 +101,25 @@ function actions(props: PillProps) {
     case "review":
       return (
         <>
-          <SegmentedControl<ReviewView>
-            label="Compare"
-            value={props.view}
-            onChange={props.onView}
-            options={[
-              { value: "suggested", label: "Suggested" },
-              { value: "original", label: "Original" },
-            ]}
-          />
-          <Button variant="ghost" onClick={props.onRevert}>
-            Revert
-          </Button>
-          <Button variant="primary" disabled={props.keepDisabled} onClick={props.onKeep}>
-            <Check />
-            Keep
-          </Button>
+          {props.note && <span className="ed-item-review-note">{props.note}</span>}
+          <span className="ed-item-pill-actions">
+            <SegmentedControl<ReviewView>
+              label="Compare"
+              value={props.view}
+              onChange={props.onView}
+              options={[
+                { value: "suggested", label: "Suggested" },
+                { value: "original", label: "Original" },
+              ]}
+            />
+            <Button variant="ghost" onClick={props.onRevert}>
+              Revert
+            </Button>
+            <Button variant="primary" disabled={props.keepDisabled} onClick={props.onKeep}>
+              <Check />
+              Keep
+            </Button>
+          </span>
         </>
       );
     case "error":

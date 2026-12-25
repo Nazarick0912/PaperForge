@@ -3,13 +3,31 @@ import { expect, it, vi } from "vitest";
 import { RewritePopover, type Labels } from "./RewritePopover";
 import { QuestionLabels } from "./Rewrite";
 
-it("shows a label change only when the suggestion differs", () => {
+it("shows only difficulty and its transitions under marks", () => {
   const current = { difficulty: "easy", cognitiveLevel: "understand" } as const;
   const { container, rerender } = render(<QuestionLabels current={{}} />);
   expect(container).toBeEmptyDOMElement();
+  rerender(<QuestionLabels current={{ cognitiveLevel: "understand" }} />);
+  expect(container).toBeEmptyDOMElement();
+  rerender(
+    <QuestionLabels
+      previous={{ cognitiveLevel: "understand" }}
+      current={{ cognitiveLevel: "apply" }}
+    />,
+  );
+  expect(container).toBeEmptyDOMElement();
   rerender(<QuestionLabels previous={current} current={current} />);
   expect(screen.getByText("Easy")).toBeVisible();
-  expect(screen.getByText("Understand")).toBeVisible();
+  expect(screen.queryByText("Understand")).toBeNull();
+  expect(screen.queryByText(/→/)).toBeNull();
+  rerender(
+    <QuestionLabels
+      previous={current}
+      current={{ difficulty: "easy", cognitiveLevel: "analyze" }}
+    />,
+  );
+  expect(screen.getByText("Easy")).toBeVisible();
+  expect(screen.queryByText("Analyze")).toBeNull();
   expect(screen.queryByText(/→/)).toBeNull();
   rerender(
     <QuestionLabels
@@ -18,13 +36,14 @@ it("shows a label change only when the suggestion differs", () => {
     />,
   );
   expect(screen.getByText("Easy → Hard")).toBeVisible();
-  expect(screen.getByText("Understand → Analyze")).toBeVisible();
+  expect(screen.getByText("Difficulty: Easy to Hard")).toBeInTheDocument();
+  expect(screen.queryByText(/Understand|Analyze/)).toBeNull();
   rerender(<QuestionLabels previous={current} current={{}} />);
   expect(screen.getByText("Easy → Any")).toBeVisible();
-  expect(screen.getByText("Understand → Any")).toBeVisible();
+  expect(screen.queryByText(/Understand/)).toBeNull();
   rerender(<QuestionLabels previous={{}} current={current} />);
   expect(screen.getByText("Any → Easy")).toBeVisible();
-  expect(screen.getByText("Any → Understand")).toBeVisible();
+  expect(screen.queryByText(/Understand/)).toBeNull();
 });
 
 function openQuestion(current: Labels = {}, maxLength = 2000) {
