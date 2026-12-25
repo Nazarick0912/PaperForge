@@ -58,3 +58,16 @@ it.each([
   });
   expect(labels.get(id)?.fullLabel).toBe(label);
 });
+
+it("tells apart two sections with the same printed title", () => {
+  const sections = [crypto.randomUUID(), crypto.randomUUID()].map((id) => ({
+    id,
+    title: "Section A: Stats",
+    items: [],
+  }));
+  const labels = computeDerivedLabels({ id: crypto.randomUUID(), title: "Test", sections });
+  expect(sections.map(({ id }) => labels.get(id)?.fullLabel)).toEqual([
+    "Section A: Stats",
+    "Section 2 · Section A: Stats",
+  ]);
+});

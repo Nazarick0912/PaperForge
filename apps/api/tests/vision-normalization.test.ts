@@ -5,6 +5,7 @@ import {
   SourceDocumentSchema,
   projectSourceSegmentText,
   type SourceDocument,
+  type SourceNormalizedBoundingBox,
   type SourcePdfProvenance,
   type SourceVisualAsset,
 } from "@paperforge/shared";
@@ -219,6 +220,7 @@ function readPage(
   reading: Partial<VisualExtractionPayloadV2>,
   textLayer: "digital" | "scan" | "mixed" = "scan",
   secondPage: string[] = [],
+  boxes: SourceNormalizedBoundingBox[] = [],
 ) {
   const { doc, jobId, target } = buildNativeMixedDoc();
   const provenance = makePageProvenance(1);
@@ -234,11 +236,13 @@ function readPage(
     text,
     locator: { kind: "pdf-page", pageNumber: 1 },
   }));
-  doc.ingestion!.segmentEvidence = doc.segments.map(({ id }) => ({
+  doc.ingestion!.segmentEvidence = doc.segments.map(({ id }, i) => ({
     kind: "text",
     origin: "native",
     segmentId: id,
-    provenance,
+    provenance: boxes[i]
+      ? { ...provenance, granularity: "region", regionId: "line-" + i, bounds: boxes[i] }
+      : provenance,
   }));
   for (const text of secondPage) {
     const id = randomUUID();
@@ -605,25 +609,68 @@ const notes = [
 ];
 const paragraph = "The boat sends its length to the pilot, who checks the dock list.";
 
-it("reads a wrapped paragraph once and does not question its order", () => {
+it("does not question the order of a wrapped paragraph that the reading returns whole", () => {
   const { document, understanding } = readPage(notes, {
     newlyRecoveredText: [notes[0]!, paragraph, notes[3]!, "Arrow label", notes[4]!],
   });
-  expect(checkOutputs(document, "boat").split("\n")).toEqual([
+  expect(document.segments.slice(0, 6).map((s) => s.text)).toEqual([
     ...notes.slice(0, 4),
-    "Arrow label",
+    expect.stringContaining("Arrow label"),
     notes[4],
   ]);
   expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
 });
 
-it("reads a printed table row once when its cells are read one by one", () => {
-  const row = "Slice (ms) Average wait (ms)";
-  const { document, understanding } = readPage(["Waiting times", row, "5", "22"], {
+it("does not question the order of a table row that is read cell by cell", () => {
+  const native = ["Waiting times", "Slice (ms) Average wait (ms)", "5", "22"];
+  const { document, understanding } = readPage(native, {
     newlyRecoveredText: ["Waiting times", "Slice (ms)", "Average wait (ms)", "5", "22"],
   });
-  expect(checkOutputs(document, "Waiting").split("\n")).toEqual(["Waiting times", row, "5", "22"]);
+  expect(document.segments.slice(0, 4).map((s) => s.text)).toEqual(native);
   expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+});
+
+it("keeps text that is repeated in another column", () => {
+  const native = ["Record the", "temperature.", "Record the temperature."];
+  const { text, understanding } = readPage(
+    native,
+    { newlyRecoveredText: ["Record the temperature.", "Record the temperature."] },
+    "digital",
+    [],
+    [
+      { x0: 0.1, x1: 0.3, y0: 0.2, y1: 0.22 },
+      { x0: 0.1, x1: 0.3, y0: 0.23, y1: 0.25 },
+      { x0: 0.6, x1: 0.9, y0: 0.2, y1: 0.22 },
+    ],
+  );
+  expect(text.split("\n")).toEqual(native);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+});
+
+it("does not join lines from different columns to match a reading", () => {
+  const { understanding } = readPage(
+    ["Record the", "temperature.", "Rinse the probe."],
+    { newlyRecoveredText: ["Record the temperature.", "Rinse the probe."] },
+    "digital",
+    [],
+    [
+      { x0: 0.1, x1: 0.3, y0: 0.2, y1: 0.22 },
+      { x0: 0.6, x1: 0.8, y0: 0.23, y1: 0.25 },
+      { x0: 0.1, x1: 0.3, y0: 0.3, y1: 0.32 },
+    ],
+  );
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order" }]);
+});
+
+it.each([
+  ["before", ["Measure the distance.", "Start motor", "Add fuel"]],
+  ["around", ["Start motor", "Measure the distance.", "Add fuel"]],
+  ["without", ["Start motor", "Add fuel"]],
+])("flags lines read in another order %s a wrapped paragraph", (_, newlyRecoveredText) => {
+  const native = ["Measure the", "distance.", "Add fuel", "Start motor"];
+  const { document, understanding } = readPage(native, { newlyRecoveredText });
+  expect(document.segments.slice(0, 4).map((s) => s.text)).toEqual(native);
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "gap" }]);
 });
 
 it.each([
@@ -644,7 +691,7 @@ it("still flags a page when the reading puts a wrapped paragraph elsewhere", () 
   const { document, understanding } = readPage(notes, {
     newlyRecoveredText: [notes[0]!, notes[3]!, paragraph, notes[4]!],
   });
-  expect(checkOutputs(document, "boat").split("\n")).toEqual(notes);
+  expect(document.segments.slice(0, 5).map((s) => s.text)).toEqual(notes);
   expect(understanding.readiness).toEqual({
     state: "needs-check",
     reasons: [

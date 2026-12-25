@@ -28,67 +28,12 @@ interface Line {
   numericChoice?: boolean;
 }
 
-function singleSpaced(text: string) {
-  return text.trim().replace(/\s+/gu, " ");
-}
-
 function normalized(text: string) {
-  return singleSpaced(text).toLowerCase();
+  return text.trim().replace(/\s+/gu, " ").toLowerCase();
 }
 
 function repeatKey(text: string) {
   return normalized(text).replace(/\s*[•|–-]\s*\d+$/u, "");
-}
-
-type LineAt = (offset: number) => string | undefined;
-
-/**
- * Counts how many lines from each start hold exactly the same words. A printed paragraph arrives
- * line by line, but an image reading returns it whole. A table row can arrive the other way round.
- */
-export function matchingRun(a: LineAt, b: LineAt) {
-  let i = 0;
-  let j = 0;
-  let left = a(i++);
-  let right = b(j++);
-  while (left && right && left !== right) {
-    if (right.startsWith(left + " ")) {
-      const next = a(i++);
-      left = next && left + " " + next;
-    } else if (left.startsWith(right + " ")) {
-      const next = b(j++);
-      right = next && right + " " + next;
-    } else return;
-  }
-  return left && right ? ([i, j] as const) : undefined;
-}
-
-function repeatedReadings(lines: readonly Line[]) {
-  const ids = new Set<string>();
-  const text = lines.filter(({ evidence }) => evidence?.kind === "text");
-  const native = text
-    .filter(({ evidence }) => evidence?.origin === "native")
-    .map((line) => singleSpaced(line.text));
-  const readings = text
-    .filter(({ evidence }) => evidence?.origin === "ai")
-    .map(({ id, text, evidence }) => ({
-      id,
-      text: singleSpaced(text),
-      assetId: evidence?.visualAssetIds?.[0],
-    }));
-  readings.forEach(({ assetId }, start) => {
-    const read: LineAt = (offset) => {
-      const line = readings[start + offset];
-      return line?.assetId === assetId ? line?.text : undefined;
-    };
-    for (let i = 0; i < native.length; i++) {
-      const run = matchingRun((offset) => native[i + offset], read);
-      if (!run) continue;
-      for (const { id } of readings.slice(start, start + run[1])) ids.add(id);
-      break;
-    }
-  });
-  return ids;
 }
 
 const byline = /^(?:prepared |written )?by\b/i;
@@ -181,11 +126,9 @@ function linesByLocation(document: SourceDocument, count: number) {
         for (const part of line.text.split("\n")) native.add(line.at + " " + normalized(part));
       }
     }
-    const repeated = document.format === "pdf" ? repeatedReadings(group) : undefined;
     const kept = group.filter((line) => {
       const { evidence, bounds } = line;
       if (evidence && evidence.kind !== "text") return true;
-      if (repeated?.has(line.id)) return false;
       if (evidence?.origin === "ai" && line.at !== undefined) {
         if (native.has(line.at + " " + normalized(line.text))) return false;
         line.text = line.text
