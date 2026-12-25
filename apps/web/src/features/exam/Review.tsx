@@ -65,6 +65,11 @@ interface MarkSummaryBadge {
   readonly tone: MarkBadgeTone;
 }
 
+interface LeafMarkIssueCounts {
+  readonly missingLeafCount: number;
+  readonly invalidLeafCount: number;
+}
+
 interface JumpTarget {
   readonly key: string;
   readonly kind: "mark" | "finding";
@@ -72,6 +77,91 @@ interface JumpTarget {
   readonly fallbackId?: string;
   readonly ancestorIds: readonly string[];
   readonly label: string;
+}
+
+interface JumpCursor {
+  readonly key: string;
+  readonly followingKeys: readonly string[];
+}
+
+function summarizeDraftLeafMarkIssues(
+  draft: BlueprintWorkingDraft,
+  leafMarkStates: ReadonlyMap<string, LeafMarkParseState>,
+): {
+  readonly paper: LeafMarkIssueCounts;
+  readonly bySectionId: ReadonlyMap<string, LeafMarkIssueCounts>;
+  readonly byNodeId: ReadonlyMap<string, LeafMarkIssueCounts>;
+} {
+  const bySectionId = new Map<string, LeafMarkIssueCounts>();
+  const byNodeId = new Map<string, LeafMarkIssueCounts>();
+  let paperMissing = 0;
+  let paperInvalid = 0;
+
+  function walkNode(node: DraftItem | DraftSubItem): LeafMarkIssueCounts {
+    const key = normalizeId(node.id);
+    if (node.kind === "question") {
+      const state = leafMarkStates.get(key);
+      const counts: LeafMarkIssueCounts = {
+        missingLeafCount: state?.kind === "missing" ? 1 : 0,
+        invalidLeafCount: state?.kind === "invalid" ? 1 : 0,
+      };
+      byNodeId.set(key, counts);
+      return counts;
+    }
+    let missingLeafCount = 0;
+    let invalidLeafCount = 0;
+    for (const child of node.children) {
+      const childCounts = walkNode(child);
+      missingLeafCount += childCounts.missingLeafCount;
+      invalidLeafCount += childCounts.invalidLeafCount;
+    }
+    const counts: LeafMarkIssueCounts = { missingLeafCount, invalidLeafCount };
+    byNodeId.set(key, counts);
+    return counts;
+  }
+
+  for (const section of draft.sections) {
+    let secMissing = 0;
+    let secInvalid = 0;
+    for (const item of section.items) {
+      const itemCounts = walkNode(item);
+      secMissing += itemCounts.missingLeafCount;
+      secInvalid += itemCounts.invalidLeafCount;
+    }
+    bySectionId.set(normalizeId(section.id), {
+      missingLeafCount: secMissing,
+      invalidLeafCount: secInvalid,
+    });
+    paperMissing += secMissing;
+    paperInvalid += secInvalid;
+  }
+
+  return {
+    paper: { missingLeafCount: paperMissing, invalidLeafCount: paperInvalid },
+    bySectionId,
+    byNodeId,
+  };
+}
+
+function resolveNextJumpTarget(
+  unresolvedTargets: readonly JumpTarget[],
+  lastJump: JumpCursor | null,
+): JumpTarget | undefined {
+  if (unresolvedTargets.length === 0) return undefined;
+  if (!lastJump) return unresolvedTargets[0];
+
+  const previousIndex = unresolvedTargets.findIndex((target) => target.key === lastJump.key);
+  if (previousIndex >= 0) {
+    return unresolvedTargets[(previousIndex + 1) % unresolvedTargets.length];
+  }
+
+  const remainingByKey = new Map(unresolvedTargets.map((target) => [target.key, target]));
+  for (const key of lastJump.followingKeys) {
+    const candidate = remainingByKey.get(key);
+    if (candidate) return candidate;
+  }
+
+  return unresolvedTargets[0];
 }
 
 function savedChanges(raw: string) {
@@ -88,25 +178,37 @@ function sectionName(title: string, index: number) {
 
 function formatSectionMarks(
   summary: ExamBlueprintCandidateSectionMarksSummary | undefined,
+  counts?: LeafMarkIssueCounts,
 ): MarkSummaryBadge {
   if (!summary) return { label: "Marks incomplete", tone: "warn" };
-  if (summary.required.status === "exact") {
+  const invalidCount = counts?.invalidLeafCount ?? summary.invalidLeafCount;
+  const missingCount = counts?.missingLeafCount ?? summary.missingLeafCount;
+  if (invalidCount === 0 && missingCount === 0 && summary.required.status === "exact") {
     return { label: `${formatMarks(summary.required.marksHundredths)} marks`, tone: "normal" };
   }
   const assigned = summary.assignedMarksHundredths;
   const assignedText = assigned && assigned > 0 ? `${formatMarks(assigned)} marks` : "";
-  if (summary.invalidLeafCount > 0) {
-    const invalidText = describeCount(summary.invalidLeafCount, "invalid mark");
+  if (invalidCount > 0 && missingCount > 0) {
+    const parts = [
+      ...(assignedText ? [assignedText] : []),
+      `${invalidCount} invalid`,
+      `${missingCount} missing`,
+    ];
+    return { label: parts.join(" · "), tone: "danger" };
+  }
+  if (invalidCount > 0) {
     return {
-      label: assignedText ? `${assignedText} · ${invalidText}` : invalidText,
+      label: assignedText
+        ? `${assignedText} · ${invalidCount} invalid`
+        : describeCount(invalidCount, "invalid mark"),
       tone: "danger",
     };
   }
-  if (summary.missingLeafCount > 0) {
+  if (missingCount > 0) {
     return {
       label: assignedText
-        ? `${assignedText} · ${summary.missingLeafCount} missing`
-        : `Marks incomplete (${summary.missingLeafCount} missing)`,
+        ? `${assignedText} · ${missingCount} missing`
+        : `Marks incomplete (${missingCount} missing)`,
       tone: "warn",
     };
   }
@@ -126,6 +228,7 @@ function formatNodeMarks(
   summary: ExamBlueprintCandidateNodeMarksSummary | undefined,
   leafState: LeafMarkParseState | undefined,
   isGroup: boolean,
+  counts?: LeafMarkIssueCounts,
 ): MarkSummaryBadge {
   if (!isGroup) {
     if (leafState?.kind === "valid") {
@@ -137,24 +240,34 @@ function formatNodeMarks(
     return { label: "Mark missing", tone: "warn" };
   }
   if (!summary) return { label: "Marks incomplete", tone: "warn" };
-  if (summary.marks.status === "exact") {
+  const invalidCount = counts?.invalidLeafCount ?? summary.invalidLeafCount;
+  const missingCount = counts?.missingLeafCount ?? summary.missingLeafCount;
+  if (invalidCount === 0 && missingCount === 0 && summary.marks.status === "exact") {
     return { label: `${formatMarks(summary.marks.marksHundredths)} marks`, tone: "normal" };
   }
   const assigned = summary.assignedMarksHundredths;
   const assignedText = assigned && assigned > 0 ? `${formatMarks(assigned)} marks` : "";
-  if (summary.invalidLeafCount > 0) {
+  if (invalidCount > 0 && missingCount > 0) {
+    const parts = [
+      ...(assignedText ? [assignedText] : []),
+      `${invalidCount} invalid`,
+      `${missingCount} missing`,
+    ];
+    return { label: parts.join(" · "), tone: "danger" };
+  }
+  if (invalidCount > 0) {
     return {
       label: assignedText
-        ? `${assignedText} · ${summary.invalidLeafCount} invalid`
-        : describeCount(summary.invalidLeafCount, "invalid mark"),
+        ? `${assignedText} · ${invalidCount} invalid`
+        : describeCount(invalidCount, "invalid mark"),
       tone: "danger",
     };
   }
-  if (summary.missingLeafCount > 0) {
+  if (missingCount > 0) {
     return {
       label: assignedText
-        ? `${assignedText} · ${summary.missingLeafCount} missing`
-        : `Marks incomplete (${summary.missingLeafCount} missing)`,
+        ? `${assignedText} · ${missingCount} missing`
+        : `Marks incomplete (${missingCount} missing)`,
       tone: "warn",
     };
   }
@@ -217,7 +330,7 @@ export function useReview(detail: Detail, title: string) {
   const [pendingFocus, setPendingFocus] = useState<
     { id: string; fallbackId?: string; seq: number } | undefined
   >(undefined);
-  const lastJumpedKeyRef = useRef<string | null>(null);
+  const [lastJump, setLastJump] = useState<JumpCursor | null>(null);
   const handledFocusSeqRef = useRef(0);
 
   function input(next: BlueprintWorkingDraft, values = decisions) {
@@ -275,6 +388,7 @@ export function useReview(detail: Detail, title: string) {
   const findingInputId = (findingKey: string) => `${scopeId}-finding-input-${findingKey}`;
 
   const { leafAncestors, leafOrder } = collectLeafAncestors(draft);
+  const leafMarkIssueCounts = summarizeDraftLeafMarkIssues(draft, evaluation.leafMarkStates);
 
   const unresolvedTargets: JumpTarget[] = [];
   const seenMarkIds = new Set<string>();
@@ -371,30 +485,34 @@ export function useReview(detail: Detail, title: string) {
     setCollapsed(new Set());
   }
 
-  function openOptionalField(fieldKey: string) {
+  const nextJumpTarget = resolveNextJumpTarget(unresolvedTargets, lastJump);
+
+  function keepOptionalFieldOpen(fieldKey: string) {
     setOpenOptionalFields((prev) => {
       if (prev.has(fieldKey)) return prev;
       const next = new Set(prev);
       next.add(fieldKey);
       return next;
     });
+  }
+
+  function openOptionalField(fieldKey: string) {
+    keepOptionalFieldOpen(fieldKey);
     scheduleFocus(optionalFieldId(fieldKey));
   }
 
   function jumpToTarget(target: JumpTarget) {
-    lastJumpedKeyRef.current = target.key;
+    const currentIndex = unresolvedTargets.findIndex((item) => item.key === target.key);
+    const followingKeys =
+      currentIndex >= 0 ? unresolvedTargets.slice(currentIndex + 1).map((item) => item.key) : [];
+    setLastJump({ key: target.key, followingKeys });
     expandIds(target.ancestorIds);
     scheduleFocus(target.elementId, target.fallbackId);
   }
 
   function jumpNext() {
-    if (unresolvedTargets.length === 0) return;
-    const previousKey = lastJumpedKeyRef.current;
-    const previousIndex = previousKey
-      ? unresolvedTargets.findIndex((target) => target.key === previousKey)
-      : -1;
-    const nextTarget = unresolvedTargets[(previousIndex + 1) % unresolvedTargets.length]!;
-    jumpToTarget(nextTarget);
+    if (!nextJumpTarget) return;
+    jumpToTarget(nextJumpTarget);
   }
 
   function jumpToMark(targetId: string) {
@@ -457,8 +575,11 @@ export function useReview(detail: Detail, title: string) {
     collapseAllSections,
     expandAll,
     openOptionalFields,
+    keepOptionalFieldOpen,
     openOptionalField,
+    leafMarkIssueCounts,
     unresolvedTargets,
+    nextJumpTarget,
     jumpNext,
     jumpToMark,
     jumpToFinding,
@@ -480,10 +601,12 @@ function MarkBadge({ summary }: { summary: MarkSummaryBadge }) {
         : "bg-ed-sunken text-ed-ink-2";
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium ${toneClass}`}
+      className={`inline-flex max-w-full min-w-0 items-center gap-1 rounded-md px-2 py-0.5 text-left text-xs leading-snug font-medium whitespace-normal ${toneClass}`}
     >
-      {summary.tone !== "normal" && <AlertTriangle size={12} aria-hidden="true" />}
-      {summary.label}
+      {summary.tone !== "normal" && (
+        <AlertTriangle size={12} className="shrink-0" aria-hidden="true" />
+      )}
+      <span className="min-w-0">{summary.label}</span>
     </span>
   );
 }
@@ -562,13 +685,13 @@ function Stated({ evaluation, id }: { evaluation: WorkingDraftEvaluation; id: st
 }
 
 function FindingsSummary({ state }: { state: ReviewState }) {
-  const { evaluation, findings, unresolvedTargets, jumpNext } = state;
+  const { findings, leafMarkIssueCounts, unresolvedTargets, nextJumpTarget, jumpNext } = state;
   const required = findings.filter(({ issue }) => issue.severity === "blocking");
   const reviewed = required.filter(
     ({ review }) => review === "reviewed" || review === "mark-entered",
   );
-  const missingCount = evaluation.marks.missingLeafCount;
-  const invalidCount = evaluation.marks.invalidLeafCount;
+  const missingCount = leafMarkIssueCounts.paper.missingLeafCount;
+  const invalidCount = leafMarkIssueCounts.paper.invalidLeafCount;
   const openNonMarkCount = findings.filter(
     ({ review }) => review === "open" || review === "outdated",
   ).length;
@@ -618,12 +741,12 @@ function FindingsSummary({ state }: { state: ReviewState }) {
           </p>
         )}
       </div>
-      {hasUnresolved && (
+      {nextJumpTarget && (
         <Button
           compact
           variant="secondary"
           className="shrink-0"
-          title={`Jump to next unresolved item (${unresolvedTargets[0]!.label})`}
+          title={`Jump to next unresolved item (${nextJumpTarget.label})`}
           onClick={jumpNext}
         >
           Next
@@ -647,7 +770,9 @@ export function Structure({ state }: { state: ReviewState }) {
     collapseAllSections,
     expandAll,
     openOptionalFields,
+    keepOptionalFieldOpen,
     openOptionalField,
+    leafMarkIssueCounts,
     markInputId,
     optionalFieldId,
     jumpToFinding,
@@ -690,6 +815,7 @@ export function Structure({ state }: { state: ReviewState }) {
         evaluation.marksByNodeId.get(key),
         evaluation.leafMarkStates.get(key),
         isGroup,
+        leafMarkIssueCounts.byNodeId.get(key),
       );
 
       const guidanceKey = `guidance:${key}`;
@@ -764,13 +890,13 @@ export function Structure({ state }: { state: ReviewState }) {
 
       return (
         <div key={id} className={cardClass}>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             {isCollapsible ? (
               <button
                 type="button"
                 aria-expanded={!isCollapsed}
                 aria-controls={isCollapsed ? undefined : bodyId}
-                className="-ml-1 flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 rounded-ed-control px-1.5 py-1 text-left hover:bg-ed-sunken/80 sm:min-h-8"
+                className="flex min-h-11 min-w-0 flex-1 basis-36 flex-wrap items-center gap-x-2 gap-y-1 rounded-ed-control px-1.5 py-1 text-left hover:bg-ed-sunken/80 sm:min-h-8"
                 onClick={() => toggleCollapsed(id)}
               >
                 {isCollapsed ? (
@@ -791,7 +917,7 @@ export function Structure({ state }: { state: ReviewState }) {
                 <MarkBadge summary={nodeSummary} />
               </button>
             ) : (
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+              <div className="flex min-w-0 flex-1 basis-36 flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="font-medium text-ed-ink">{shortName}</span>
                 <MarkBadge summary={nodeSummary} />
               </div>
@@ -822,9 +948,11 @@ export function Structure({ state }: { state: ReviewState }) {
                       label="Group guidance"
                       aria-label={fullName + " guidance"}
                       value={item.guidance}
-                      onChange={(e) =>
-                        change(updateDraftGroupGuidance(draft, sid, id, e.target.value))
-                      }
+                      onFocus={() => keepOptionalFieldOpen(guidanceKey)}
+                      onChange={(e) => {
+                        keepOptionalFieldOpen(guidanceKey);
+                        change(updateDraftGroupGuidance(draft, sid, id, e.target.value));
+                      }}
                     />
                   ) : (
                     <Button
@@ -921,14 +1049,16 @@ export function Structure({ state }: { state: ReviewState }) {
                       label="Question guidance"
                       aria-label={fullName + " guidance"}
                       value={item.guidance}
-                      onChange={(e) =>
+                      onFocus={() => keepOptionalFieldOpen(guidanceKey)}
+                      onChange={(e) => {
+                        keepOptionalFieldOpen(guidanceKey);
                         change(
                           updateDraftLeaf(draft, sid, id, (x) => ({
                             ...x,
                             guidance: e.target.value,
                           })),
-                        )
-                      }
+                        );
+                      }}
                     />
                   )}
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -997,7 +1127,10 @@ export function Structure({ state }: { state: ReviewState }) {
           const instructionsKey = `instructions:${secKey}`;
           const showInstructions =
             s.instructions.length > 0 || openOptionalFields.has(instructionsKey);
-          const sectionMarks = formatSectionMarks(evaluation.marksBySectionId.get(secKey));
+          const sectionMarks = formatSectionMarks(
+            evaluation.marksBySectionId.get(secKey),
+            leafMarkIssueCounts.bySectionId.get(secKey),
+          );
           const patch = (fields: Partial<typeof s>) =>
             change(updateDraftSection(draft, s.id, (x) => ({ ...x, ...fields })));
 
@@ -1009,7 +1142,7 @@ export function Structure({ state }: { state: ReviewState }) {
             >
               <div
                 className={
-                  "flex flex-wrap items-center gap-1.5 bg-ed-sunken/70 px-2.5 py-2 sm:px-3.5 " +
+                  "flex flex-wrap items-center justify-between gap-2 bg-ed-sunken/70 px-2.5 py-2 sm:px-3.5 " +
                   (isCollapsed ? "" : "border-b border-ed-line")
                 }
               >
@@ -1017,7 +1150,7 @@ export function Structure({ state }: { state: ReviewState }) {
                   type="button"
                   aria-expanded={!isCollapsed}
                   aria-controls={isCollapsed ? undefined : panelId}
-                  className="-ml-1 flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 rounded-ed-control px-1.5 py-1 text-left hover:bg-ed-sunken sm:min-h-9"
+                  className="flex min-h-11 min-w-0 flex-1 basis-40 flex-wrap items-center gap-x-2 gap-y-1 rounded-ed-control px-1.5 py-1 text-left hover:bg-ed-sunken sm:min-h-9"
                   onClick={() => toggleCollapsed(s.id)}
                 >
                   {isCollapsed ? (
@@ -1082,7 +1215,11 @@ export function Structure({ state }: { state: ReviewState }) {
                       label="Instructions"
                       rows={2}
                       value={s.instructions}
-                      onChange={(e) => patch({ instructions: e.target.value })}
+                      onFocus={() => keepOptionalFieldOpen(instructionsKey)}
+                      onChange={(e) => {
+                        keepOptionalFieldOpen(instructionsKey);
+                        patch({ instructions: e.target.value });
+                      }}
                     />
                   ) : (
                     <Button
@@ -1180,10 +1317,13 @@ export function Findings({ state }: { state: ReviewState }) {
             });
           change(draft, next);
         }
+        const cardId = findingCardId(findingKey);
+        const titleId = `${cardId}-title`;
+        const messageId = `${cardId}-message`;
         return (
           <div
             key={findingKey}
-            id={findingCardId(findingKey)}
+            id={cardId}
             tabIndex={-1}
             className={
               "grid gap-2 rounded-ed-control border p-3 " +
@@ -1193,16 +1333,14 @@ export function Findings({ state }: { state: ReviewState }) {
             }
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <b>
-                {target} {status}
-              </b>
+              <b id={titleId}>{target ? `${target} ${status}` : status}</b>
               {review === "mark-needed" && issue.targetId && (
                 <Button compact variant="ghost" onClick={() => jumpToMark(issue.targetId!)}>
                   Go to mark
                 </Button>
               )}
             </div>
-            <p>{issue.message}</p>
+            <p id={messageId}>{issue.message}</p>
             {issue.resolution === "enter-mark" &&
               issue.targetId &&
               evaluation.markReviews.get(normalizeId(issue.targetId))?.conflicts.map((id) => {
@@ -1220,6 +1358,7 @@ export function Findings({ state }: { state: ReviewState }) {
             {(!markEntry || decision) && (
               <TextField
                 id={findingInputId(findingKey)}
+                aria-describedby={`${titleId} ${messageId}`}
                 label={
                   blocking
                     ? "How did you resolve this? (at least 3 characters)"

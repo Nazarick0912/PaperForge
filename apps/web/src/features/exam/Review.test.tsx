@@ -576,4 +576,287 @@ describe("Exam structure review editor", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByLabelText("Section A · Q1 marks")).toHaveFocus();
   });
+
+  it("wraps long mark badges without shrink-0 and keeps header rows flex-wrapped beside Tools", () => {
+    const sourceId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Mobile Layout Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: uid(),
+              kind: "group",
+              children: [
+                { id: uid(), kind: "question", marksHundredths: 500 },
+                {
+                  id: uid(),
+                  kind: "group",
+                  children: [
+                    { id: uid(), kind: "question" },
+                    { id: uid(), kind: "question" },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const sectionA = screen.getByRole("region", { name: "Section A" });
+    const sectionToggle = within(sectionA).getByRole("button", { name: /^Section A/ });
+    const q1bToggle = within(sectionA).getByRole("button", { name: /^Q1\(b\)/ });
+
+    const q1bBadgeLabel = within(q1bToggle).getByText("Marks incomplete (2 missing)");
+    const q1bBadge = q1bBadgeLabel.parentElement!;
+    expect(q1bBadge.className).not.toContain("shrink-0");
+    expect(q1bBadge.className).toContain("max-w-full");
+    expect(q1bBadge.className).toContain("whitespace-normal");
+
+    const q1bHeaderRow = q1bToggle.parentElement!;
+    expect(q1bHeaderRow.className).toContain("flex-wrap");
+    expect(q1bHeaderRow.className).toContain("justify-between");
+    const moveUp = within(q1bHeaderRow).getByRole("button", {
+      name: "Move Section A · Q1(b) (subgroup) up",
+    });
+    expect(q1bToggle.contains(moveUp)).toBe(false);
+
+    const sectionHeaderRow = sectionToggle.parentElement!;
+    expect(sectionHeaderRow.className).toContain("flex-wrap");
+    expect(sectionHeaderRow.className).toContain("justify-between");
+    const sectionBadge = within(sectionToggle).getByText("5 marks · 2 missing").parentElement!;
+    expect(sectionBadge.className).not.toContain("shrink-0");
+    expect(sectionBadge.className).toContain("max-w-full");
+    expect(sectionBadge.className).toContain("whitespace-normal");
+  });
+
+  it("keeps pre-populated guidance and instructions mounted and focused when cleared", () => {
+    const sourceId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Optional Fields Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          instructions: "Answer all parts carefully.",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: uid(),
+              kind: "group",
+              guidance: "Use standard notation.",
+              children: [
+                {
+                  id: uid(),
+                  kind: "question",
+                  marksHundredths: 500,
+                  guidance: "Show all intermediate steps.",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const sectionInstructions = screen.getByLabelText("Instructions");
+    sectionInstructions.focus();
+    fireEvent.focus(sectionInstructions);
+    fireEvent.change(sectionInstructions, { target: { value: "" } });
+    expect(sectionInstructions).toBeInTheDocument();
+    expect(sectionInstructions).toHaveFocus();
+    expect(sectionInstructions).toHaveValue("");
+    fireEvent.change(sectionInstructions, { target: { value: "Use blue or black ink." } });
+    expect(sectionInstructions).toHaveValue("Use blue or black ink.");
+    expect(sectionInstructions).toHaveFocus();
+
+    const groupGuidance = screen.getByLabelText("Section A · Q1 (group) guidance");
+    groupGuidance.focus();
+    fireEvent.focus(groupGuidance);
+    fireEvent.change(groupGuidance, { target: { value: "" } });
+    expect(groupGuidance).toBeInTheDocument();
+    expect(groupGuidance).toHaveFocus();
+    expect(groupGuidance).toHaveValue("");
+    fireEvent.change(groupGuidance, { target: { value: "Explain every assumption." } });
+    expect(groupGuidance).toHaveValue("Explain every assumption.");
+    expect(groupGuidance).toHaveFocus();
+
+    const questionGuidance = screen.getByLabelText("Section A · Q1(a) guidance");
+    questionGuidance.focus();
+    fireEvent.focus(questionGuidance);
+    fireEvent.change(questionGuidance, { target: { value: "" } });
+    expect(questionGuidance).toBeInTheDocument();
+    expect(questionGuidance).toHaveFocus();
+    expect(questionGuidance).toHaveValue("");
+    fireEvent.change(questionGuidance, { target: { value: "Round to 2 decimal places." } });
+    expect(questionGuidance).toHaveValue("Round to 2 decimal places.");
+    expect(questionGuidance).toHaveFocus();
+  });
+
+  it("counts invalid marks as invalid rather than missing in summary and ancestor badges", () => {
+    const sourceId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Invalid Marks Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: uid(),
+              kind: "group",
+              children: [
+                { id: uid(), kind: "question", marksHundredths: 500 },
+                { id: uid(), kind: "question", marksHundredths: 500 },
+              ],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const sectionA = screen.getByRole("region", { name: "Section A" });
+    const sectionToggle = within(sectionA).getByRole("button", { name: /^Section A/ });
+    const q1Toggle = within(sectionA).getByRole("button", { name: /^Q1/ });
+
+    fireEvent.change(screen.getByLabelText("Section A · Q1(b) marks"), {
+      target: { value: "0" },
+    });
+
+    expect(screen.getByText("1 invalid mark")).toBeVisible();
+    expect(screen.queryByText(/missing mark/i)).toBeNull();
+    expect(q1Toggle).toHaveTextContent("5 marks · 1 invalid");
+    expect(q1Toggle).not.toHaveTextContent(/missing/i);
+    expect(sectionToggle).toHaveTextContent("5 marks · 1 invalid");
+    expect(sectionToggle).not.toHaveTextContent(/missing/i);
+
+    // Clearing the sibling leaf reports both invalid and missing counts accurately
+    fireEvent.change(screen.getByLabelText("Section A · Q1(a) marks"), {
+      target: { value: "" },
+    });
+    expect(screen.getByText("1 missing mark · 1 invalid mark")).toBeVisible();
+    expect(q1Toggle).toHaveTextContent("1 invalid · 1 missing");
+    expect(sectionToggle).toHaveTextContent("1 invalid · 1 missing");
+  });
+
+  it("advances Next past a resolved middle target to the following target and wraps cleanly", () => {
+    const sourceId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Jump Cursor Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: uid(),
+              kind: "group",
+              children: [
+                {
+                  id: uid(),
+                  kind: "group",
+                  children: [
+                    { id: uid(), kind: "question" },
+                    { id: uid(), kind: "question" },
+                  ],
+                },
+                { id: uid(), kind: "question" },
+              ],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const nextButton = () => screen.getByRole("button", { name: "Next" });
+    expect(nextButton()).toHaveAttribute("title", "Jump to next unresolved item (Q1(a)(i))");
+
+    fireEvent.click(nextButton());
+    expect(screen.getByLabelText("Section A · Q1(a)(i) marks")).toHaveFocus();
+    expect(nextButton()).toHaveAttribute("title", "Jump to next unresolved item (Q1(a)(ii))");
+
+    fireEvent.click(nextButton());
+    const secondInput = screen.getByLabelText("Section A · Q1(a)(ii) marks");
+    expect(secondInput).toHaveFocus();
+    expect(nextButton()).toHaveAttribute("title", "Jump to next unresolved item (Q1(b))");
+
+    // Resolve the 2nd target; Next must advance to the 3rd target (Q1(b)), not wrap back to #1
+    fireEvent.change(secondInput, { target: { value: "4" } });
+    expect(nextButton()).toHaveAttribute("title", "Jump to next unresolved item (Q1(b))");
+
+    fireEvent.click(nextButton());
+    expect(screen.getByLabelText("Section A · Q1(b) marks")).toHaveFocus();
+    expect(nextButton()).toHaveAttribute("title", "Jump to next unresolved item (Q1(a)(i))");
+
+    // After the last target, Next wraps cleanly back to the 1st remaining target
+    fireEvent.click(nextButton());
+    expect(screen.getByLabelText("Section A · Q1(a)(i) marks")).toHaveFocus();
+  });
+
+  it("links finding resolution inputs to the finding heading and message via aria-describedby", () => {
+    const sourceId = uid();
+    const secAId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Finding Context Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: secAId,
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [{ id: uid(), kind: "question", marksHundredths: 1000 }],
+        },
+      ],
+      extractionIssues: [
+        {
+          code: "INVALID_CHOICE_RULE",
+          severity: "blocking",
+          targetId: secAId,
+          message: "Printed answering rule needs confirmation.",
+        },
+      ],
+    });
+
+    renderReview(detail);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const resolutionInput = screen.getByLabelText(/How did you resolve/);
+    expect(resolutionInput).toHaveFocus();
+
+    const describedBy = resolutionInput.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const ids = describedBy!.split(/\s+/).filter(Boolean);
+    expect(ids).toHaveLength(2);
+    expect(document.getElementById(ids[0]!)).toHaveTextContent("Section A Needs review");
+    expect(document.getElementById(ids[1]!)).toHaveTextContent(
+      "Printed answering rule needs confirmation.",
+    );
+  });
 });
