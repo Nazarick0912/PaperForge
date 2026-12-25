@@ -1,6 +1,7 @@
 import { GenerationPreview } from "../../components/studio/GenerationPreview";
 import { useEffect, useMemo, useState } from "react";
 import { CourseField, ScopeConfirmation } from "../../components/studio/Composer";
+import { readinessReason } from "../../components/studio/sourceStatus";
 import { useLocation, useNavigate } from "react-router";
 import {
   MAX_DECK_SLIDES,
@@ -333,8 +334,8 @@ export function SlidesComposer() {
               (doc) =>
                 doc.gaps.length > 0 && (
                   <p key={doc.documentId} className="text-sm text-ed-warn">
-                    {sourceTitle(selected.find((s) => s.id === doc.documentId)!)} · Some material
-                    could not be read. {doc.gaps.join(" · ")}
+                    {sourceTitle(selected.find((s) => s.id === doc.documentId)!)} ·{" "}
+                    {doc.gaps.map((reason) => readinessReason(reason)).join(" ")}
                   </p>
                 ),
             )}

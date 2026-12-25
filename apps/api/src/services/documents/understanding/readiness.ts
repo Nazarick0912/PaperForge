@@ -11,7 +11,8 @@ import {
   HANDWRITING_OVERLAP,
   HANDWRITING_REMOVED,
   SCAN_INCOMPLETE,
-  QUESTION_ORDER,
+  OLD_READING_ORDER,
+  READING_ORDER,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
   TABLE_CONTENT_OMITTED,
@@ -47,7 +48,7 @@ export function pageOrSlideCount(document: SourceDocument): SourceContentSummary
 }
 
 const messages = {
-  order: QUESTION_ORDER,
+  order: READING_ORDER,
   scan: SCAN_INCOMPLETE,
   unread: "Some pages could not be read.",
   visual: "Some images could not be fully read.",
@@ -201,7 +202,7 @@ export function readiness(
     add("tables", position(evidence.provenance));
   }
   for (const { message, locator } of document.warnings) {
-    if (message === QUESTION_ORDER) add("order", position(locator));
+    if (message === READING_ORDER || message === OLD_READING_ORDER) add("order", position(locator));
     if (message === SCAN_INCOMPLETE) add("scan", position(locator));
     if (
       document.format === "docx" &&

@@ -596,6 +596,80 @@ it("puts a recovered choice after skipped native choices and flags the gap", () 
   });
 });
 
+const notes = [
+  "Harbour pilots",
+  "The boat sends its length to the",
+  "pilot, who checks the dock list.",
+  "Small boat",
+  "A reservation ends with its limit.",
+];
+const paragraph = "The boat sends its length to the pilot, who checks the dock list.";
+
+it("reads a wrapped paragraph once and does not question its order", () => {
+  const { document, understanding } = readPage(notes, {
+    newlyRecoveredText: [notes[0]!, paragraph, notes[3]!, "Arrow label", notes[4]!],
+  });
+  expect(checkOutputs(document, "boat").split("\n")).toEqual([
+    ...notes.slice(0, 4),
+    "Arrow label",
+    notes[4],
+  ]);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+});
+
+it("reads a printed table row once when its cells are read one by one", () => {
+  const row = "Slice (ms) Average wait (ms)";
+  const { document, understanding } = readPage(["Waiting times", row, "5", "22"], {
+    newlyRecoveredText: ["Waiting times", "Slice (ms)", "Average wait (ms)", "5", "22"],
+  });
+  expect(checkOutputs(document, "Waiting").split("\n")).toEqual(["Waiting times", row, "5", "22"]);
+  expect(understanding.readiness).toEqual({ state: "ready", reasons: [] });
+});
+
+it.each([
+  paragraph.replace("length", "width"),
+  paragraph.replace("boat", "Boat"),
+  paragraph + " It then replies.",
+  paragraph.replace("The boat sends", "The boat always sends"),
+])("keeps a reading that is only similar to the print: %s", (similar) => {
+  const { text, understanding } = readPage(notes, {
+    newlyRecoveredText: [notes[0]!, similar, ...notes.slice(3)],
+  });
+  expect(text).toContain(similar);
+  expect(text).toContain(notes[1]);
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order" }]);
+});
+
+it("still flags a page when the reading puts a wrapped paragraph elsewhere", () => {
+  const { document, understanding } = readPage(notes, {
+    newlyRecoveredText: [notes[0]!, notes[3]!, paragraph, notes[4]!],
+  });
+  expect(checkOutputs(document, "boat").split("\n")).toEqual(notes);
+  expect(understanding.readiness).toEqual({
+    state: "needs-check",
+    reasons: [
+      {
+        code: "order",
+        severity: "gap",
+        message: "Some text may be out of order. Check the reading order.",
+        location: { unit: "page", numbers: [1] },
+      },
+    ],
+  });
+});
+
+it("rewords the order warning of a source saved earlier", () => {
+  const { document } = readPage(notes, { newlyRecoveredText: notes });
+  document.warnings.push({
+    code: "LAYOUT_UNCERTAIN",
+    message: "The questions may be mixed up. Check their reading order.",
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  });
+  expect(buildSourceUnderstanding(document).readiness.reasons).toMatchObject([
+    { code: "order", message: "Some text may be out of order. Check the reading order." },
+  ]);
+});
+
 it.each(["(17)", "17:", "17)", "Q17", "Question 17"])(
   "repairs columns starting with %s",
   (label) => {

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { createWorkingDraftFromCandidate, ExamBlueprintCandidateSchema } from "@paperforge/shared";
-import { evaluateWorkingDraft } from "./blueprint-draft";
+import { computeDerivedLabels, evaluateWorkingDraft } from "./blueprint-draft";
 
 it.each([
   ["all", 1000, "The paper states 10 marks, which matches this plan."],
@@ -44,3 +44,17 @@ it.each([
     ).toEqual([detail]);
   },
 );
+
+it.each([
+  ["Section A: Foundations", "Section A: Foundations"],
+  ["Foundations", "Section 1 · Foundations"],
+  [undefined, "Section 1"],
+])("names a section titled %s once in review headings", (title, label) => {
+  const id = crypto.randomUUID();
+  const labels = computeDerivedLabels({
+    id: crypto.randomUUID(),
+    title: "Graph theory",
+    sections: [{ id, title, items: [] }],
+  });
+  expect(labels.get(id)?.fullLabel).toBe(label);
+});

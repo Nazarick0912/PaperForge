@@ -13,7 +13,7 @@ import {
 import { ChevronLeft, Library, Plus, X } from "lucide-react";
 import { useSearchParams, useLocation, useNavigate } from "react-router";
 import { sourceTitle, canUseForTeaching, useLibrary } from "../../lib/workspace";
-import { sourceStatus, contentLabel } from "./sourceStatus";
+import { contentLabel, readinessReason, sourceStatus } from "./sourceStatus";
 import { selectionDetail, selectionLabel } from "./scope";
 import { Checkbox } from "./Controls";
 import { suggestTitle } from "./documents";
@@ -158,7 +158,7 @@ export function ScopeConfirmation({ scope }: { scope: ScopeState }) {
     scope.confirmation && (
       <Checkbox
         className="text-sm"
-        label="Use the available material despite these gaps"
+        label="Use the available material despite these issues"
         checked={scope.confirmation.checked}
         onChange={(event) => scope.confirmation?.set(event.target.checked)}
       />
@@ -224,7 +224,7 @@ export function SourceField({
                       {detail && <p className="text-[13px] text-ed-ink-2">{detail}</p>}
                       {!!doc.gaps.length && (
                         <p className="text-[13px] text-ed-warn">
-                          Some material could not be read. {doc.gaps.join(" · ")}
+                          {doc.gaps.map((reason) => readinessReason(reason)).join(" ")}
                         </p>
                       )}
                     </>

@@ -106,7 +106,7 @@ it("shows the cited text by page, marks skipped text and links to the first cite
 it("keeps the focused toggle before the expanded, keyboard-focusable passage", async () => {
   const sources = await openSources(cite(4));
   const toggle = sources.getByRole("button", { name: "Show full passage" });
-  const passage = sources.getByText(lines[4]![0]);
+  const passage = sources.getByText(lines[4]![0]).parentElement!.parentElement!;
   expect(toggle).toHaveAttribute("aria-expanded", "false");
   expect(passage.tabIndex).toBe(-1);
   toggle.focus();
@@ -119,6 +119,24 @@ it("keeps the focused toggle before the expanded, keyboard-focusable passage", a
   fireEvent.click(toggle);
   expect(toggle).toHaveFocus();
   expect(passage.tabIndex).toBe(-1);
+});
+
+it("offers one full passage toggle before the first block of a passage", async () => {
+  source = {
+    ...source,
+    segments: [
+      { ...segments[0]!, text: "Reefs grow slowly." },
+      segments[1]!,
+      { ...segments[2]!, text: "B".repeat(600), locator: segments[0]!.locator },
+    ],
+  };
+  const sources = await openSources(cite(0, 2));
+  const toggle = sources.getByRole("button", { name: "Show full passage" });
+  const [first, long] = [sources.getByText("Reefs grow slowly."), sources.getByText(/^B+$/)];
+  expect(toggle.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(long).toHaveClass("line-clamp-6");
+  fireEvent.click(toggle);
+  expect(long).not.toHaveClass("line-clamp-6");
 });
 
 it("keeps adjacent native text and an image reading separate on the same page", async () => {

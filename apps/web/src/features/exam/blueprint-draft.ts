@@ -310,7 +310,9 @@ export function computeDerivedLabels(
       id: section.id,
       kind: "section",
       shortLabel: sectionTitle,
-      fullLabel: section.title?.trim() ? `${fallbackTitle} · ${sectionTitle}` : fallbackTitle,
+      fullLabel: /^section\b/i.test(sectionTitle)
+        ? sectionTitle
+        : `${fallbackTitle} · ${sectionTitle}`,
       depth: 0,
     });
 

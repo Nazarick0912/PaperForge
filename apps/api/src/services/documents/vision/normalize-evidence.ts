@@ -46,12 +46,12 @@ import {
 import {
   SCAN_INCOMPLETE,
   HANDWRITING_OVERLAP,
-  QUESTION_ORDER,
+  READING_ORDER,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
 } from "../source-markers.js";
 import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
-import { bodySegmentIds } from "../understanding/builder.js";
+import { bodySegmentIds, matchingRun } from "../understanding/builder.js";
 import { excludeHandwriting, handwritingFilter } from "./handwriting.js";
 import { COMPATIBLE_PROMPT_VERSION_V2, DECORATION_ONLY } from "./prompt-v2.js";
 import { z } from "zod";
@@ -189,6 +189,14 @@ interface VisualReading {
   lines: readonly string[];
 }
 
+interface ReadingPlace {
+  text: string;
+  rank: number;
+  reading: VisualReading;
+  native: boolean;
+  ai: boolean;
+}
+
 function questionNumber(text: string) {
   const match = /^(?:(?:question|q)\s*(\d+)\b|\((\d+)\)|(\d+)[.):](?=\s|$))/i.exec(text.trim());
   return match ? Number(match[1] ?? match[2] ?? match[3]) : undefined;
@@ -233,17 +241,16 @@ function applyReadingOrder(
     native.map((i) => evidence[i]!),
   );
   if (!readings.length) return !repair;
-  const positions = new Map<
-    string,
-    { rank: number; reading: VisualReading; native: boolean; ai: boolean }[]
-  >();
-  let rank = 0;
+  const positions = new Map<string, ReadingPlace[]>();
+  const lines: ReadingPlace[] = [];
   for (const reading of readings) {
     for (const line of reading.lines) {
       const key = normalizeForComparison(line);
       const ranks = positions.get(key) ?? [];
-      ranks.push({ rank: rank++, reading, native: false, ai: false });
+      const place = { text: key, rank: lines.length, reading, native: false, ai: false };
+      ranks.push(place);
       positions.set(key, ranks);
+      lines.push(place);
     }
   }
   const matches: {
@@ -280,6 +287,38 @@ function applyReadingOrder(
       break;
     }
   }
+  const wrapped = new Set<number>();
+  const joined = new Set<number>();
+  const single = new Set(matches.map((m) => m.index));
+  native.forEach((_, from) => {
+    for (const { reading, rank } of lines) {
+      const run = matchingRun(
+        (offset) => {
+          const index = native[from + offset];
+          if (index === undefined || single.has(index) || wrapped.has(index)) return;
+          const { kind, provenance } = evidence[index]!;
+          if (kind !== "text" || provenance.kind !== "pdf") return;
+          return overlaps(provenance.bounds, reading.bounds)
+            ? normalizeForComparison(segments[index]!.text)
+            : undefined;
+        },
+        (offset) => {
+          const line = lines[rank + offset];
+          return line?.reading === reading && !line.native ? line.text : undefined;
+        },
+      );
+      if (!run) continue;
+      for (const index of native.slice(from, from + run[0])) {
+        wrapped.add(index);
+        matches.push({ index, rank, reading, segment: segments[index]!, item: evidence[index]! });
+      }
+      for (const line of lines.slice(rank, rank + run[1])) {
+        line.native = true;
+        joined.add(line.rank);
+      }
+      break;
+    }
+  });
   const ordered = [...matches].sort((a, b) => a.rank - b.rank);
   const print = ordered.filter((m) => m.item.origin === "native");
   const numbers = print.map((m) => questionNumber(m.segment.text)).filter((n) => n !== undefined);
@@ -294,11 +333,21 @@ function applyReadingOrder(
     );
   // Keep native order unless a complete repair is justified. Only insert new
   // lines next to anchors from their own crop. Echoes remain available as evidence.
-  const anchors = new Set(print.map((m) => m.rank));
+  const anchors = new Set([...print.map((m) => m.rank), ...joined]);
   const matched = new Set(print.map((m) => m.index));
   const skipped = native.filter((i) => !matched.has(i) && body.has(segments[i]!.id)).reverse();
   let cursor = 0;
-  let uncertain = false;
+  // A paragraph that the reading places elsewhere on the page is a real disagreement.
+  let uncertain =
+    !safe &&
+    print.some((m, i) => {
+      const previous = print[i - 1];
+      return (
+        previous?.reading === m.reading &&
+        m.index < previous.index &&
+        (wrapped.has(m.index) || wrapped.has(previous.index))
+      );
+    });
   const before = new Map<number, number[]>();
   const after = new Map<number, number[]>();
   const inserted = new Set<number>();
@@ -2371,7 +2420,7 @@ export function normalizeHybridDocument(
     )
       finalWarnings.push({
         code: "LAYOUT_UNCERTAIN",
-        message: QUESTION_ORDER,
+        message: READING_ORDER,
         locator: { kind: "pdf-page", pageNumber: group },
       });
   }

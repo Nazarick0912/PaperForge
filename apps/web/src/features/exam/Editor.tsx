@@ -12,7 +12,6 @@ import {
   useEditorBack,
   IconButton,
   SegmentedControl,
-  InlineText,
   RichTextField,
   ExportDialog,
   OutlineItem,
@@ -256,7 +255,7 @@ function Desk({
                 >
                   <div className="flex items-center gap-2">
                     <div data-field="title" className="min-w-0 flex-1 text-xl font-bold">
-                      <InlineText
+                      <WrappedText
                         label={"Section " + label + " title"}
                         value={s.title}
                         placeholder={"Section " + label}
@@ -270,7 +269,7 @@ function Desk({
                         }
                       />
                     </div>
-                    <b className="text-base">{markLabel(sectionMarks(s))}</b>
+                    <b className="text-base whitespace-nowrap">{markLabel(sectionMarks(s))}</b>
                     <div className="font-sans">
                       <Operations
                         label={"Section " + label}

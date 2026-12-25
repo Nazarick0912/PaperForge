@@ -18,6 +18,8 @@ At startup, the migration transaction rebuilds missing or outdated rows with the
 
 Builder version 8 keeps numeric choices inside questions even when a choice equals the page number. It flags unresolved question order and uncertain scan readings. It reads extraction warnings and counts lost table content, including merged continuation cells. The `handwriting` reason is a note when the API could separate handwriting from print and a gap when it could not. The rebuild applies both to saved sources without changing the saved copy. A Word source saved earlier can move to Needs check because its lost cells were recorded but never counted. Uploading it again reads nested tables and clears the gap if nothing is lost.
 
+Builder version 9 indexes a PDF paragraph or table row once when an image reading repeats its exact words across different line breaks. Text that is only similar stays. The order warning no longer assumes that the document holds questions.
+
 An older Word or PowerPoint table can have an unreadable cell that originally held only spaces. Those snapshots used one marker for both whitespace and unsupported content. The `legacyCells` note advises the lecturer to upload the file again. A fallback warning that explicitly reports an omission still counts as a gap.
 
 An invalid snapshot or a mismatched ID leaves the original row untouched and contributes no search results. If the payload parses as JSON and has a valid database ID and recognizable format, the library can show an unusable entry. Unparseable payloads stay out of the list and startup continues. Startup retries these rows on the next rebuild. Database and index errors still roll back the transaction.

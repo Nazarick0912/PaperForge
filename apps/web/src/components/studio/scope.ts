@@ -1,4 +1,9 @@
-import type { SourceDocument, SourceReference, SourceRetrieval } from "@paperforge/shared";
+import type {
+  SourceDocument,
+  SourceReadiness,
+  SourceReference,
+  SourceRetrieval,
+} from "@paperforge/shared";
 
 export function sourcePosition(source: SourceDocument, index: number) {
   const locator = source.segments[index]?.locator;
@@ -153,7 +158,7 @@ export function chooseScope(materials: ScopeDocument[], saved: Record<string, st
       problem = "Choose available parts from each source or remove unused sources.";
     if (manual) references.push(...manual.map((segmentId) => ({ documentId, segmentId })));
     else references.push({ documentId });
-    const gaps: string[] = [];
+    const gaps: SourceReadiness["reasons"] = [];
     if (readiness?.state === "needs-check") {
       const positions = new Set(
         doc.sections.flatMap((s) =>
@@ -162,14 +167,15 @@ export function chooseScope(materials: ScopeDocument[], saved: Record<string, st
       );
       for (const reason of readiness.reasons) {
         if (reason.severity !== "gap") continue;
-        if (!reason.location) gaps.push(reason.message);
+        if (!reason.location) gaps.push(reason);
         else {
           const relevant = reason.location.numbers.filter((n) => !manual || positions.has(n));
-          if (relevant.length) gaps.push(locationLabel(doc.unit, relevant));
+          if (relevant.length)
+            gaps.push({ ...reason, location: { ...reason.location, numbers: relevant } });
         }
       }
     }
-    return { ...doc, selected, gaps: [...new Set(gaps)] };
+    return { ...doc, selected, gaps };
   });
   return { documents, references, problem };
 }

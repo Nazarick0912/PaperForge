@@ -1,4 +1,4 @@
-import { MemoryRouter, Routes, Route } from "react-router";
+import { MemoryRouter, Routes, Route, useLocation, type Location } from "react-router";
 import {
   act,
   render,
@@ -1581,7 +1581,42 @@ it("changes and removes visual suggestions and identifies slides that kept only 
     ],
   });
   await held[0]!.answer();
-  expect(await screen.findByText(/Visuals could not be verified on slides 2\./)).toBeVisible();
+  expect(await screen.findByText(/Visuals could not be verified on slide 2\./)).toBeVisible();
+});
+
+it("keeps a dismissed visual notice dismissed after a reload and shows a new one", async () => {
+  let location: Partial<Location<Record<string, unknown>>> = {
+    pathname: "/slides/" + deckId,
+    state: { fromStudio: true, missingVisuals: "3, 17" },
+  };
+  function Entry() {
+    location = useLocation();
+    return null;
+  }
+  const load = () =>
+    render(
+      <MemoryRouter initialEntries={[location]}>
+        <Entry />
+        <Routes>
+          <Route path="/slides/:id" element={<SlidesEditor />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  const page = load();
+  expect(await screen.findByText(/Visuals could not be verified on slides 3, 17\./)).toBeVisible();
+  click("Dismiss");
+  expect(screen.queryByText(/could not be verified/)).toBeNull();
+  page.unmount();
+
+  const reloaded = load();
+  await screen.findByLabelText("Speaker notes");
+  expect(screen.queryByText(/could not be verified/)).toBeNull();
+  expect(location.state).toMatchObject({ fromStudio: true });
+  reloaded.unmount();
+
+  location = { ...location, state: { missingVisuals: "5" } };
+  load();
+  expect(await screen.findByText(/Visuals could not be verified on slide 5\./)).toBeVisible();
 });
 
 it("invalidates only the changed visual in the finished slides cache", async () => {
