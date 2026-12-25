@@ -189,43 +189,6 @@ interface VisualReading {
   lines: readonly string[];
 }
 
-interface ReadingPlace {
-  text: string;
-  rank: number;
-  reading: VisualReading;
-  native: boolean;
-  ai: boolean;
-}
-
-type LineAt = (offset: number) => string | undefined;
-
-/**
- * Counts how many lines from each start hold exactly the same words. A printed paragraph arrives
- * line by line, but an image reading returns it whole. A table row can arrive the other way round.
- */
-function matchingRun(a: LineAt, b: LineAt) {
-  let i = 0;
-  let j = 0;
-  let left = a(i++);
-  let right = b(j++);
-  while (left && right && left !== right) {
-    if (right.startsWith(left + " ")) {
-      const next = a(i++);
-      left = next && left + " " + next;
-    } else if (left.startsWith(right + " ")) {
-      const next = b(j++);
-      right = next && right + " " + next;
-    } else return;
-  }
-  return left && right ? ([i, j] as const) : undefined;
-}
-
-/** Whether a line sits directly below another in the same column, as wrapped text does. */
-function continues(a?: SourceNormalizedBoundingBox, b?: SourceNormalizedBoundingBox) {
-  if (!a || !b) return true;
-  return a.x0 < b.x1 && a.x1 > b.x0 && b.y0 > a.y0 && b.y0 - a.y1 <= 2 * (a.y1 - a.y0);
-}
-
 function questionNumber(text: string) {
   const match = /^(?:(?:question|q)\s*(\d+)\b|\((\d+)\)|(\d+)[.):](?=\s|$))/i.exec(text.trim());
   return match ? Number(match[1] ?? match[2] ?? match[3]) : undefined;
@@ -270,16 +233,17 @@ function applyReadingOrder(
     native.map((i) => evidence[i]!),
   );
   if (!readings.length) return !repair;
-  const positions = new Map<string, ReadingPlace[]>();
-  const lines: ReadingPlace[] = [];
+  const positions = new Map<
+    string,
+    { rank: number; reading: VisualReading; native: boolean; ai: boolean }[]
+  >();
+  let rank = 0;
   for (const reading of readings) {
     for (const line of reading.lines) {
       const key = normalizeForComparison(line);
       const ranks = positions.get(key) ?? [];
-      const place = { text: key, rank: lines.length, reading, native: false, ai: false };
-      ranks.push(place);
+      ranks.push({ rank: rank++, reading, native: false, ai: false });
       positions.set(key, ranks);
-      lines.push(place);
     }
   }
   const matches: {
@@ -289,46 +253,9 @@ function applyReadingOrder(
     segment: SourceSegment;
     item: SourceSegmentEvidence;
   }[] = [];
-  const wrapped = new Set<number>();
-  const joined = new Set<number>();
-  function matchRun(first: number) {
-    const from = native.indexOf(first);
-    const boundsOf = (index: number) => {
-      const { provenance } = evidence[index]!;
-      return provenance.kind === "pdf" ? provenance.bounds : undefined;
-    };
-    for (const { reading, rank } of lines) {
-      const run = matchingRun(
-        (offset) => {
-          const index = native[from + offset];
-          if (index === undefined || evidence[index]!.kind !== "text") return;
-          const bounds = boundsOf(index);
-          if (!overlaps(bounds, reading.bounds)) return;
-          if (offset && !continues(boundsOf(native[from + offset - 1]!), bounds)) return;
-          return normalizeForComparison(segments[index]!.text);
-        },
-        (offset) => {
-          const line = lines[rank + offset];
-          return line?.reading === reading && !line.native ? line.text : undefined;
-        },
-      );
-      if (!run) continue;
-      for (const index of native.slice(from, from + run[0])) {
-        wrapped.add(index);
-        matches.push({ index, rank, reading, segment: segments[index]!, item: evidence[index]! });
-      }
-      for (const line of lines.slice(rank, rank + run[1])) {
-        line.native = true;
-        joined.add(line.rank);
-      }
-      return;
-    }
-  }
   for (const index of indices) {
-    if (wrapped.has(index)) continue;
     const segment = segments[index]!;
     const item = evidence[index]!;
-    const found = matches.length;
     const values =
       item.kind === "text"
         ? [item.recoveredText ?? segment.text]
@@ -352,7 +279,6 @@ function applyReadingOrder(
       matches.push({ index, rank: match.rank, reading: match.reading, segment, item });
       break;
     }
-    if (item.origin === "native" && matches.length === found) matchRun(index);
   }
   const ordered = [...matches].sort((a, b) => a.rank - b.rank);
   const print = ordered.filter((m) => m.item.origin === "native");
@@ -368,18 +294,11 @@ function applyReadingOrder(
     );
   // Keep native order unless a complete repair is justified. Only insert new
   // lines next to anchors from their own crop. Echoes remain available as evidence.
-  const anchors = new Set([...print.map((m) => m.rank), ...joined]);
+  const anchors = new Set(print.map((m) => m.rank));
   const matched = new Set(print.map((m) => m.index));
   const skipped = native.filter((i) => !matched.has(i) && body.has(segments[i]!.id)).reverse();
   let cursor = 0;
-  // Ranks from different readings are not comparable, so only look inside each one.
-  const printedBody = print.filter((m) => body.has(m.segment.id));
-  let uncertain =
-    !safe &&
-    printedBody.some((m, i) => {
-      const previous = printedBody[i - 1];
-      return previous?.reading === m.reading && m.index < previous.index;
-    });
+  let uncertain = false;
   const before = new Map<number, number[]>();
   const after = new Map<number, number[]>();
   const inserted = new Set<number>();
