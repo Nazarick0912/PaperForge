@@ -21,7 +21,7 @@ import type { ExamBlueprintExtractor } from "../../services/ai/index.js";
 import { inferPresentationProfile } from "../../services/ai/infer-presentation-profile.js";
 import {
   createOfflineBlueprintExtractor,
-  offlineGroupLabels,
+  resolveOfflineValidationTrust,
 } from "../../services/ai/offline-blueprint-extractor.js";
 import {
   checkGenerationCancellation,
@@ -126,9 +126,9 @@ export function createExamBlueprintExtraction(
           if (verified) {
             return verified;
           }
-          const offline = offlineGroupLabels(structuralSources, parsed);
+          const offline = resolveOfflineValidationTrust(structuralSources, parsed);
           if (offline) {
-            return { groupLabels: offline, strictTopLevelGroups: false };
+            return offline;
           }
           return undefined;
         },

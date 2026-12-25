@@ -6,9 +6,11 @@ import {
   type ExamBlueprintCandidate,
   type ExamBlueprintCandidateSection,
   type ExamBlueprintExtractionIssue,
+  type SourceTable,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
 import type { SourceContext } from "../source-context.js";
+import { observeStructuralEvidence } from "./blueprint-observations.js";
 import {
   allocationValue,
   readAnsweringRule,
@@ -16,10 +18,21 @@ import {
   sectionKey,
   type Signal,
 } from "./blueprint-signals.js";
-import { validateBlueprintCandidate } from "./blueprint-validation.js";
+import {
+  validateBlueprintCandidate,
+  type BlueprintValidationTrustContext,
+  type MandatorySupplementalDependency,
+} from "./blueprint-validation.js";
 import type { ExamBlueprintExtractor } from "./index.js";
 import { checkGenerationCancellation } from "./operation.js";
-import { prepareStructuralEvidence, type StructuralEvidence } from "./structural-evidence.js";
+import {
+  prepareStructuralEvidence,
+  prepareSupplementalStructuralEvidence,
+  supplementalEntryMatchesExcerpt,
+  type StructuralEntry,
+  type StructuralEvidence,
+  type SupplementalStructuralEntry,
+} from "./structural-evidence.js";
 
 interface Node {
   id: string;
@@ -42,6 +55,8 @@ const offlineGroups = new WeakMap<
   {
     sections: ExamBlueprintCandidate["sections"];
     labels: Map<string, number>;
+    supplementalEntries?: Map<string, SupplementalStructuralEntry>;
+    mandatorySupplementalDependencies?: MandatorySupplementalDependency[];
   }
 >();
 
@@ -51,7 +66,135 @@ export function offlineGroupLabels(context: SourceContext, candidate: ExamBluepr
     return new Map(binding.labels);
 }
 
-function interpret(evidence: StructuralEvidence, allocate: () => string, signal?: AbortSignal) {
+export function resolveOfflineValidationTrust(
+  context: SourceContext,
+  candidate: ExamBlueprintCandidate,
+): BlueprintValidationTrustContext | undefined {
+  const binding = offlineGroups.get(context);
+  if (!binding) return undefined;
+  const intact = isDeepStrictEqual(binding.sections, candidate.sections);
+  const trust: BlueprintValidationTrustContext = {
+    ...(intact && binding.labels.size ? { groupLabels: new Map(binding.labels) } : {}),
+    strictTopLevelGroups: false,
+    ...(binding.supplementalEntries
+      ? { supplementalEntries: new Map(binding.supplementalEntries) }
+      : {}),
+    ...(binding.mandatorySupplementalDependencies?.length
+      ? {
+          mandatorySupplementalDependencies: binding.mandatorySupplementalDependencies.map(
+            (dep) => ({
+              ...dep,
+            }),
+          ),
+        }
+      : {}),
+  };
+  return trust.groupLabels || trust.supplementalEntries || trust.mandatorySupplementalDependencies
+    ? trust
+    : undefined;
+}
+
+const MARKS_COLUMN_HEADER =
+  /^[[(]?(?:marks?(?:\(s\))?|markah|marks?\s+allocated|mark\s+allocation)[\])]?$/i;
+
+function tableToStructuralText(table: SourceTable): string {
+  const marksColumns = new Set<number>();
+  const rowsByNumber = new Map<number, typeof table.cells>();
+  for (const cell of table.cells) {
+    if (
+      cell.role === "header" &&
+      cell.content.state === "text" &&
+      MARKS_COLUMN_HEADER.test(cell.content.text.trim())
+    ) {
+      marksColumns.add(cell.column);
+    }
+    const existing = rowsByNumber.get(cell.row);
+    if (existing) existing.push(cell);
+    else rowsByNumber.set(cell.row, [cell]);
+  }
+
+  const lines: string[] = [];
+  const sortedRows = [...rowsByNumber.entries()].sort((a, b) => a[0] - b[0]);
+  for (const [, rowCells] of sortedRows) {
+    const ordered = [...rowCells].sort((a, b) => a.column - b.column);
+    const textCells = ordered
+      .filter((cell) => cell.content.state === "text" && cell.content.text.trim().length > 0)
+      .map((cell) => ({
+        column: cell.column,
+        role: cell.role,
+        rawText: cell.content.state === "text" ? cell.content.text : "",
+        text: cell.content.state === "text" ? cell.content.text.trim() : "",
+      }));
+    if (textCells.length === 0) continue;
+    const isPureHeader =
+      textCells.every((cell) => cell.role === "header") &&
+      !textCells.some((cell) => /\b(?:q|question)\s*\d|\d+[.)]|\([a-z]\)|\d/i.test(cell.text));
+    if (isPureHeader) continue;
+
+    const formatCell = (cell: (typeof textCells)[number]): string => {
+      if (marksColumns.has(cell.column) && /^\d+(?:\.\d+)?$/.test(cell.text)) {
+        return `[${cell.text} marks]`;
+      }
+      return cell.text;
+    };
+
+    const hasMultiline = textCells.some((cell) => cell.rawText.includes("\n"));
+    if (!hasMultiline) {
+      lines.push(textCells.map(formatCell).join(" "));
+      continue;
+    }
+
+    const markCell = textCells.find((cell) => marksColumns.has(cell.column));
+    const nonMarkCells = textCells.filter((cell) => cell !== markCell);
+    const markLines = markCell
+      ? markCell.rawText.split(/\r?\n/).map((line) => {
+          const trimmed = line.trim();
+          return /^\d+(?:\.\d+)?$/.test(trimmed) ? `[${trimmed} marks]` : trimmed;
+        })
+      : [];
+    const primaryMulti = nonMarkCells.find((cell) => cell.rawText.includes("\n"));
+    const primaryLines = primaryMulti
+      ? primaryMulti.rawText.split(/\r?\n/).map((l) => l.trim())
+      : [];
+
+    if (primaryMulti && markCell && markLines.length === primaryLines.length) {
+      const prefixCells = nonMarkCells
+        .filter((cell) => cell.column < primaryMulti.column)
+        .map((cell) => cell.text);
+      let emittedFirst = false;
+      for (let i = 0; i < primaryLines.length; i += 1) {
+        const mainLine = primaryLines[i]!;
+        const markLine = markLines[i] ?? "";
+        if (!mainLine && !markLine) continue;
+        const parts = [
+          ...(!emittedFirst ? prefixCells : []),
+          ...(mainLine ? [mainLine] : []),
+          ...(markLine ? [markLine] : []),
+        ];
+        emittedFirst = true;
+        lines.push(parts.join(" "));
+      }
+    } else {
+      for (const cell of nonMarkCells) {
+        for (const subLine of cell.rawText.split(/\r?\n/)) {
+          const trimmed = subLine.trim();
+          if (trimmed) lines.push(trimmed);
+        }
+      }
+      for (const ml of markLines) {
+        if (ml) lines.push(ml);
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+function interpret(
+  evidence: StructuralEvidence,
+  allocate: () => string,
+  signal?: AbortSignal,
+  supplementalMap?: ReadonlyMap<string, SupplementalStructuralEntry>,
+) {
   const id = allocate();
   let title: string | undefined;
   const events = readSignals(evidence.entries);
@@ -72,6 +215,11 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     code: ExamBlueprintExtractionIssue["code"] = "UNREADABLE_STRUCTURE",
     resolution?: ExamBlueprintExtractionIssue["resolution"],
   ) => {
+    const supp = supplementalMap?.get(event.segmentId.toLowerCase());
+    const validExcerpt =
+      event.excerpt && (!supp || supplementalEntryMatchesExcerpt(supp, event.excerpt))
+        ? event.excerpt
+        : undefined;
     issues.push({
       code,
       severity: "blocking",
@@ -79,7 +227,7 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
       targetId,
       ...(resolution ? { resolution } : {}),
       sourceReference: { documentId: evidence.documentId, segmentId: event.segmentId },
-      ...(event.excerpt ? { evidenceText: event.excerpt } : {}),
+      ...(validExcerpt ? { evidenceText: validExcerpt } : {}),
     });
   };
   function section(title?: string) {
@@ -422,14 +570,77 @@ export function createOfflineBlueprintExtractor(
       const signal = options?.signal;
       checkGenerationCancellation(signal);
       const evidence = prepareStructuralEvidence(input?.structuralSources);
-      const { candidate, labels } = interpret(evidence, allocateId, signal);
+      const allSupplemental = prepareSupplementalStructuralEvidence(input?.structuralSources);
+      const usableSupplemental = allSupplemental.filter(
+        (entry) =>
+          (entry.kind === "structured-table" &&
+            entry.origin === "native" &&
+            entry.provenance.kind === "docx") ||
+          (entry.kind === "recovered-text" && evidence.entries.length === 0),
+      );
+
+      let workingEvidence = evidence;
+      let supplementalEntries: Map<string, SupplementalStructuralEntry> | undefined;
+      let mandatorySupplementalDependencies: MandatorySupplementalDependency[] | undefined;
+
+      if (usableSupplemental.length > 0) {
+        supplementalEntries = new Map(
+          usableSupplemental.map((entry) => [entry.segmentId.toLowerCase(), entry]),
+        );
+        const synthesized: StructuralEntry[] = [];
+        for (const supp of usableSupplemental) {
+          const text =
+            supp.kind === "recovered-text" ? supp.recoveredText : tableToStructuralText(supp.table);
+          if (!text.trim()) continue;
+          synthesized.push({
+            position: supp.position,
+            breakBefore: supp.breakBefore,
+            segment: { id: supp.segmentId, text },
+          });
+        }
+        if (synthesized.length > 0) {
+          const mergedEntries = [...evidence.entries, ...synthesized].sort(
+            (a, b) => a.position - b.position,
+          );
+          workingEvidence = {
+            ...evidence,
+            entries: mergedEntries,
+          };
+        }
+      }
+
+      const { candidate, labels } = interpret(
+        workingEvidence,
+        allocateId,
+        signal,
+        supplementalEntries,
+      );
       checkGenerationCancellation(signal);
-      const result = validateBlueprintCandidate(candidate, evidence, undefined, () => labels);
-      if (labels.size)
+
+      if (supplementalEntries && workingEvidence !== evidence) {
+        mandatorySupplementalDependencies = usableSupplemental.map((supp) => ({
+          targetId: candidate.sections[0]?.id ?? candidate.id,
+          segmentId: supp.segmentId,
+        }));
+      }
+
+      const observations =
+        workingEvidence === evidence ? undefined : observeStructuralEvidence(workingEvidence);
+
+      const result = validateBlueprintCandidate(candidate, evidence, observations, () => ({
+        ...(labels.size ? { groupLabels: labels } : {}),
+        strictTopLevelGroups: false,
+        ...(supplementalEntries ? { supplementalEntries } : {}),
+        ...(mandatorySupplementalDependencies?.length ? { mandatorySupplementalDependencies } : {}),
+      }));
+      if (labels.size || supplementalEntries) {
         offlineGroups.set(input.structuralSources, {
           sections: structuredClone(result.sections),
           labels,
+          ...(supplementalEntries ? { supplementalEntries } : {}),
+          ...(mandatorySupplementalDependencies ? { mandatorySupplementalDependencies } : {}),
         });
+      }
       return result;
     },
   };

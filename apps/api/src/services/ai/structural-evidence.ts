@@ -28,6 +28,9 @@ export const MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES = 512;
 export const MAX_SUPPLEMENTAL_TABLE_ROWS = 40;
 export const MAX_SUPPLEMENTAL_TABLE_COLUMNS = 12;
 export const MAX_SUPPLEMENTAL_TABLE_CELLS = 200;
+/** Wider table caps for compatible models; Gemini pilot defaults remain unchanged. */
+export const MAX_WIDE_SUPPLEMENTAL_TABLE_ROWS = 200;
+export const MAX_WIDE_SUPPLEMENTAL_TABLE_CELLS = 1_000;
 
 /** Recursively freezes plain object/array trees so retained snapshots resist mutation. */
 export function deepFreeze<T>(value: T): T {
@@ -232,6 +235,12 @@ export function resolveStructuralContext(
   const maxSupplementalText = wideSupplementalEvidence
     ? MAX_STRUCTURAL_TEXT
     : MAX_SUPPLEMENTAL_STRUCTURAL_TEXT;
+  const maxSupplementalTableRows = wideSupplementalEvidence
+    ? MAX_WIDE_SUPPLEMENTAL_TABLE_ROWS
+    : MAX_SUPPLEMENTAL_TABLE_ROWS;
+  const maxSupplementalTableCells = wideSupplementalEvidence
+    ? MAX_WIDE_SUPPLEMENTAL_TABLE_CELLS
+    : MAX_SUPPLEMENTAL_TABLE_CELLS;
   const parsed = SourceReferenceListSchema.safeParse(references);
   const reference = parsed.success ? parsed.data[0] : undefined;
   if (
@@ -358,9 +367,9 @@ export function resolveStructuralContext(
           }
         } else if (
           evidence.kind === "table" &&
-          evidence.table.rowCount <= MAX_SUPPLEMENTAL_TABLE_ROWS &&
+          evidence.table.rowCount <= maxSupplementalTableRows &&
           evidence.table.columnCount <= MAX_SUPPLEMENTAL_TABLE_COLUMNS &&
-          evidence.table.cells.length <= MAX_SUPPLEMENTAL_TABLE_CELLS
+          evidence.table.cells.length <= maxSupplementalTableCells
         ) {
           const units = measureTableTextUnits(evidence.table);
           if (supplementalTextUnits + units <= maxSupplementalText) {

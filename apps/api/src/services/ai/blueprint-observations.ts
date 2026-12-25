@@ -135,7 +135,7 @@ export function observeStructuralEvidence(
         }
       }
       parent =
-        event.kind === "label" && !text.includes("(")
+        event.kind === "label" && !/\([a-z]+\)/i.test(text)
           ? { page: event.page, allocations: [] }
           : undefined;
       const digits = text.match(/\d+/);
@@ -144,7 +144,7 @@ export function observeStructuralEvidence(
       if (previous !== undefined && n > previous + 1)
         numberingGaps.set(section, [...(numberingGaps.get(section) ?? []), event]);
       const sequence = numbers.get(section) ?? [];
-      if (n !== question || !text.includes("(")) sequence.push(n);
+      if (n !== question || !/\([a-z]+\)/i.test(text)) sequence.push(n);
       numbers.set(section, sequence);
       question = n;
       previous = n;

@@ -5,6 +5,8 @@ import {
   computeExamBlueprintFindingContextFingerprint,
   computeExamBlueprintFindingKey,
   evaluateExamBlueprintFindingReview,
+  formatMarkUnits,
+  parseMarkUnits,
   type ExamBlueprintCandidateNodeMarksSummary,
   type ExamBlueprintCandidateSectionMarksSummary,
   type ExamBlueprintDraftDetailResponse as Detail,
@@ -31,6 +33,12 @@ import {
 } from "lucide-react";
 import { formatMarks } from "../../lib/workspace";
 import { Levels } from "./Plan";
+import {
+  applyDraftLeafMarks,
+  computeMarkFillPlans,
+  type MarkFillKind,
+  type MarkFillPlan,
+} from "./mark-suggestions";
 import {
   addChildToDraftGroup,
   addDraftSection,
@@ -331,7 +339,11 @@ export function useReview(detail: Detail, title: string) {
     { id: string; fallbackId?: string; seq: number } | undefined
   >(undefined);
   const [lastJump, setLastJump] = useState<JumpCursor | null>(null);
+  const [appliedMarkSources, setAppliedMarkSources] = useState<
+    ReadonlyMap<string, { readonly kind: MarkFillKind; readonly value: string }>
+  >(() => new Map());
   const handledFocusSeqRef = useRef(0);
+  const markFill = computeMarkFillPlans(draft, record.originalCandidate, evaluation);
 
   function input(next: BlueprintWorkingDraft, values = decisions) {
     return {
@@ -559,6 +571,42 @@ export function useReview(detail: Detail, title: string) {
     });
   }
 
+  function applyMarkFill(
+    entries: readonly { readonly leafId: string; readonly rawMarks: string }[],
+    kind: MarkFillKind,
+  ) {
+    if (entries.length === 0) return;
+    const updates = new Map<string, string>();
+    for (const entry of entries) {
+      updates.set(entry.leafId, entry.rawMarks);
+    }
+    change(applyDraftLeafMarks(draft, updates));
+    setAppliedMarkSources((prev) => {
+      const next = new Map(prev);
+      for (const entry of entries) {
+        next.set(normalizeId(entry.leafId), { kind, value: entry.rawMarks.trim() });
+      }
+      return next;
+    });
+  }
+
+  function clearAppliedMarkSource(leafId: string) {
+    const key = normalizeId(leafId);
+    setAppliedMarkSources((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Map(prev);
+      next.delete(key);
+      return next;
+    });
+  }
+
+  function getAppliedMarkSource(leafId: string, rawMarks: string): MarkFillKind | undefined {
+    const trimmed = rawMarks.trim();
+    if (!trimmed) return undefined;
+    const entry = appliedMarkSources.get(normalizeId(leafId));
+    return entry && entry.value === trimmed ? entry.kind : undefined;
+  }
+
   return {
     draft,
     evaluation,
@@ -578,6 +626,10 @@ export function useReview(detail: Detail, title: string) {
     keepOptionalFieldOpen,
     openOptionalField,
     leafMarkIssueCounts,
+    markFill,
+    applyMarkFill,
+    clearAppliedMarkSource,
+    getAppliedMarkSource,
     unresolvedTargets,
     nextJumpTarget,
     jumpNext,
@@ -684,6 +736,144 @@ function Stated({ evaluation, id }: { evaluation: WorkingDraftEvaluation; id: st
     ));
 }
 
+function AppliedMarkTag({ kind }: { kind: MarkFillKind }) {
+  return kind === "calculated" ? (
+    <span className="inline-flex items-center rounded-md border border-ed-accent/30 bg-ed-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-ed-accent">
+      Calculated
+    </span>
+  ) : (
+    <span className="inline-flex items-center rounded-md border border-dashed border-ed-line-strong bg-ed-sunken px-1.5 py-0.5 text-[11px] font-medium text-ed-ink-2">
+      Suggested (not printed)
+    </span>
+  );
+}
+
+function SuggestedSplitPanel({
+  plan,
+  onApply,
+}: {
+  plan: MarkFillPlan;
+  onApply: (
+    entries: readonly { readonly leafId: string; readonly rawMarks: string }[],
+    kind: MarkFillKind,
+  ) => void;
+}) {
+  const planSignature = plan.allocations
+    .map((a) => `${normalizeId(a.leafId)}=${a.formattedMarks}`)
+    .join("|");
+  const [editsBySig, setEditsBySig] = useState<{
+    readonly sig: string;
+    readonly values: Readonly<Record<string, string>>;
+  }>({ sig: planSignature, values: {} });
+  const [expanded, setExpanded] = useState(plan.allocations.length <= 6);
+
+  const overrides = editsBySig.sig === planSignature ? editsBySig.values : {};
+  const entries = plan.allocations.map((alloc) => {
+    const key = normalizeId(alloc.leafId);
+    const rawMarks = overrides[key] ?? alloc.formattedMarks;
+    const parsedUnits = parseMarkUnits(rawMarks.trim());
+    return { alloc, key, rawMarks, parsedUnits };
+  });
+
+  const allValid = entries.every((entry) => entry.parsedUnits !== null);
+  const currentSumHundredths = allValid
+    ? entries.reduce((sum, entry) => sum + entry.parsedUnits!, 0)
+    : null;
+  const targetSumHundredths = plan.remainingHundredths;
+  const matchesTarget = currentSumHundredths === targetSumHundredths;
+
+  const uniqueDefaultValues = new Set(plan.allocations.map((a) => a.formattedMarks));
+  const summaryPreview =
+    uniqueDefaultValues.size === 1
+      ? `${plan.allocations[0]!.formattedMarks} marks each across ${plan.allocations.length} parts`
+      : plan.allocations
+          .slice(0, 6)
+          .map((a) => `${a.label}: ${a.formattedMarks}`)
+          .join(" · ") +
+        (plan.allocations.length > 6 ? ` · +${plan.allocations.length - 6} more` : "");
+
+  return (
+    <div
+      role="group"
+      aria-label={`Suggested mark split for ${plan.ownerLabel}`}
+      className="grid min-w-0 gap-2 rounded-ed-control border border-dashed border-ed-line-strong bg-ed-sunken/70 px-3 py-2.5 text-[13px]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <AppliedMarkTag kind="suggested" />
+          <span className="min-w-0 text-ed-ink">{plan.explanation}</span>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {plan.allocations.length > 6 && (
+            <Button
+              compact
+              variant="ghost"
+              className="text-ed-ink-2"
+              onClick={() => setExpanded((prev) => !prev)}
+            >
+              {expanded ? "Hide parts" : "Adjust parts"}
+            </Button>
+          )}
+          <Button
+            compact
+            variant="secondary"
+            disabled={!allValid}
+            onClick={() =>
+              onApply(
+                entries.map((entry) => ({
+                  leafId: entry.alloc.leafId,
+                  rawMarks: entry.rawMarks.trim(),
+                })),
+                "suggested",
+              )
+            }
+          >
+            Apply all ({plan.allocations.length} parts)
+          </Button>
+        </div>
+      </div>
+
+      {!expanded && <p className="text-xs text-ed-ink-2">{summaryPreview}</p>}
+
+      {expanded && (
+        <>
+          <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+            {entries.map(({ alloc, key, rawMarks, parsedUnits }) => (
+              <TextField
+                key={alloc.leafId}
+                label={alloc.label}
+                aria-label={`Suggested mark for ${alloc.label}`}
+                aria-invalid={parsedUnits === null ? true : undefined}
+                inputMode="decimal"
+                value={rawMarks}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setEditsBySig((prev) => ({
+                    sig: planSignature,
+                    values: {
+                      ...(prev.sig === planSignature ? prev.values : {}),
+                      [key]: value,
+                    },
+                  }));
+                }}
+              />
+            ))}
+          </div>
+          <p
+            className={`text-xs ${!allValid || !matchesTarget ? "text-ed-warn" : "text-ed-ink-2"}`}
+          >
+            {!allValid
+              ? "Enter a positive mark for every part before applying."
+              : matchesTarget
+                ? `Split total: ${formatMarkUnits(currentSumHundredths!)} of ${formatMarkUnits(targetSumHundredths)} marks`
+                : `Split total: ${formatMarkUnits(currentSumHundredths!)} marks (target ${formatMarkUnits(targetSumHundredths)} marks)`}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 function FindingsSummary({ state }: { state: ReviewState }) {
   const { findings, leafMarkIssueCounts, unresolvedTargets, nextJumpTarget, jumpNext } = state;
   const required = findings.filter(({ issue }) => issue.severity === "blocking");
@@ -773,6 +963,10 @@ export function Structure({ state }: { state: ReviewState }) {
     keepOptionalFieldOpen,
     openOptionalField,
     leafMarkIssueCounts,
+    markFill,
+    applyMarkFill,
+    clearAppliedMarkSource,
+    getAppliedMarkSource,
     markInputId,
     optionalFieldId,
     jumpToFinding,
@@ -887,6 +1081,9 @@ export function Structure({ state }: { state: ReviewState }) {
 
       const inputId = markInputId(id);
       const markPromptId = `${inputId}-status`;
+      const ownerPlan = isGroup ? markFill.plansByOwnerId.get(key) : undefined;
+      const calculatedForLeaf = !isGroup ? markFill.calculatedByLeafId.get(key) : undefined;
+      const appliedSource = !isGroup ? getAppliedMarkSource(id, item.rawMarks) : undefined;
 
       return (
         <div key={id} className={cardClass}>
@@ -915,11 +1112,13 @@ export function Structure({ state }: { state: ReviewState }) {
                   </span>
                 )}
                 <MarkBadge summary={nodeSummary} />
+                {appliedSource && <AppliedMarkTag kind={appliedSource} />}
               </button>
             ) : (
               <div className="flex min-w-0 flex-1 basis-36 flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="font-medium text-ed-ink">{shortName}</span>
                 <MarkBadge summary={nodeSummary} />
+                {appliedSource && <AppliedMarkTag kind={appliedSource} />}
               </div>
             )}
             <Tools
@@ -942,6 +1141,9 @@ export function Structure({ state }: { state: ReviewState }) {
               <Stated evaluation={evaluation} id={id} />
               {isGroup ? (
                 <>
+                  {ownerPlan?.kind === "suggested" && (
+                    <SuggestedSplitPanel plan={ownerPlan} onApply={applyMarkFill} />
+                  )}
                   {showGuidance ? (
                     <TextField
                       id={optionalFieldId(guidanceKey)}
@@ -996,14 +1198,15 @@ export function Structure({ state }: { state: ReviewState }) {
                       aria-describedby={markPrompt ? markPromptId : undefined}
                       inputMode="decimal"
                       value={item.rawMarks}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        clearAppliedMarkSource(id);
                         change(
                           updateDraftLeaf(draft, sid, id, (x) => ({
                             ...x,
                             rawMarks: e.target.value,
                           })),
-                        )
-                      }
+                        );
+                      }}
                     />
                     <Levels
                       name={fullName}
@@ -1027,6 +1230,34 @@ export function Structure({ state }: { state: ReviewState }) {
                     >
                       {markPrompt.text}
                     </p>
+                  )}
+                  {calculatedForLeaf && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-ed-control border border-ed-accent/30 bg-ed-accent-soft/50 px-2.5 py-2 text-[13px]">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <AppliedMarkTag kind="calculated" />
+                        <span className="min-w-0 text-ed-ink">
+                          {calculatedForLeaf.plan.explanation}
+                        </span>
+                      </div>
+                      <Button
+                        compact
+                        variant="secondary"
+                        className="shrink-0"
+                        onClick={() =>
+                          applyMarkFill(
+                            [
+                              {
+                                leafId: id,
+                                rawMarks: calculatedForLeaf.allocation.formattedMarks,
+                              },
+                            ],
+                            "calculated",
+                          )
+                        }
+                      >
+                        Apply calculated mark ({calculatedForLeaf.allocation.formattedMarks})
+                      </Button>
+                    </div>
                   )}
                   {openNonMarkFindings.length > 0 && (
                     <div className="flex flex-wrap items-center gap-2 text-[13px] text-ed-warn">
@@ -1117,6 +1348,12 @@ export function Structure({ state }: { state: ReviewState }) {
         )}
       </div>
       <Stated evaluation={evaluation} id={draft.id} />
+      {markFill.plansByOwnerId.get(normalizeId(draft.id))?.kind === "suggested" && (
+        <SuggestedSplitPanel
+          plan={markFill.plansByOwnerId.get(normalizeId(draft.id))!}
+          onApply={applyMarkFill}
+        />
+      )}
 
       <div className="grid min-w-0 gap-4">
         {draft.sections.map((s, i) => {
@@ -1183,6 +1420,12 @@ export function Structure({ state }: { state: ReviewState }) {
                     onChange={(e) => patch({ title: e.target.value })}
                   />
                   <Stated evaluation={evaluation} id={s.id} />
+                  {markFill.plansByOwnerId.get(secKey)?.kind === "suggested" && (
+                    <SuggestedSplitPanel
+                      plan={markFill.plansByOwnerId.get(secKey)!}
+                      onApply={applyMarkFill}
+                    />
+                  )}
                   <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
                     <Select
                       label="Answering rule"
