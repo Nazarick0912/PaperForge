@@ -37,6 +37,14 @@
   .slide-text {
     z-index: 5;
   }
+  /* The hint stays whole. Only its clickable line has holes for the resize handles. */
+  .slide-text[data-placeholder] {
+    pointer-events: none;
+  }
+  .slide-text[data-placeholder] > * {
+    pointer-events: auto;
+    clip-path: var(--handle-holes, none);
+  }
   .ed-root .slide-text:focus {
     outline: none;
   }

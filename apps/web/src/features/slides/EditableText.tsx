@@ -159,6 +159,7 @@ export function EditableText({
   rich,
   paragraphs,
   style,
+  holes,
   autoFocus,
   tools,
   toolbar,
@@ -171,6 +172,7 @@ export function EditableText({
   rich: boolean;
   paragraphs: SlideParagraph[];
   style: CSSProperties;
+  holes?: string;
   autoFocus: boolean;
   tools: RefObject<TextTools | null>;
   toolbar: RefObject<HTMLDivElement | null>;
@@ -359,7 +361,7 @@ export function EditableText({
       contentEditable
       suppressContentEditableWarning
       spellCheck
-      style={style}
+      style={!full && holes ? ({ ...style, "--handle-holes": holes } as CSSProperties) : style}
       data-placeholder={!full ? label : undefined}
       onFocus={(e) => {
         if (!toolbar.current?.contains(e.relatedTarget)) typing.current = null;
