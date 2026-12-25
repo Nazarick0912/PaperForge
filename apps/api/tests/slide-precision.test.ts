@@ -127,27 +127,39 @@ it("lets an exact reading win over an estimate only in the same unit", () => {
   expect(supports("Fern bed: 3 healthy", exact, chart("3", "minutes"))).toBe(true);
 });
 
-function scannedPage() {
+type Item =
+  | { kind: "table"; rows: string[][]; uncertain?: true }
+  | { kind: "chart"; estimate: string }
+  | { kind: "text"; text: string };
+
+function scannedPage(
+  items: Item[] = [
+    { kind: "table", rows: grid },
+    { kind: "chart", estimate: "33 minutes" },
+    { kind: "text", text: "The club has 12 members. Fern bed: 3 healthy." },
+  ],
+) {
   const provenance = { kind: "pdf", pageNumber: 1, granularity: "page" } as const;
   const assetId = randomUUID();
-  const common = {
-    origin: "ai" as const,
-    aiProvenance: { provider: "test-provider", model: "test-model" },
-    visualAssetIds: [assetId],
-    provenance,
-    limitations: imageNote,
-  };
-  const { chart: bars } = chart("33 minutes");
-  const segmentEvidence: SourceSegmentEvidence[] = [
-    { ...common, segmentId: randomUUID(), kind: "table", table: table() },
-    { ...common, segmentId: randomUUID(), kind: "chart", chart: bars! },
-    {
-      ...common,
+  const segmentEvidence = items.map((item): SourceSegmentEvidence => {
+    const common = {
       segmentId: randomUUID(),
-      kind: "text",
-      recoveredText: "The club has 12 members. Fern bed: 3 healthy.",
-    },
-  ];
+      origin: "ai" as const,
+      aiProvenance: { provider: "test-provider", model: "test-model" },
+      visualAssetIds: [assetId],
+      provenance,
+      limitations: imageNote,
+    };
+    if (item.kind === "text") return { ...common, kind: "text", recoveredText: item.text };
+    if (item.kind === "chart")
+      return { ...common, kind: "chart", chart: chart(item.estimate).chart! };
+    return {
+      ...common,
+      ...(item.uncertain && { uncertainty: doubt }),
+      kind: "table",
+      table: table(item.rows),
+    };
+  });
   const document = SourceDocumentSchema.parse({
     id: randomUUID(),
     fileName: "garden.pdf",
@@ -179,14 +191,12 @@ function scannedPage() {
   return { document, sources: { get: () => ({ document, originalFileKey: null }) } };
 }
 
-it("accepts exact table cells from a page that also has a chart and AI-read prose", async () => {
-  const { document, sources } = scannedPage();
+type Visual = { header: string[]; rows: string[][] } | { labels: string[] };
+
+/** Writes one slide per visual from an outline. Returns the kept visuals and the prompt list. */
+async function writeFromOutline(items: Item[] | undefined, visuals: Visual[]) {
+  const { document, sources } = scannedPage(items);
   const sourceReferences = [{ documentId: document.id }];
-  const visuals = [
-    { header: grid[0], rows: [grid[1]] },
-    { header: ["Bed", "Healthy"], rows: [["Fern bed", "≈3"]] },
-    { header: ["Club", "Members"], rows: [["Club", "12"]] },
-  ];
   const generate = vi.fn(async (_: { userText: string }) => ({
     text: JSON.stringify({
       slides: visuals.map((visual, i) => ({
@@ -194,7 +204,10 @@ it("accepts exact table cells from a page that also has a chart and AI-read pros
         points: ["Compare the beds"],
         notes: "Read across the row",
         refs: [1],
-        visual,
+        visual:
+          "labels" in visual
+            ? { ...visual, structure: "process", links: [{ from: 0, to: 1 }] }
+            : visual,
       })),
     }),
   }));
@@ -213,12 +226,15 @@ it("accepts exact table cells from a page that also has a chart and AI-read pros
           id: randomUUID(),
           title: "Beds",
           sourceReferences,
-          slides: visuals.map((_, i) => ({
+          slides: visuals.map((visual, i) => ({
             id: randomUUID(),
             title: "Club beds " + i,
             layout: "titleAndContent",
             sourceReferences,
-            visualSuggestion: { kind: "table", description: "Bed counts and club members" },
+            visualSuggestion: {
+              kind: "labels" in visual ? "diagram" : "table",
+              description: "Bed counts and club members",
+            },
           })),
         },
       ],
@@ -226,15 +242,165 @@ it("accepts exact table cells from a page that also has a chart and AI-read pros
     theme: "academic-clean",
     instructionalSources: resolveInstructionalContext(sourceReferences, sources),
   });
-  const [exact, marked, unmarkedProse] = deck.sections[0]!.slides;
-  expect(exact).toMatchObject({ visual: { rows: [["Fern bed", "3", "1", "0"]] } });
-  expect(marked).toMatchObject({ visual: { rows: [["Fern bed", "≈3"]] } });
-  expect(unmarkedProse).not.toHaveProperty("visual");
+  return {
+    kept: deck.sections[0]!.slides.map((slide) => "visual" in slide && slide.visual !== undefined),
+    slides: deck.sections[0]!.slides,
+    lists: generate.mock.calls.map(
+      ([{ userText }]) => JSON.parse(userText).evidence[0].approximateNumbers,
+    ),
+  };
+}
 
+/** Whether the direct deck request and a rewrite accept a point. */
+async function acceptsPoint(items: Item[], point: string) {
+  const { document, sources } = scannedPage(items);
+  const row = {
+    id: 1,
+    section: "Beds",
+    title: "Fern bed",
+    layout: "titleAndContent",
+    points: [point],
+    refs: items.map((_, i) => i + 1),
+  };
+  const transport = vi
+    .fn<GeminiSlideTransport>()
+    .mockResolvedValue(JSON.stringify({ slides: [row] }));
+  const writer = createGeminiDeckGenerator(transport, sources);
+  const { signal } = new AbortController();
+  const slide = {
+    id: randomUUID(),
+    title: "Fern bed",
+    layout: "titleAndContent" as const,
+    sourceReferences: document.segments.map(({ id }) => ({
+      documentId: document.id,
+      segmentId: id,
+    })),
+    body: {
+      blocks: [
+        { type: "paragraph" as const, inlines: [{ type: "text" as const, text: "Compare" }] },
+      ],
+    },
+  };
+  const accepted = async (request: Promise<unknown>) => {
+    try {
+      await request;
+      return true;
+    } catch (error) {
+      expect(error).toMatchObject({ code: "INVALID_OUTPUT" });
+      return false;
+    }
+  };
+  return {
+    direct: await accepted(
+      writer.generate(
+        { title: "Beds", targetSlideCount: 1, sourceReferences: [{ documentId: document.id }] },
+        true,
+        signal,
+      ),
+    ),
+    rewrite: await accepted(writer.revise([slide], "Add the count", signal)),
+  };
+}
+const both = (accepted: boolean) => ({ direct: accepted, rewrite: accepted });
+
+it.each(["≈3", "~3", "≈ 3", "≈3–4"])(
+  "requires a mark for a cell the source writes as %s",
+  async (cell) => {
+    const items: Item[] = [
+      {
+        kind: "table",
+        rows: [
+          ["Bed", "Healthy"],
+          ["Fern bed", cell],
+        ],
+      },
+    ];
+    const visual = (value: string) => ({ header: ["Bed", "Healthy"], rows: [["Fern bed", value]] });
+    const { kept, lists } = await writeFromOutline(items, [visual("3"), visual("≈3")]);
+    expect(kept).toEqual([false, true]);
+    expect(lists[0]).toContain("3");
+    expect(await acceptsPoint(items, "Fern bed: 3 healthy")).toEqual(both(false));
+    expect(await acceptsPoint(items, "Fern bed: ≈3 healthy")).toEqual(both(true));
+  },
+);
+
+it("does not let an exact count vouch for an uncertain number in AI-read prose", async () => {
+  const items: Item[] = [
+    { kind: "table", rows: grid },
+    { kind: "text", text: "Watering takes 3 minutes then draining. Fern bed has 3 healthy plants" },
+  ];
+  const diagram = (label: string) => ({ labels: [label, "draining"] });
+  const { kept, slides, lists } = await writeFromOutline(items, [
+    diagram("Watering takes 3 minutes"),
+    diagram("Watering takes ≈3 minutes"),
+    { header: grid[0]!, rows: [grid[1]!] },
+  ]);
+  expect(kept).toEqual([false, true, true]);
+  expect(slides[2]).toMatchObject({ visual: { rows: [["Fern bed", "3", "1", "0"]] } });
+  expect(lists[0]).toEqual(["3 (minutes)"]);
+  expect(await acceptsPoint(items, "Watering takes 3 minutes")).toEqual(both(false));
+  expect(await acceptsPoint(items, "A 3-minute watering")).toEqual(both(false));
+  expect(await acceptsPoint(items, "Watering takes ≈3 minutes")).toEqual(both(true));
+  for (const exact of ["Fern bed has 3 healthy plants", "Healthy: 3", "3 plants are healthy"])
+    expect(await acceptsPoint(items, exact)).toEqual(both(true));
+});
+
+it("ignores capitals in unit words but not in unit symbols", async () => {
+  const items = (estimate: string): Item[] => [
+    { kind: "table", rows: grid },
+    { kind: "chart", estimate },
+  ];
+  expect(await acceptsPoint(items("3 Minutes"), "Watering takes 3 minutes")).toEqual(both(false));
+  expect(await acceptsPoint(items("3 Minutes"), "Watering takes ≈3 minutes")).toEqual(both(true));
+  expect(supports("Watering takes ≈3 minutes", chart("3", "Minutes"))).toBe(true);
+  for (const [unit, other] of [
+    ["mW", "MW"],
+    ["m", "M"],
+    ["mbar", "Mbar"],
+  ] as const) {
+    expect(supports(`Output ≈3 ${unit}`, chart("3", unit))).toBe(true);
+    expect(supports(`Output ≈3 ${other}`, chart("3", unit))).toBe(false);
+  }
+});
+
+it("lists every number the check will want marked, however the source spaces or repeats it", async () => {
+  const minutes = [
+    ["Bed", "Minutes"],
+    ["Fern bed", "3"],
+  ];
+  const visual = (value: string) => ({ header: minutes[0]!, rows: [["Fern bed", value]] });
+  const { kept, lists } = await writeFromOutline(
+    [
+      { kind: "table", rows: grid },
+      { kind: "table", rows: minutes, uncertain: true },
+      { kind: "text", text: "Growth was 12 % then stopped" },
+    ],
+    [
+      { header: grid[0]!, rows: [grid[1]!] },
+      visual("3"),
+      visual("≈3"),
+      { labels: ["Growth was 12 %", "stopped"] },
+      { labels: ["Growth was ≈12 %", "stopped"] },
+    ],
+  );
+  expect(lists[0]).toEqual(["3 (Minutes)", "12%"]);
+  expect(kept).toEqual([true, false, true, false, true]);
+});
+
+it("accepts exact table cells from a page that also has a chart and AI-read prose", async () => {
+  const { kept, slides, lists } = await writeFromOutline(undefined, [
+    { header: grid[0]!, rows: [grid[1]!] },
+    { header: ["Bed", "Healthy"], rows: [["Fern bed", "≈3"]] },
+    { header: ["Club", "Members"], rows: [["Club", "12"]] },
+  ]);
+  expect(kept).toEqual([true, true, false]);
+  expect(slides[0]).toMatchObject({ visual: { rows: [["Fern bed", "3", "1", "0"]] } });
+  expect(slides[1]).toMatchObject({ visual: { rows: [["Fern bed", "≈3"]] } });
   // The first request and the repair name the same numbers that the check requires.
-  expect(generate).toHaveBeenCalledTimes(2);
-  for (const [{ userText }] of generate.mock.calls)
-    expect(JSON.parse(userText).evidence[0].approximateNumbers).toEqual(["33", "12"]);
+  expect(lists).toEqual([
+    ["33", "12"],
+    ["33", "12"],
+  ]);
 });
 
 it("tells the direct writer which items need ≈ and checks its answer the same way", async () => {

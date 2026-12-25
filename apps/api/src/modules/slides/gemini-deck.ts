@@ -82,7 +82,7 @@ const systemInstruction = [
   "For revisions return exactly the supplied slide IDs, using only each slide's allowed refs. Change only what the educator requested. Copy unaffected titles, headings, points and layouts exactly. Add examples only when directly supported by that slide's own evidence.",
   "Preserve numerical strings exactly, including signs, trailing zeros, percentages and units. Keep table headings, cell spans, series, categories and axis labels attached to their observations. Never derive measurements from ticks or coordinates, fill empty or unreadable cells, or infer missing relationships.",
   "Partial extraction may omit information. Respect limitations, losses and uncertainty when choosing claims. Omit unsupported claims.",
-  "Write ≈ before every number taken from an item with allNumbersApproximate, an approximate chart value, a figure approximateValue or an equation with isApproximate. Describe their basis and never present them as confirmed. Copy all other numbers, including table cells, without ≈. A limitation, loss or uncertainty note alone does not make a number approximate.",
+  "Write ≈ before every number taken from an item with allNumbersApproximate, an approximate chart value, a figure approximateValue, an equation with isApproximate or a number the source marks with ≈ or ~. Describe their basis and never present them as confirmed. Copy all other numbers, including table cells, without ≈. A limitation, loss or uncertainty note alone does not make a number approximate.",
 ].join(" ");
 
 function invalid(reason: string): never {
