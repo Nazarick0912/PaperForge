@@ -94,7 +94,7 @@ function invalid(reason: string): never {
   );
 }
 
-function visibleLines(content: SlideContent) {
+export function visibleLines(content: SlideContent) {
   return content.blocks.flatMap((block) =>
     (block.type === "paragraph" ? [block] : block.items).map((item) =>
       item.inlines.map((node) => node.text).join(""),

@@ -16,6 +16,7 @@ import { sameValue, type SlideDoc, type SlidesDoc } from "../../lib/workspace";
 import { BoxFrame, Guides, handleHoles, type Drag } from "./BoxFrame";
 import { sameBox, withBox } from "./boxes";
 import { previewSlide } from "./deck";
+import { inRefineArea, refineControls } from "./refineSelection";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
 import {
@@ -44,6 +45,13 @@ const labels = {
   leftColumn: "Left column",
   rightColumn: "Right column",
 };
+const slideText = "[data-visual-overlay] ~ [contenteditable]";
+function focusControl(toolbar: HTMLElement | null, selector: string) {
+  const control = toolbar?.parentElement?.querySelector<HTMLElement>(selector);
+  control?.focus();
+  return !!control;
+}
+
 type Field = keyof typeof labels;
 type Box = Pick<SlideTextArea, "x" | "width" | "lineHeight" | "pointSize" | "paragraphs">;
 
@@ -169,6 +177,7 @@ export function Canvas({
   focus,
   visualFocusToken,
   onSelectionChange,
+  onInvalidVisualDraft,
 }: {
   slide: SlideDoc;
   deck?: SlidesDoc;
@@ -182,6 +191,8 @@ export function Canvas({
   focus?: string;
   visualFocusToken?: number;
   onSelectionChange?: (role: SlideBoxRole | undefined) => void;
+  /** Reports whether a visual edit that can't be saved is still open on the slide. */
+  onInvalidVisualDraft?: (open: boolean) => void;
 }) {
   const [position, setPosition] = useState<
     number | { field: string; at: number } | { page: number; role: SlideBoxRole }
@@ -250,6 +261,9 @@ export function Canvas({
     if (!isEditingVisual) return;
     function insideVisual(target: EventTarget | null) {
       if (!(target instanceof Element)) return false;
+      // Refine acts on this visual. Closing the phone sheet here would also move Refine away
+      // before the tap reaches it.
+      if (inRefineArea(target)) return true;
       return Boolean(
         target.closest(
           '[data-visual-overlay],[data-visual-toolbar],[data-visual-panel],[data-visual-grip],.slide-visual-tap,.slide-frame[data-role="visual"]',
@@ -262,13 +276,24 @@ export function Canvas({
         setFigurePopoverOpen(false);
       }
     }
+    // Tab goes from the visual to its toolbar and Refine, so the slide text comes after them.
+    function tab(e: KeyboardEvent) {
+      if (e.key !== "Tab" || e.shiftKey || e.defaultPrevented) return;
+      if (
+        e.target === refineControls(toolbar.current).at(-1) &&
+        focusControl(toolbar.current, slideText)
+      )
+        e.preventDefault();
+    }
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", outside, true);
+    if (!narrow) document.addEventListener("keydown", tab);
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside, true);
+      document.removeEventListener("keydown", tab);
     };
-  }, [isEditingVisual]);
+  }, [isEditingVisual, narrow]);
 
   const preview = previewSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
   const pages = slidePresentation.layout(preview, theme, measureEquation);
@@ -316,6 +341,16 @@ export function Canvas({
       selectionCallback.current?.(active);
     }
   }, [active]);
+  useEffect(() => () => selectionCallback.current?.(undefined), []);
+
+  const hasInvalidVisualDraft = !readOnly && !!activeDraft;
+  const draftCallback = useRef(onInvalidVisualDraft);
+  draftCallback.current = onInvalidVisualDraft;
+  useEffect(() => {
+    if (!hasInvalidVisualDraft) return;
+    draftCallback.current?.(true);
+    return () => draftCallback.current?.(false);
+  }, [hasInvalidVisualDraft]);
 
   function activateVisual(focusInside = false) {
     setEditing(undefined);
@@ -333,13 +368,15 @@ export function Canvas({
     setFocusRequest((n) => n + 1);
   }
 
-  function focusControl(selector: string) {
-    const control = toolbar.current?.parentElement?.querySelector<HTMLElement>(selector);
-    control?.focus();
-    return !!control;
-  }
   const focusVisualToolbar = () =>
-    focusControl("[data-visual-toolbar] :is(button, select):enabled");
+    focusControl(toolbar.current, "[data-visual-toolbar] :is(button, select):enabled");
+  /** Refine keeps the visual selected, so its options stay reachable from the keyboard. */
+  function leaveVisualToolbar() {
+    const [refine] = refineControls(toolbar.current);
+    if (!refine) return focusControl(toolbar.current, slideText);
+    refine.focus();
+    return true;
+  }
 
   function deactivateVisual() {
     setEditingVisual(false);
@@ -652,7 +689,7 @@ export function Canvas({
             onRevertDraft={() => setDraftState(undefined)}
             onRemove={removeVisual}
             onReturn={focusVisual}
-            onTabOut={() => focusControl("[data-visual-overlay] ~ [contenteditable]")}
+            onTabOut={leaveVisualToolbar}
           />
         )}
         {editing === "title" && slide.title === "Untitled" && (

@@ -21,7 +21,12 @@ function item(phase: "rest" | "writing" | "review", view: ReviewView = "suggeste
           ) : phase === "review" ? (
             <ItemPill phase="review" view={view} onView={noop} onKeep={noop} onRevert={noop} />
           ) : (
-            <ItemPill phase="rest" trigger={<RewritePopover slide run={noop} />} />
+            <ItemPill
+              phase="rest"
+              trigger={
+                <RewritePopover current={{}} saveLabels={noop} maxLength={2000} run={noop} />
+              }
+            />
           )
         }
       />

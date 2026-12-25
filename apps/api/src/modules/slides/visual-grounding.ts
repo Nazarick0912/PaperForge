@@ -28,7 +28,7 @@ export function containsFormula(text: string, latex: string) {
 }
 
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
-const words = (s: string) => normalize(s).match(/[\p{L}\p{M}]+/gu) ?? [];
+export const words = (s: string) => normalize(s).match(/[\p{L}\p{M}]+/gu) ?? [];
 const phrase = (s: string) =>
   " " +
   normalize(s)
@@ -254,4 +254,73 @@ export function relationshipsSupported(
     lines.flatMap((line) => line.split(/\s+(?:and|while|whereas|but|versus)\s+/iu)),
     evidence,
   );
+}
+
+const repetition =
+  /\b(?:cycl(?:es?|ic(?:al)?)|loop(?:s|ed|ing)?|repeat(?:s|ed|edly|ing)?|repetition|iterat\w+|recur(?:s|ring|rent)?|circular|restart(?:s|ed|ing)?|starts? over|(?:begins?|starts?) again|feeds? back|feedback (?:informs?|improves?|shapes?|guides?|returns?|goes|leads?))\b/gu;
+const negation =
+  /(?:\b(?:not|never|no|without|cannot|rather than|instead of)|n['’]t)(?:\s+[\p{L}-]+){0,3}\s+$/u;
+const connector =
+  "\\s*(?:→|⇒|⟶|[-=]+>|,?\\s*(?:and\\s+)?then\\b|(?:leads?|feeds?|goes|flows?|connects?)\\s+(?:back\\s+)?(?:in)?to\\b|(?:triggers?|starts?)\\b)\\s*(?:(?:the|an?)\\s+)?";
+
+/**
+ * Whether the source says the steps of a cycle start again. Their order alone cannot support the
+ * link back to the first one. Only wording beside the steps counts, since a long passage can
+ * mention an unrelated loop.
+ */
+export function cycleSupported({ labels, links }: SlideDiagram, source: string) {
+  const text = source.normalize("NFKC").toLowerCase();
+  const names = labels.map((label) => {
+    const name = phrase(label).trim().split(" ").join("[^\\p{L}\\p{M}\\p{N}]+");
+    return `(?<![\\p{L}\\p{M}\\p{N}])${name}(?![\\p{L}\\p{M}\\p{N}])`;
+  });
+  // "Draft → review → publish → draft" states every link.
+  if (
+    links.every(({ from, to }) => new RegExp(names[from]! + connector + names[to]!, "u").test(text))
+  )
+    return true;
+
+  // The shortest stretches that name every step are the accounts of the process.
+  const mentions = names
+    .flatMap((name, label) =>
+      [...text.matchAll(new RegExp(name, "gu"))].map(({ 0: match, index }) => ({
+        label,
+        start: index,
+        end: index + match.length,
+      })),
+    )
+    .sort((a, b) => a.start - b.start);
+  const latest = new Map<number, number>();
+  const accounts = mentions.flatMap(({ label, start, end }) => {
+    latest.set(label, start);
+    if (latest.size < labels.length) return [];
+    const first = links.find(({ from, to }) => latest.get(from)! > latest.get(to)!)?.to ?? 0;
+    return [{ start: Math.min(...latest.values()), end, first }];
+  });
+  const shortest = Math.min(...accounts.map(({ start, end }) => end - start));
+
+  // Sentences and lines, without bare numbering or code such as "loop {".
+  const units: { start: number; end: number }[] = [];
+  let from = 0;
+  for (const { index, 0: stop } of text.matchAll(/\n|[;。！？]|[.!?](?=\s|$)|$/gu)) {
+    const unit = text.slice(from, index);
+    if (/\p{L}/u.test(unit) && !/[{}]|\(\)/u.test(unit)) units.push({ start: from, end: index });
+    from = index + stop.length;
+  }
+  return accounts.some(({ start, end, first }) => {
+    if (end - start > shortest * 3) return false;
+    const begins = units.filter((unit) => unit.end <= start).length;
+    const ends = units.filter((unit) => unit.start < end).length;
+    const back = new RegExp(
+      `\\b(?:returns?|returning|back) to (?:the )?(?:(?:start|beginning|first|initial|top)\\b|${names[first]!})`,
+      "gu",
+    );
+    // A heading above the steps or a closing remark can carry the wording.
+    return units.slice(Math.max(0, begins - 2), ends + 2).some((unit) => {
+      const sentence = text.slice(unit.start, unit.end);
+      return [...sentence.matchAll(repetition), ...sentence.matchAll(back)].some(
+        ({ index }) => !negation.test(sentence.slice(0, index)),
+      );
+    });
+  });
 }

@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
-import { SlideSchema, type SourceReference } from "@paperforge/shared";
 import {
-  Button,
-  RewritePopover,
-  ItemStrip,
-  ProposalPill,
-  type useProposal,
-} from "../../components/studio";
+  SlideSchema,
+  type SlideBoxRole,
+  type SlideThemeId,
+  type SourceReference,
+} from "@paperforge/shared";
+import { Button, ItemStrip, ProposalPill, type useProposal } from "../../components/studio";
 import {
   getSlideGenerationOptions,
   requestSlideWording,
@@ -15,7 +14,10 @@ import {
 } from "../../lib/api/slides";
 import { requestSource } from "../../lib/api/sources";
 import { canUseForTeaching, errorMessage, useLibrary, type SlideDoc } from "../../lib/workspace";
+import { withBox } from "./boxes";
 import { editableSlide, literal, plain, previewSlide } from "./deck";
+import { RefinePopover } from "./RefinePopover";
+import { refineMenu } from "./refineOptions";
 
 async function wordingAvailable(refs: SourceReference[], signal: AbortSignal) {
   for (const id of new Set(refs.map((r) => r.documentId))) {
@@ -34,9 +36,16 @@ async function wordingAvailable(refs: SourceReference[], signal: AbortSignal) {
 
 export function SlideStrip({
   slide,
+  theme,
+  selectedRole,
+  hasInvalidVisualDraft,
   proposal,
 }: {
   slide: SlideDoc;
+  theme: SlideThemeId;
+  selectedRole?: SlideBoxRole;
+  /** The slide shows a visual edit that isn't saved, so Refine would start from older content. */
+  hasInvalidVisualDraft?: boolean;
   proposal: ReturnType<typeof useProposal<SlideDoc>>;
 }) {
   const { sources } = useLibrary();
@@ -99,12 +108,16 @@ export function SlideStrip({
       </Button>
     </div>
   ) : !mode ? (
-    "Checking rewrite options\u2026"
+    "Checking refine options\u2026"
   ) : !linked ? (
     "This slide has no usable linked text. Choose a slide generated from a source."
+  ) : hasInvalidVisualDraft ? (
+    "Finish or revert the highlighted visual edit before refining."
   ) : !canonical.success ? (
-    "This slide has missing or invalid content. Check the title and text before rewriting."
+    "This slide has missing or invalid content. Check the title and text before refining."
   ) : undefined;
+  const visual = slide.layout === "titleAndContent" ? slide.visual : undefined;
+  const selection = selectedRole === "visual" && visual ? "visual" : "text";
   const canImprove = summary?.trim() && summary.trim().length <= 1200;
   return (
     <ItemStrip
@@ -112,10 +125,10 @@ export function SlideStrip({
       pill={
         mode === null && proposal.phase === "rest" ? null : (
           <ProposalPill proposal={proposal}>
-            <RewritePopover
+            <RefinePopover
               key={slide.id}
-              slide
-              maxLength={1600}
+              selection={selection}
+              menu={canonical.success ? refineMenu(canonical.data, selection) : undefined}
               unavailable={unavailable}
               wordingError={
                 canImprove && checked?.key === key && checked.error ? (
@@ -136,7 +149,8 @@ export function SlideStrip({
                 ) : undefined
               }
               onOpen={() => {
-                if (canImprove && linked && canonical.success) setRequested(key);
+                if (selection === "text" && canImprove && linked && canonical.success)
+                  setRequested(key);
               }}
               improve={
                 mode && canImprove && checked?.key === key && checked.available
@@ -154,7 +168,7 @@ export function SlideStrip({
                     }
                   : undefined
               }
-              run={({ instruction, label }) => {
+              run={({ instruction, label, refine }) => {
                 if (!canonical.success || !mode) return;
                 void proposal.suggest(async (signal) => {
                   const result = await reviseTeachingSlides(
@@ -162,6 +176,7 @@ export function SlideStrip({
                     instruction,
                     mode,
                     signal,
+                    refine && { refine, theme },
                   );
                   const next = result[0] && { ...result[0] };
                   if (
@@ -177,14 +192,20 @@ export function SlideStrip({
                     );
                   if (slide.boxes) next.boxes = slide.boxes;
                   else delete next.boxes;
-                  if (slide.layout === "titleAndContent" && slide.visual) {
+                  if (refine && next.layout === "titleAndContent") {
+                    // The server keeps the visual unless the request asked to change it. The
+                    // editor fits the old rectangle to a new visual, or drops it with the visual.
+                    const changed = editableSlide(next);
+                    return next.visual ? changed : withBox(changed, "visual");
+                  }
+                  if (visual) {
                     if (next.layout !== "titleAndContent")
                       throw new Error(
                         "The rewrite would remove your visual. Try keeping the content layout.",
                       );
                     return editableSlide({
                       ...next,
-                      visual: slide.visual,
+                      visual,
                       sourceReferences: slide.sourceReferences,
                     });
                   }

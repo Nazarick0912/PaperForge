@@ -53,6 +53,7 @@ import { changeLayout, moveSlide, positions, previewSlide } from "./deck";
 import { Filmstrip } from "./Filmstrip";
 import { FooterMenu, LayoutMenu, Themes } from "./Tools";
 import { SlideStrip } from "./SlideStrip";
+import { useRefineSelection } from "./refineSelection";
 import { DeckExport } from "./Export";
 
 function refreshReferences(deck: SlidesDoc) {
@@ -76,6 +77,7 @@ function Studio({ id }: { id: string }) {
   const [visualFocusToken, setVisualFocusToken] = useState(0);
   const visualTriggerRef = useRef<HTMLButtonElement>(null);
   const [exporting, setExporting] = useState(false);
+  const [hasInvalidVisualDraft, setHasInvalidVisualDraft] = useState(false);
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
   const scrollPane = useRef<HTMLDivElement>(null);
@@ -111,6 +113,7 @@ function Studio({ id }: { id: string }) {
   }, [deck]);
   const credits = useBoxCitations(rows.map((r) => r.slide));
   const original = row?.slide;
+  const [selectedRole, setSelectedRole] = useRefineSelection(original?.id);
   function commit(slideId: string, change: (current: SlideDoc) => SlideDoc, field?: string) {
     editor.update(
       (d) => {
@@ -125,8 +128,12 @@ function Studio({ id }: { id: string }) {
       { coalesceKey: field && slideId + field },
     );
   }
-  const proposal = useProposal(deck?.id ?? id, original, (next) =>
-    commit(next.id, () => (deck ? fitVisualBox(next, deck.theme, credits.citation(next)) : next)),
+  const proposal = useProposal(
+    deck?.id ?? id,
+    original,
+    (next) =>
+      commit(next.id, () => (deck ? fitVisualBox(next, deck.theme, credits.citation(next)) : next)),
+    "refine",
   );
   const { value } = proposal;
   const busy = proposal.phase === "writing";
@@ -580,9 +587,17 @@ function Studio({ id }: { id: string }) {
                 update={updateSlide}
                 focus={focusSection ? undefined : (field ?? undefined)}
                 visualFocusToken={visualFocusToken}
+                onSelectionChange={setSelectedRole}
+                onInvalidVisualDraft={setHasInvalidVisualDraft}
               />
             </ReviewSurface>
-            <SlideStrip slide={original} proposal={proposal} />
+            <SlideStrip
+              slide={original}
+              theme={deck.theme}
+              selectedRole={selectedRole}
+              hasInvalidVisualDraft={hasInvalidVisualDraft}
+              proposal={proposal}
+            />
           </div>
           <div className="relative flex shrink-0 flex-col border-t border-ed-line bg-ed-surface px-4 py-2 max-lg:flex-1 sm:px-6">
             <div className="flex flex-wrap min-h-12 items-center justify-between gap-2 sm:min-h-9">

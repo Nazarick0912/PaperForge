@@ -68,7 +68,14 @@ function Clock({ startedAt }: { startedAt: number }) {
   );
 }
 
-type PillProps =
+/** Exams and quizzes rewrite a question. Slides refine text or a visual. */
+export type ReviewVerb = "rewrite" | "refine";
+const verbs = {
+  rewrite: { ready: "Ready to rewrite", busy: "Rewriting…", failed: "Couldn't rewrite" },
+  refine: { ready: "Ready to refine", busy: "Refining…", failed: "Couldn't refine" },
+};
+
+type PillProps = { verb?: ReviewVerb } & (
   | { phase: "rest"; trigger: ReactNode }
   | { phase: "writing"; startedAt: number; onCancel: () => void }
   | {
@@ -80,7 +87,8 @@ type PillProps =
       keepDisabled?: boolean;
       note?: ReactNode;
     }
-  | { phase: "error"; message: string; onRetry?: () => void; onDismiss: () => void };
+  | { phase: "error"; message: string; onRetry?: () => void; onDismiss: () => void }
+);
 
 function actions(props: PillProps) {
   switch (props.phase) {
@@ -91,7 +99,7 @@ function actions(props: PillProps) {
         <>
           <span className="flex items-center gap-1.5 border-r border-ed-line px-2">
             <WandSparkles size={15} className="text-ed-accent" />
-            Rewriting… <Clock startedAt={props.startedAt} />
+            {verbs[props.verb ?? "rewrite"].busy} <Clock startedAt={props.startedAt} />
           </span>
           <Button variant="ghost" onClick={props.onCancel}>
             Cancel
@@ -125,17 +133,22 @@ function actions(props: PillProps) {
     case "error":
       return (
         <>
-          <Popover
-            label="Rewrite error"
-            className="w-72 wrap-anywhere"
-            trigger={
-              <Button variant="ghost" className="text-ed-danger underline">
-                Couldn't rewrite
-              </Button>
-            }
-          >
-            {props.message}
-          </Popover>
+          {props.verb === "refine" ? (
+            // A refused change says why without another click.
+            <span className="ed-item-error-note">{props.message}</span>
+          ) : (
+            <Popover
+              label="Rewrite error"
+              className="w-72 wrap-anywhere"
+              trigger={
+                <Button variant="ghost" className="text-ed-danger underline">
+                  {verbs.rewrite.failed}
+                </Button>
+              }
+            >
+              {props.message}
+            </Popover>
+          )}
           {props.onRetry && (
             <Button variant="ghost" onClick={props.onRetry}>
               Try again
@@ -149,12 +162,10 @@ function actions(props: PillProps) {
   }
 }
 
-const announcement = {
-  rest: "Ready to rewrite",
-  writing: "Rewriting…",
-  review: "Suggestion ready to review",
-  error: "Couldn't rewrite",
-};
+function announcement({ phase, verb = "rewrite" }: PillProps) {
+  if (phase === "review") return "Suggestion ready to review";
+  return verbs[verb][phase === "rest" ? "ready" : phase === "writing" ? "busy" : "failed"];
+}
 
 function revealStrip(strip: HTMLElement, arriving: boolean) {
   for (
@@ -219,7 +230,7 @@ export class ItemPill extends Component<PillProps> {
     return (
       <div className="ed-item-pill" data-phase={this.props.phase} ref={this.pill}>
         <span className="sr-only" role="status">
-          {announcement[this.props.phase]}
+          {announcement(this.props)}
         </span>
         {actions(this.props)}
       </div>

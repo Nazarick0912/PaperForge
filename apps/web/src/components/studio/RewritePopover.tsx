@@ -1,13 +1,5 @@
-import { useState, type ComponentProps, type ReactElement, type ReactNode } from "react";
-import {
-  ArrowDown,
-  ArrowUp,
-  Lightbulb,
-  ListMinus,
-  MessageSquareText,
-  Shuffle,
-  WandSparkles,
-} from "lucide-react";
+import { useState, type ComponentProps, type ReactElement } from "react";
+import { ArrowDown, ArrowUp, MessageSquareText, Shuffle, WandSparkles } from "lucide-react";
 import {
   CognitiveLevelSchema,
   DifficultyLevelSchema,
@@ -27,30 +19,18 @@ export type RewriteRequest = {
 };
 
 type Props = {
-  onOpen?: () => void;
   trigger?: ReactElement<ComponentProps<"button">>;
+  current: Labels;
+  saveLabels: (next: Labels) => void;
+  maxLength: number;
   run: (request: RewriteRequest) => void | string;
-} & (
-  | { slide?: false; current: Labels; saveLabels: (next: Labels) => void; maxLength: number }
-  | {
-      slide: true;
-      improve?: () => void;
-      wordingError?: ReactNode;
-      unavailable?: ReactNode;
-      maxLength?: number;
-    }
-);
+};
 
 const questions = [
   ["Different question", Shuffle],
   ["Make it harder", ArrowUp],
   ["Make it easier", ArrowDown],
   ["Reword more clearly", MessageSquareText],
-] as const;
-const slides = [
-  ["Shorten", ListMinus],
-  ["Add an example", Lightbulb],
-  ["Simplify language", MessageSquareText],
 ] as const;
 
 function labelText({ difficulty, cognitiveLevel }: Labels) {
@@ -91,7 +71,7 @@ export function RewritePopover(props: Props) {
       className="ed-rewrite-popover w-[344px]"
       trigger={
         props.trigger ?? (
-          <Button variant="ghost" className="text-ed-accent" onClick={props.onOpen}>
+          <Button variant="ghost" className="text-ed-accent">
             <WandSparkles />
             Rewrite
           </Button>
@@ -104,15 +84,13 @@ export function RewritePopover(props: Props) {
 }
 
 function RewriteOptions(props: Props & { close: () => void }) {
-  const current = props.slide ? {} : props.current;
+  const { current } = props;
   const [next, setNext] = useState<Labels>({
     difficulty: current.difficulty,
     cognitiveLevel: current.cognitiveLevel,
   });
   const [text, setText] = useState("");
   const [error, setError] = useState("");
-  const unavailable = props.slide ? props.unavailable : undefined;
-  if (unavailable != null && !text) return unavailable;
   const changes = rewriteTarget(current, next);
   const target = changes?.target ? labelText(changes.target) : "";
   const custom = !!text.trim();
@@ -120,11 +98,11 @@ function RewriteOptions(props: Props & { close: () => void }) {
 
   function submit(preset?: string) {
     const labels = rewriteTarget(current, next, preset);
-    if (unavailable != null || !labels || (!preset && !target && !custom)) return;
+    if (!labels || (!preset && !target && !custom)) return;
     const instruction =
       [preset, custom ? text : ""].filter(Boolean).join("\n") ||
       "Rewrite this question to match the target level.";
-    if (props.maxLength && instruction.length > props.maxLength) {
+    if (instruction.length > props.maxLength) {
       const excess = instruction.length - props.maxLength;
       setError(
         `Shorten the instruction by ${excess} ${excess === 1 ? "character" : "characters"}.`,
@@ -143,116 +121,94 @@ function RewriteOptions(props: Props & { close: () => void }) {
 
   return (
     <div className="grid gap-2.5 text-[13px]">
-      {!props.slide && (
-        <>
-          <div className="grid grid-cols-2 gap-2 text-xs text-ed-ink-2">
-            <Select
-              label="Difficulty"
-              value={next.difficulty ?? ""}
-              data-edited={next.difficulty !== current.difficulty}
-              onChange={(e) =>
-                change({
-                  ...next,
-                  difficulty: DifficultyLevelSchema.options.find((v) => v === e.target.value),
-                })
-              }
-            >
-              <option value="">Any</option>
-              {DifficultyLevelSchema.options.map((v) => (
-                <option key={v} value={v}>
-                  {capitalize(v)}
-                </option>
-              ))}
-            </Select>
-            <Select
-              label="Cognitive level"
-              value={next.cognitiveLevel ?? ""}
-              data-edited={next.cognitiveLevel !== current.cognitiveLevel}
-              onChange={(e) =>
-                change({
-                  ...next,
-                  cognitiveLevel: CognitiveLevelSchema.options.find((v) => v === e.target.value),
-                })
-              }
-            >
-              <option value="">Any</option>
-              {CognitiveLevelSchema.options.map((v) => (
-                <option key={v} value={v}>
-                  {capitalize(v)}
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div className="flex items-center justify-between gap-1 border-b border-ed-line pb-2 text-xs text-ed-ink-3">
-            {target || changes?.clear ? (
-              <>
-                <span>
-                  {target ? (
-                    <>
-                      Will target <strong className="font-semibold text-ed-accent">{target}</strong>
-                    </>
-                  ) : (
-                    "Clear selected labels"
-                  )}
-                </span>
-                <button
-                  type="button"
-                  className="shrink-0 text-ed-accent underline"
-                  onClick={() => {
-                    props.saveLabels(next);
-                    props.close();
-                  }}
-                >
-                  Save labels only
-                </button>
-              </>
-            ) : (
-              "Applies to every option below."
-            )}
-          </div>
-        </>
-      )}
-      {unavailable ?? (
-        <div className="grid gap-0.5">
-          {(props.slide ? slides : questions).map(([name, Icon]) => {
-            const labels = rewriteTarget(current, next, name);
-            return (
-              <Button
-                key={name}
-                compact
-                variant="ghost"
-                className="justify-start px-2 text-left"
-                disabled={!labels}
-                onClick={() => submit(name)}
-              >
-                <Icon />
-                {name}{" "}
-                {labels?.target && (
-                  <span className="ml-auto rounded-full bg-ed-accent-soft px-1.5 py-0.5 text-[11px] text-ed-accent">
-                    + {labelText(labels.target)}
-                  </span>
-                )}
-              </Button>
-            );
-          })}
-          {props.slide && props.wordingError}
-          {props.slide && props.improve && (
-            <Button
-              variant="ghost"
-              compact
-              className="justify-start px-2"
+      <div className="grid grid-cols-2 gap-2 text-xs text-ed-ink-2">
+        <Select
+          label="Difficulty"
+          value={next.difficulty ?? ""}
+          data-edited={next.difficulty !== current.difficulty}
+          onChange={(e) =>
+            change({
+              ...next,
+              difficulty: DifficultyLevelSchema.options.find((v) => v === e.target.value),
+            })
+          }
+        >
+          <option value="">Any</option>
+          {DifficultyLevelSchema.options.map((v) => (
+            <option key={v} value={v}>
+              {capitalize(v)}
+            </option>
+          ))}
+        </Select>
+        <Select
+          label="Cognitive level"
+          value={next.cognitiveLevel ?? ""}
+          data-edited={next.cognitiveLevel !== current.cognitiveLevel}
+          onChange={(e) =>
+            change({
+              ...next,
+              cognitiveLevel: CognitiveLevelSchema.options.find((v) => v === e.target.value),
+            })
+          }
+        >
+          <option value="">Any</option>
+          {CognitiveLevelSchema.options.map((v) => (
+            <option key={v} value={v}>
+              {capitalize(v)}
+            </option>
+          ))}
+        </Select>
+      </div>
+      <div className="flex items-center justify-between gap-1 border-b border-ed-line pb-2 text-xs text-ed-ink-3">
+        {target || changes?.clear ? (
+          <>
+            <span>
+              {target ? (
+                <>
+                  Will target <strong className="font-semibold text-ed-accent">{target}</strong>
+                </>
+              ) : (
+                "Clear selected labels"
+              )}
+            </span>
+            <button
+              type="button"
+              className="shrink-0 text-ed-accent underline"
               onClick={() => {
-                if (custom) return submit("Improve wording");
-                props.improve?.();
+                props.saveLabels(next);
                 props.close();
               }}
             >
-              <WandSparkles />
-              Improve wording
+              Save labels only
+            </button>
+          </>
+        ) : (
+          "Applies to every option below."
+        )}
+      </div>
+      <div className="grid gap-0.5">
+        {questions.map(([name, Icon]) => {
+          const labels = rewriteTarget(current, next, name);
+          return (
+            <Button
+              key={name}
+              compact
+              variant="ghost"
+              className="justify-start px-2 text-left"
+              disabled={!labels}
+              onClick={() => submit(name)}
+            >
+              <Icon />
+              {name}{" "}
+              {labels?.target && (
+                <span className="ml-auto rounded-full bg-ed-accent-soft px-1.5 py-0.5 text-[11px] text-ed-accent">
+                  + {labelText(labels.target)}
+                </span>
+              )}
             </Button>
-          )}
-        </div>
-      )}
+          );
+        })}
+      </div>
       <div className="grid gap-2 border-t border-ed-line pt-2.5">
         <TextArea
           aria-label="Or describe the change"
@@ -277,11 +233,7 @@ function RewriteOptions(props: Props & { close: () => void }) {
             {error}
           </p>
         )}
-        <Button
-          variant="primary"
-          disabled={unavailable != null || (!custom && !target)}
-          onClick={() => submit()}
-        >
+        <Button variant="primary" disabled={!custom && !target} onClick={() => submit()}>
           <WandSparkles />
           {primary}
         </Button>

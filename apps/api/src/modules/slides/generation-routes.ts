@@ -28,6 +28,8 @@ import {
 import { generationDeadlineMs } from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import { createGeminiDeckGenerator } from "./gemini-deck.js";
+import { planRefinement, refineSchema } from "./refine-request.js";
+import { createVisualRefiner } from "./refine-visual.js";
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
 import type { createGeminiSlideRefiner } from "./gemini-slide-refiner.js";
 
@@ -53,6 +55,19 @@ const buildDeckRequest = z.strictObject({
   theme: SlideThemeIdSchema,
   sourceReferences: SourceReferenceListSchema,
 });
+const reviseRequest = z
+  .strictObject({
+    mode: z.enum(["free-tier", "funded", "openai-compatible"]),
+    selected: SlideSchema.array().min(1).max(60),
+    instructions: z.string().trim().min(1).max(1600),
+    sendExtractedText: z.literal(true),
+    refine: refineSchema.optional(),
+    theme: SlideThemeIdSchema.optional(),
+  })
+  .refine(({ refine, selected }) => !refine || selected.length === 1, {
+    path: ["selected"],
+    message: "Refine one slide at a time",
+  });
 const refineWordingRequest = z.strictObject({
   summary: z.string().trim().max(1_200).optional(),
   sourceReferences: SourceReferenceListSchema,
@@ -95,6 +110,14 @@ export function createSlideGenerationRoutes(
         ? config.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED
         : config.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED));
   const ai = enabled && transport && createGeminiDeckGenerator(transport, sources);
+  const refineVisual =
+    enabled &&
+    transport &&
+    createVisualRefiner(transport, sources, {
+      // A funded action pays for one dispatch and never retries by itself.
+      retries: compatible || freeTier ? 1 : 0,
+      budget: config.AI_EVIDENCE_CHARACTERS,
+    });
   const gemini =
     !compatible &&
     enabled &&
@@ -327,27 +350,26 @@ export function createSlideGenerationRoutes(
           acceptPartial: z.boolean(),
           sendExtractedText: z.literal(true),
         }),
-        z.strictObject({
-          mode: z.enum(["free-tier", "funded", "openai-compatible"]),
-          selected: SlideSchema.array().min(1).max(60),
-          instructions: z.string().trim().min(1).max(1600),
-          sendExtractedText: z.literal(true),
-        }),
+        reviseRequest,
       ]),
       async (input, signal) => {
         if (!("mode" in input)) return generateDeck(generation, input, signal);
         if ("outline" in input) return generateDeck(consentedGeneration(input.mode), input, signal);
         if (
           !ai ||
+          !refineVisual ||
           input.mode !== (compatible ? "openai-compatible" : freeTier ? "free-tier" : "funded")
         )
           throw new ServiceError(
             "PROVIDER_UNAVAILABLE",
             "AI settings for slides have changed or are disabled. Check server settings and reload PaperForge.",
           );
-        return "config" in input
-          ? ai.generate(input.config, input.acceptPartial, signal)
-          : ai.revise(input.selected, input.instructions, signal);
+        if ("config" in input) return ai.generate(input.config, input.acceptPartial, signal);
+        const { selected, instructions, refine, theme } = input;
+        const plan = refine && planRefinement(selected[0]!, refine, instructions);
+        return plan
+          ? [await refineVisual(selected[0]!, plan, instructions, theme, signal)]
+          : ai.revise(selected, instructions, signal);
       },
       "deck",
     ),

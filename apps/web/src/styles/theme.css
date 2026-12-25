@@ -330,6 +330,15 @@
   font-weight: 500;
   line-height: 1.2;
 }
+/* The pill never wraps, but an explanation can take several lines on a phone. */
+.ed-item-error-note {
+  max-width: min(420px, 100cqw - 190px);
+  padding: 4px 8px;
+  color: var(--color-ed-danger);
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .ed-item-strip[data-visible="false"]
   .ed-item-pill[data-phase="rest"]:not(:focus-within, :has([aria-expanded="true"])) {
   pointer-events: none;

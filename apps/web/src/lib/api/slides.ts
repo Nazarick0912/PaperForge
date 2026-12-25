@@ -4,6 +4,7 @@ import {
   SlideDeckSchema,
   SlideOutlineSchema,
   type SlideDeck,
+  type SlideDiagram,
   type SlideGenerationConfig,
   type SlideOutline,
   type SlideOutlineSlide,
@@ -151,17 +152,26 @@ export async function downloadSlideDeck(id: string, signal: AbortSignal) {
   return body;
 }
 
+/** What is selected on the slide and how to change it. Without an action the server reads the request. */
+export interface SlideRefinement {
+  selection: "text" | "visual";
+  action?: "to-table" | "to-diagram" | "diagram-style" | "to-text" | "simplify-visual" | "custom";
+  diagramStructure?: SlideDiagram["structure"];
+}
+
+/** Rewrites text and keeps visuals, unless `change` allows one slide's visual to change. */
 export function reviseTeachingSlides(
   selected: Slide[],
   instructions: string,
   mode: SlideAiMode,
   signal: AbortSignal,
+  change?: { refine: SlideRefinement; theme: SlideThemeId },
 ) {
   return apiRequest({
     path: "/api/v1/slides/generate-deck",
     method: "POST",
     headers: SLIDE_AUTHORING_HEADERS,
-    body: { mode, selected, instructions, sendExtractedText: true },
+    body: { mode, selected, instructions, sendExtractedText: true, ...change },
     schema: SlideSchema.array(),
     timeoutMs: mode === "openai-compatible" ? 1_800_000 : 600_000,
     signal,

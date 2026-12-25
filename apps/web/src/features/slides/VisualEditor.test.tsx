@@ -988,3 +988,21 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
     expect(screen.getByText("1 / 2")).toBeVisible();
   });
 });
+
+it("selects a diagram label from anywhere in its box", () => {
+  renderCanvas(
+    baseSlide({
+      kind: "diagram",
+      structure: "process",
+      labels: ["Split", "Merge"],
+      links: [{ from: 0, to: 1 }],
+    }),
+  );
+  const field = screen.getByLabelText("Label 2");
+  const padding = field.parentElement!.parentElement!;
+  fireEvent.pointerDown(padding);
+  fireEvent.click(padding);
+  expect(field).toHaveFocus();
+  expect(screen.getByLabelText("Structure")).toBeVisible();
+  expect(document.querySelector('.slide-frame[data-role="visual"][data-selected]')).toBeTruthy();
+});

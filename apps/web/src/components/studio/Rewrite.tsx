@@ -19,13 +19,14 @@ import {
 import { Button } from "./Controls";
 import { Citation } from "./Citation";
 import { capitalize } from "./format";
-import { ItemPill, ItemStrip, type ReviewView } from "./ItemReview";
+import { ItemPill, ItemStrip, type ReviewVerb, type ReviewView } from "./ItemReview";
 import { RewritePopover, type Labels } from "./RewritePopover";
 
 export function useProposal<T extends ProposalItem>(
   docId: string,
   original: T | undefined,
   commit: (next: T) => void,
+  verb: ReviewVerb = "rewrite",
 ) {
   const state = useWorkspace();
   const itemId = original?.id;
@@ -113,7 +114,7 @@ export function useProposal<T extends ProposalItem>(
     const dismissed = {};
     setReview(docId, itemId, dismissed);
     toast(
-      "Rewrite reverted",
+      verb === "refine" ? "Change reverted" : "Rewrite reverted",
       () => {
         const latest = getWorkspace();
         const doc = draftDoc(latest, docId);
@@ -141,6 +142,7 @@ export function useProposal<T extends ProposalItem>(
         ? "error"
         : "rest";
   return {
+    verb,
     phase,
     startedAt,
     view,
@@ -173,10 +175,11 @@ export function ProposalPill<T extends ProposalItem>({
 }) {
   switch (p.phase) {
     case "writing":
-      return <ItemPill phase="writing" startedAt={p.startedAt} onCancel={p.cancel} />;
+      return <ItemPill verb={p.verb} phase="writing" startedAt={p.startedAt} onCancel={p.cancel} />;
     case "review":
       return (
         <ItemPill
+          verb={p.verb}
           phase="review"
           view={p.view}
           onView={p.setView}
@@ -187,9 +190,17 @@ export function ProposalPill<T extends ProposalItem>({
         />
       );
     case "error":
-      return <ItemPill phase="error" message={p.error} onRetry={p.retry} onDismiss={p.dismiss} />;
+      return (
+        <ItemPill
+          verb={p.verb}
+          phase="error"
+          message={p.error}
+          onRetry={p.retry}
+          onDismiss={p.dismiss}
+        />
+      );
     case "rest":
-      return <ItemPill phase="rest" trigger={children} />;
+      return <ItemPill verb={p.verb} phase="rest" trigger={children} />;
   }
 }
 

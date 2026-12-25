@@ -273,7 +273,10 @@ export function VisualCanvasOverlay({
                       return (
                         <Cell
                           key={j}
+                          // The field is one line tall, so most of a cell is padding around it.
+                          onClick={(e) => e.currentTarget.querySelector("textarea")?.focus()}
                           style={{
+                            cursor: "text",
                             background: i ? tint : accent,
                             color: i ? foreground : background,
                             paddingInline: pt(padX),
@@ -437,8 +440,11 @@ export function VisualCanvasOverlay({
             return (
               <div
                 key={i}
+                // The field is one line tall, so most of a label is padding around it.
+                onClick={(e) => e.currentTarget.querySelector("textarea")?.focus()}
                 style={{
                   ...box(rect),
+                  cursor: "text",
                   // A draft that no longer fits grows its label instead of spilling out.
                   height: "auto",
                   minHeight: pt(rect.height),

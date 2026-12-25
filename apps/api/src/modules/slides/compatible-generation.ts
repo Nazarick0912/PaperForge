@@ -293,6 +293,37 @@ function geminiSchema(schema: Record<string, unknown>): Record<string, unknown> 
   );
 }
 
+interface TransportInput {
+  write?: { slides: number }[];
+  slides?: unknown[];
+}
+
+/** Lets a structured slide request use the shared slide transport. */
+export function transportModel(
+  transport: GeminiSlideTransport,
+  protectTitles: ReturnType<typeof providerTitles>,
+  slideCount: (schemaName: string, input: TransportInput) => number | undefined,
+): Pick<StructuredModelClient, "generate"> {
+  return {
+    async generate({ systemInstruction, userText, jsonSchema, signal, schemaName }) {
+      const input = JSON.parse(userText);
+      const text = await transport(
+        {
+          operation: "deck",
+          batchCount: 1,
+          slideCount: slideCount(schemaName, input),
+          systemInstruction,
+          contents: JSON.stringify(input, protectTitles),
+          responseMimeType: "application/json",
+          responseJsonSchema: geminiSchema(jsonSchema),
+        },
+        signal,
+      );
+      return { text };
+    },
+  };
+}
+
 // Gemini's existing transport owns quota, billing and cancellation. Its single
 // in-flight request limit also applies to the parts of a long outline.
 export function createGeminiSlideGeneration(
@@ -305,33 +336,13 @@ export function createGeminiSlideGeneration(
       completeSelection(context).sources.map(({ document }) => document.fileName),
     );
     return slideGeneration(
-      {
-        async generate({ systemInstruction, userText, jsonSchema, signal, schemaName }) {
-          const input = JSON.parse(userText);
-          const contents = JSON.stringify(input, protectTitles);
-          const text = await transport(
-            {
-              operation: "deck",
-              batchCount: 1,
-              slideCount:
-                schemaName === "slide_plan"
-                  ? undefined
-                  : (input.write?.reduce(
-                      (sum: number, group: { slides: number }) => sum + group.slides,
-                      0,
-                    ) ??
-                    input.slides?.length ??
-                    slideCount),
-              systemInstruction,
-              contents,
-              responseMimeType: "application/json",
-              responseJsonSchema: geminiSchema(jsonSchema),
-            },
-            signal,
-          );
-          return { text };
-        },
-      },
+      transportModel(transport, protectTitles, (schemaName, input) =>
+        schemaName === "slide_plan"
+          ? undefined
+          : (input.write?.reduce((sum, group) => sum + group.slides, 0) ??
+            input.slides?.length ??
+            slideCount),
+      ),
       sources,
       true,
       !freeTier,
