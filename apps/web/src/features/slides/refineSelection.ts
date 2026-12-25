@@ -7,6 +7,14 @@ export function inRefineArea(target: EventTarget | null) {
   return target instanceof Element && !!target.closest(refineArea);
 }
 
+/** The Refine controls beside this slide that Tab can reach, in order. */
+export function refineControls(slide: Element | null | undefined) {
+  const strip = slide?.closest(".ed-slide-stage")?.querySelector(".ed-item-strip");
+  return Array.from(
+    strip?.querySelectorAll<HTMLElement>("button:enabled:not([tabindex='-1'])") ?? [],
+  );
+}
+
 /**
  * The box selected on a slide. Opening Refine moves focus off the slide, so the box stays
  * selected until the lecturer uses something outside Refine.

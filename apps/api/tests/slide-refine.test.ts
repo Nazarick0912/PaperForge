@@ -14,6 +14,7 @@ import {
   refineSchema,
   type SlideRefinement,
 } from "../src/modules/slides/refine-request.js";
+import { cycleSupported } from "../src/modules/slides/visual-grounding.js";
 import type { GeminiSlideTransport } from "../src/services/ai/gemini-slide-transport.js";
 import { testAuth } from "./helpers/auth.js";
 
@@ -23,15 +24,22 @@ const text = [
   "loop {\n  draw()\n  wait()\n}",
   "The sum is x+y.",
 ].join("\n\n");
+type References = [{ documentId: string; segmentId: string }];
 const document = SourceDocumentSchema.parse({
   id: randomUUID(),
   format: "pdf",
   fileName: "Private Colours.pdf",
   status: "ready",
   warnings: [],
-  segments: [{ id: randomUUID(), text }],
+  segments: [
+    text,
+    "Draft then review then publish. The team repeats these steps every term.",
+    "The poster shows purple swatches. Purple has 30 points.",
+  ].map((text) => ({ id: randomUUID(), text })),
 });
-const sourceReferences = [{ documentId: document.id, segmentId: document.segments[0]!.id }];
+const [sourceReferences, repeating, poster] = document.segments.map(({ id }) => [
+  { documentId: document.id, segmentId: id },
+]) as [References, References, References];
 
 type ContentSlide = Extract<Slide, { layout: "titleAndContent" }>;
 function slideWith(visual?: SlideVisual, points = ["Red has 12 points", "Blue has 14 points"]) {
@@ -180,14 +188,16 @@ it("swaps and restyles visuals without touching the slide text", async () => {
     { visual: draft(cycle) },
   );
   const from = async (visual: SlideVisual, refine: object, instructions = "Change") => {
-    const slide = slideWith(visual);
+    const slide = { ...slideWith(visual), sourceReferences: repeating };
     const response = await send(slide, { selection: "visual", ...refine }, instructions);
     expect(response.status).toBe(200);
     const [next] = (await response.json()) as ContentSlide[];
     expect({ ...next, visual }).toEqual(slide);
     return next!.visual;
   };
-  expect(await from(table, { action: "to-diagram" })).toEqual(diagram);
+  expect(await from({ ...table, header: ["Team", "Steps"] }, { action: "to-diagram" })).toEqual(
+    diagram,
+  );
   expect(await from(diagram, { action: "to-table" })).toEqual(steps);
   expect(await from(diagram, { action: "diagram-style", diagramStructure: "cycle" })).toEqual(
     cycle,
@@ -273,6 +283,13 @@ it.each<[string, SlideVisual | undefined, object, object, string]>([
     "the links weren't supported by the cited source",
   ],
   [
+    "a cycle the source doesn't describe",
+    diagram,
+    { action: "diagram-style", diagramStructure: "cycle", selection: "visual" },
+    { visual: draft(cycle) },
+    "the cited source doesn't describe a repeating cycle",
+  ],
+  [
     "a visual the model declined",
     undefined,
     { action: "to-table", selection: "text" },
@@ -333,12 +350,14 @@ it("keeps the visual on a plain rewrite, typed or preset, with or without refine
     points: ["Red has 12", "Blue has 14"],
     refs: [1],
   };
-  const { transport, send } = setup(...Array(3).fill({ slides: [row] }));
+  const { transport, send } = setup(...Array(5).fill({ slides: [row] }));
   const slide = slideWith(table);
   const requests = [
     [undefined, "Shorten"],
     [{ selection: "text", action: "rewrite" }, "Turn into a table"],
     [{ selection: "text" }, "make this more concise and explain the table"],
+    [{ selection: "text" }, "Rewrite the paragraph about the table as a list"],
+    [{ selection: "text" }, "Shorten the table description"],
   ] as const;
   for (const [refine, instructions] of requests) {
     const response = await send(slide, refine, instructions);
@@ -373,7 +392,7 @@ it("rejects malformed refinements and changes a slide cannot hold before calling
 const figure: SlideVisual = {
   kind: "figure",
   assetId: randomUUID(),
-  citation: sourceReferences[0]!,
+  citation: sourceReferences[0],
   altText: "Colour grid",
 };
 function plan(
@@ -416,8 +435,22 @@ it.each([
   "Change the wording to describe process better",
   "Change the points to show table values",
   "Do not make this a table",
+  "Rewrite the paragraph about the table as a list",
+  "Shorten the table description",
+  "Shorten the table",
+  "Simplify this table",
+  "Make the visual simpler",
+  "Turn the table into bullets",
 ])("leaves visuals alone for %j", (instructions) => {
   expect(plan(instructions)).toBeUndefined();
+  expect(plan(instructions, table)).toBeUndefined();
+});
+
+it.each([
+  "Rewrite the wording around the table as a process",
+  "Explain the table as a process",
+  "Rewrite the paragraph about the table as a diagram",
+])("rewrites the text for %j when the slide already has a table", (instructions) => {
   expect(plan(instructions, table)).toBeUndefined();
 });
 
@@ -429,13 +462,13 @@ it("works on the visual when it is selected or named", () => {
     to: "diagram",
     structure: "cycle",
   });
-  expect(plan("Simplify this visual", table)).toMatchObject({
+  expect(plan("turn my process diagram into a table", diagram)).toMatchObject(visual);
+  expect(plan("Simplify this visual", table, "visual")).toMatchObject({
     ...visual,
     to: "table",
     simplify: true,
   });
-  expect(plan("turn the table into bullets", table)).toEqual({ ...visual, to: "text" });
-  expect(plan("Simplify the table")).toBeUndefined();
+  expect(plan("turn the table into bullets", table, "visual")).toEqual({ ...visual, to: "text" });
   expect(plan("Remove the last row", table, "visual")).toMatchObject({ ...visual, to: "table" });
   expect(plan("back to bullet points", diagram, "visual")).toEqual({ ...visual, to: "text" });
   expect(plan("make this a table", figure, "visual")).toMatchObject({ ...visual, to: "table" });
@@ -445,4 +478,100 @@ it("says why a request can't be done", () => {
   expect(() => plan("Turn this into a bar chart")).toThrow("Refine can't make charts yet");
   expect(() => plan("Make it brighter", figure, "visual")).toThrow("comes from your source");
   expect(() => plan("Add a table", diagram)).toThrow("already has a diagram");
+});
+
+it("never reuses a table that only another slide's column names supported", async () => {
+  const fatal = { ...table, header: ["Colours", "Fatalities"] };
+  const answer = { visual: draft(fatal), points: ["Compare the colours"] };
+  const { transport, send, message } = setup(...Array(5).fill(answer));
+  const convert = async (visual?: SlideVisual) =>
+    send(slideWith(visual), { selection: "text", action: "to-table" });
+  // The header is on the first slide's table, but text conversions don't start from that table.
+  for (const visual of [fatal, undefined]) {
+    const response = await convert(visual);
+    expect(response.status).toBe(422);
+    expect(await message(response)).toContain("some cells weren't supported");
+  }
+  expect(transport).toHaveBeenCalledTimes(4);
+  // Revising the table itself can keep its own column names.
+  const revised = await send(
+    slideWith({ ...fatal, rows: [["Red", "12"]] }),
+    { selection: "visual" },
+    "Add blue",
+  );
+  expect(revised.status).toBe(200);
+});
+
+it("asks again when only the visual on the slide differs", async () => {
+  const answer = { visual: draft(table), points: ["Compare the colours"] };
+  const { transport, send } = setup(answer, answer);
+  for (const visual of [diagram, undefined, diagram])
+    expect((await send(slideWith(visual), { selection: "text", action: "to-table" })).status).toBe(
+      200,
+    );
+  expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a diagram that is already a cycle editable", async () => {
+  const { send } = setup({ visual: draft(cycle) });
+  const labels = ["Draft", "review", "publish"];
+  const before = { ...cycle, labels: ["Draft it", ...labels.slice(1)] } as SlideDiagram;
+  const response = await send(slideWith(before), { selection: "visual" }, "Shorten the first step");
+  expect(await response.json()).toMatchObject([{ visual: cycle }]);
+});
+
+it.each([
+  ["Draft → review → publish → Draft", true],
+  ["Draft then review then publish then draft again.", true],
+  ["The editing cycle\nDraft, review, publish.", true],
+  ["1. Draft\n2. Review\n3. Publish\nThen return to the draft.", true],
+  ["Draft → review → publish.", false],
+  ["Draft → review → publish.\nDraft → review → publish.", false],
+  ["Draft then review then publish. This process does not repeat.", false],
+  ["Draft then review then publish.\nloop {\n  draw()\n}", false],
+  [
+    "Draft then review then publish. Copies go out. Readers reply. Staff file them. The water cycle is next.",
+    false,
+  ],
+])("reads %j as repeating: %s", (source, repeats) => {
+  expect(cycleSupported(cycle as SlideDiagram, source)).toBe(repeats);
+});
+
+it("drops the reference a replaced figure had added, unless the new content needs it", async () => {
+  const added = [...sourceReferences, ...poster];
+  const figure = (citationAdded?: true): SlideVisual => ({
+    kind: "figure",
+    assetId: randomUUID(),
+    citation: poster[0],
+    altText: "Purple swatches",
+    ...(citationAdded && { citationAdded }),
+  });
+  const purple = { ...table, rows: [...table.rows, ["Purple", "30"]] };
+  const { send } = setup(
+    { visual: draft(table) },
+    { visual: draft(table), points: ["Compare the colours"] },
+    { points: ["Red has 12 points"] },
+    { visual: draft(purple) },
+    { points: ["Look for the swatches"] },
+    { visual: draft(table) },
+  );
+  const toTable = { selection: "visual", action: "to-table" };
+  const toText = { selection: "visual", action: "to-text" };
+  async function references(refine: object, visual: SlideVisual, instructions?: string) {
+    const slide = { ...slideWith(visual), sourceReferences: added };
+    const response = await send(slide, refine, instructions);
+    expect(response.status).toBe(200);
+    return ((await response.json()) as Slide[])[0]!.sourceReferences;
+  }
+  const obsolete = figure(true);
+  expect(await references(toTable, obsolete)).toEqual(sourceReferences);
+  // The repeated request comes from the cache and drops it too.
+  expect(await references(toTable, obsolete)).toEqual(sourceReferences);
+  const fromText = { selection: "text", action: "to-table" };
+  expect(await references(fromText, figure(true))).toEqual(sourceReferences);
+  expect(await references(toText, figure(true))).toEqual(sourceReferences);
+  expect(await references(toTable, figure(true), "Add purple")).toEqual(added);
+  expect(await references(toText, figure(true), "Describe it")).toEqual(added);
+  // The slide cited this segment before the figure was chosen.
+  expect(await references(toTable, figure())).toEqual(added);
 });

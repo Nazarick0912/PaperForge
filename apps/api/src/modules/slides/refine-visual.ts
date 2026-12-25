@@ -7,6 +7,7 @@ import {
   type SlideContent,
   type SlideThemeId,
   type SlideVisual,
+  type SourceReference,
 } from "@paperforge/shared";
 import { z } from "zod";
 import { ownerKey } from "../../infrastructure/database/ownership.js";
@@ -18,7 +19,7 @@ import {
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
 import { ServiceError } from "../../services/errors.js";
 import { transportModel } from "./compatible-generation.js";
-import { createSlideRequest, line } from "./compatible-request.js";
+import { createSlideRequest, line, type Passages } from "./compatible-request.js";
 import { bullets, TEXT_ONLY, visibleLines } from "./gemini-deck.js";
 import {
   draftVisual,
@@ -33,11 +34,14 @@ import { visualNames, type RefinePlan } from "./refine-request.js";
 import { equationTree } from "./slide-equation.js";
 import { slideEvidence } from "./slide-evidence.js";
 import { measurementSupport } from "./slide-precision.js";
+import { cycleSupported, words } from "./visual-grounding.js";
 
 type ContentSlide = Extract<Slide, { layout: "titleAndContent" }>;
 interface Refined {
   visual?: SlideVisual;
   points: string[];
+  /** Set only when the change drops the reference that a replaced figure had added. */
+  sourceReferences?: SourceReference[];
 }
 
 const answerSchema = z.strictObject({
@@ -57,7 +61,7 @@ const missing = {
 
 /** A draft that failed a check. Its message tells the lecturer what stopped the change. */
 class Refusal extends ServiceError {
-  constructor(plan: RefinePlan, problem: VisualProblem | "unchanged" | "text") {
+  constructor(plan: RefinePlan, problem: VisualProblem | "unchanged" | "text" | "cycle") {
     const { from, to, structure, simplify } = plan;
     const lead = simplify
       ? "Couldn't simplify this visual"
@@ -75,6 +79,8 @@ class Refusal extends ServiceError {
           return to === "diagram"
             ? "the links weren't supported by the cited source"
             : "some cells weren't supported by the cited source";
+        case "cycle":
+          return "the cited source doesn't describe a repeating cycle";
         case "size":
           return "it wouldn't fit legibly on the slide";
         case "unchanged":
@@ -87,6 +93,14 @@ class Refusal extends ServiceError {
     }
     super("INVALID_OUTPUT", `${lead} because ${reason()}. The slide wasn't changed.`);
   }
+}
+
+// The model may list its citations in any order.
+function passageText(passages: Passages) {
+  return [...passages]
+    .sort((a, b) => a.source - b.source || a.ordinal - b.ordinal)
+    .map(({ text }) => text)
+    .join("\n");
 }
 
 function contentLength(visual: SlideVisual) {
@@ -141,7 +155,7 @@ function withPoints(body: SlideContent, points: string[]): SlideContent {
   return { blocks: [...body.blocks, ...bullets(added).blocks] };
 }
 
-/** Applies a checked change. Identity, citations, notes and every other box stay as they were. */
+/** Applies a checked change. Identity, notes and every other box stay as they were. */
 function apply(slide: ContentSlide, plan: RefinePlan, result: Refined, theme: SlideThemeId): Slide {
   const { visual: _visual, boxes, ...rest } = slide;
   const body =
@@ -150,7 +164,12 @@ function apply(slide: ContentSlide, plan: RefinePlan, result: Refined, theme: Sl
       : plan.from === "text"
         ? bullets(result.points)
         : slide.body;
-  const next: ContentSlide = { ...rest, body, ...(result.visual && { visual: result.visual }) };
+  const next: ContentSlide = {
+    ...rest,
+    body,
+    ...(result.visual && { visual: result.visual }),
+    ...(result.sourceReferences && { sourceReferences: result.sourceReferences }),
+  };
   if (!boxes) return next;
   const placed = { ...next, boxes };
   if (
@@ -189,11 +208,18 @@ export function createVisualRefiner(
         "Choose slides that cite specific extracted segments.",
       );
     const content = slide;
-    const evidence = slideEvidence(slide.sourceReferences, sources, true);
-    const context = prepareEvidence(resolveInstructionalContext(slide.sourceReferences, sources), {
-      budget,
-    });
-    const passages = evidencePassages(context, plan.to === "code");
+    function ground(references: SourceReference[]) {
+      const evidence = slideEvidence(references, sources, true);
+      const context = prepareEvidence(resolveInstructionalContext(references, sources), { budget });
+      return {
+        references,
+        evidence,
+        context,
+        passages: evidencePassages(context, plan.to === "code"),
+      };
+    }
+    type Grounds = ReturnType<typeof ground>;
+    const cited = ground(slide.sourceReferences);
     const current = slide.visual;
     const points = visibleLines(slide.body);
     const input = {
@@ -209,18 +235,20 @@ export function createVisualRefiner(
               ? { kind: current.kind, description: current.altText }
               : current,
       },
-      evidence: visualEvidence(passages, sources),
+      evidence: visualEvidence(cited.passages, sources),
     };
     const key = ownerKey(
       createHash("sha256")
-        .update(JSON.stringify([plan, theme, input, slide.sourceReferences]))
+        // The checks can depend on a visual that input leaves out.
+        .update(JSON.stringify([plan, theme, input, slide.sourceReferences, current]))
         .digest("hex"),
     );
     const cached = cache.get(key);
     if (cached && cached.expires > Date.now()) return apply(slide, plan, cached.result, theme);
 
-    const supported = measurementSupport(evidence, true);
-    function check(answer: z.infer<typeof answerSchema>): Refined {
+    function verify(answer: z.infer<typeof answerSchema>, grounds: Grounds): Refined {
+      const { references, evidence, passages } = grounds;
+      const supported = measurementSupport(evidence, true);
       const written = plan.to === "text" || plan.from === "text" ? (answer.points ?? []) : [];
       if (written.some((text) => !supported(text))) throw new Refusal(plan, "numbers");
       if (plan.to === "text") {
@@ -231,10 +259,12 @@ export function createVisualRefiner(
       if (plan.structure && answer.visual.structure !== plan.structure)
         throw new Refusal(plan, "missing");
       if (plan.from === "text" && !written.length) throw new Refusal(plan, "text");
-      const headers = current?.kind === "table" ? current.header : [];
+      const edited = plan.from === "visual" ? current : undefined;
+      const headers = edited?.kind === "table" ? edited.header : [];
       const { visual, problem } = inspectVisual(
         {
           ...content,
+          sourceReferences: references,
           visual: undefined,
           boxes: content.boxes && { ...content.boxes, visual: undefined },
           body: plan.from === "text" ? bullets(written) : content.body,
@@ -245,24 +275,60 @@ export function createVisualRefiner(
         theme,
         undefined,
         sources,
-        // Column names already on the slide stay available, like those in an approved outline.
+        // Column names in the table being changed stay available, like those in an approved outline.
         [...points, ...headers].join(" "),
       );
       if (problem) throw new Refusal(plan, problem);
       if (
-        plan.from === "visual" &&
-        current &&
-        (isDeepStrictEqual(visual, current) ||
-          (plan.simplify && contentLength(visual) >= contentLength(current)))
+        edited &&
+        (isDeepStrictEqual(visual, edited) ||
+          (plan.simplify && contentLength(visual) >= contentLength(edited)))
       )
         throw new Refusal(plan, "unchanged");
+      // Editing a diagram that is already a cycle adds no new link back to the start.
+      if (
+        visual.kind === "diagram" &&
+        visual.structure === "cycle" &&
+        !(edited?.kind === "diagram" && edited.structure === "cycle") &&
+        !cycleSupported(visual, passageText(passages))
+      )
+        throw new Refusal(plan, "cycle");
       return { visual, points: written };
+    }
+
+    function check(answer: z.infer<typeof answerSchema>): Refined {
+      const result = verify(answer, cited);
+      if (current?.kind !== "figure" || !current.citationAdded) return result;
+      // Choosing the figure added this reference, so it leaves with the figure unless the new
+      // content relies on it.
+      const { documentId, segmentId } = current.citation;
+      const kept = slide.sourceReferences.filter(
+        (ref) =>
+          ref.documentId.toLowerCase() !== documentId.toLowerCase() ||
+          ref.segmentId?.toLowerCase() !== segmentId.toLowerCase(),
+      );
+      if (!kept.length) return result;
+      try {
+        const rest = ground(kept);
+        verify(answer, rest);
+        const known = new Set(
+          words([slide.title, ...points, passageText(rest.passages)].join(" ")),
+        );
+        const figureOnly = new Set(
+          words(passageText(cited.passages)).filter((word) => word.length > 4 && !known.has(word)),
+        );
+        if (words(result.points.join(" ")).some((word) => figureOnly.has(word))) return result;
+      } catch (error) {
+        if (error instanceof ServiceError) return result;
+        throw error;
+      }
+      return { ...result, sourceReferences: kept };
     }
 
     const request = createSlideRequest(
       transportModel(
         transport,
-        providerTitles(context.sources.map(({ document }) => document.fileName)),
+        providerTitles(cited.context.sources.map(({ document }) => document.fileName)),
         () => 1,
       ),
     );

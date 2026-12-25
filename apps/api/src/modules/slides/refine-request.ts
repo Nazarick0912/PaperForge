@@ -84,7 +84,7 @@ const ending =
   "\\b(?![-'’])(?!\\s+(?:of contents|captions?|titles?|labels?|headings?|headers?|rows?|columns?|cells?|names?|values?|data|steps?|stages?|examples?|diagrams?|charts?))";
 const phrase = `(?<phrase>${words(3)}${head})${ending}`;
 const conversion = new RegExp(
-  "\\b(?:turn|convert|change|transform|make|switch|recast|reformat|format|restyle|rework|redraw|draw|show|present|display|put|express|rewrite|replace|summari[sz]e|organi[sz]e|arrange|structure|explain|illustrate|lay|visuali[sz]e)\\b" +
+  "\\b(?<how>turn|convert|change|transform|make|switch|recast|reformat|format|restyle|rework|redraw|draw|show|present|display|put|express|rewrite|replace|summari[sz]e|organi[sz]e|arrange|structure|explain|illustrate|lay|visuali[sz]e)\\b" +
     "(?<object>.*?)\\b(?:(?:into|to|as)\\s+(?:an?\\s+)?|(?:in|with|by|using)\\s+an?\\s+)" +
     phrase,
   "u",
@@ -140,10 +140,11 @@ function readRequest(instructions: string) {
         to,
         name,
         structure,
-        object: match.groups!.object ?? "",
+        object: (match.groups!.object ?? "").trim(),
         /** "Change this to a cycle" can restyle a diagram that is already there. */
         styleOnly,
         adds: /^(?:add|insert|include)$/u.test(verb),
+        explains: /^(?:explain|summari[sz]e)$/u.test(match.groups!.how ?? ""),
       } as const;
     }
   for (const clause of clauses) {
@@ -151,6 +152,18 @@ function readRequest(instructions: string) {
     if (object ?? other) return { simplify: true, object: (object ?? other)! } as const;
   }
   return undefined;
+}
+
+/** How a request refers to the slide's visual, if it does. */
+function reference(object: string, kind: keyof typeof visualNames) {
+  const names = heads
+    .filter(([head]) => head === kind || (kind === "figure" && head === "unsupported"))
+    .map(([, words]) => words);
+  const name = `(?:${["visual", ...(kind === "figure" ? [kind] : []), ...names].join("|")})\\b`;
+  // "This process diagram" is the visual itself. "The paragraph about the table" mentions it.
+  if (new RegExp(`^(?:(?:this|that|the|my|our)\\s+)?${words(2)}${name}$`, "u").test(object))
+    return "names";
+  return new RegExp("\\b" + name, "u").test(object) ? "mentions" : undefined;
 }
 
 function refuse(reason: string): never {
@@ -185,39 +198,33 @@ export function planRefinement(
         return { from: "visual", to: current, structure: restyle, simplify: true };
     }
     const request = readRequest(instructions);
-    const named =
-      !!visual &&
-      !!request &&
-      (/\bvisual\b/u.test(request.object) ||
-        heads.some(
-          ([kind, words]) =>
-            (kind === visual.kind || (visual.kind === "figure" && kind === "unsupported")) &&
-            new RegExp(`\\b(?:${words})\\b`, "u").test(request.object),
-        ) ||
-        (visual.kind === "figure" && /\bfigure\b/u.test(request.object)));
-    const from = selection === "visual" || named ? "visual" : "text";
+    let from = selection;
+    if (selection === "text") {
+      // With the text selected, only a clear request for another kind of visual changes one.
+      // Everything else rewrites the text, so the visual is never removed or simplified.
+      if (!request?.to || request.to === "text") return;
+      const refers = visual && reference(request.object, visual.kind);
+      if (refers === "mentions" || (refers && request.explains)) return;
+      const implied = restyle && request.styleOnly && /^(?:this|that|it)?$/u.test(request.object);
+      if (refers || implied) from = "visual";
+    }
     if (request?.to) {
       if (request.to === "unsupported")
         refuse(
           `Refine can't make ${request.name.replace(/s$/u, "")}s yet. Ask for a table, a diagram or bullet points.`,
         );
-      if (request.to === "text") return from === "visual" ? { from, to: "text" } : undefined;
+      if (request.to === "text") return { from: "visual", to: "text" };
       if (request.adds && visual && from === "text")
         refuse(
           `A slide holds one visual, and this one already has ${visualNames[visual.kind]}. Select the visual to change it, or remove it first.`,
         );
-      return {
-        from: restyle && request.styleOnly ? "visual" : from,
-        to: request.to,
-        structure: request.structure,
-      };
+      return { from, to: request.to, structure: request.structure };
     }
-    if (from === "text") return;
     if (!current)
       refuse(
         "This figure comes from your source, so Refine can't redraw it. Choose another figure from Visual, or ask for a table, a diagram or bullet points.",
       );
-    return { from, to: current, structure: restyle, simplify: !!request };
+    return { from: "visual", to: current, structure: restyle, simplify: !!request };
   }
 
   const plan = planned();

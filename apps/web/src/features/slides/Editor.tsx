@@ -77,6 +77,7 @@ function Studio({ id }: { id: string }) {
   const [visualFocusToken, setVisualFocusToken] = useState(0);
   const visualTriggerRef = useRef<HTMLButtonElement>(null);
   const [exporting, setExporting] = useState(false);
+  const [hasInvalidVisualDraft, setHasInvalidVisualDraft] = useState(false);
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
   const scrollPane = useRef<HTMLDivElement>(null);
@@ -587,12 +588,14 @@ function Studio({ id }: { id: string }) {
                 focus={focusSection ? undefined : (field ?? undefined)}
                 visualFocusToken={visualFocusToken}
                 onSelectionChange={setSelectedRole}
+                onInvalidVisualDraft={setHasInvalidVisualDraft}
               />
             </ReviewSurface>
             <SlideStrip
               slide={original}
               theme={deck.theme}
               selectedRole={selectedRole}
+              hasInvalidVisualDraft={hasInvalidVisualDraft}
               proposal={proposal}
             />
           </div>

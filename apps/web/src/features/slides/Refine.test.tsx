@@ -374,3 +374,111 @@ it("adds typed detail to a preset and limits its length", async () => {
     { instructions: "Turn into a table\nUse two columns", refine: { action: "to-table" } },
   ]);
 });
+
+it.each([
+  ["Edit table", table, "Diagram"],
+  ["Edit diagram", flow, "Table"],
+])("opens the visual options from the first tap on a phone (%s)", async (name, visual, option) => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query.includes("639px"),
+    media: query,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }));
+  slide.visual = visual;
+  await open();
+  const tap = button(name);
+  fireEvent.pointerDown(tap);
+  fireEvent.click(tap, { detail: 1 });
+  expect(screen.getByRole("region", { name })).toBeVisible();
+  // Closing the sheet on press would move Refine from under the finger.
+  fireEvent.pointerDown(button("Refine"));
+  expect(screen.getByRole("region", { name })).toBeVisible();
+  act(() => button("Refine").focus());
+  fireEvent.click(button("Refine"));
+  const panel = within(await screen.findByRole("dialog", { name: "Refine" }));
+  expect(panel.getByRole("button", { name: option })).toBeVisible();
+  expect(panel.queryByRole("button", { name: "Shorten" })).toBeNull();
+  fireEvent.pointerDown(panel.getByRole("button", { name: option }));
+  expect(screen.getByRole("region", { name })).toBeVisible();
+  const notes = screen.getByLabelText("Speaker notes");
+  fireEvent.pointerDown(notes);
+  expect(screen.queryByRole("region", { name })).toBeNull();
+});
+
+it("tabs from a visual through its toolbar to Refine and then to the slide text", async () => {
+  slide.visual = table;
+  await open();
+  selectVisual();
+  const insert = button("Insert row at bottom edge");
+  act(() => insert.focus());
+  fireEvent.keyDown(insert, { key: "Tab" });
+  expect(button("Add row")).toHaveFocus();
+  const last = button("Remove visual");
+  act(() => last.focus());
+  expect(fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
+  expect(button("Refine")).toHaveFocus();
+  // Shift+Tab can go back, because the toolbar is still there.
+  expect(last).toBeVisible();
+  fireEvent.click(button("Refine"));
+  const panel = within(await screen.findByRole("dialog", { name: "Refine" }));
+  expect(panel.getByRole("group", { name: "Change to…" })).toBeVisible();
+  expect(panel.queryByRole("button", { name: "Shorten" })).toBeNull();
+  fireEvent.keyDown(panel.getByRole("button", { name: "Diagram" }), { key: "Escape" });
+  expect(button("Refine")).toHaveFocus();
+  expect(fireEvent.keyDown(button("Refine"), { key: "Tab", shiftKey: true })).toBe(true);
+  // The slide text is not skipped.
+  expect(fireEvent.keyDown(button("Refine"), { key: "Tab" })).toBe(false);
+  expect(screen.getByLabelText("Slide title")).toHaveFocus();
+  // With the text selected, Tab leaves Refine in the usual order.
+  act(() => button("Refine").focus());
+  expect(fireEvent.keyDown(button("Refine"), { key: "Tab" })).toBe(true);
+});
+
+it("asks for an unfinished visual edit to be settled before refining", async () => {
+  slide.visual = flow;
+  await open();
+  selectVisual();
+  const label = screen.getByLabelText("Label 1");
+  fireEvent.change(label, { target: { value: "" } });
+  const reason = "Finish or revert the highlighted visual edit before refining.";
+  click("Refine");
+  const panel = within(await screen.findByRole("dialog", { name: "Refine" }));
+  expect(panel.getByText(reason)).toBeVisible();
+  expect(panel.queryByRole("button")).toBeNull();
+  expect(label).toHaveValue("");
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "Refine" }), { key: "Escape" });
+
+  fireEvent.change(label, { target: { value: "Plan" } });
+  await openRefine();
+  expect(screen.queryByText(reason)).toBeNull();
+  expect(button("Table")).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
+it("drops a replaced figure's own reference from the slide, section and deck on Keep", async () => {
+  const added = { documentId, segmentId: id() };
+  const refs = [...sourceReferences, added];
+  slide = {
+    ...slide,
+    sourceReferences: refs,
+    visual: {
+      kind: "figure",
+      assetId: id(),
+      citation: added,
+      altText: "Workflow",
+      citationAdded: true,
+    },
+  };
+  reply = change({ visual: table, sourceReferences });
+  await open();
+  await openRefine();
+  type("turn this into a table");
+  await screen.findByRole("button", { name: "Keep" });
+  click("Keep");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  const deck = saved[0]!;
+  expect(deck.sections[0]!.slides[0]!.sourceReferences).toEqual(sourceReferences);
+  expect(deck.sections[0]!.sourceReferences).toEqual(sourceReferences);
+  expect(deck.sourceReferences).toEqual(sourceReferences);
+});

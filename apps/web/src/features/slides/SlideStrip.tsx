@@ -38,11 +38,14 @@ export function SlideStrip({
   slide,
   theme,
   selectedRole,
+  hasInvalidVisualDraft,
   proposal,
 }: {
   slide: SlideDoc;
   theme: SlideThemeId;
   selectedRole?: SlideBoxRole;
+  /** The slide shows a visual edit that isn't saved, so Refine would start from older content. */
+  hasInvalidVisualDraft?: boolean;
   proposal: ReturnType<typeof useProposal<SlideDoc>>;
 }) {
   const { sources } = useLibrary();
@@ -108,6 +111,8 @@ export function SlideStrip({
     "Checking refine options\u2026"
   ) : !linked ? (
     "This slide has no usable linked text. Choose a slide generated from a source."
+  ) : hasInvalidVisualDraft ? (
+    "Finish or revert the highlighted visual edit before refining."
   ) : !canonical.success ? (
     "This slide has missing or invalid content. Check the title and text before refining."
   ) : undefined;

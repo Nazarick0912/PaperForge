@@ -657,3 +657,39 @@ it("keeps an unfinished visual through cloned slides and drops it when the visua
   expect(screen.getByLabelText("LaTeX")).toHaveValue("a + b");
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it("reports an invalid visual edit until it is fixed, reverted or left behind", () => {
+  const seen: boolean[] = [];
+  const slide: SlideDoc = {
+    ...base,
+    layout: "titleAndContent",
+    body: "",
+    visual: {
+      kind: "diagram",
+      structure: "process",
+      labels: ["Plan", "Build"],
+      links: [{ from: 0, to: 1 }],
+    },
+  };
+  const { unmount } = render(
+    <Canvas
+      slide={slide}
+      theme="academic-clean"
+      update={() => {}}
+      onInvalidVisualDraft={(open) => seen.push(open)}
+    />,
+  );
+  const clear = () => fireEvent.change(screen.getByLabelText("Label 1"), { target: { value: "" } });
+  act(() => screen.getByLabelText("Label 1").focus());
+  expect(seen).toEqual([]);
+  clear();
+  expect(seen).toEqual([true]);
+  fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+  expect(seen).toEqual([true, false]);
+  clear();
+  fireEvent.change(screen.getByLabelText("Label 1"), { target: { value: "Design" } });
+  expect(seen).toEqual([true, false, true, false]);
+  clear();
+  unmount();
+  expect(seen.slice(4)).toEqual([true, false]);
+});
