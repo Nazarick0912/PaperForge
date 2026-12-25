@@ -5,6 +5,7 @@ import { readinessReason } from "../../components/studio/sourceStatus";
 import { useLocation, useNavigate } from "react-router";
 import {
   MAX_DECK_SLIDES,
+  MAX_SLIDES_PER_REQUEST,
   SlideDeckSchema,
   SlideOutlineSchema,
   SlideThemeIdSchema,
@@ -22,7 +23,6 @@ import {
   Metadata,
   Select,
   SourceField,
-  Stepper,
   TextArea,
   TextField,
   useEntryState,
@@ -41,6 +41,7 @@ import { newDeck, sourceTitle, rememberDoc, toCanonical, useLibrary } from "../.
 import { outlinePreview, positions } from "./deck";
 import { restoreParts, writeDeck } from "./writeDeck";
 import { Outline } from "./Outline";
+import { DeckLengthField } from "./DeckLengthField";
 import { ThemePicker } from "./Tools";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 
@@ -113,6 +114,8 @@ export function SlidesComposer() {
     return () => controller.abort();
   }, []);
   const gemini = provider === "funded" || provider === "free-tier" ? provider : undefined;
+  const funded = provider === "funded";
+  const maxSlides = funded ? MAX_SLIDES_PER_REQUEST : MAX_DECK_SLIDES;
   const [requested, setCount] = useEntryState("requestedCount", 8);
   const [savedAudience, setAudience] = useEntryState("audience", audiences[0]!);
   const audience = fourthYear(savedAudience);
@@ -202,9 +205,13 @@ export function SlidesComposer() {
           ? details.scope.problem
           : !title.trim()
             ? "Enter a title."
-            : active && !SlideOutlineSchema.safeParse(active).success
-              ? "Check the section and slide titles, summaries and visual descriptions."
-              : "";
+            : !active && !automatic && requested > maxSlides
+              ? funded
+                ? `Funded generation supports up to ${maxSlides} slides. Lower the slide count or switch to Automatic.`
+                : `A deck can have up to ${maxSlides} slides. Lower the slide count or switch to Automatic.`
+              : active && !SlideOutlineSchema.safeParse(active).success
+                ? "Check the section and slide titles, summaries and visual descriptions."
+                : "";
   const close = () => setStep(undefined);
   return (
     <>
@@ -352,25 +359,24 @@ export function SlidesComposer() {
           <>
             <SourceField details={details} />
             <Details kind="Slide deck" details={details} disabled={!!step}>
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
-                <div>
-                  <span className="font-medium">Slide count</span>
-                  <Checkbox
-                    label={`Automatic · up to ${MAX_DECK_SLIDES} slides`}
-                    checked={automatic}
-                    onChange={(e) => setAutomatic(e.target.checked)}
-                  />
-                </div>
-                {!automatic && (
-                  <Stepper
-                    label="Slide count"
-                    value={requested}
-                    min={1}
-                    max={MAX_DECK_SLIDES}
-                    onChange={setCount}
-                  />
-                )}
-              </div>
+              <DeckLengthField
+                automatic={automatic}
+                onAutomaticChange={setAutomatic}
+                slideCount={requested}
+                onSlideCountChange={setCount}
+                max={maxSlides}
+                limitNote={
+                  funded
+                    ? `Sets an exact number of slides. Funded generation supports up to ${MAX_SLIDES_PER_REQUEST} slides.`
+                    : undefined
+                }
+                automaticNote={
+                  funded
+                    ? `Matches your material, up to ${MAX_SLIDES_PER_REQUEST} slides for funded generation; you can adjust the outline afterwards.`
+                    : undefined
+                }
+                disabled={!!step}
+              />
               <Select
                 label="Audience"
                 value={audience}
