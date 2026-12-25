@@ -52,6 +52,8 @@ const visualFits = ({ visual, boxes, sourceReferences }: VisualFields) =>
   !visual ||
   !boxes?.visual ||
   visual.kind === "maths" ||
+  // This also runs on a visual that broke its own rules. That issue is already reported.
+  !SlideVisualSchema.safeParse(visual).success ||
   (["Arial", "Segoe UI", "Trebuchet MS"] as const).some(
     (font) => !visualArea(visual, boxes.visual!, font, sourceReferences.length > 0).error,
   );

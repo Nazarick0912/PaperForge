@@ -47,7 +47,7 @@ type DiagramShape = {
 };
 
 /** What stops the links from drawing the chosen structure, if anything does. */
-function diagramProblem({ structure, labels, links, directed }: DiagramShape) {
+export function diagramProblem({ structure, labels, links, directed }: DiagramShape) {
   if (structure === "network" || structure === "comparison") {
     const near = labels.map(() => new Set<number>());
     const seen = new Set<string>();

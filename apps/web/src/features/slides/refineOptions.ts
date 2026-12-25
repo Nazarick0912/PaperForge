@@ -178,11 +178,15 @@ export function refineMenu(slide: Slide, selection: RefineSelection): RefineMenu
             ),
           )
       : [];
+  // Two columns have no single block of text to add the points to, so the server refuses this.
+  const targets = visualTargets(visual).filter(
+    ({ refine }) => slide.layout !== "twoColumn" || refine.action !== "to-text",
+  );
   return {
     subject: subjects[visual.kind],
     wording: false,
     groups: [
-      { heading: "Change to…", choices: visualTargets(visual) },
+      { heading: "Change to…", choices: targets },
       { heading: "Diagram style", choices: styles },
       {
         choices: canSimplify(visual)

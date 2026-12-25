@@ -142,6 +142,36 @@ describe("charts", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Name every category.");
   });
 
+  it.each([[[-10, 20]], [[-10, -20]], [[-0.5, 40]], [[20, 0]]])(
+    "keeps the value fields of %j clear of the category fields",
+    (values) => {
+      for (const labels of [{}, { title: "Growth", xLabel: "Plot", yLabel: "Change (%)" }]) {
+        const visual: SlideVisual = {
+          kind: "chart",
+          chartType: "bar",
+          categories: ["Sand", "Loam"],
+          series: [{ name: "Change", values }],
+          ...labels,
+        };
+        const { unmount } = render(
+          <Canvas slide={withVisual(visual)} theme="academic-clean" update={() => {}} />,
+        );
+        click("Edit chart");
+        const place = (name: string) => {
+          const { top, height } = field(name).style;
+          const size = (text: string) => Number(/[\d.]+/u.exec(text)![0]);
+          return { top: size(top), bottom: size(top) + size(height) };
+        };
+        for (const c of [1, 2]) {
+          const value = place(`Series 1, category ${c}`);
+          expect(value.bottom).toBeLessThan(place(`Category ${c}`).top);
+          expect(value.top).toBeGreaterThanOrEqual(place("Chart title").bottom);
+        }
+        unmount();
+      }
+    },
+  );
+
   it("describes the chart and marks approximate values in the preview", () => {
     const slide = SlideSchema.parse(previewSlide(withVisual(chart)));
     render(<SlidePreview slide={slide} theme="deep-navy" number={1} />);

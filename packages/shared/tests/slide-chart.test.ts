@@ -128,3 +128,40 @@ describe("chartLayout", () => {
       expect(new Set(slidePresentation.themes[theme].series).size).toBe(4);
   });
 });
+
+describe("values an axis cannot separate", () => {
+  const extremes = [
+    [1, 1.0000000000001],
+    [-1, -1.0000000000001],
+    [1e-323, 2e-323],
+    [-1e-323, 0],
+    [0, 0],
+    [5e-324, 1],
+    [1e-300, 1e-299],
+    [1e15, 1e15 + 1],
+    [Number.MAX_VALUE, 1],
+    [-Number.MAX_VALUE, Number.MAX_VALUE],
+  ];
+  it.each(["bar", "line", "curve"] as const)(
+    "draws every mark of a %s chart in the plot",
+    (type) => {
+      for (const values of extremes) {
+        const visual = { ...chart, chartType: type, categories: ["a", "b"], series: [{ name: "A", values }] }; // prettier-ignore
+        const layout = chartLayout(visual, page)!;
+        const { plot, ticks, series, zero } = layout;
+        expect(ticks.length, String(values)).toBeGreaterThanOrEqual(2);
+        const steps = ticks.map((tick) => tick.value);
+        expect(steps.every(Number.isFinite)).toBe(true);
+        expect(steps.slice(1).every((value, i) => value > steps[i]!)).toBe(true);
+        const [{ points, bars, path }] = series as [(typeof series)[number]];
+        expect(path).not.toMatch(/NaN|Infinity/u);
+        const marks = [zero, ...ticks.map((t) => t.y), ...points.map((p) => p.y), ...bars.map((b) => b.y)]; // prettier-ignore
+        for (const y of marks) {
+          expect(y).toBeGreaterThanOrEqual(plot.y - 0.01);
+          expect(y).toBeLessThanOrEqual(plot.y + plot.height + 0.01);
+        }
+        expect(bars.every(({ height }) => Number.isFinite(height))).toBe(true);
+      }
+    },
+  );
+});

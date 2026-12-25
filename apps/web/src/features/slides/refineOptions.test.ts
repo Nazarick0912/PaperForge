@@ -143,3 +143,27 @@ it("explains why a source figure has no options", () => {
     note: expect.stringContaining("comes from your source"),
   });
 });
+
+it("offers bullet points only where the server can place them", () => {
+  const visuals: SlideVisual[] = [
+    {
+      kind: "chart",
+      chartType: "bar",
+      categories: ["Red", "Blue", "Green"],
+      series: [{ name: "Count", values: [12, 14, 9] }],
+    },
+    diagram("process"),
+    { kind: "table", header: ["Step", "Task"], rows: [["One", "Draft"]] },
+    { kind: "maths", block: { type: "blockMath", latex: "x" } },
+  ];
+  const base = { id: "slide", title: "Colours", sourceReferences: [] };
+  const column = { content: points };
+  for (const visual of visuals) {
+    const actions = (slide: Slide) =>
+      refineMenu(slide, "visual").groups.flatMap((g) => g.choices.map((c) => c.refine?.action));
+    const columns = { layout: "twoColumn", leftColumn: column, rightColumn: column } as const;
+    expect(actions({ ...base, ...columns, visual })).not.toContain("to-text");
+    expect(actions({ ...base, layout: "titleAndContent", body: points, visual })).toContain("to-text"); // prettier-ignore
+    expect(actions({ ...base, layout: "callout", statement: "Red", visual })).toContain("to-text");
+  }
+});

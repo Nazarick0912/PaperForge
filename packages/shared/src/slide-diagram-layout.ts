@@ -1,4 +1,4 @@
-import type { SlideDiagram } from "./schemas/slides/visual.js";
+import { diagramProblem, type SlideDiagram } from "./schemas/slides/visual.js";
 import { textWidth, wrapWords, type SlideFont } from "./slide-text.js";
 import { connection, gridLayout, type VisualRect } from "./slide-visual-layout.js";
 
@@ -194,8 +194,11 @@ const DOT = 12;
 function timeline(diagram: SlideDiagram, rect: VisualRect, font: SlideFont) {
   const { labels, links } = diagram;
   const order = [labels.findIndex((_, i) => !links.some(({ to }) => to === i))];
-  while (order.length < labels.length)
-    order.push(links.find(({ from }) => from === order.at(-1))!.to);
+  while (order.length < labels.length) {
+    const next = links.find(({ from }) => from === order.at(-1));
+    if (!next) return;
+    order.push(next.to);
+  }
   const place = labels.map((_, i) => order.indexOf(i));
   const count = labels.length;
   const named = links.some(({ label }) => label);
@@ -588,7 +591,8 @@ function network(diagram: SlideDiagram, rect: VisualRect, font: SlideFont) {
 }
 
 /**
- * Positions every part of a diagram, or returns nothing when it would need type below 12 pt.
+ * Positions every part of a diagram, or returns nothing when it would need type below 12 pt or when
+ * its links do not draw its structure.
  * The preview, the box check and the PowerPoint export all read this result.
  */
 export function diagramLayout(
@@ -596,6 +600,8 @@ export function diagramLayout(
   rect: VisualRect,
   font: SlideFont = "Arial",
 ): DiagramLayout | undefined {
+  // Everything below follows the links from label to label.
+  if (diagram.labels.length < 2 || diagramProblem(diagram)) return;
   const layout =
     diagram.structure === "timeline"
       ? timeline(diagram, rect, font)

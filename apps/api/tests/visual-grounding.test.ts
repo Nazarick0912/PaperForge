@@ -1,6 +1,7 @@
 import type { SlideChart, SlideDiagram } from "@paperforge/shared";
 import { expect, it } from "vitest";
 import { checkChart } from "../src/modules/slides/chart-grounding.js";
+import { draftVisual, settleVisual } from "../src/modules/slides/generated-visual.js";
 import { relationshipsSupported } from "../src/modules/slides/visual-grounding.js";
 
 const passages = (text: string) => [
@@ -386,4 +387,729 @@ it("tells a row label from a value that happens to equal another label", () => {
   expect(problem({ ...years, xLabel: undefined }, across)).toBeUndefined();
   // The unit beside the row name cannot be left out.
   expect(problem({ ...years, xLabel: undefined, yLabel: undefined }, across)).toBe("numbers");
+});
+
+type DiagramCase = [
+  accepted: boolean,
+  structure: SlideDiagram["structure"],
+  labels: string[],
+  links: [number, number, string?][],
+  directed: boolean | undefined,
+  source: string,
+];
+const diagramCases: DiagramCase[] = [
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Alpha connects to Gamma and Gamma connects to Beta.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    false,
+    "Alpha connects to Gamma and Gamma connects to Beta.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta", "Gamma"],
+    [
+      [0, 1],
+      [0, 2],
+    ],
+    undefined,
+    "Alpha connects to Gamma and Gamma connects to Beta.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta", "Gamma"],
+    [
+      [0, 2],
+      [2, 1],
+    ],
+    undefined,
+    "Alpha connects to Gamma and Gamma connects to Beta.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Gamma"],
+    [[0, 1, "4"]],
+    undefined,
+    "Alpha connects to Beta with weight 4 and to Gamma with weight 2.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Gamma"],
+    [[0, 1, "2"]],
+    undefined,
+    "Alpha connects to Beta with weight 4 and to Gamma with weight 2.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta", "Gamma"],
+    [
+      [0, 1, "4"],
+      [0, 2, "4"],
+    ],
+    undefined,
+    "Alpha connects to Beta with weight 4 and to Gamma with weight 2.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Gamma"],
+    [[0, 1, "weight 4"]],
+    undefined,
+    "Alpha connects to Beta with weight 4 and to Gamma with weight 2.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta", "Gamma"],
+    [
+      [0, 1, "4"],
+      [0, 2, "2"],
+    ],
+    undefined,
+    "Alpha connects to Beta with weight 4 and to Gamma with weight 2.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1, "4"]],
+    undefined,
+    "Alpha connects to Beta with weight 4 and to Gamma with weight 2.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1, "2"]],
+    undefined,
+    "Alpha connects to Beta with weight 4 and to Gamma with weight 2.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1, "2"]],
+    undefined,
+    "Alpha connects to Beta and to Gamma with weight 2.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Gamma", "Beta", "Delta"],
+    [
+      [0, 1],
+      [0, 2],
+      [2, 3],
+    ],
+    undefined,
+    "Alpha connects to Gamma and Beta connects to Delta.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Gamma connects to Alpha and connects to Beta.",
+  ],
+  [false, "network", ["Alpha", "Beta"], [[0, 1]], false, "Gamma connects to Alpha and Beta."],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Alpha connects to Gamma, which connects to Beta.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Alpha, which connects to Beta, is large.",
+  ],
+  [true, "network", ["Alpha", "Beta"], [[0, 1]], undefined, "Alpha connects to Gamma and Beta."],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Alpha is connected by an edge of weight 4 to Beta.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1, "4"]],
+    undefined,
+    "Alpha is connected by an edge of weight 4 to Beta.",
+  ],
+  [false, "network", ["Alpha", "Beta"], [[0, 1]], undefined, "Alpha connects Gamma to Beta."],
+  [false, "network", ["Alpha", "Beta"], [[0, 1]], undefined, "Alpha → Gamma → Beta"],
+  [true, "network", ["Alpha", "Beta"], [[0, 1]], undefined, "Alpha → Beta"],
+  [true, "network", ["Alpha", "Beta"], [[0, 1, "invoices"]], undefined, "Alpha --invoices--> Beta"],
+  [true, "network", ["Beta", "Alpha"], [[0, 1]], undefined, "Alpha is fed by Beta."],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Alpha feeds Gamma and Gamma feeds Beta.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Alpha connects to Gamma through Beta.",
+  ],
+  [
+    false,
+    "network",
+    ["orders", "shipping", "billing"],
+    [
+      [0, 2, "receipts"],
+      [0, 1, "invoices"],
+    ],
+    undefined,
+    "Orders sends invoices to billing and receipts to shipping.",
+  ],
+  [
+    true,
+    "network",
+    ["gateway", "orders", "billing"],
+    [
+      [0, 1, "requests"],
+      [0, 2, "requests"],
+    ],
+    undefined,
+    "The gateway forwards requests to orders and billing.",
+  ],
+  [
+    false,
+    "network",
+    ["Beta", "Alpha"],
+    [[0, 1]],
+    undefined,
+    "The edge from Alpha to Gamma and from Gamma to Beta.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Beta", "Gamma"],
+    [
+      [1, 0],
+      [0, 2],
+    ],
+    undefined,
+    "An edge goes from Alpha to Gamma and from Gamma to Beta.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta"],
+    [[0, 1]],
+    undefined,
+    "Alpha connects directly to the main gateway Beta.",
+  ],
+  [
+    true,
+    "network",
+    ["Alpha", "Beta", "Gamma"],
+    [
+      [0, 1, "4"],
+      [0, 2, "2"],
+    ],
+    undefined,
+    "Alpha connects to Beta and Gamma with weights 4 and 2.",
+  ],
+  [
+    false,
+    "network",
+    ["Alpha", "Gamma"],
+    [[0, 1, "4"]],
+    undefined,
+    "Alpha connects to Beta and Gamma with weights 4 and 2.",
+  ],
+  ...(["process", "hierarchy", "timeline", "network"] as const).flatMap((k): DiagramCase[] =>
+    [
+      "Alpha does not connect to Beta.",
+      "Alpha never leads to Beta.",
+      "There is no link between Alpha and Beta.",
+      "Alpha cannot send data to Beta.",
+      "Alpha doesn't connect to Beta.",
+      "There is no direct connection from Alpha to Beta.",
+      "Alpha and Beta are not connected.",
+      "The edge from Alpha to Beta does not exist.",
+      "Alpha does not connect to Gamma or Beta.",
+      "Alpha connects to Gamma but not to Beta.",
+      "Do not connect Alpha to Beta.",
+      "Alpha has no edge to Beta.",
+      "No edge joins Alpha and Beta.",
+      "Alpha is not linked to Beta.",
+    ].map((t): DiagramCase => [false, k, ["Alpha", "Beta"], [[0, 1]], undefined, t]),
+  ),
+  ...[
+    "Alpha is not final, so Beta follows.",
+    "Alpha does not use heat, then Beta starts.",
+    "Alpha is never complete without Beta.",
+    "Do not run Alpha twice, then Beta.",
+    "Alpha then Beta. This is not a cycle.",
+  ].map((t): DiagramCase => [true, "process", ["Alpha", "Beta"], [[0, 1]], undefined, t]),
+  [
+    true,
+    "timeline",
+    ["January 2001: Launch", "June 2001: Landing"],
+    [[0, 1]],
+    undefined,
+    "January 2001: Launch. June 2001: Landing.",
+  ],
+  [
+    false,
+    "timeline",
+    ["June 2001: Launch", "June 2001: Landing"],
+    [[0, 1]],
+    undefined,
+    "January 2001: Launch. June 2001: Landing.",
+  ],
+  [
+    false,
+    "timeline",
+    ["January 2001: Landing", "June 2001: Launch"],
+    [[0, 1]],
+    undefined,
+    "January 2001: Launch. June 2001: Landing.",
+  ],
+  [
+    false,
+    "timeline",
+    ["January 2001: Landing", "June 2001: Launch"],
+    [[0, 1]],
+    undefined,
+    "Launch in January 2001, landing in June 2001.",
+  ],
+  [
+    true,
+    "timeline",
+    ["January 2001: Launch", "June 2001: Landing"],
+    [[0, 1]],
+    undefined,
+    "Launch in January 2001, landing in June 2001.",
+  ],
+  [
+    false,
+    "timeline",
+    ["Landing", "Launch"],
+    [[0, 1]],
+    undefined,
+    "Launch in January 2001, landing in June 2001.",
+  ],
+  [
+    true,
+    "timeline",
+    ["2001: Launch", "2001: Landing"],
+    [[0, 1]],
+    undefined,
+    "January 2001: Launch. June 2001: Landing.",
+  ],
+  [
+    false,
+    "timeline",
+    ["2001: Landing", "2001: Launch"],
+    [[0, 1]],
+    undefined,
+    "January 2001: Launch. June 2001: Landing.",
+  ],
+  [
+    false,
+    "timeline",
+    ["Q1 2024: Launch", "Q2 2024: Landing"],
+    [[0, 1]],
+    undefined,
+    "Q2 2024: Launch. Q3 2024: Landing.",
+  ],
+  [
+    true,
+    "timeline",
+    ["Q1 2024: Launch", "Q3 2024: Landing"],
+    [[0, 1]],
+    undefined,
+    "Q1 2024: Launch. Q3 2024: Landing.",
+  ],
+  [
+    false,
+    "timeline",
+    ["2001-06: Launch", "2002: Landing"],
+    [[0, 1]],
+    undefined,
+    "2001-01: Launch. 2002: Landing.",
+  ],
+  [
+    true,
+    "timeline",
+    ["January 2001: Launch", "2002: Landing"],
+    [[0, 1]],
+    undefined,
+    "Launch: January 2001. 2002: Landing.",
+  ],
+  [
+    false,
+    "timeline",
+    ["15 June 2001: Launch", "2002: Landing"],
+    [[0, 1]],
+    undefined,
+    "Launch: 14 June 2001. 2002: Landing.",
+  ],
+  [
+    true,
+    "timeline",
+    ["15 June 2001: Launch", "2002: Landing"],
+    [[0, 1]],
+    undefined,
+    "Launch: 15 June 2001. 2002: Landing.",
+  ],
+  [
+    true,
+    "timeline",
+    ["Jan 2001: Launch", "2002: Landing"],
+    [[0, 1]],
+    undefined,
+    "In Jan. 2001 the Launch took place. In 2002, the landing followed.",
+  ],
+  [
+    false,
+    "timeline",
+    ["1936: Neumann", "1945: Turing"],
+    [[0, 1]],
+    undefined,
+    "Turing 1936 and Neumann 1945.",
+  ],
+  [
+    false,
+    "comparison",
+    ["BFS", "queue", "DFS", "stack"],
+    [
+      [0, 3],
+      [1, 2],
+    ],
+    false,
+    "BFS uses a queue. DFS uses a stack.",
+  ],
+  [
+    false,
+    "comparison",
+    ["BFS", "queue", "DFS", "stack"],
+    [
+      [0, 3],
+      [2, 1],
+    ],
+    undefined,
+    "BFS uses a queue, DFS uses a stack.",
+  ],
+  [
+    true,
+    "comparison",
+    ["BFS", "queue", "DFS", "stack"],
+    [
+      [0, 2],
+      [1, 3],
+    ],
+    false,
+    "BFS uses a queue. DFS uses a stack.",
+  ],
+  [
+    false,
+    "comparison",
+    ["BFS", "DFS", "stack", "queue"],
+    [
+      [0, 2],
+      [1, 3],
+    ],
+    false,
+    "BFS uses a queue. DFS uses a stack.",
+  ],
+  [
+    true,
+    "comparison",
+    ["BFS", "DFS", "queue", "stack"],
+    [
+      [0, 2],
+      [1, 3],
+    ],
+    false,
+    "BFS uses a queue. DFS uses a stack.",
+  ],
+  [
+    false,
+    "comparison",
+    ["BFS", "stack", "DFS", "queue"],
+    [
+      [0, 2],
+      [1, 3],
+    ],
+    false,
+    "BFS uses a queue. DFS uses a stack.",
+  ],
+  [
+    false,
+    "comparison",
+    ["TCP", "UDP", "reliable", "fast"],
+    [
+      [0, 2],
+      [1, 3],
+    ],
+    false,
+    "TCP is not reliable. UDP is fast.",
+  ],
+  [
+    false,
+    "comparison",
+    ["TCP", "handshake", "UDP", "fast"],
+    [
+      [0, 2],
+      [1, 3],
+    ],
+    false,
+    "TCP does not use a handshake. UDP is fast.",
+  ],
+];
+
+it("reads every link, date and pairing from the clause that states it", () => {
+  const wrong = diagramCases.filter(
+    ([accepted, structure, labels, links, directed, source]) =>
+      supported(diagram(structure, labels, links, directed), source) !== accepted,
+  );
+  expect(wrong).toEqual([]);
+});
+
+const years = ["2022", "2023"];
+const plot = (categories: string[], series: Record<string, number[]>, labels = {}) =>
+  chart({
+    categories,
+    series: Object.entries(series).map(([name, values]) => ({ name, values })),
+    ...labels,
+  });
+const measured = "Sample | Mass (kg) | Time (ms)\nA1 | 10 | 20\nB1 | 30 | 40";
+const flattened = "Sample Mass (kg) Time (ms)\nA1 10 20\nB1 30 40";
+const mixed = { Mass: [10, 30], Time: [20, 40] };
+const regions = "East sales 10. East costs 30. West sales 20. West costs 40.";
+const partial = "In 2022 and 2023, retail revenue 10 and 20; wholesale revenue is unavailable.";
+const chartCases: [boolean, SlideChart, string][] = [
+  ...[measured, flattened].flatMap((t): [boolean, SlideChart, string][] => [
+    [false, plot(["A1", "B1"], mixed, { yLabel: "Time (ms)" }), t],
+    [false, plot(["A1", "B1"], mixed, { yLabel: "Mass (kg)" }), t],
+    [false, plot(["A1", "B1"], mixed), t],
+    [false, plot(["A1", "B1"], { "Mass (kg)": [10, 30], "Time (ms)": [20, 40] }), t],
+    [
+      false,
+      plot(["A1", "B1"], { "Mass (kg)": [10, 30], "Time (ms)": [20, 40] }, { yLabel: "Time (ms)" }),
+      t,
+    ],
+    [false, plot(["A1", "B1"], { Mass: [10, 30] }, { yLabel: "Time (ms)" }), t],
+    [false, plot(["A1", "B1"], { Mass: [10, 30] }, { yLabel: "Mass (ms)" }), t],
+  ]),
+  [true, plot(["A1", "B1"], { Mass: [10, 30] }, { yLabel: "Mass (kg)" }), measured],
+  [true, plot(["A1", "B1"], { Time: [20, 40] }, { yLabel: "Time (ms)" }), measured],
+  [
+    false,
+    plot(["A1", "B1"], { Mass: [10, 30] }, { yLabel: "Mass (ms)" }),
+    "Mass (kg)\n- A1 10\n- B1 30\nTime in ms",
+  ],
+  [
+    true,
+    plot(["A1", "B1"], { Mass: [10, 30] }, { yLabel: "Mass (kg)" }),
+    "Mass (kg)\n- A1 10\n- B1 30\nTime in ms",
+  ],
+  [
+    false,
+    plot(["A1", "B1"], { Wait: [10, 30] }, { yLabel: "Wait (minutes)" }),
+    "Sample | Wait (hours)\nA1 | 10\nB1 | 30\nminutes",
+  ],
+  [
+    true,
+    plot(["A1", "B1"], { Wait: [10, 30] }, { yLabel: "Wait (hours)" }),
+    "Sample | Wait (hours)\nA1 | 10\nB1 | 30\nminutes",
+  ],
+  [
+    true,
+    plot(["A1", "B1"], { "Dose 5 mg": [1, 2], "Dose 9 mg": [3, 4] }, { yLabel: "Yield (g)" }),
+    "Yield in g\nPlot | Dose 5 mg | Dose 9 mg\nA1 | 1 g | 3 g\nB1 | 2 g | 4 g",
+  ],
+  [false, plot(years, { "Wholesale revenue": [10, 20] }), partial],
+  [true, plot(years, { "Retail revenue": [10, 20] }), partial],
+  [false, plot(years, { "Retail revenue": [10, 20], "Wholesale revenue": [10, 20] }), partial],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "Retail revenue was 10 in 2022 and 20 in 2023, and wholesale revenue is unavailable.",
+  ],
+  [
+    true,
+    plot(years, { "Retail revenue": [10, 20] }),
+    "Retail revenue was 10 in 2022 and 20 in 2023, and wholesale revenue is unavailable.",
+  ],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "Wholesale revenue is unavailable. Retail revenue was 10 in 2022 and 20 in 2023.",
+  ],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "Wholesale revenue fell. Retail revenue was 10 in 2022 and 20 in 2023.",
+  ],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "Retail revenue was 10 in 2022 and 20 in 2023, unlike wholesale revenue.",
+  ],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "Unlike wholesale revenue, retail revenue was 10 in 2022 and 20 in 2023.",
+  ],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "There is no data for wholesale revenue.\nRetail revenue\n2022: 10\n2023: 20",
+  ],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "Wholesale revenue is not available\n2022: 10\n2023: 20",
+  ],
+  [
+    false,
+    plot(years, { "Wholesale revenue": [10, 20] }),
+    "Wholesale revenue is unavailable.\nRetail revenue\n2022: 10\n2023: 20",
+  ],
+  [
+    true,
+    plot(years, { "Retail revenue": [10, 20] }),
+    "Wholesale revenue is unavailable.\nRetail revenue\n2022: 10\n2023: 20",
+  ],
+  [
+    true,
+    plot(years, { "Retail revenue": [10, 20] }),
+    "Retail revenue was 10 in 2022 and 20 in 2023. Retail revenue is unavailable for 2024.",
+  ],
+  [false, plot(years, { Costs: [10, 20] }), "Costs fell and sales were 10 in 2022 and 20 in 2023."],
+  [
+    false,
+    plot(years, { Costs: [10, 20] }),
+    "Sales were 10 in 2022 and 20 in 2023, and costs rose.",
+  ],
+  [
+    false,
+    plot(years, { Revenue: [10, 20] }),
+    "Revenue grew.\nCosts were 10 in 2022 and 20 in 2023.",
+  ],
+  [true, plot(years, { Revenue: [10, 20] }), "Revenue grew.\nIt was 10 in 2022 and 20 in 2023."],
+  [
+    true,
+    plot(years, { "Crop yield": [10, 20] }),
+    "Crop yield rose with nitrogen. The yield was 10 in 2022 and 20 in 2023.",
+  ],
+  [
+    true,
+    plot(years, { Students: [120, 150] }),
+    "There were 120 students in 2022 and 150 students in 2023.",
+  ],
+  [true, plot(years, { Enrolment: [120, 150] }), "Enrolment in 2022 and 2023 was 120 and 150."],
+  [
+    true,
+    plot(years, { Enrolment: [120, 150] }),
+    "Enrolment was 120 in 2022 and rose to 150 in 2023.",
+  ],
+  [true, plot(["East", "West"], { Sales: [10, 20], Costs: [30, 40] }), regions],
+  [false, plot(["East", "West"], { Sales: [30, 40], Costs: [10, 20] }), regions],
+  [false, plot(["East", "West"], { Sales: [30, 40] }), regions],
+  [
+    false,
+    plot(years, { Retail: [10, 5], Wholesale: [20, 6] }),
+    "In 2022 retail and wholesale were 10 and 20. In 2023 retail and wholesale were 5 and 6. Wholesale is unavailable.",
+  ],
+  [
+    true,
+    plot(years, { Retail: [10, 5], Wholesale: [20, 6] }),
+    "In 2022 retail and wholesale were 10 and 20. In 2023 retail and wholesale were 5 and 6.",
+  ],
+];
+
+it("never plots a value in another unit or for a series the source has no value for", () => {
+  const wrong = chartCases.filter(([accepted, c, source]) => !problem(c, source) !== accepted);
+  expect(wrong).toEqual([]);
+});
+
+it("keeps every fallback for a chart or a diagram to the pairs the source states", () => {
+  const settle = (kind: "chart" | "diagram", draft: object, source: string) =>
+    settleVisual(
+      [draftVisual.parse(draft)],
+      {
+        id: crypto.randomUUID(),
+        title: "Results",
+        layout: "titleAndContent",
+        body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Compare" }] }] },
+        sourceReferences: [],
+      },
+      { kind, description: "Results" },
+      passages(source),
+      "academic-clean",
+      undefined,
+      undefined,
+      undefined,
+    );
+  const table = (sales: string[], costs: string[]) => ({
+    header: ["", "Sales", "Costs"],
+    rows: ["East", "West"].map((name, i) => [name, sales[i]!, costs[i]!]),
+  });
+  const right = table(["10", "20"], ["30", "40"]);
+  const swapped = table(["30", "40"], ["10", "20"]);
+  // Neither draft has a chart type, so both can only become a table.
+  const draft = (sales: number[], costs: number[]) => ({
+    categories: ["East", "West"],
+    series: [
+      { name: "Sales", values: sales },
+      { name: "Costs", values: costs },
+    ],
+  });
+  expect(settle("chart", draft([10, 20], [30, 40]), regions)).toEqual({ kind: "table", ...right });
+  expect(settle("chart", draft([30, 40], [10, 20]), regions)).toBeUndefined();
+  expect(settle("chart", draft([10, 20], [30]), regions)).toBeUndefined();
+  // The same values written as a table in the first place.
+  expect(settle("chart", right, regions)).toEqual({ kind: "table", ...right });
+  expect(settle("chart", swapped, regions)).toBeUndefined();
+  // Unlike a chart, a table can hold two units.
+  const units = {
+    header: ["Sample", "Mass (kg)", "Time (ms)"],
+    rows: [
+      ["A1", "10", "20"],
+      ["B1", "30", "40"],
+    ],
+  };
+  const listed =
+    "Each sample ran once. A1 mass 10 kg. A1 time 20 ms. B1 mass 30 kg. B1 time 40 ms.";
+  expect(settle("chart", units, listed)).toEqual({ kind: "table", ...units });
+
+  const link = { labels: ["Alpha", "Beta"], links: [{ from: 0, to: 1 }] };
+  expect(settle("diagram", link, "Alpha leads to Beta.")).toMatchObject(link);
+  expect(settle("diagram", link, "Alpha does not connect to Beta.")).toBeUndefined();
 });

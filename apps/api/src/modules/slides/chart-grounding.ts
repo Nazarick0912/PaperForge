@@ -2,7 +2,7 @@ import type { SlideChart } from "@paperforge/shared";
 import type { Passages } from "./compatible-request.js";
 import type { Evidence } from "./slide-evidence.js";
 import { isApproximateItem } from "./slide-precision.js";
-import { knownUnit, normalize, words } from "./source-text.js";
+import { aside, knownUnit, normalize, words } from "./source-text.js";
 
 type Item = { data: Partial<Evidence["data"]> };
 /** One value the source states, with the unit and precision written beside it. */
@@ -36,6 +36,27 @@ function unitOf(text: string | undefined) {
   const last = text.trim().split(/\s+/u).at(-1)!;
   // "Group B" ends in a name, not in bytes.
   return suffix ?? (isUnit(last) && !/^\p{Lu}$/u.test(last) ? last : undefined);
+}
+
+// prettier-ignore
+const spelled: Record<string, string> = {
+  second: "s", sec: "s", minute: "min", hour: "h", hr: "h", day: "d", week: "wk", month: "mo", year: "yr",
+  gram: "g", kilogram: "kg", metre: "m", meter: "m", kilometre: "km", kilometer: "km", litre: "L", liter: "L", percent: "%",
+};
+/** One name for each unit, so "minutes" and "min" agree and "minutes" and "hours" do not. */
+function unitName(unit: string | undefined) {
+  if (!unit) return;
+  const word = spelled[unit.toLowerCase().replace(/(?<=\p{L}{2})s$/u, "")];
+  return word ?? (isUnit(unit) ? unit : undefined);
+}
+
+/** The unit written straight after a heading, as in "Mass (kg) Time (ms)". */
+function unitAfter(text: string, end: number) {
+  const { bracketed, bare } =
+    /^\s*(?:(?:[([]|in\s+|\/\s*)(?<bracketed>[%\p{L}°µ/²³]+)|(?<bare>[%\p{L}°µ/²³]+))/u.exec(
+      text.slice(end),
+    )?.groups ?? {};
+  return bracketed ?? (bare && isUnit(bare) ? bare : undefined);
 }
 
 function withoutUnit(text: string) {
@@ -267,25 +288,132 @@ function measureWords(chart: SlideChart, series: Series) {
     .filter((word) => !generic.has(word));
 }
 
+const generic =
+  "a an the of per and or by in for at on from to about around approximately roughly nearly almost estimated over under with was were is are be been had has it they them this that these those there which then after before when during each only just respectively respective value values total reached rose fell grew stood totalled averaged measured recorded gave yielded produced took item items".split(" "); // prettier-ignore
+const nounThenVerb =
+  /(?:\band|\bor|,)\s+(?:the\s+|an?\s+)?(?!(?:was|were|is|are|in|at|for|on|it|they|then|by|of|to|from|reached|rose|grew|fell|had|has)\b)[\p{L}-]+(?<!ing)(?:\s+[\p{L}-]+)?\s*(?:\b(?:was|were|is|are|rose|fell|reached|grew|stood|totalled|had|has|took|cost)\b|[:≈~]?\s*[-+−]?\d|$)/iu;
+
+/** Whether a statement gives its values to this name and not to something else it mentions. */
+function ownsValues(
+  statement: string,
+  name: string,
+  values: { start: number; end: number }[],
+  categories: Mention[],
+) {
+  if (!values.length) return false;
+  let plain = statement;
+  for (const { start, end } of categories)
+    plain = plain.slice(0, start) + " ".repeat(end - start) + plain.slice(end);
+  const at = mentions(plain, [name]).filter((m) => !aside.test(plain.slice(0, m.start)));
+  if (!at.length) return false;
+  const before = at.filter((m) => m.end <= values[0]!.start).at(-1);
+  if (before) return !nounThenVerb.test(plain.slice(before.end, values[0]!.start) + "0");
+  const [after] = at;
+  const value = values.filter((v) => v.end <= after!.start).at(-1);
+  // "120 students" names its value. "10 and 20, and costs rose" does not.
+  return !!value && !/,|\band\b|\bor\b/iu.test(plain.slice(value.end, after!.start));
+}
+
+/** Whether these words can go on about `name`, although they leave out some or all of it. */
+function continues(
+  chart: SlideChart,
+  name: string,
+  statement: string,
+  earlier: string,
+  categories: Mention[],
+) {
+  const terms = words(withoutUnit(name)).filter((word) => !generic.includes(word));
+  const known = new Set(words(earlier));
+  let rest = statement;
+  for (const { start, end } of categories) {
+    const unit = /^\s*\S+?(?=[\s:,.)]|$)/u.exec(statement.slice(end))?.[0] ?? "";
+    const stop = end + (isUnit(unit.trim()) ? unit.length : 0);
+    rest = rest.slice(0, start) + " ".repeat(stop - start) + rest.slice(stop);
+  }
+  const own = words(rest);
+  if (terms.some((word) => !own.includes(word) && !known.has(word))) return false;
+  if (terms.every((word) => own.includes(word)) || terms.some((word) => own.includes(word))) {
+    // "Retail revenue" is another thing than wholesale revenue. "The yield" can be the crop yield.
+    const head = terms.at(-1)!;
+    const at = [...rest.toLowerCase().matchAll(new RegExp(`(?<![\\p{L}])${head}(?!\\p{L})`, "gu"))];
+    return (
+      at.length > 0 &&
+      at.every(({ index }) => {
+        const word = /([\p{L}-]+)\s+$/u.exec(rest.slice(0, index).toLowerCase())?.[1];
+        return !word || terms.includes(word) || generic.includes(word);
+      })
+    );
+  }
+  // Without the name, only the axis, counted things and plain connecting words may be left.
+  const allowed = new Set([
+    ...generic,
+    ...words([chart.xLabel, chart.yLabel, ...chart.series.map((s) => s.name)].join(" ")),
+  ]);
+  return words(rest.replace(/(?<=\d)\s*[%°\p{L}µ/²³]+/gu, " ")).every((word) => allowed.has(word));
+}
+
+const unavailable =
+  /\b(?:unavailable|unknown|missing|none|n\/a|no\s+(?:data|figures?|values?|records?|results?)|(?:not|never)\s+(?:yet\s+|currently\s+|publicly\s+)?(?:available|reported|recorded|measured|known|given|stated|collected|published|provided|disclosed))\b/giu;
+
+/** The series that the source says it has no values for. */
+function unavailableSeries(statements: string[], names: string[], categories: string[]) {
+  const found = new Set<number>();
+  for (const statement of statements)
+    for (const match of statement.matchAll(unavailable)) {
+      const end = match.index + match[0].length;
+      const tail = statement.slice(end);
+      const limits = /^\s*(?:for|in|at|on|before|after|until|since|during)\b/iu.test(tail);
+      for (const { start, end: stop, index } of mentions(statement, names)) {
+        const between =
+          stop <= match.index ? statement.slice(stop, match.index) : statement.slice(end, start);
+        const direct =
+          stop <= match.index
+            ? /^[\s,:()|–—-]*(?:(?:figures?|data|values?|which|that|is|are|was|were|has|have|been|be|currently|still|also|remains?|remained|for|the|it|there)\b[\s,:]*)*$/iu
+            : /^\s*(?:(?:is|are|was|were|exists?|available|known|reported|given)\s+)*(?:for|on|about|of)?\s*(?:the\s+)?$/iu;
+        if (!direct.test(between)) continue;
+        // "Unavailable for 2024" says nothing about the years that are plotted.
+        const rest = stop <= match.index ? tail : statement.slice(stop);
+        const scoped = limits || (start > end && /^\s*(?:for|in|at|before|after)\b/iu.test(rest));
+        if (scoped && readings(rest).length && !mentions(rest, categories).length) continue;
+        found.add(index);
+      }
+    }
+  return found;
+}
+
 function proseReadings(chart: SlideChart, texts: { text: string; approximate: boolean }[]) {
   const { categories, series } = chart;
   const found = series.map(() => categories.map(() => [] as (Reading & { named: boolean })[]));
   const names = series.map(({ name }) => name.replace(/\s*[([][^)\]]*[)\]]\s*$/u, ""));
   const single = series.length === 1;
   const measures = series.map((entry) => measureWords(chart, entry));
-  const unit = chartUnit(chart, series[0]!);
+  const units = series.map((entry) => chartUnit(chart, entry));
+  const otherUnit = (unit: string | undefined) =>
+    !!unit && units.every((own) => own && !sameUnit(own, unit));
+  const split = (line: string) =>
+    line.split(/[;。！？]|[.!?](?=\s|$)|,?\s+(?:while|whereas|but)\s+/iu);
+  const refused = unavailableSeries(
+    texts.flatMap(({ text }) => text.split("\n").flatMap(split)),
+    names,
+    categories,
+  );
 
   for (const { text, approximate } of texts) {
     // The line above a list or the heading of a section says what the values below it are.
     let context = "";
-    let heading = undefined as string[] | undefined;
+    let heading = undefined as { name: string; unit?: string }[] | undefined;
     for (const line of text.split("\n")) {
       if (!line.trim()) {
         heading = undefined;
         continue;
       }
-      const statements = line.split(/[;。！？]|[.!?](?=\s|$)|,?\s+(?:while|whereas|but)\s+/iu);
-      for (const statement of statements) {
+      // What this line has said so far. "The yield" goes on from "Crop yield rose".
+      let earlier = "";
+      // The last statement without values of its own introduces the ones after it.
+      let lead = context;
+      for (const statement of split(line)) {
+        const prior = earlier;
+        earlier += " " + statement;
         const seriesAt = single ? [] : mentions(statement, names);
         const categoryAt = mentions(statement, categories).filter(
           (c) => !seriesAt.some((s) => c.start < s.end && s.start < c.end),
@@ -294,45 +422,76 @@ function proseReadings(chart: SlideChart, texts: { text: string; approximate: bo
           (r) =>
             ![...categoryAt, ...seriesAt].some((m) => r.start < m.end && m.start < r.end) &&
             // "After 10 min it reached 45 °C" holds one temperature.
-            !(unit && r.unit && r.unit !== unit),
+            !otherUnit(r.unit),
         );
-        const add = (s: number, c: number, reading: Reading, named: boolean) =>
-          found[s]![c]!.push({ ...reading, named });
+        if (!values.length && /\p{L}/u.test(statement)) lead = statement;
+        const add = (s: number, c: number, reading: Reading, named: boolean) => {
+          if (!refused.has(s)) found[s]![c]!.push({ ...reading, named });
+        };
+        /** The unit that the words above write beside this series. */
+        const inherit = (s: number, reading: Reading, above: string) => {
+          const [at] = mentions(above, [names[s]!]);
+          return { ...reading, unit: reading.unit ?? (at && unitAfter(above, at.end)) };
+        };
 
         // A flattened table repeats the order of its header in every row.
         if (heading && categoryAt.length === 1 && categoryAt[0]!.start <= 2) {
           const all = readings(statement.slice(categoryAt[0]!.end), approximate);
           if (all.length === heading.length) {
-            heading.forEach((name, i) => {
+            heading.forEach(({ name, unit }, i) => {
               const s = names.indexOf(name);
-              if (s >= 0) add(s, categoryAt[0]!.index, all[i]!, true);
+              const reading = { ...all[i]!, unit: all[i]!.unit ?? unit };
+              if (s >= 0) add(s, categoryAt[0]!.index, reading, true);
             });
             continue;
           }
         }
         if (!values.length && seriesAt.length === series.length && !single) {
-          heading = seriesAt.map(({ index }) => names[index]!);
+          heading = seriesAt.map(({ index, end }) => ({
+            name: names[index]!,
+            unit: unitAfter(statement, end),
+          }));
           context = statement;
           continue;
         }
         if (single) {
           const own = words(statement);
-          const near = words(context);
+          const near = words(lead);
           const inOwn = measures[0]!.some((word) => own.includes(word));
-          if (inOwn || measures[0]!.some((word) => near.includes(word)))
-            for (const [c, reading] of pair(categoryAt, values)) add(0, c, reading, inOwn);
+          if (!inOwn && !measures[0]!.some((word) => near.includes(word))) continue;
+          const name = names[0]!;
+          if (
+            mentions(statement, [name]).length
+              ? !ownsValues(statement, name, values, categoryAt)
+              : !continues(chart, name, statement, inOwn ? context + " " + prior : lead, categoryAt)
+          )
+            continue;
+          for (const [c, reading] of pair(categoryAt, values))
+            add(0, c, inOwn ? reading : inherit(0, reading, lead), inOwn);
         } else {
           const only = new Set(seriesAt.map(({ index }) => index));
           const inherited = only.size
             ? undefined
             : new Set(mentions(context, names).map(({ index }) => index));
           const scope = only.size === 1 ? only : inherited?.size === 1 ? inherited : undefined;
-          if (scope)
+          if (scope) {
+            const [s] = [...scope] as [number];
+            if (
+              only.size
+                ? !ownsValues(statement, names[s]!, values, categoryAt)
+                : !continues(chart, names[s]!, statement, context, categoryAt)
+            )
+              continue;
             for (const [c, reading] of pair(categoryAt, values))
-              add([...scope][0]!, c, reading, only.size === 1);
-          else if (new Set(categoryAt.map(({ index }) => index)).size === 1)
-            for (const [s, reading] of pair(seriesAt, values))
-              add(s, categoryAt[0]!.index, reading, true);
+              add(s, c, only.size ? reading : inherit(s, reading, context), only.size === 1);
+          } else if (new Set(categoryAt.map(({ index }) => index)).size === 1)
+            for (const [s, reading] of pair(seriesAt, values)) {
+              const { end } = seriesAt.find(({ index }) => index === s)!;
+              const gap = statement.slice(end, Math.max(end, reading.start));
+              // "Costs fell and sales were 10" is not a value for costs.
+              if (mentions(gap, names).length || !nounThenVerb.test(gap + "0"))
+                add(s, categoryAt[0]!.index, reading, true);
+            }
         }
       }
       const listed = /^\s*(?:[-*•]|\d+[.)])\s/u.test(line);
@@ -344,6 +503,10 @@ function proseReadings(chart: SlideChart, texts: { text: string; approximate: bo
   return found.map((row) =>
     row.map((all) => (all.some(({ named }) => named) ? all.filter(({ named }) => named) : all)),
   );
+}
+
+function sameUnit(a: string, b: string) {
+  return a === b || (!!unitName(a) && unitName(a) === unitName(b));
 }
 
 function chartUnit(chart: SlideChart, series: Series) {
@@ -364,7 +527,17 @@ export function checkChart(
   cited: Passages,
   evidence: Item[],
   approved: string[],
+  /** The columns of a table can have units of their own. A chart has one axis for all of them. */
+  separateUnits = false,
 ): ChartCheck {
+  if (!separateUnits) {
+    // "Dose 5 mg" names a series by its size, which is not what the axis measures.
+    const own = chart.series.map(({ name }) =>
+      /\d\s*\S+$/u.test(name) ? undefined : unitOf(name),
+    );
+    const used = [unitOf(chart.yLabel), ...own].flatMap((unit) => unitName(unit) ?? []);
+    if (new Set(used).size > 1) return { problem: "numbers" };
+  }
   const items: Item[] = evidence.length
     ? evidence
     : cited.map((p) => ({
@@ -401,6 +574,7 @@ export function checkChart(
   if (written.some((v) => v && readings(v).some(({ value }) => !stated.has(value))))
     return { problem: "numbers" };
 
+  let wrongUnit = false;
   function complete(all: Reading[][][]): ChartCheck | undefined {
     const chosen = chart.series.map((series, s) => {
       const unit = chartUnit(chart, series);
@@ -408,15 +582,13 @@ export function checkChart(
         const candidates = all[s]![c]!;
         // Two different values for one point mean the source is talking about two things.
         if (!candidates.length || candidates.some((r) => r.value !== value)) return;
-        return (
-          candidates.find((r) => {
-            if (!r.approximate || series.approximate) {
-              if (r.unit) return r.unit === unit || !isUnit(r.unit);
-              return !unit || known.has(unit.toLowerCase()) || text.includes(unit);
-            }
-            return false;
-          }) ?? undefined
-        );
+        const fitting = candidates.filter((r) => {
+          if (!r.unit) return !unit || known.has(unit.toLowerCase()) || text.includes(unit);
+          if (unit && unitName(unit) && unitName(r.unit)) return sameUnit(r.unit, unit);
+          return !isUnit(r.unit);
+        });
+        if (!fitting.length) wrongUnit = true;
+        return fitting.find((r) => !r.approximate || series.approximate);
       });
     });
     if (chosen.every((row): row is Reading[] => row.every(Boolean))) return { readings: chosen };
@@ -450,5 +622,8 @@ export function checkChart(
     );
     if (result) return result;
   }
+  // A table or a chart holds one of these values in another unit. Its text repeats the value without
+  // the heading, so it cannot settle the matter.
+  if (wrongUnit) return { problem: "numbers" };
   return complete(proseReadings(chart, prose)) ?? { problem: "numbers" };
 }

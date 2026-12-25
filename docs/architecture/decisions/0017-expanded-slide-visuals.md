@@ -16,9 +16,9 @@
 Lecturers can enter any values. A generated or refined visual must pass these checks against the slide's cited passages.
 
 - **Chart values.** One table, one source chart or the running text must state every value for exactly that category and series. Two different readings of one point reject the chart. Nothing is estimated, interpolated, rounded or converted.
-- **Units and precision.** The chart must show the unit that the source gives. A series that contains an estimate must be marked `approximate`. The legend then says so.
+- **Units and precision.** The chart must show the unit that the source gives. A series that contains an estimate must be marked `approximate`. The legend then says so. All series on one axis share a unit. If a source table holds a value in another unit, its running text cannot support the value instead. A series the source calls unavailable is refused.
 - **Names.** Category and series names use words from the passages. Axis labels may also use words from the approved outline. A chart title with other words is dropped, since the slide has its own title.
-- **Links.** A network link needs a statement, a table row or a listing that connects those two labels, with the same weight and direction. A timeline keeps each event on its own date, in date order. A comparison keeps each property on the side the source gives it.
+- **Links.** A network link needs a statement, a table row or a listing that connects those two labels, with the same weight and direction. Weights come from the clause that names the target. A link through something the diagram leaves out does not count. A timeline keeps each event on its own date, in date order, and any month, quarter or day in a label must match too. A comparison keeps each property on the side the source gives it. A link the source denies is refused in every structure except a comparison, which refuses denied properties.
 
 Refine uses the same checks to turn text or a table into a chart and to change a diagram's structure.
 
@@ -26,7 +26,7 @@ Refine uses the same checks to turn text or a table into a chart and to change a
 
 The writer first corrects failed visuals in one request, as ADR-0015 describes. That request now also asks for an alternative, such as a table instead of a chart. PaperForge then tries plainer forms of the same draft:
 
-- a chart that does not fit becomes a table
+- a chart that does not fit or breaks the chart rules becomes a table, after the same check of every value
 - a timeline that does not fit becomes a process, and a comparison becomes a table
 - a diagram whose links break the rules of its structure is tried as a process, a hierarchy or a network
 

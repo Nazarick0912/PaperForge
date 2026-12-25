@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { diagramLayout, SlideDiagramSchema, type SlideDiagram } from "../src/index.js";
+import {
+  diagramLayout,
+  SlideDeckSchema,
+  SlideDiagramSchema,
+  type SlideDiagram,
+} from "../src/index.js";
 
 type Rect = { x: number; y: number; width: number; height: number };
 const page = { x: 60, y: 82, width: 840, height: 372 };
@@ -189,5 +194,53 @@ describe("diagramLayout", () => {
     expect(groups).toHaveLength(2);
     boxes.forEach((box, i) => expect(overlaps(box, groups[i < 3 ? 0 : 1]!)).toBe(true));
     expect(overlaps(groups[0]!, groups[1]!)).toBe(false);
+  });
+});
+
+describe("diagrams whose links do not draw their structure", () => {
+  const broken: SlideDiagram[] = [
+    diagram("timeline", ["A", "B"], [[0, 0]]),
+    diagram("timeline", ["A", "B", "C"], [[0, 1], [1, 0]]), // prettier-ignore
+    diagram("timeline", ["A", "B"], [[0, 7]]),
+    diagram("network", ["A", "B", "C"], [[0, 1]]),
+    diagram("network", ["A", "B"], [[0, 0]]),
+    diagram("network", ["A", "B"], [[0, 9]]),
+    diagram("comparison", ["A", "B"], [[0, 5]]),
+    diagram("process", ["A", "B"], [[1, 1]]),
+    diagram("process", ["A", "B"], [[5, 1]]),
+    diagram("hierarchy", ["A", "B", "C"], [[1, 2], [2, 1]]), // prettier-ignore
+    diagram("cycle", ["A", "B"], [[0, 0], [1, 1]]), // prettier-ignore
+  ];
+  const slide = {
+    id: crypto.randomUUID(),
+    title: "Links",
+    layout: "titleAndContent",
+    body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Text" }] }] },
+    boxes: { visual: page },
+    sourceReferences: [],
+  };
+  const deck = (visual: SlideDiagram) => ({
+    id: crypto.randomUUID(),
+    title: "Deck",
+    theme: "academic-clean",
+    aspectRatio: "16:9",
+    sourceReferences: [],
+    sections: [
+      { id: crypto.randomUUID(), title: "Section", sourceReferences: [], slides: [{ ...slide, visual }] }, // prettier-ignore
+    ],
+  });
+
+  it("have no layout and are reported by the schema instead of thrown", () => {
+    for (const visual of broken) {
+      expect(diagramLayout(visual, page), JSON.stringify(visual)).toBeUndefined();
+      const result = SlideDeckSchema.safeParse(deck(visual));
+      expect(result.success).toBe(false);
+      // Only the links are at fault, so nothing tells the educator to enlarge the box.
+      expect(result.error!.issues.map(({ path }) => path.slice(-2))).toEqual([["visual", "links"]]);
+    }
+    expect(SlideDeckSchema.safeParse(deck(timeline)).success).toBe(true);
+    const small = { ...deck(timeline) };
+    small.sections[0]!.slides[0]!.boxes = { visual: { x: 60, y: 82, width: 160, height: 100 } };
+    expect(SlideDeckSchema.safeParse(small).success).toBe(false);
   });
 });

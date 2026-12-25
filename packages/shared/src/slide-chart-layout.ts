@@ -16,13 +16,24 @@ export function chartNumber(value: number) {
   return value.toLocaleString("en-US", { maximumFractionDigits: 10 });
 }
 
+/** Values that an axis cannot tell from zero, or from each other. */
+function valueRange(chart: SlideChart) {
+  const values = chart.series.flatMap((series) => series.values);
+  const low = Math.min(...values);
+  const high = Math.max(...values);
+  const size = Math.max(Math.abs(low), Math.abs(high));
+  // Halves keep the difference finite. Steps finer than this repeat the same tick label.
+  const level = high / 2 - low / 2 <= size * 1e-8;
+  return { low, high, level, empty: size < 1e-300 };
+}
+
 /** Round steps that cover every value. Bars always start from zero. */
 function scale(chart: SlideChart, target: number) {
-  const values = chart.series.flatMap((series) => series.values);
-  let low = Math.min(...values);
-  let high = Math.max(...values);
+  const { level, empty, ...range } = valueRange(chart);
+  let { low, high } = range;
+  if (empty) low = high = 0;
   const fromZero = chart.chartType === "bar" || (low >= 0 && low <= high / 2);
-  if (fromZero || low === high) {
+  if (fromZero || level) {
     low = Math.min(0, low);
     high = Math.max(0, high);
   }
@@ -32,8 +43,9 @@ function scale(chart: SlideChart, target: number) {
   const step = [1, 2, 2.5, 5, 10].find((n) => n * power >= raw * 0.999)! * power;
   const first = Math.floor(low / step + 1e-9);
   const last = Math.ceil(high / step - 1e-9);
+  const limit = Number.MAX_VALUE;
   return Array.from({ length: last - first + 1 }, (_, i) =>
-    Number(((first + i) * step).toPrecision(12)),
+    Math.min(limit, Math.max(-limit, Number(((first + i) * step).toPrecision(12)))),
   );
 }
 
@@ -61,6 +73,7 @@ const MIN_PLOT = { width: 150, height: 90 };
 export function chartLayout(chart: SlideChart, rect: VisualRect, font: SlideFont = "Arial") {
   const { categories, series } = chart;
   const labels = series.map(chartSeriesLabel);
+  const { low: least, high: most, level, empty } = valueRange(chart);
   const legendShown = series.length > 1 || series.some((entry) => entry.approximate);
   for (let size = 16; size >= 12; size--) {
     const lineHeight = Math.ceil(size * 1.25);
@@ -136,8 +149,9 @@ export function chartLayout(chart: SlideChart, rect: VisualRect, font: SlideFont
 
     const { x, y, width, height } = plot;
     const low = ticks[0]!;
-    const span = ticks.at(-1)! - low;
-    const at = (value: number) => y + height - ((value - low) / span) * height;
+    // Halves keep the span of the largest numbers finite.
+    const span = ticks.at(-1)! / 2 - low / 2;
+    const at = (value: number) => y + height - ((value / 2 - low / 2) / span) * height;
     const slot = width / categories.length;
     // PowerPoint measures the gap and the overlap in bar widths.
     const barWidth = Math.min(72, (0.72 * slot) / (series.length + 0.06 * (series.length - 1)));
@@ -155,6 +169,8 @@ export function chartLayout(chart: SlideChart, rect: VisualRect, font: SlideFont
       lineHeight,
       plot,
       zero,
+      /** PowerPoint cannot choose an axis for these values itself. */
+      fixedAxis: empty || (level && least !== most),
       labelValues,
       title: titleText,
       legend,

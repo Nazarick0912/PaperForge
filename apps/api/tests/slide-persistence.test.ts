@@ -102,6 +102,30 @@ describe("Slide deck persistence routes", () => {
     },
   );
 
+  it.each([
+    ["timeline", ["Launch", "Landing"], [{ from: 0, to: 0 }]],
+    ["network", ["A", "B", "C"], [{ from: 0, to: 1 }]],
+  ])("answers 400 for a resized %s with broken links", async (structure, labels, links) => {
+    const deck = createServiceFixtures().slides.deck;
+    const [section] = deck.sections;
+    const slide = {
+      id: crypto.randomUUID(),
+      title: "Resized",
+      layout: "titleAndContent",
+      body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Text" }] }] },
+      sourceReferences: section!.slides[0]!.sourceReferences,
+      visual: { kind: "diagram", structure, labels, links },
+      boxes: { visual: { x: 60, y: 82, width: 840, height: 372 } },
+    };
+    const response = await appWithDecks().request(`/api/v1/slides/${deck.id}`, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ ...deck, sections: [{ ...section, slides: [slide] }] }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+  });
+
   it("saves, updates, and reloads the same deck from a new SQLite connection", async () => {
     const { slides } = createServiceFixtures();
     const deck = slides.deck;

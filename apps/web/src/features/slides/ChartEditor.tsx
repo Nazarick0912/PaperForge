@@ -174,7 +174,7 @@ export function ChartOverlay({
       </>
     );
 
-  const { plot, lineHeight, size } = layout;
+  const { plot, lineHeight, size, labelValues, categories } = layout;
   const slot = plot.width / visual.categories.length;
   const field = { fontSize: pt(size), background, color: foreground };
   const shown = layout.series[row]!;
@@ -189,8 +189,11 @@ export function ChartOverlay({
       : (visual.series[row]!.values[c] ?? 0) < 0
         ? bar.y + bar.height + lineHeight / 2 + 2
         : bar.y - lineHeight / 2 - 2;
+    // Values stay between the legend and the category names, over the end of a long bar if needed.
     const half = lineHeight / 2 + 1;
-    return Math.min(area.y + area.height - half, Math.max(area.y + half, y));
+    const top = plot.y - (labelValues ? lineHeight : Math.ceil(size / 2)) - 3;
+    const bottom = categories[c]!.y - half - 2;
+    return Math.min(bottom - half, Math.max(top + half, y));
   }
   const valueX = (c: number) => {
     if (visual.chartType !== "bar") return shown.points[c]!.x;

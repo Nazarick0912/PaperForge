@@ -8,6 +8,7 @@ import {
   type Slide,
   type SlideChart,
   type SlideFigure,
+  type SlideTable,
   type SlideThemeId,
   type SlideVisual,
   type SlideVisualSuggestion,
@@ -19,12 +20,12 @@ import {
 } from "../../services/ai/evidence.js";
 import { describePassage } from "../../services/ai/passage-packing.js";
 import { covers } from "../../services/ai/slide-generation.js";
-import { checkChart } from "./chart-grounding.js";
+import { checkChart, readings, type ChartCheck } from "./chart-grounding.js";
 import type { Passages } from "./compatible-request.js";
 import { slideEvidence } from "./slide-evidence.js";
 import { equationTree } from "./slide-equation.js";
 import { approximateNumbers } from "./slide-precision.js";
-import { words } from "./source-text.js";
+import { normalize, words } from "./source-text.js";
 import { containsFormula, relationshipsSupported } from "./visual-grounding.js";
 import { visualMeasurementsSupported } from "./visual-evidence.js";
 
@@ -181,6 +182,22 @@ function withKnownTitle(visual: SlideVisual, texts: string[]): SlideVisual {
   return words(title).every((word) => known.has(word)) ? visual : untitled;
 }
 
+/**
+ * One origin covers a whole passage. With the source at hand, only look for the numbers here. Their
+ * precision is checked against its individual items.
+ */
+function citedItems(cited: Passages, sources?: VisualSources) {
+  return cited.map((p) => ({
+    data: sources
+      ? { text: p.text.replace(/[≈~∼]/gu, " "), origin: "native" as const }
+      : { text: p.text, origin: p.origin === "native" ? ("native" as const) : ("ai" as const) },
+  }));
+}
+
+function approvedText(slide: VisualSlide, plan: SlideVisualSuggestion, summary?: string) {
+  return [slide.title, summary ?? "", "description" in plan ? plan.description : ""];
+}
+
 /** Checks a drafted visual against the cited passages and the slide, and names what failed. */
 export function inspectVisual(
   slide: VisualSlide,
@@ -218,18 +235,12 @@ export function inspectVisual(
     return { problem: "excerpt" };
   let asTable: SlideVisual | undefined;
   if (visual.kind === "table" || visual.kind === "diagram" || visual.kind === "chart") {
-    const passages = cited.map((p) => ({
-      // One origin covers a whole passage. With the source at hand, only look for the
-      // numbers here. Their precision is checked against its individual items below.
-      data: sources
-        ? { text: p.text.replace(/[≈~∼]/gu, " "), origin: "native" as const }
-        : { text: p.text, origin: p.origin === "native" ? ("native" as const) : ("ai" as const) },
-    }));
-    if (!visualMeasurementsSupported(visual, passages)) return { problem: "numbers" };
+    if (!visualMeasurementsSupported(visual, citedItems(cited, sources)))
+      return { problem: "numbers" };
     // The structured source also carries units, precision and uncertainty that
     // may be absent from an abbreviated passage.
     const evidence = sources ? slideEvidence(slide.sourceReferences, sources, true) : [];
-    const approved = [slide.title, summary ?? "", "description" in plan ? plan.description : ""];
+    const approved = approvedText(slide, plan, summary);
     if (visual.kind === "chart") {
       const { problem, readings } = checkChart(visual, cited, evidence, approved);
       if (problem) return { problem };
@@ -269,6 +280,33 @@ function chartTable(
     ]),
   });
   return table.success ? table.data : undefined;
+}
+
+/** The measurements of a table as a chart, so that both face the same check. */
+function tableChart({ header, rows }: SlideTable): SlideChart | undefined {
+  const value = /^(?:[≈~∼]\s*)?[-+−]?\d[\d.,]*(?:[eE][+-]?\d+)?\s*(?<unit>[%\p{L}°µ/²³]*)$/u;
+  const series: SlideChart["series"] = [];
+  for (const [i, name] of header.entries()) {
+    const cells = rows.map((row) => row[i]!.trim());
+    const units = cells.map((cell) => value.exec(cell)?.groups!.unit);
+    // The first column names the rows. A column of text has no measurements.
+    if (!i || units.every((unit) => unit === undefined)) continue;
+    const [unit] = units;
+    const all = cells.map((cell) => readings(cell));
+    if (units.some((other) => other !== unit) || all.some(({ length }) => length !== 1)) return;
+    series.push({
+      name: unit && !name.includes(unit) ? `${name} (${unit})` : name,
+      values: all.map(([reading]) => reading!.value),
+      ...(all.some(([reading]) => reading!.approximate) && { approximate: true as const }),
+    });
+  }
+  return {
+    kind: "chart",
+    chartType: "bar",
+    ...(header[0]!.trim() && { xLabel: header[0] }),
+    categories: rows.map(([name]) => name!),
+    series,
+  };
 }
 
 const alternatives: Partial<Record<SlideVisual["kind"], SlideVisual["kind"][]>> = {
@@ -334,7 +372,27 @@ export function settleVisual(
   plan: Exclude<SlideVisualSuggestion, SlideFigure>,
   ...rest: [Passages, SlideThemeId, undefined, VisualSources | undefined, string | undefined]
 ): SlideVisual | undefined {
-  const theme = rest[1];
+  const [cited, theme, , sources, summary] = rest;
+  /** Ties every value to its row and column. The shape of the chart does not matter here. */
+  function pairs(chart: SlideChart, separateUnits = false): ChartCheck {
+    const { categories, series } = chart;
+    const names = series.map(({ name }) => normalize(name));
+    if (
+      new Set(names).size !== names.length ||
+      [...names, ...categories].some((name) => !name.trim()) ||
+      series.some(({ values }) => values.length !== categories.length)
+    )
+      return { problem: "relationships" };
+    if (!visualMeasurementsSupported(chart, citedItems(cited, sources)))
+      return { problem: "numbers" };
+    const evidence = sources ? slideEvidence(slide.sourceReferences, sources, true) : [];
+    return checkChart(chart, cited, evidence, approvedText(slide, plan, summary), separateUnits);
+  }
+  /** A table in place of a chart must not pass with values that the chart check would refuse. */
+  function tablePairs(table: SlideTable) {
+    const chart = tableChart(table);
+    return !!chart && (!chart.series.length || !pairs(chart, true).problem);
+  }
   for (const draft of drafts) {
     if (!draft) continue;
     const kind = draftKind(draft) ?? plan.kind;
@@ -342,7 +400,11 @@ export function settleVisual(
     const inspect = (draft: DraftVisual, kind: SlideVisual["kind"]) =>
       inspectVisual(slide, { ...plan, kind } as typeof plan, draft, ...rest);
     const first = inspect(draft, kind);
-    if (first.visual) return first.visual;
+    if (first.visual) {
+      if (first.visual.kind !== "table" || plan.kind !== "chart" || tablePairs(first.visual))
+        return first.visual;
+      continue;
+    }
     if (first.problem === "size") {
       const plainer = [first.asTable, ...(first.tooLarge ? plainerForms(first.tooLarge) : [])];
       const visual = plainer.find((form) => form && fitsSlide({ ...slide, visual: form }, theme));
@@ -351,31 +413,20 @@ export function settleVisual(
     if (first.problem !== "missing") continue;
     // The draft breaks the rules of its own kind, so nothing in it has been checked yet.
     if (kind === "chart" && draft.categories && draft.series) {
-      const { categories, series, xLabel, yLabel } = draft;
-      const unit = /\(([^()]+)\)\s*$/u.exec(yLabel ?? "")?.[1];
-      const table = inspect(
-        {
-          header: [
-            xLabel ?? "",
-            ...series.map(({ name }) =>
-              unit && !name.includes(unit) ? `${name} (${unit})` : name,
-            ),
-          ],
-          rows: categories.map((category, i) => [
-            category,
-            ...series.map(
-              ({ values, approximate }) => (approximate ? "≈" : "") + String(values[i] ?? ""),
-            ),
-          ]),
-        },
-        "table",
-      );
-      if (table.visual) return table.visual;
+      // A table shows no chart title, so an unsuitable one does not count against the values.
+      const chart = visualFrom(kind, {
+        chartType: "bar",
+        ...draft,
+        title: undefined,
+      }) as SlideChart;
+      const { readings } = pairs(chart);
+      const table = readings && chartTable(chart, readings);
+      if (table && fitsSlide({ ...slide, visual: table }, theme)) return table;
     }
     if (kind === "diagram")
       for (const structure of ["process", "hierarchy", "network"] as const) {
         if (structure === draft.structure) continue;
-        if (structure === "hierarchy" && !parentsFirst(draft, rest[0])) continue;
+        if (structure === "hierarchy" && !parentsFirst(draft, cited)) continue;
         const { visual } = inspect({ ...draft, structure }, kind);
         if (visual) return visual;
       }

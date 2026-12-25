@@ -84,7 +84,7 @@ function chartAltText(chart: SlideChart) {
 function addChart(page: Page, chart: SlideChart, rect: VisualRect, themeId: SlideThemeId) {
   const layout = chartLayout(chart, rect, slidePresentation.themes[themeId].body.label);
   if (!layout) throw new Error("The chart does not fit at 12 pt.");
-  const { size, ticks, labelValues } = layout;
+  const { size, ticks, labelValues, fixedAxis } = layout;
   const text = { color: "tx1", fontFace: "+mn-lt" };
   const values = chart.series.flatMap((series) => series.values);
   const bars = chart.chartType === "bar";
@@ -147,8 +147,13 @@ function addChart(page: Page, chart: SlideChart, rect: VisualRect, themeId: Slid
       valAxisMajorTickMark: "none",
       valGridLine: { color: "808080", size: 0.5 },
       // PowerPoint picks the far end itself, so a value edited later is never cut off.
-      ...(bars && values.every((value) => value >= 0) ? { valAxisMinVal: 0 } : {}),
-      ...(bars && values.every((value) => value <= 0) ? { valAxisMaxVal: 0 } : {}),
+      ...(fixedAxis
+        ? { valAxisMinVal: ticks[0]!.value, valAxisMaxVal: ticks.at(-1)!.value }
+        : bars && values.every((value) => value >= 0)
+          ? { valAxisMinVal: 0 }
+          : bars && values.every((value) => value <= 0)
+            ? { valAxisMaxVal: 0 }
+            : {}),
       showValue: labelValues,
       dataLabelFontSize: size,
       dataLabelColor: text.color,

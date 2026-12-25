@@ -361,3 +361,30 @@ it("exports a callout with its own layout, statement and visual", async () => {
   expect(named(await layouts(older))).toHaveLength(0);
   expect(await read(older, "ppt/theme/theme1.xml")).not.toMatch(/3aa5d8/iu);
 });
+
+it.each([
+  ["line", [1, 1.0000000000001]],
+  ["bar", [1, 1.0000000000001]],
+  ["line", [1e-323, 2e-323]],
+  ["bar", [1e-323, 2e-323]],
+  ["curve", [0, 0]],
+  ["bar", [0, 0]],
+  ["bar", [-1e-323, 0]],
+  ["bar", [-1.7e308, 1.7e308]],
+] as const)("exports a %s chart of %j with a usable axis", async (chartType, values) => {
+  const visual: SlideChart = {
+    ...chart,
+    chartType,
+    series: [{ name: "Time", values: [...values] }],
+  };
+  const { xml } = await chartOnSlide(await open(deckOf(content(visual))), 1);
+  const number = (tag: string) => {
+    const value = new RegExp(`<c:${tag} val="([^"]+)"/>`, "u").exec(xml)?.[1];
+    return value === undefined ? undefined : Number(value);
+  };
+  const [min, max] = [number("min"), number("max")];
+  // PowerPoint only chooses the ends itself when the values are far enough apart.
+  if (Math.abs(values[1] - values[0]) < 1) expect(max!).toBeGreaterThan(min!);
+  expect(number("majorUnit")).toBeGreaterThan(0);
+  expect(xml).not.toMatch(/NaN|Infinity/u);
+});
