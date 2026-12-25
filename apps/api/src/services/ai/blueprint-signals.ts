@@ -75,7 +75,11 @@ function mergeRestatedCounts(text: string) {
 function plainRule(text: string) {
   return mergeRestatedCounts(text)
     .replace(/\bmultiple[\s-]choice\s+(?=questions?\b)/i, "")
-    .replace(/(\bquestions?)\s*\(mcqs?\)/i, "$1");
+    .replace(/(\bquestions?)\s*\(mcqs?\)/i, "$1")
+    .replace(
+      /(\ball\b.*?)\s+(?:in|from)\s+(?:all|both|each|every)(?:\s+of)?(?:\s+the)?\s+sections?$/i,
+      "$1",
+    );
 }
 
 /** `count` and `offered` are the number of questions the rule says were printed. */
@@ -389,8 +393,80 @@ export function citedSignals(entry: StructuralEntry, denominators: ReadonlyMap<n
   return scanEntries([{ ...entry, segment: { ...entry.segment, text } }], denominators, false);
 }
 
+const printedNumber = ({ text }: Signal) => Number(text.match(/\d+/)?.[0]);
+const betweenQuestions = new Set<Signal["kind"]>([
+  "allocation",
+  "policy",
+  "section",
+  "title",
+  "total",
+  "unsupported",
+]);
+
+/**
+ * A line such as "2. Explain" prints no mark, so alone it could be a list step. It is a question
+ * when its number continues the printed sequence and what follows confirms it: a first part, or
+ * the next question number.
+ */
+function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
+  if (events.some(({ kind, text }) => kind === "label" && /^q/i.test(text))) return;
+  let last = 0;
+  let sectionStart = true;
+  let sectionSeen = !hasHeadings;
+  let insideList = false;
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (event.kind === "section") sectionSeen = sectionStart = true;
+    if (event.kind === "section" || event.kind === "label") insideList = false;
+    if (event.kind === "label" && /\d/.test(event.text)) {
+      last = printedNumber(event);
+      sectionStart = false;
+    }
+    if (event.kind !== "uncertainNumber" || !sectionSeen || insideList) continue;
+
+    const run: Signal[] = [];
+    let previous = last;
+    let restart = sectionStart;
+    let end = i;
+    for (; end < events.length; end++) {
+      const next = events[end]!;
+      if (next.kind === "section") restart = true;
+      if (next.kind === "uncertainNumber") {
+        const number = printedNumber(next);
+        if (number !== previous + 1 && !(restart && number === 1)) break;
+        run.push(next);
+        previous = number;
+        restart = false;
+      } else if (!betweenQuestions.has(next.kind)) break;
+    }
+    const after = events[end];
+    insideList = !run.length;
+    if (!run.length || after?.kind !== "label") continue;
+    const number = printedNumber(after);
+    const startsParts =
+      /\((?:a|i)\)/i.test(after.text) && (Number.isNaN(number) || number === previous);
+    const startsNext = number === previous + 1 || (restart && number === 1);
+    if (!startsParts && !startsNext) continue;
+    // A number that comes round again belongs to a list, or to a second reading of the page.
+    const sectionEnd = events.findIndex(({ kind }, at) => at > end && kind === "section");
+    const repeated = events
+      .slice(end + 1, sectionEnd < 0 ? undefined : sectionEnd)
+      .some(
+        ({ kind, text }) =>
+          (kind === "uncertainNumber" || (kind === "label" && !text.includes("("))) &&
+          Number.parseInt(text, 10) <= previous,
+      );
+    if (repeated) continue;
+    for (const line of run) line.kind = "label";
+    last = previous;
+    sectionStart = false;
+    i = end - 1;
+  }
+}
+
 // Resolve decisions needing surrounding signals once for both consumers.
-// `literalRules` leaves "four (4)" unsupported. The Gemini pilot's request depends on that reading.
+// `literalRules` leaves "four (4)" unsupported and "2. Explain" unconfirmed. The Gemini pilot's
+// request depends on that reading.
 export function readSignals(
   entries: StructuralEntry[],
   mode: "local" | "provider" = "local",
@@ -416,6 +492,7 @@ export function readSignals(
   const headings = new Set(
     events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
   );
+  if (!literalRules) confirmNumberedQuestions(events, headings.size > 0);
   let preamble = true;
   let paperRule: string | undefined;
   const result: Signal[] = [];

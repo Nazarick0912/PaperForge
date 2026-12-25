@@ -1128,7 +1128,7 @@ describe("source-to-candidate association and intentional provider errors", () =
       expect.objectContaining({
         code: "UNREADABLE_STRUCTURE",
         severity: "blocking",
-        message: expect.stringMatching(/recover/i),
+        message: expect.stringMatching(/read in full/i),
       }),
     );
 

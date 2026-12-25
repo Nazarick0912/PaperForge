@@ -60,6 +60,7 @@ export function observeStructuralEvidence(
   const numbers: Observations["numbers"] = new Map();
   const constraints: Observations["constraints"] = [];
   const rules: Observations["rules"] = [];
+  const numberingGaps = new Map<string | undefined, Signal[]>();
   let started = false;
 
   const registerOnly = !events.some((e) => e.kind === "label" && /\d/.test(e.text));
@@ -141,13 +142,7 @@ export function observeStructuralEvidence(
       if (!digits) continue;
       const n = Number(digits[0]);
       if (previous !== undefined && n > previous + 1)
-        issues.push(
-          problem(
-            evidence.documentId,
-            event,
-            "Question numbering is incomplete or out of sequence.",
-          ),
-        );
+        numberingGaps.set(section, [...(numberingGaps.get(section) ?? []), event]);
       const sequence = numbers.get(section) ?? [];
       if (n !== question || !text.includes("(")) sequence.push(n);
       numbers.set(section, sequence);
@@ -188,6 +183,19 @@ export function observeStructuralEvidence(
         },
       });
     }
+  }
+  for (const [first, ...more] of numberingGaps.values()) {
+    const places = [first!, ...more].map(({ text }) => String(Number(text.match(/\d+/)![0])));
+    issues.push(
+      problem(
+        evidence.documentId,
+        first!,
+        "Question numbering is incomplete or out of sequence." +
+          (more.length
+            ? ` Check the numbers before Questions ${new Intl.ListFormat("en").format(places)}.`
+            : ""),
+      ),
+    );
   }
   return { issues, totals, numbers, constraints, rules, headings };
 }

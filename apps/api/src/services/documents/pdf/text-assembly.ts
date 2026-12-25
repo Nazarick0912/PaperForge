@@ -64,14 +64,38 @@ function normalizeTextForSegment(raw: string): string {
   return raw.replace(/^[\r\n]+|[\r\n]+$/g, "");
 }
 
+const PRINTED_MARK =
+  /^(?:[[(]\s*(?:total\s*:?\s*)?\d+(?:\.\d+)?(?:\s*\/\s*\d+)?\s*(?:marks?|markah|m)?\s*[\])]|(?:total\s*:?\s*)?\d+(?:\.\d+)?\s*(?:marks?|markah))$/i;
+
+type LocatedBlock = NativePdfTextBlock & { readonly bounds: SourceNormalizedBoundingBox };
+
+function onSameLine(a: LocatedBlock, b: LocatedBlock): boolean {
+  const overlap = Math.min(a.bounds.y1, b.bounds.y1) - Math.max(a.bounds.y0, b.bounds.y0);
+  const height = Math.min(a.bounds.y1 - a.bounds.y0, b.bounds.y1 - b.bounds.y0);
+  return overlap >= height / 2;
+}
+
+/** A mark that ends its own line reads in order, however wide the gap before it. */
+function marksEndingTheirLine(blocks: readonly LocatedBlock[]): ReadonlySet<LocatedBlock> {
+  return new Set(
+    blocks.filter((block, i) => {
+      const previous = blocks[i - 1];
+      return (
+        previous !== undefined &&
+        PRINTED_MARK.test(block.text.trim()) &&
+        onSameLine(previous, block) &&
+        previous.bounds.x1 <= block.bounds.x0 &&
+        !blocks.some((other) => other.bounds.x0 >= block.bounds.x1 && onSameLine(other, block))
+      );
+    }),
+  );
+}
+
 function detectMaterialReadingOrderUncertainty(blocks: readonly NativePdfTextBlock[]): {
   readonly uncertain: boolean;
   readonly reason?: string;
 } {
-  const located = blocks.filter(
-    (block): block is NativePdfTextBlock & { readonly bounds: SourceNormalizedBoundingBox } =>
-      block.bounds !== undefined,
-  );
+  const located = blocks.filter((block): block is LocatedBlock => block.bounds !== undefined);
   if (located.length < 2) {
     return { uncertain: false };
   }
@@ -95,11 +119,13 @@ function detectMaterialReadingOrderUncertainty(blocks: readonly NativePdfTextBlo
   }
 
   // Detect side-by-side non-overlapping horizontal columns overlapping vertically across multiple rows
+  const lineEndMarks = marksEndingTheirLine(located);
+  const columnar = located.filter((block) => !lineEndMarks.has(block));
   let multiColumnPairLines = 0;
-  for (let i = 0; i < located.length; i += 1) {
-    const a = located[i]!;
-    for (let j = i + 1; j < located.length; j += 1) {
-      const b = located[j]!;
+  for (let i = 0; i < columnar.length; i += 1) {
+    const a = columnar[i]!;
+    for (let j = i + 1; j < columnar.length; j += 1) {
+      const b = columnar[j]!;
       const yOverlap = Math.min(a.bounds.y1, b.bounds.y1) - Math.max(a.bounds.y0, b.bounds.y0);
       if (yOverlap <= 0) {
         continue;

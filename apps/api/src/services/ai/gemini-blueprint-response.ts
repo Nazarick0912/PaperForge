@@ -1,6 +1,7 @@
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionIssueCodeSchema,
+  ExtractionWarningCodeSchema,
   parseMarkUnits,
   type ExamAnsweringPolicy,
   type ExamBlueprintCandidate,
@@ -413,6 +414,7 @@ const technicalTerm = new RegExp(
       ),
       "response_schema|(?:the )?(?:model|api) returned",
       ...ExamBlueprintExtractionIssueCodeSchema.options,
+      ...ExtractionWarningCodeSchema.options,
       "[er][1-9]\\d{0,5}|alias(?:es)?|schemas?|providers?|gemini|openai|json",
       "(?:supplemental|omitted)Evidence|evidenceEntries|observedFacts|sourceWarnings|unsupportedConstraints|educatorGuidance",
       "field(?=\\s+(?:name|mode|kind|items|children|title|instructions|excerpt|basis|severity|category|message|note|sections|uncertainties)\\b)",

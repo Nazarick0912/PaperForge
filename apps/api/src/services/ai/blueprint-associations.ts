@@ -763,6 +763,14 @@ export function verifyProviderGroupAssociations(
   const acceptedStatedTotalLinksById = new Map<string, ProviderStatedTotalLink[]>();
 
   const hasObservedGroupTotals = observations.totals.some((total) => total.scope === "group");
+  // A rule printed above the first section covers every section, so any of them may cite it.
+  const paperRuleSegmentIds = new Set(
+    [...observations.rules, ...observations.constraints]
+      .filter(({ section }) => section === undefined)
+      .flatMap(({ signal }) =>
+        (signal.fragments ?? [signal]).map((part) => part.segmentId.toLowerCase()),
+      ),
+  );
 
   const candidateSectionKeyCounts = new Map<string | undefined, number>();
   for (const section of sections) {
@@ -799,19 +807,18 @@ export function verifyProviderGroupAssociations(
     const secKey = sectionKey(section.title);
     const keyCount = candidateSectionKeyCounts.get(secKey) ?? 0;
     const sectionExistsInSource = sourceIndex.sections.has(secKey);
-    const hasCrossSectionAlias = section.evidenceAliases.some((alias) =>
-      aliasBelongsExclusivelyToOtherSection(sourceIndex, alias, secKey),
+    const badAlias = section.evidenceAliases.find(
+      (alias) =>
+        !paperRuleSegmentIds.has(alias.segmentId.toLowerCase()) &&
+        aliasBelongsExclusivelyToOtherSection(sourceIndex, alias, secKey),
     );
     const sectionOwned =
       keyCount === 1 &&
-      !hasCrossSectionAlias &&
+      !badAlias &&
       ((secKey !== undefined && sectionExistsInSource) ||
         (secKey === undefined && !sourceIndex.hasNamedSections && sections.length === 1));
 
-    if (hasCrossSectionAlias && secKey !== undefined && sectionExistsInSource) {
-      const badAlias = section.evidenceAliases.find((alias) =>
-        aliasBelongsExclusivelyToOtherSection(sourceIndex, alias, secKey),
-      );
+    if (badAlias && secKey !== undefined && sectionExistsInSource) {
       blockIssue(
         section.id,
         "Verify this section. Some of it comes from a different section of the paper.",

@@ -346,7 +346,7 @@ for (const doc of [gap, incomplete]) {
           ...(doc === gap ? { segmentId: fixtureId(4) } : {}),
         },
       });
-      expect(blocks[0]?.message).toMatch(doc === gap ? /number/i : /recover/i);
+      expect(blocks[0]?.message).toMatch(doc === gap ? /number/i : /read in full/i);
     },
   );
 }
@@ -370,7 +370,7 @@ it("preserves a decorative omission as a warning", async () => {
     { reason: "omitted-content", explanation: "Decorative diagram omitted.", warningIndex: 0 },
   ];
   const result = await inject(doc, (c) => (c.extractionIssues = []));
-  expect(result.extractionIssues.map((i) => i.severity)).toEqual(["warning", "warning"]);
+  expect(result.extractionIssues.map((i) => i.severity)).toEqual(["warning"]);
 });
 const five = paper(["Question 1 [2 marks]", "Question 2 [3 marks]", "Required total: 5 marks"]);
 it("rejects context tampering during dispatch even with a previously valid result", async () => {
