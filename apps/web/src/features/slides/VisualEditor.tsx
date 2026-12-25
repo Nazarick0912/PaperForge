@@ -226,7 +226,13 @@ export function VisualCanvasOverlay({
     "data-visual-overlay": "",
     onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
       if (e.key !== "Tab" || e.shiftKey) return;
-      const last = Array.from(e.currentTarget.querySelectorAll(FOCUSABLE)).at(-1);
+      // The insert buttons stay in the DOM on a small slide, where CSS hides them.
+      const last = Array.from(e.currentTarget.querySelectorAll(FOCUSABLE))
+        .filter((el) => {
+          const { display, visibility } = getComputedStyle(el);
+          return display !== "none" && visibility !== "hidden";
+        })
+        .at(-1);
       if (e.target === last && onTabOut()) e.preventDefault();
     },
   };

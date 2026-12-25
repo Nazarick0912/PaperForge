@@ -423,6 +423,46 @@ it("tabs from the insert buttons to the toolbar", () => {
   expect(screen.getByRole("button", { name: "Add row" })).toHaveFocus();
 });
 
+it.each<[string, string, string, string, SlideVisual]>([
+  [
+    "table cell",
+    "Row 1, column 2",
+    "Insert row at bottom edge",
+    "Add row",
+    { kind: "table", header: ["A", "B"], rows: [["1", "2"]] },
+  ],
+  [
+    "diagram label",
+    "Label 2",
+    "Insert step beside label 2",
+    "Remove visual",
+    {
+      kind: "diagram",
+      structure: "process",
+      labels: ["Plan", "Build"],
+      links: [{ from: 0, to: 1 }],
+    },
+  ],
+])(
+  "tabs from the last %s to the toolbar when a small slide hides the insert buttons",
+  (_, field, insert, toolbarButton, visual) => {
+    const style = document.createElement("style");
+    style.textContent = ".slide-visual-edge { display: none; }";
+    document.head.append(style);
+    try {
+      renderCanvas(baseSlide(visual));
+      const control = screen.getByLabelText(field);
+      act(() => control.focus());
+      expect(screen.getByLabelText(insert)).not.toBeVisible();
+      expect(fireEvent.keyDown(control, { key: "Tab" })).toBe(false);
+      expect(document.activeElement?.closest("[data-visual-toolbar]")).not.toBeNull();
+      expect(screen.getByRole("button", { name: toolbarButton })).toBeInTheDocument();
+    } finally {
+      style.remove();
+    }
+  },
+);
+
 it.each([
   ["Edit table", "Header 1", { kind: "table", header: ["A", "B"], rows: [["1", "2"]] }],
   [
