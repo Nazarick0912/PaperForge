@@ -1,5 +1,14 @@
 import { createCanvas } from "@napi-rs/canvas";
-import { type SlideMaths, type SlideVisual, tableLayout, diagramLayout } from "@paperforge/shared";
+import {
+  diagramLayout,
+  tableLayout,
+  type Slide,
+  type SlideChart,
+  type SlideDeck,
+  type SlideDiagram,
+  type SlideMaths,
+  type SlideVisual,
+} from "@paperforge/shared";
 import { exportSlideDeck, VisualExportError } from "../src/modules/slides/pptx-export.js";
 import JSZip from "jszip";
 import PptxGenJS from "pptxgenjs";
@@ -176,4 +185,179 @@ it("exports all five native visuals through the deck writer and keeps real code 
   ).join("\n");
   expect(raw.replaceAll("&lt;", "<")).toEqual(text);
   await expect(exportSlideDeck(deck)).rejects.toThrow(VisualExportError);
+});
+
+function deckOf(...slides: Slide[]): SlideDeck {
+  return {
+    id: crypto.randomUUID(),
+    title: "Synthetic deck",
+    theme: "deep-navy",
+    aspectRatio: "16:9",
+    sourceReferences: [],
+    sections: [{ id: crypto.randomUUID(), title: "Section", sourceReferences: [], slides }],
+  };
+}
+const explanation = {
+  blocks: [
+    {
+      type: "unorderedList" as const,
+      items: [{ inlines: [{ type: "text" as const, text: "Look at the slope" }] }],
+    },
+  ],
+};
+function content(visual: SlideVisual): Slide {
+  return {
+    id: crypto.randomUUID(),
+    title: "Visual",
+    layout: "titleAndContent",
+    sourceReferences: [],
+    body: explanation,
+    visual,
+  };
+}
+const open = async (deck: SlideDeck) => JSZip.loadAsync(await exportSlideDeck(deck));
+const read = (zip: JSZip, name: string) => zip.file(name)!.async("string");
+const chart: SlideChart = {
+  kind: "chart",
+  chartType: "bar",
+  title: "Running time",
+  xLabel: "Items",
+  yLabel: "Time (ms)",
+  categories: ["1,000", "2,000"],
+  series: [
+    { name: "Merge sort", values: [1.2, 2.6] },
+    { name: "Insertion sort", values: [3.1, 12.4], approximate: true },
+  ],
+};
+
+it("exports charts as native parts with an editable worksheet", async () => {
+  const types = ["bar", "line", "curve"] as const;
+  const zip = await open(deckOf(...types.map((chartType) => content({ ...chart, chartType }))));
+  const parts = Object.keys(zip.files).filter((name) => /^ppt\/charts\/chart\d+\.xml$/u.test(name));
+  expect(parts).toHaveLength(3);
+  const [bar, line, curve] = await Promise.all([1, 2, 3].map((i) => chartOnSlide(zip, i)));
+  expect(bar!.xml).toContain('<c:barDir val="col"/>');
+  for (const { xml } of [line!, curve!]) expect(xml).toContain("<c:lineChart>");
+  expect(line!.xml).not.toContain('<c:smooth val="1"/>');
+  expect(curve!.xml).toContain('<c:smooth val="1"/>');
+  for (const { xml, workbook } of [bar!, line!, curve!]) {
+    for (const text of ["Running time", "Items", "Time (ms)", "1,000", "Merge sort"])
+      expect(xml).toContain(text);
+    expect(xml).toContain("Insertion sort (approximate)");
+    expect(Array.from(xml.matchAll(/<c:v>([\d.]+)<\/c:v>/g), ([, v]) => Number(v))).toEqual(
+      expect.arrayContaining([1.2, 2.6, 3.1, 12.4]),
+    );
+    // Series colours follow the theme, so changing the theme in PowerPoint recolours the chart.
+    expect(xml).toContain('<a:schemeClr val="accent2"');
+    expect(xml).toContain('<a:schemeClr val="accent3"');
+    // PowerPoint opens this workbook for Edit Data.
+    const sheet = await read(workbook, "xl/worksheets/sheet1.xml");
+    for (const value of [1.2, 2.6, 3.1, 12.4]) expect(sheet).toContain(`<v>${value}</v>`);
+  }
+  const slide = await read(zip, "ppt/slides/slide1.xml");
+  expect(slide).toContain("Insertion sort (approximate): 1,000 3.1, 2,000 12.4");
+  const theme = await read(zip, "ppt/theme/theme1.xml");
+  expect(theme).toMatch(/<a:accent2><a:srgbClr val="3aa5d8"/iu);
+});
+
+async function chartOnSlide(zip: JSZip, slide: number) {
+  const links = await read(zip, `ppt/slides/_rels/slide${slide}.xml.rels`);
+  const name = /charts\/(chart\d+\.xml)/u.exec(links)![1]!;
+  const sheet = /embeddings\/([^"]+\.xlsx)/u.exec(await read(zip, `ppt/charts/_rels/${name}.rels`));
+  const workbook = await zip.file("ppt/embeddings/" + sheet![1])!.async("uint8array");
+  return { xml: await read(zip, "ppt/charts/" + name), workbook: await JSZip.loadAsync(workbook) };
+}
+
+it("keeps a chart's axis steps exact and starts bars at zero", async () => {
+  const small = { ...chart, series: [{ name: "Merge sort", values: [0.5, 1.5] }] };
+  const { xml } = await chartOnSlide(await open(deckOf(content(small))), 1);
+  expect(xml).toContain('<c:min val="0"/>');
+  expect(xml).toMatch(/<c:majorUnit val="0\.5"\/>/u);
+  expect(xml).not.toContain('formatCode="#,##0"');
+});
+
+const network: SlideDiagram = {
+  kind: "diagram",
+  structure: "network",
+  labels: ["A", "B", "C", "D"],
+  links: [
+    { from: 0, to: 1, label: "4" },
+    { from: 0, to: 2, label: "2" },
+    { from: 1, to: 3, label: "5" },
+    { from: 2, to: 3 },
+  ],
+};
+
+it.each([true, false])("exports a network with editable weights, directed %s", async (directed) => {
+  const xml = await render({ ...network, directed });
+  const connectors = xml.match(/<p:cxnSp>.*?<\/p:cxnSp>/gs)!;
+  expect(connectors).toHaveLength(4);
+  for (const connector of connectors) {
+    expect(connector).toMatch(/<a:stCxn id="\d+".*<a:endCxn id="\d+"/su);
+    expect(connector.includes('<a:tailEnd type="triangle"')).toBe(directed);
+  }
+  const shapes = xml.match(/<p:sp>.*?<\/p:sp>/gs)!;
+  const weights = shapes.filter((shape) => shape.includes('name="Link label '));
+  expect(weights.map((shape) => /<a:t>(.*?)<\/a:t>/u.exec(shape)![1])).toEqual(["4", "2", "5"]);
+  // Lines sit under their labels, so a weight is never struck through.
+  expect(xml.lastIndexOf("<p:cxnSp>")).toBeLessThan(xml.indexOf('name="Link label '));
+  const ids = Array.from(xml.matchAll(/<p:cNvPr id="(\d+)"/g), (match) => match[1]);
+  expect(new Set(ids).size).toBe(ids.length);
+});
+
+it("exports timelines and comparisons as shapes and connectors", async () => {
+  const chain = [0, 1, 2].map((from) => ({ from, to: from + 1 }));
+  const timeline = await render({ ...network, structure: "timeline", links: chain });
+  expect(timeline.match(/name="Dot \d"/g)).toHaveLength(4);
+  expect(timeline.match(/<p:cxnSp>/g)).toHaveLength(7);
+  const pairs = [
+    { from: 0, to: 2 },
+    { from: 1, to: 3 },
+  ];
+  const comparison = await render({
+    ...network,
+    structure: "comparison",
+    links: pairs,
+    directed: false,
+  });
+  expect(comparison.match(/name="Side \d"/g)).toHaveLength(2);
+  expect(comparison.match(/<p:cxnSp>/g)).toHaveLength(2);
+  expect(comparison).not.toContain("<a:tailEnd");
+});
+
+it("exports a callout with its own layout, statement and visual", async () => {
+  const callout: Slide = {
+    id: crypto.randomUUID(),
+    title: "Key result",
+    layout: "callout",
+    sourceReferences: [],
+    statement: "Merge sort scales better.",
+    explanation,
+    visual: chart,
+  };
+  const zip = await open(deckOf(callout));
+  const xml = await read(zip, "ppt/slides/slide1.xml");
+  expect(xml).toContain("Merge sort scales better.");
+  expect(xml).toContain("Look at the slope");
+  expect(xml).toContain("<p:graphicFrame");
+  const layouts = async (file: JSZip) =>
+    Promise.all(
+      Object.keys(file.files)
+        .filter((name) => /^ppt\/slideLayouts\/slideLayout\d+\.xml$/u.test(name))
+        .map((name) => read(file, name)),
+    );
+  const named = (all: string[]) => all.filter((xml) => xml.includes('<p:cSld name="Callout"'));
+  expect(named(await layouts(zip))).toHaveLength(1);
+  // A deck without the new kinds is packaged as it was before they existed.
+  const older = await open(
+    deckOf(
+      content({
+        ...network,
+        structure: "process",
+        links: [0, 1, 2].map((from) => ({ from, to: from + 1 })),
+      }),
+    ),
+  );
+  expect(named(await layouts(older))).toHaveLength(0);
+  expect(await read(older, "ppt/theme/theme1.xml")).not.toMatch(/3aa5d8/iu);
 });

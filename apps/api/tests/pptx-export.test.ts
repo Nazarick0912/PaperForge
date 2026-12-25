@@ -266,6 +266,8 @@ it("exports moved placeholders and plain subtitles at their preview coordinates 
     body: "Content",
     leftColumn: "Left column",
     rightColumn: "Right column",
+    statement: "Statement",
+    explanation: "Explanation",
   };
   const emu = (n: number) => Math.round(n * 12700);
   let checked = 0;

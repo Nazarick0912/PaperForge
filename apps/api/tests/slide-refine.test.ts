@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   SourceDocumentSchema,
   type Slide,
+  type SlideChart,
   type SlideDiagram,
   type SlideTable,
   type SlideVisual,
@@ -383,7 +384,7 @@ it("rejects malformed refinements and changes a slide cannot hold before calling
   const title: Slide = { id: randomUUID(), layout: "title", title: "Colours", sourceReferences };
   const layout = await send(title, { selection: "text", action: "to-table" });
   expect(layout.status).toBe(422);
-  expect(await message(layout)).toContain("Only the Content layout can hold a visual");
+  expect(await message(layout)).toContain("This layout can't hold a visual");
   const gone = await send(slideWith(), { selection: "visual", action: "to-table" });
   expect(await message(gone)).toContain("no longer has a visual");
   expect(transport).not.toHaveBeenCalled();
@@ -415,8 +416,99 @@ it.each([
   ["Could you make it a cycle?", "diagram", "cycle"],
   ["add a diagram", "diagram"],
   ["Turn this into an equation", "maths"],
-])("reads %j on text as a %s", (instructions, to, structure = undefined) => {
-  expect(plan(instructions)).toEqual({ from: "text", to, structure });
+  ["Turn this into a timeline", "diagram", "timeline"],
+  ["Draw a network graph", "diagram", "network"],
+  ["Show this as a comparison diagram", "diagram", "comparison"],
+  ["Turn this into a chart", "chart"],
+  ["Plot these as a bar chart", "chart", undefined, "bar"],
+  ["Turn the points into a line graph", "chart", undefined, "line"],
+  ["Show this as a smooth curve", "chart", undefined, "curve"],
+])("reads %j on text as a %s", (instructions, to, structure = undefined, chartType = undefined) => {
+  expect(plan(instructions)).toEqual({ from: "text", to, structure, chartType });
+});
+
+const chart: SlideChart = {
+  kind: "chart",
+  chartType: "bar",
+  title: "Colours and points",
+  yLabel: "Points",
+  categories: ["Red", "Blue", "Green"],
+  series: [{ name: "Points", values: [12, 14, 16] }],
+};
+
+it.each([
+  [slideWith(), { selection: "text", action: "to-chart" }, "Turn into a chart"],
+  [slideWith(table), { selection: "visual", action: "to-chart" }, "Turn into a chart"],
+  [slideWith(table), { selection: "visual" }, "turn the table into a line chart"],
+])("plots text and tables as a checked chart", async (slide, refine, instructions) => {
+  const { transport, send } = setup({ visual: draft(chart), points: ["Green has 16 points"] });
+  const response = await send(slide, refine, instructions);
+  expect(response.status).toBe(200);
+  const [next] = (await response.json()) as ContentSlide[];
+  expect(next!.visual).toEqual({
+    ...chart,
+    chartType: instructions.includes("line") ? "line" : "bar",
+  });
+  expect(next!.body).toEqual(slide.visual ? slide.body : bulletsOf(["Green has 16 points"]));
+  expect(transport).toHaveBeenCalledOnce();
+});
+
+it("refuses a chart whose values belong to other categories", async () => {
+  const swapped = { ...chart, series: [{ name: "Points", values: [14, 12, 16] }] };
+  const answer = { visual: draft(swapped), points: ["Compare the colours"] };
+  const { send, message } = setup(answer, answer);
+  const response = await send(slideWith(), { selection: "text", action: "to-chart" });
+  expect(response.status).toBe(422);
+  expect(await message(response)).toContain("numbers the cited source doesn't support");
+});
+
+it("restyles a diagram as a timeline only when the source gives the order", async () => {
+  const timeline = { ...diagram, structure: "timeline" };
+  const { send } = setup({ visual: draft(timeline) });
+  const refine = {
+    selection: "visual",
+    action: "diagram-style",
+    diagramStructure: "timeline",
+  };
+  expect(await (await send(slideWith(diagram), refine)).json()).toMatchObject([
+    { visual: timeline },
+  ]);
+  const network = {
+    ...diagram,
+    structure: "network",
+    links: [...diagram.links, { from: 2, to: 0 }],
+  };
+  const rejected = setup({ visual: draft(network) }, { visual: draft(network) });
+  const response = await rejected.send(slideWith(diagram), {
+    ...refine,
+    diagramStructure: "network",
+  });
+  expect(response.status).toBe(422);
+  expect(await rejected.message(response)).toContain("the links weren't supported");
+});
+
+it("gives a callout a visual and keeps its statement", async () => {
+  const { send, message } = setup({ visual: draft(chart), points: ["Green has 16 points"] });
+  const { body, boxes: _boxes, ...rest } = slideWith();
+  const callout: Slide = {
+    ...rest,
+    layout: "callout",
+    statement: "Green has the most points",
+    explanation: body,
+  };
+  const refine = { selection: "text", action: "to-chart" };
+  expect(await (await send(callout, refine)).json()).toEqual([
+    { ...callout, visual: chart, explanation: bulletsOf(["Green has 16 points"]) },
+  ]);
+  const columns: Slide = {
+    ...rest,
+    layout: "twoColumn",
+    leftColumn: { content: body },
+    rightColumn: { content: body },
+  };
+  const refused = await send(columns, refine);
+  expect(refused.status).toBe(422);
+  expect(await message(refused)).toContain("between two columns and a visual");
 });
 
 it.each([
@@ -475,7 +567,8 @@ it("works on the visual when it is selected or named", () => {
 });
 
 it("says why a request can't be done", () => {
-  expect(() => plan("Turn this into a bar chart")).toThrow("Refine can't make charts yet");
+  expect(() => plan("Turn this into a pie chart")).toThrow("Refine can't make pie charts yet");
+  expect(() => plan("Show this as a histogram")).toThrow("Refine can't make histograms yet");
   expect(() => plan("Make it brighter", figure, "visual")).toThrow("comes from your source");
   expect(() => plan("Add a table", diagram)).toThrow("already has a diagram");
 });

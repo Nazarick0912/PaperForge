@@ -153,6 +153,8 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
               return { ...base, layout, subtitle: excerpt };
             case "titleAndContent":
               return { ...base, layout, body: textParagraphs(excerpt) };
+            case "callout":
+              return { ...base, layout, statement: excerpt };
             case "twoColumn":
               return {
                 ...base,

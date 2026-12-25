@@ -1,6 +1,8 @@
 import type { SlideDiagram, SlideTable, SourceTable } from "@paperforge/shared";
 import type { Passages } from "./compatible-request.js";
 import type { Evidence } from "./slide-evidence.js";
+import { linksSupported } from "./diagram-grounding.js";
+import { knownUnit, normalize, phrase, words } from "./source-text.js";
 
 export function containsFormula(text: string, latex: string) {
   // Keep line boundaries and prose spacing. Ignore spaces around maths
@@ -27,14 +29,6 @@ export function containsFormula(text: string, latex: string) {
   return false;
 }
 
-const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
-export const words = (s: string) => normalize(s).match(/[\p{L}\p{M}]+/gu) ?? [];
-const phrase = (s: string) =>
-  " " +
-  normalize(s)
-    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
-    .trim() +
-  " ";
 function diagramSupported(visual: SlideDiagram, text: string, items: string[]) {
   const labels = visual.labels.map(phrase);
   if (labels.includes("  ")) return false;
@@ -91,8 +85,6 @@ const measurement = /(?<![\p{L}\d])[-+−]?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?/gu;
 function unitAfter(text: string, end: number) {
   return /^[ \t]*([%\p{L}°µ/²³]+)/u.exec(text.slice(end))?.[1];
 }
-const knownUnit =
-  /^(?:%|[kμµcmn]?g|[kcmn]?m|[mµ]?s|[mk]?L|°[CF]|Hz|[KMGT]?B|[kM]?W|[kM]?Pa|[kM]?J|[km]?m\/[hs])$/u;
 const unitSuffix = /(?:\s*(?:\(|\[)|\s+(?:in\s+|\/\s*))([%\p{L}°µ/²³]+)[\])]?\s*$/u;
 function headerUnit(header: string) {
   const suffix = unitSuffix.exec(header)?.[1];
@@ -243,7 +235,10 @@ export function relationshipsSupported(
     const structured = evidence.flatMap(({ data }) =>
       data.figure ? [data.figure.visibleLabels.join(" ")] : [],
     );
-    if (!diagramSupported(visual, text, [...lines, ...lists, ...structured])) return false;
+    const linked = visual.links.flatMap(({ label }) => label ?? []);
+    if (linked.some((value) => words(value).some((word) => !vocabulary.has(word)))) return false;
+    const ordered = () => diagramSupported(visual, text, [...lines, ...lists, ...structured]);
+    if (!linksSupported(visual, text, evidence, ordered)) return false;
     return visual.labels.every((label) => matchesValue(text, label, ""));
   }
   for (const word of approved.flatMap(words)) vocabulary.add(word);

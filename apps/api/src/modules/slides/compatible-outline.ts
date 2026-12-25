@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   MAX_DECK_SLIDES,
   MAX_SLIDES_PER_REQUEST,
+  layoutHoldsVisual,
   SlideLayoutKindSchema,
   type SlideGenerationConfig,
   type SlideOutline,
@@ -45,7 +46,7 @@ const rowSchema = z.strictObject({
   refs: z.array(index).min(1).max(4),
   visual: z
     .strictObject({
-      kind: z.enum(["figure", "table", "diagram", "code", "maths"]),
+      kind: z.enum(["figure", "table", "diagram", "code", "maths", "chart"]),
       description: line.optional(),
       index: index.optional(),
     })
@@ -86,8 +87,10 @@ type Group = { section: Plan; sectionNumber: number; slides: number }[];
 const ROW_RULES = [
   "Cite 1 to 4 supporting evidence IDs in refs on every slide. Use plain text without markup or bullet symbols.",
   "Build from concepts to application. Use specific slide titles and one sentence per summary stating the key takeaway. Give every slide its own point. Never repeat a slide.",
-  "Look for teaching opportunities in the evidence. Show the actual code when explaining syntax, a table for comparisons, a diagram for steps, hierarchies or cycles, maths for a formula, and a listed figure when it shows the point. Use these opportunities where they help. Leave straightforward text alone. No quota or decoration. Ignore borders, icons and repeated page furniture. Use a diagram only for relationships the passage explicitly shows, never for an unordered list.",
-  "Only titleAndContent can have a visual. For a figure set visual to {kind:'figure', index: the 1-based figure index} and cite one of its refs. Otherwise use {kind:'table'|'diagram'|'code'|'maths', description: one short line about what to show}. Code and formulas must be present verbatim in refs. Omit visual on other slides. Use twoColumn for text comparisons and sectionDivider only for major transitions.",
+  "Look for teaching opportunities in the evidence. Show the actual code when explaining syntax, a chart for measured values across categories or time, a table for exact values or several attributes, maths for a formula, and a listed figure when it shows the point. Use a diagram for relationships the passage states: a process for steps, a cycle for steps that repeat, a hierarchy for parts and kinds, a network for connections such as links, messages or weighted edges, a timeline for dated events, a comparison for two things set side by side. Never use a diagram for an unordered list.",
+  "Vary the visuals to match what each passage holds, instead of repeating one kind. When the evidence supports visuals, avoid more than three text-only content slides in a row. Leave straightforward text alone. No quota or decoration. Ignore borders, icons and repeated page furniture.",
+  "Only titleAndContent and callout can have a visual. For a figure set visual to {kind:'figure', index: the 1-based figure index} and cite one of its refs. Otherwise use {kind:'chart'|'table'|'diagram'|'code'|'maths', description: one short line about what to show, naming the structure of a diagram}. A chart needs at least two stated values of the same measure. Code and formulas must be present verbatim in refs. Omit visual on other slides.",
+  "Use callout for one definition, theorem, rule or key finding that deserves the whole slide, and sparingly. Use twoColumn for text comparisons and sectionDivider only for major transitions.",
 ];
 
 const total = (counts: number[]) => counts.reduce((sum, count) => sum + count, 0);
@@ -148,7 +151,7 @@ function planRows(
   return rows.map(({ refs, visual, ...row }) => {
     const choice = visual?.index && choices[visual.index - 1];
     const visualSuggestion =
-      row.layout !== "titleAndContent" || !visual
+      (row.layout !== "titleAndContent" && row.layout !== "callout") || !visual
         ? undefined
         : visual.kind === "figure"
           ? choice && choice.refs.some((i) => refs.includes(i))
@@ -167,11 +170,36 @@ function planRows(
   });
 }
 
+const LONG_TEXT_RUN = 5;
+/** Evidence that holds a table, a chart, a figure, numbered steps or arrows. */
+const showable =
+  /^\[(?:TABLE|CHART|FIGURE)|(?:^|\n)\s*1[.)]\s[^\n]*\n\s*2[.)]\s|[→⟶⇒]|\S(?:\t+| *\| *)\S[^\n]*\n[^\n]*\S(?:\t+| *\| *)\S/mu;
+
+/** Asks once for another look when many text slides in a row cite evidence that could be shown. */
+function suggestVisuals(rows: z.infer<typeof rowSchema>[], passages: Passages) {
+  const plain: number[] = [];
+  let run: number[] = [];
+  rows.forEach((row, i) => {
+    if (row.layout === "titleAndContent" && !row.visual) run.push(i);
+    else run = [];
+    if (run.length === LONG_TEXT_RUN) plain.push(...run);
+    else if (run.length > LONG_TEXT_RUN) plain.push(i);
+  });
+  const useful = plain.filter((i) =>
+    rows[i]!.refs.some((id) => showable.test(passages[id - 1]?.text ?? "")),
+  );
+  if (!useful.length) return;
+  return (
+    "Slides " +
+    useful.map((i) => i + 1).join(", ") +
+    " are part of a long run of text, and their evidence holds a table, chart, figure or steps. Give them a visual where it helps students. Leave the others as they are, and keep every slide's title and refs."
+  );
+}
+
 function checkOpening(sections: Section[]) {
   const rows = sections.flatMap((section) => section.slides);
   if (rows.length > 1 && rows[0]!.layout !== "title") invalid("an outline missing the title slide");
-  if (!rows.some((row) => row.layout === "titleAndContent" || row.layout === "twoColumn"))
-    invalid("only headings");
+  if (!rows.some((row) => row.layout && layoutHoldsVisual(row.layout))) invalid("only headings");
 }
 
 function normalize(text: string) {
@@ -289,6 +317,11 @@ export function createCompatibleOutline(
             })),
           },
           retries: funded ? 0 : RETRIES,
+          suggest: ({ sections }) =>
+            suggestVisuals(
+              sections.flatMap((section) => section.slides),
+              passages,
+            ),
           convert(answer, canRetry) {
             const count = total(answer.sections.map((section) => section.slides.length));
             if (targetSlideCount && count !== targetSlideCount)
@@ -423,6 +456,11 @@ export function createCompatibleOutline(
                 })),
               },
               retries: RETRIES,
+              suggest: ({ sections }) =>
+                suggestVisuals(
+                  sections.flatMap((section) => section.slides),
+                  passages,
+                ),
               async convert(answer, canRetry) {
                 if (answer.sections.length !== group.length)
                   invalid(`${answer.sections.length} sections instead of ${group.length}`);

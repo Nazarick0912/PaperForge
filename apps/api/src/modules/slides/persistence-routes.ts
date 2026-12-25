@@ -1,6 +1,7 @@
 import {
   exportFilename,
   slidePresentation,
+  slideVisual,
   MAX_DECK_SLIDES,
   type SlideDeck,
   DeletedResponseSchema,
@@ -112,9 +113,10 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
     const font = slidePresentation.themes[body.data.theme].body.label;
     for (const section of body.data.sections)
       for (const slide of section.slides) {
-        if (slide.layout !== "titleAndContent" || !slide.visual || !slide.boxes?.visual) continue;
+        const visual = slideVisual(slide);
+        if (!visual || !slide.boxes?.visual) continue;
         const area = slidePresentation.visualArea(
-          slide.visual,
+          visual,
           slide.boxes.visual,
           font,
           slide.sourceReferences.length > 0,
