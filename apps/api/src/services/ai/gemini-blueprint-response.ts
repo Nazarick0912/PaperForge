@@ -1105,6 +1105,29 @@ export function convertGeminiBlueprintResponse(
     };
   });
 
+  /**
+   * Drops the question's own number from a quotation of its label. The cited line must start with
+   * that number, and the number must appear nowhere else there, because it could then be a mark.
+   */
+  function withoutOwnNumber(
+    { excerpt, evidenceAlias }: GeminiBlueprintResponsePayload["uncertainties"][number],
+    labelAlias: string | null,
+    number: number | undefined,
+  ) {
+    const quoted = excerpt?.trim() ?? "";
+    const record = evidenceAlias === labelAlias ? plan.aliases.get(evidenceAlias ?? "") : undefined;
+    if (!record || record.isSupplemental) return quoted;
+    const source = record.entry.segment.text;
+    const start = source.indexOf(quoted);
+    const printed = /^\d+(?=[.)]?(?:\s|$))/.exec(source.slice(start))?.[0];
+    const isLabel =
+      start >= 0 &&
+      /(?:^|\n)\s*$/.test(source.slice(0, start)) &&
+      Number(printed) === number &&
+      source.match(/\d+/g)!.filter((digits) => Number(digits) === number).length === 1;
+    return isLabel ? quoted.replace(/^\d+[.)]?/, "") : quoted;
+  }
+
   // The wire format can only identify a top-level item, even for a part-level report.
   function reportsAbsentMark(report: GeminiBlueprintResponsePayload["uncertainties"][number]) {
     if (
@@ -1124,7 +1147,7 @@ export function convertGeminiBlueprintResponse(
     if (!missing.length) return false;
 
     const number = parseTopLevelPrintedQuestionNumber(item.printedLabel);
-    const text = report.message + " " + (report.excerpt ?? "");
+    const text = report.message + " " + withoutOwnNumber(report, item.labelEvidenceAlias, number);
     const label = /\b(?:question|q)\s*\.?\s*(\d+)\b/gi;
     for (const match of text.matchAll(label)) {
       if (Number(match[1]) !== number) return false;
