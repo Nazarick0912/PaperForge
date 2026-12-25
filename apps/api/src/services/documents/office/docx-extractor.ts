@@ -75,9 +75,13 @@ interface StyleMeta {
   readonly outlineLevel?: number;
 }
 
+const MAX_LIST_START = 9999;
+const MAX_LVL_TEXT_LENGTH = 32;
+
 interface NumberingLevelInfo {
   readonly numFmt: string;
   readonly lvlText: string;
+  readonly start: number;
 }
 
 const xmlSerializer = new XMLSerializer();
@@ -515,13 +519,21 @@ function formatListMarker(numFmt: string, count: number, lvlText?: string): stri
   let token: string;
   switch (normalized) {
     case "lowerletter": {
-      const code = ((count - 1) % 26) + 97;
-      token = String.fromCharCode(code);
+      if (count < 1) {
+        token = String(count);
+      } else {
+        const code = ((count - 1) % 26) + 97;
+        token = String.fromCharCode(code);
+      }
       break;
     }
     case "upperletter": {
-      const code = ((count - 1) % 26) + 65;
-      token = String.fromCharCode(code);
+      if (count < 1) {
+        token = String(count);
+      } else {
+        const code = ((count - 1) % 26) + 65;
+        token = String.fromCharCode(code);
+      }
       break;
     }
     case "lowerroman":
@@ -534,8 +546,13 @@ function formatListMarker(numFmt: string, count: number, lvlText?: string): stri
       token = String(count);
       break;
   }
-  if (lvlText && /^[^%]*%\d+[^%]*$/.test(lvlText.trim())) {
-    return lvlText.trim().replace(/%\d+/, token);
+  const trimmedLvlText = lvlText?.trim() ?? "";
+  if (
+    trimmedLvlText.length > 0 &&
+    trimmedLvlText.length <= MAX_LVL_TEXT_LENGTH &&
+    /^[^%]*%\d+[^%]*$/.test(trimmedLvlText)
+  ) {
+    return trimmedLvlText.replace(/%\d+/, token);
   }
   return `${token}.`;
 }
@@ -562,9 +579,14 @@ function resolveParagraphListPrefix(
   const ilvl = getAttrByLocalName(ilvlEl ?? null, "val") ?? "0";
   const numId = getAttrByLocalName(numIdEl ?? null, "val") ?? "0";
   if (numId === "0") return "";
-  const fmt = numFormats.get(`${numId}:${ilvl}`) ?? { numFmt: "decimal", lvlText: "•" };
+  const fmt = numFormats.get(`${numId}:${ilvl}`) ?? {
+    numFmt: "decimal",
+    lvlText: "•",
+    start: 1,
+  };
   const counterKey = `${numId}:${ilvl}`;
-  const nextCount = (listCounters.get(counterKey) ?? 0) + 1;
+  const current = listCounters.get(counterKey);
+  const nextCount = current === undefined ? fmt.start : current + 1;
   listCounters.set(counterKey, nextCount);
   return `${formatListMarker(fmt.numFmt, nextCount, fmt.lvlText)} `;
 }
@@ -645,9 +667,20 @@ function parseNumberingFormats(
       const ilvl = getAttrByLocalName(lvl, "ilvl") ?? "0";
       const fmtEl = getDirectChildElements(lvl, "numFmt")[0];
       const txtEl = getDirectChildElements(lvl, "lvlText")[0];
+      const startEl = getDirectChildElements(lvl, "start")[0];
+      const rawStart = getAttrByLocalName(startEl ?? null, "val")?.trim();
+      const parsedStart =
+        rawStart !== undefined && /^\d+$/.test(rawStart) ? Number.parseInt(rawStart, 10) : 1;
+      const start =
+        Number.isInteger(parsedStart) && parsedStart >= 0 && parsedStart <= MAX_LIST_START
+          ? parsedStart
+          : 1;
+      const rawLvlText = (getAttrByLocalName(txtEl ?? null, "val") ?? "•").trim();
+      const lvlText = rawLvlText.length <= MAX_LVL_TEXT_LENGTH ? rawLvlText : "";
       lvls.set(ilvl, {
         numFmt: getAttrByLocalName(fmtEl ?? null, "val") ?? "decimal",
-        lvlText: getAttrByLocalName(txtEl ?? null, "val") ?? "•",
+        lvlText,
+        start,
       });
     }
     abstractMap.set(abId, lvls);
@@ -664,8 +697,24 @@ function parseNumberingFormats(
     if (!lvls) {
       continue;
     }
+    const startOverrides = new Map<string, number>();
+    for (const ov of getDirectChildElements(num, "lvlOverride")) {
+      const ovIlvl = getAttrByLocalName(ov, "ilvl");
+      const soEl = getDirectChildElements(ov, "startOverride")[0];
+      const rawSo = getAttrByLocalName(soEl ?? null, "val")?.trim();
+      if (ovIlvl !== null && rawSo !== undefined && /^\d+$/.test(rawSo)) {
+        const val = Number.parseInt(rawSo, 10);
+        if (Number.isInteger(val) && val >= 0 && val <= MAX_LIST_START) {
+          startOverrides.set(ovIlvl, val);
+        }
+      }
+    }
     for (const [ilvl, info] of lvls.entries()) {
-      result.set(`${numId}:${ilvl}`, info);
+      const overrideStart = startOverrides.get(ilvl);
+      result.set(
+        `${numId}:${ilvl}`,
+        overrideStart !== undefined ? { ...info, start: overrideStart } : info,
+      );
     }
   }
 
@@ -724,6 +773,7 @@ function parseRawDocxTable(
   stylesMap: ReadonlyMap<string, StyleMeta>,
   numFormats: ReadonlyMap<string, NumberingLevelInfo>,
   listCounters: Map<string, number>,
+  onExtractedChars?: (delta: number) => void,
 ): RawOfficeTableRow[] {
   const trEls = getWordChildrenNamed(tblEl, "tr").filter(currentRow);
   const rows: RawOfficeTableRow[] = [];
@@ -782,25 +832,35 @@ function parseRawDocxTable(
         if (hasVisualContent) {
           hasOmittedVisual = true;
         }
-        const rawText = parts
-          .map((part) => {
-            if (part.kind === "text") {
-              return part.preserveSpace || part.text.trim() ? part.text : "";
-            }
+        const rawChunks: string[] = [];
+        for (const part of parts) {
+          let chunk: string;
+          if (part.kind === "text") {
+            chunk = part.preserveSpace || part.text.trim() ? part.text : "";
+          } else {
             const equation = serializeOmmlNode(part.element);
             unreadable ||= equation.complex || !equation.display.trim();
-            return equation.complex ? "" : equation.display;
-          })
-          .join("");
+            chunk = equation.complex ? "" : equation.display;
+          }
+          if (chunk.length > 0) {
+            onExtractedChars?.(chunk.length);
+            rawChunks.push(chunk);
+          }
+        }
+        const rawText = rawChunks.join("");
         let text = rawText;
         if (rawText.trim().length > 0) {
           const listPrefix = resolveParagraphListPrefix(block, stylesMap, numFormats, listCounters);
           if (listPrefix && !rawText.trimStart().startsWith(listPrefix.trim())) {
+            onExtractedChars?.(listPrefix.length);
             text = `${listPrefix}${rawText}`;
           }
         }
         if (parts.length === 0 && hasVisualContent) {
           continue;
+        }
+        if (cellParagraphs.length > 0) {
+          onExtractedChars?.(1);
         }
         cellParagraphs.push(text);
       }
@@ -1103,7 +1163,17 @@ export function extractNativeDocxDocument(
           sourcePart: mainEntry.path,
         };
 
-        const rawRows = parseRawDocxTable(child, stylesMap, numFormats, listCounters);
+        let pendingTableCharacters = 0;
+        const onTableChars = (delta: number): void => {
+          pendingTableCharacters += delta;
+          if (totalExtractedCharacters + pendingTableCharacters > cfg.maxExtractedCharacters) {
+            throw new OoxmlSecurityError(
+              "EXTRACTION_LIMIT_EXCEEDED",
+              `Extracted content exceeds the ${cfg.maxExtractedCharacters}-character limit.`,
+            );
+          }
+        };
+        const rawRows = parseRawDocxTable(child, stylesMap, numFormats, listCounters, onTableChars);
         const grid = getDirectChildElements(child, "tblGrid")[0];
         const mapped = mapOfficeTableToSourceTable({
           rows: rawRows,
@@ -1220,10 +1290,15 @@ export function extractNativeDocxDocument(
             }
             continue;
           }
-          const finalText =
-            prefixPending && !plainText.startsWith(listPrefix.trim())
-              ? `${listPrefix}${plainText}`
-              : plainText;
+          const needsPrefix = prefixPending && !plainText.startsWith(listPrefix.trim());
+          const expectedLength = plainText.length + (needsPrefix ? listPrefix.length : 0);
+          if (totalExtractedCharacters + expectedLength > cfg.maxExtractedCharacters) {
+            throw new OoxmlSecurityError(
+              "EXTRACTION_LIMIT_EXCEEDED",
+              `Extracted content exceeds the ${cfg.maxExtractedCharacters}-character limit.`,
+            );
+          }
+          const finalText = needsPrefix ? `${listPrefix}${plainText}` : plainText;
           prefixPending = false;
           textIndex += 1;
           bodyOrderIndex += 1;

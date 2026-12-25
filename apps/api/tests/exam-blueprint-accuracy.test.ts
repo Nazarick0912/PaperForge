@@ -1,5 +1,8 @@
 import {
   SourceDocumentSchema,
+  computeExamBlueprintFindingContextFingerprint,
+  createWorkingDraftFromCandidate,
+  evaluateExamBlueprintFindingReview,
   projectSourceSegmentText,
   type ExamBlueprintCandidate,
   type ExamBlueprintCandidateItem,
@@ -7,12 +10,15 @@ import {
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
+import { readSignals } from "../src/services/ai/blueprint-signals.js";
 import { buildGeminiBlueprintPrompt } from "../src/services/ai/gemini-blueprint-prompt.js";
 import {
+  prepareStructuralEvidence,
   prepareSupplementalStructuralEvidence,
   resolveStructuralContext,
 } from "../src/services/ai/structural-evidence.js";
 import { extractNativeDocxDocument } from "../src/services/documents/index.js";
+import { OoxmlSecurityError } from "../src/services/documents/office/ooxml-security.js";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 import { fixtureId, paper } from "./helpers/exam-structural-sources.js";
 import { buildDocxArchive, buildPngHeaderBytes } from "./helpers/synthetic-docx.js";
@@ -400,7 +406,6 @@ async function buildBenchmarkCases(): Promise<
   readonly {
     readonly expected: BenchmarkExpectation;
     readonly source: SourceDocument;
-    readonly allowSupplementalOnly?: boolean;
   }[]
 > {
   return [
@@ -509,7 +514,6 @@ async function buildBenchmarkCases(): Promise<
         requireUnmarkedNotice: true,
       },
       source: buildScannedPdfWithSectionTotal(),
-      allowSupplementalOnly: true,
     },
   ];
 }
@@ -566,9 +570,7 @@ describe("synthetic past-paper accuracy benchmark", () => {
     for (const item of cases) {
       const reader = { get: () => ({ document: item.source, originalFileKey: null }) };
       const extract = createExamBlueprintExtraction(reader);
-      const candidate = await extract([{ documentId: item.source.id }], {
-        ...(item.allowSupplementalOnly ? { allowSupplementalEvidence: true } : {}),
-      });
+      const candidate = await extract([{ documentId: item.source.id }]);
       candidatesById.set(item.expected.id, candidate);
       scores.push(scoreCandidate(item.expected, candidate));
     }
@@ -788,5 +790,258 @@ describe("synthetic past-paper accuracy benchmark", () => {
     // Compatible wide mode admits the 46-row Word table cleanly
     const wideCtx = resolveStructuralContext([{ documentId: doc.id }], reader, true, true);
     expect(prepareSupplementalStructuralEvidence(wideCtx)).toHaveLength(1);
+  });
+
+  it("preserves mid-line parenthetical numbers in both Gemini literal scanner and offline extraction", async () => {
+    const source = paper([
+      "Section A",
+      "Answer all questions.",
+      "1. Explain one (1) reason. [3 marks]",
+      "2. Give two (2) examples. [4 marks]",
+    ]);
+    const reader = { get: () => ({ document: source, originalFileKey: null }) };
+    const ctx = resolveStructuralContext([{ documentId: source.id }], reader);
+    const evidence = prepareStructuralEvidence(ctx);
+
+    const geminiLabels = readSignals(evidence.entries, "provider", true)
+      .filter((event) => event.kind === "label")
+      .map((event) => Number(event.text.match(/\d+/)?.[0]));
+    expect(geminiLabels).toEqual([1, 2]);
+
+    const localLabels = readSignals(evidence.entries, "local", false)
+      .filter((event) => event.kind === "label")
+      .map((event) => Number(event.text.match(/\d+/)?.[0]));
+    expect(localLabels).toEqual([1, 2]);
+
+    const candidate = await createExamBlueprintExtraction(reader)([{ documentId: source.id }]);
+    expect(candidate.sections).toHaveLength(1);
+    expect(candidate.sections[0]!.items.map(toMarkNode)).toEqual([300, 400]);
+  });
+
+  it("extracts scan-only PDFs through default offline extraction with blocking findings and rejects them when allowSupplementalEvidence is false", async () => {
+    const scanDoc = buildScannedPdfWithSectionTotal();
+    const reader = { get: () => ({ document: scanDoc, originalFileKey: null }) };
+    const extract = createExamBlueprintExtraction(reader);
+
+    const candidate = await extract([{ documentId: scanDoc.id }]);
+    expect(candidate.sections).toHaveLength(1);
+    expect(candidate.sections[0]!.items).toHaveLength(6);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: candidate.sections[0]!.id,
+      }),
+    );
+
+    await expect(
+      extract([{ documentId: scanDoc.id }], { allowSupplementalEvidence: false }),
+    ).rejects.toMatchObject({ code: "SOURCE_UNUSABLE" });
+  });
+
+  it("respects allowSupplementalEvidence: false on Word tables and targets Section B for Section B tables", async () => {
+    const wordDoc = buildSyntheticWordTableExam();
+    const wordReader = { get: () => ({ document: wordDoc, originalFileKey: null }) };
+    const blocked = await createExamBlueprintExtraction(wordReader)([{ documentId: wordDoc.id }], {
+      allowSupplementalEvidence: false,
+    });
+    expect(blocked.sections[0]?.items ?? []).toHaveLength(0);
+
+    const multiSectionDoc = extractNativeDocxDocument({
+      fileName: "synthetic-section-b-table.docx",
+      content: buildDocxArchive({
+        "[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`,
+        "_rels/.rels": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`,
+        "word/document.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Section A</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Answer all questions.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Q1. Explain virtual memory. [10 marks]</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Section B</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Answer all questions.</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Question</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Details</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Marks</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Q2</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Describe page replacement policies.</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>12</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>`,
+      }),
+    });
+
+    const multiReader = { get: () => ({ document: multiSectionDoc, originalFileKey: null }) };
+    const candidate = await createExamBlueprintExtraction(multiReader)([
+      { documentId: multiSectionDoc.id },
+    ]);
+    expect(candidate.sections).toHaveLength(2);
+    const [sectionA, sectionB] = candidate.sections;
+    const suppIssues = candidate.extractionIssues.filter((issue) =>
+      issue.message.includes("AI-recovered or complex table evidence"),
+    );
+    expect(suppIssues).toHaveLength(1);
+    expect(suppIssues[0]!.targetId).toBe(sectionB!.id);
+    expect(suppIssues[0]!.targetId).not.toBe(sectionA!.id);
+  });
+
+  it("attaches a blocking structural review finding for trailing unmarked numbered instructions that stays open after entering marks", async () => {
+    const source = paper([
+      "Section A",
+      "Answer all questions.",
+      "Section A required total: 20 marks",
+      "1. Define a binary search tree. [5 marks]",
+      "2. Explain tree rotations. [5 marks]",
+      "(3) Use black ink.",
+      "(4) Show your work.",
+    ]);
+    const reader = { get: () => ({ document: source, originalFileKey: null }) };
+    const candidate = await createExamBlueprintExtraction(reader)([{ documentId: source.id }]);
+
+    const structuralFindings = candidate.extractionIssues.filter(
+      (issue) =>
+        issue.severity === "blocking" &&
+        issue.resolution !== "enter-mark" &&
+        /unmarked numbered lines/i.test(issue.message),
+    );
+    expect(structuralFindings).toHaveLength(1);
+    expect(structuralFindings[0]!.resolution).toBeUndefined();
+
+    // Even after filling marks on all 4 leaves, the structural finding stays open (requires explicit review note)
+    const workingDraft = createWorkingDraftFromCandidate(candidate);
+    for (const item of workingDraft.sections[0]!.items) {
+      if (item.kind === "question" && item.rawMarks === "") {
+        item.rawMarks = "5";
+      }
+    }
+    const structuralFinding = structuralFindings[0]!;
+    const fingerprint = computeExamBlueprintFindingContextFingerprint(
+      workingDraft,
+      structuralFinding.targetId,
+    );
+    const reviewState = evaluateExamBlueprintFindingReview(
+      structuralFinding,
+      fingerprint,
+      undefined,
+      new Map(),
+    );
+    expect(reviewState).toBe("open");
+  });
+
+  it("honors DOCX w:start on lowerRoman lists and bounds oversized lvlText templates before allocation", () => {
+    const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+</Relationships>`;
+
+    const startDoc = extractNativeDocxDocument({
+      fileName: "synthetic-roman-start.docx",
+      content: buildDocxArchive({
+        "[Content_Types].xml": contentTypes,
+        "_rels/.rels": rootRels,
+        "word/_rels/document.xml.rels": docRels,
+        "word/numbering.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="4"/>
+      <w:numFmt w:val="lowerRoman"/>
+      <w:lvlText w:val="(%1)"/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="7"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>`,
+        "word/document.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Fourth item.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Fifth item.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Sixth item.</w:t></w:r></w:p>
+  </w:body>
+</w:document>`,
+      }),
+    });
+    expect(startDoc.segments.map((segment) => segment.text)).toEqual([
+      "(iv) Fourth item.",
+      "(v) Fifth item.",
+      "(vi) Sixth item.",
+    ]);
+
+    // Oversized lvlText template (>32 chars) is bounded so it never expands into huge prefixes
+    const hugeLvlText = `${"X".repeat(2_000)}(%1)`;
+    const boundedDoc = extractNativeDocxDocument({
+      fileName: "synthetic-oversized-lvltext.docx",
+      content: buildDocxArchive({
+        "[Content_Types].xml": contentTypes,
+        "_rels/.rels": rootRels,
+        "word/_rels/document.xml.rels": docRels,
+        "word/numbering.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="2">
+    <w:lvl w:ilvl="0">
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="${hugeLvlText}"/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="8"><w:abstractNumId w:val="2"/></w:num>
+</w:numbering>`,
+        "word/document.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="8"/></w:numPr></w:pPr><w:r><w:t>Bounded item.</w:t></w:r></w:p>
+  </w:body>
+</w:document>`,
+      }),
+    });
+    expect(boundedDoc.segments[0]!.text).toBe("1. Bounded item.");
+    expect(boundedDoc.segments[0]!.text.length).toBeLessThan(64);
+
+    // Table character limit fails fast incrementally while building cells
+    const bigTableRows = Array.from(
+      { length: 20 },
+      (_, i) =>
+        `<w:tr><w:tc><w:p><w:r><w:t>Row ${i}: ${"A".repeat(40)}</w:t></w:r></w:p></w:tc></w:tr>`,
+    ).join("");
+    expect(() =>
+      extractNativeDocxDocument(
+        {
+          fileName: "synthetic-over-limit-table.docx",
+          content: buildDocxArchive({
+            "[Content_Types].xml": contentTypes,
+            "_rels/.rels": rootRels,
+            "word/document.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:tbl>${bigTableRows}</w:tbl></w:body>
+</w:document>`,
+          }),
+        },
+        { limits: { maxExtractedCharacters: 200 } },
+      ),
+    ).toThrow(OoxmlSecurityError);
   });
 });

@@ -1,5 +1,6 @@
 import {
   formatMarkUnits,
+  parseMarkUnits,
   type ExamBlueprintCandidate,
   type ExamBlueprintCandidateItem,
   type StatedMarkTotal,
@@ -16,7 +17,21 @@ import {
   type WorkingDraftEvaluation,
 } from "./blueprint-draft";
 
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
 export type MarkFillKind = "calculated" | "suggested";
+
+export interface ChooseQuestionConstraint {
+  readonly itemId: string;
+  readonly label: string;
+  readonly existingAssignedHundredths: number;
+  readonly leafIds: readonly string[];
+}
+
+export interface ChooseSectionConstraint {
+  readonly perQuestionHundredths: number;
+  readonly questions: readonly ChooseQuestionConstraint[];
+}
 
 export interface MarkFillAllocation {
   readonly leafId: string;
@@ -36,6 +51,28 @@ export interface MarkFillPlan {
   readonly remainingHundredths: number;
   readonly explanation: string;
   readonly allocations: readonly MarkFillAllocation[];
+  readonly chooseConstraint?: ChooseSectionConstraint;
+}
+
+export interface SuggestedSplitEntryState {
+  readonly alloc: MarkFillAllocation;
+  readonly key: string;
+  readonly rawMarks: string;
+  readonly parsedUnits: number | null;
+}
+
+export interface SuggestedSplitEvaluation {
+  readonly entries: readonly SuggestedSplitEntryState[];
+  readonly allValid: boolean;
+  readonly overflowsSafeInteger: boolean;
+  readonly currentSumHundredths: number | null;
+  readonly targetSumHundredths: number;
+  readonly matchesTarget: boolean;
+  readonly chooseRuleError: string | null;
+  readonly canApply: boolean;
+  readonly summaryPreview: string;
+  readonly statusMessage: string;
+  readonly statusTone: "normal" | "warn";
 }
 
 export interface MarkFillSummary {
@@ -221,6 +258,11 @@ interface LeafGroupStats {
   readonly missing: readonly LeafEntry[];
   readonly assignedHundredths: number;
   readonly invalidCount: number;
+  readonly overflow: boolean;
+}
+
+interface ScopedGroupStats extends LeafGroupStats {
+  readonly conflict: boolean;
 }
 
 function inspectLeaves(
@@ -228,7 +270,7 @@ function inspectLeaves(
   evaluation: WorkingDraftEvaluation,
 ): LeafGroupStats {
   const missing: LeafEntry[] = [];
-  let assignedHundredths = 0;
+  let assignedTotal = 0n;
   let invalidCount = 0;
   for (const leaf of leaves) {
     const state = evaluation.leafMarkStates.get(normalizeId(leaf.leafId));
@@ -237,10 +279,143 @@ function inspectLeaves(
     } else if (state.kind === "invalid") {
       invalidCount += 1;
     } else {
-      assignedHundredths += state.units;
+      assignedTotal += BigInt(state.units);
     }
   }
-  return { missing, assignedHundredths, invalidCount };
+  const overflow = assignedTotal > MAX_SAFE_INTEGER_BIGINT;
+  return {
+    missing,
+    assignedHundredths: overflow ? 0 : Number(assignedTotal),
+    invalidCount,
+    overflow,
+  };
+}
+
+function inspectScopedNodes(
+  nodes: readonly (DraftItem | DraftSubItem)[],
+  sectionId: string,
+  totalsByOwner: ReadonlyMap<string, readonly StatedMarkTotal[]>,
+  evaluation: WorkingDraftEvaluation,
+): ScopedGroupStats {
+  const missing: LeafEntry[] = [];
+  let assignedTotal = 0n;
+  let invalidCount = 0;
+  let conflict = false;
+  let overflow = false;
+
+  for (const node of nodes) {
+    if (node.kind === "question") {
+      const state = evaluation.leafMarkStates.get(normalizeId(node.id));
+      if (!state || state.kind === "missing") {
+        missing.push({ leafId: node.id, sectionId });
+      } else if (state.kind === "invalid") {
+        invalidCount += 1;
+      } else {
+        assignedTotal += BigInt(state.units);
+      }
+      continue;
+    }
+
+    const ownTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(node.id)));
+    const rawStats = inspectLeaves(collectNodeLeaves(node, sectionId), evaluation);
+    if (rawStats.invalidCount > 0) {
+      invalidCount += rawStats.invalidCount;
+      continue;
+    }
+    if (rawStats.overflow) {
+      overflow = true;
+      continue;
+    }
+
+    if (ownTotal !== undefined) {
+      if (rawStats.missing.length === 0) {
+        assignedTotal += BigInt(rawStats.assignedHundredths);
+      } else if (rawStats.assignedHundredths >= ownTotal) {
+        conflict = true;
+      } else {
+        assignedTotal += BigInt(ownTotal);
+      }
+      continue;
+    }
+
+    const childStats = inspectScopedNodes(node.children, sectionId, totalsByOwner, evaluation);
+    missing.push(...childStats.missing);
+    invalidCount += childStats.invalidCount;
+    conflict ||= childStats.conflict;
+    overflow ||= childStats.overflow;
+    if (!childStats.overflow) {
+      assignedTotal += BigInt(childStats.assignedHundredths);
+    }
+  }
+
+  if (assignedTotal > MAX_SAFE_INTEGER_BIGINT) {
+    overflow = true;
+  }
+
+  return {
+    missing,
+    assignedHundredths: overflow ? 0 : Number(assignedTotal),
+    invalidCount,
+    conflict,
+    overflow,
+  };
+}
+
+function inspectScopedSections(
+  sections: readonly DraftSection[],
+  totalsByOwner: ReadonlyMap<string, readonly StatedMarkTotal[]>,
+  evaluation: WorkingDraftEvaluation,
+): ScopedGroupStats {
+  const missing: LeafEntry[] = [];
+  let assignedTotal = 0n;
+  let invalidCount = 0;
+  let conflict = false;
+  let overflow = false;
+
+  for (const section of sections) {
+    const secTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(section.id)));
+    const rawStats = inspectLeaves(collectSectionLeaves(section), evaluation);
+    if (rawStats.invalidCount > 0) {
+      invalidCount += rawStats.invalidCount;
+      continue;
+    }
+    if (rawStats.overflow) {
+      overflow = true;
+      continue;
+    }
+
+    if (secTotal !== undefined) {
+      if (rawStats.missing.length === 0) {
+        assignedTotal += BigInt(rawStats.assignedHundredths);
+      } else if (rawStats.assignedHundredths >= secTotal) {
+        conflict = true;
+      } else {
+        assignedTotal += BigInt(secTotal);
+      }
+      continue;
+    }
+
+    const childStats = inspectScopedNodes(section.items, section.id, totalsByOwner, evaluation);
+    missing.push(...childStats.missing);
+    invalidCount += childStats.invalidCount;
+    conflict ||= childStats.conflict;
+    overflow ||= childStats.overflow;
+    if (!childStats.overflow) {
+      assignedTotal += BigInt(childStats.assignedHundredths);
+    }
+  }
+
+  if (assignedTotal > MAX_SAFE_INTEGER_BIGINT) {
+    overflow = true;
+  }
+
+  return {
+    missing,
+    assignedHundredths: overflow ? 0 : Number(assignedTotal),
+    invalidCount,
+    conflict,
+    overflow,
+  };
 }
 
 function buildLinearFillPlan(params: {
@@ -248,7 +423,7 @@ function buildLinearFillPlan(params: {
   readonly ownerKind: MarkFillPlan["ownerKind"];
   readonly ownerLabel: string;
   readonly printedTotalHundredths: number;
-  readonly leaves: readonly LeafEntry[];
+  readonly stats: ScopedGroupStats;
   readonly evaluation: WorkingDraftEvaluation;
   readonly coveredLeafIds: ReadonlySet<string>;
 }): MarkFillPlan | undefined {
@@ -257,12 +432,13 @@ function buildLinearFillPlan(params: {
     ownerKind,
     ownerLabel,
     printedTotalHundredths,
-    leaves,
+    stats,
     evaluation,
     coveredLeafIds,
   } = params;
-  const stats = inspectLeaves(leaves, evaluation);
-  if (stats.invalidCount > 0 || stats.missing.length === 0) return undefined;
+  if (stats.invalidCount > 0 || stats.conflict || stats.overflow || stats.missing.length === 0) {
+    return undefined;
+  }
 
   // Avoid duplicating a wider suggestion when tighter printed totals already cover every missing leaf.
   if (stats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))) {
@@ -319,36 +495,77 @@ function buildChooseSectionFillPlan(params: {
   readonly sectionLabel: string;
   readonly requiredCount: number;
   readonly totals: readonly StatedMarkTotal[] | undefined;
+  readonly totalsByOwner: ReadonlyMap<string, readonly StatedMarkTotal[]>;
   readonly evaluation: WorkingDraftEvaluation;
   readonly coveredLeafIds: ReadonlySet<string>;
 }): MarkFillPlan | undefined {
-  const { section, sectionLabel, requiredCount, totals, evaluation, coveredLeafIds } = params;
+  const {
+    section,
+    sectionLabel,
+    requiredCount,
+    totals,
+    totalsByOwner,
+    evaluation,
+    coveredLeafIds,
+  } = params;
   const target = readChooseSectionTarget(totals, requiredCount, section.items.length);
   if (!target) return undefined;
 
   const sectionLeaves = collectSectionLeaves(section);
   const sectionStats = inspectLeaves(sectionLeaves, evaluation);
-  if (sectionStats.invalidCount > 0 || sectionStats.missing.length === 0) return undefined;
+  if (sectionStats.invalidCount > 0 || sectionStats.overflow || sectionStats.missing.length === 0) {
+    return undefined;
+  }
   if (sectionStats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))) {
     return undefined;
   }
 
   const allocations: MarkFillAllocation[] = [];
-  for (const item of section.items) {
-    const itemLeaves = collectNodeLeaves(item, section.id);
-    const itemStats = inspectLeaves(itemLeaves, evaluation);
-    if (itemStats.invalidCount > 0) return undefined;
+  const chooseQuestions: ChooseQuestionConstraint[] = [];
+  let singleAllocationItemAssignedHundredths = 0;
 
-    if (itemStats.missing.length === 0) {
+  for (const item of section.items) {
+    const rawStats = inspectLeaves(collectNodeLeaves(item, section.id), evaluation);
+    if (rawStats.invalidCount > 0 || rawStats.overflow) return undefined;
+
+    if (rawStats.missing.length === 0) {
       // Do not propose marks if an already-complete item disagrees with the equal per-question mark.
-      if (itemStats.assignedHundredths !== target.perItemHundredths) return undefined;
+      if (rawStats.assignedHundredths !== target.perItemHundredths) return undefined;
       continue;
     }
+
+    if (item.kind === "group") {
+      const ownTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(item.id)));
+      if (ownTotal !== undefined) {
+        if (ownTotal !== target.perItemHundredths) return undefined;
+        if (rawStats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))) {
+          continue;
+        }
+      }
+    }
+
+    const itemStats: ScopedGroupStats =
+      item.kind === "group"
+        ? inspectScopedNodes(item.children, section.id, totalsByOwner, evaluation)
+        : { ...rawStats, conflict: false };
+    if (itemStats.invalidCount > 0 || itemStats.conflict || itemStats.overflow) return undefined;
+    if (itemStats.missing.length === 0) continue;
 
     const itemRemaining = target.perItemHundredths - itemStats.assignedHundredths;
     if (itemRemaining <= 0) return undefined;
     const split = splitMarkUnits(itemRemaining, itemStats.missing.length);
     if (!split) return undefined;
+
+    if (itemStats.missing.length === 1) {
+      singleAllocationItemAssignedHundredths = itemStats.assignedHundredths;
+    }
+
+    chooseQuestions.push({
+      itemId: item.id,
+      label: evaluation.labelsById.get(normalizeId(item.id))?.shortLabel ?? "Question",
+      existingAssignedHundredths: itemStats.assignedHundredths,
+      leafIds: itemStats.missing.map((leaf) => normalizeId(leaf.leafId)),
+    });
 
     for (let i = 0; i < itemStats.missing.length; i += 1) {
       const leaf = itemStats.missing[i]!;
@@ -365,6 +582,13 @@ function buildChooseSectionFillPlan(params: {
 
   if (allocations.length === 0) return undefined;
 
+  let remainingBigInt = 0n;
+  for (const alloc of allocations) {
+    remainingBigInt += BigInt(alloc.marksHundredths);
+  }
+  if (remainingBigInt > MAX_SAFE_INTEGER_BIGINT) return undefined;
+  const remainingHundredths = Number(remainingBigInt);
+
   const kind: MarkFillKind =
     allocations.length === 1 && target.basis !== "unknown" ? "calculated" : "suggested";
   const printedText = formatMarkUnits(target.printedTotalHundredths);
@@ -373,11 +597,14 @@ function buildChooseSectionFillPlan(params: {
     target.basis === "offered"
       ? `${target.divisor} offered questions`
       : `${target.divisor} required questions`;
+  const basisShort =
+    target.basis === "offered" ? `${target.divisor} offered` : `${target.divisor} required`;
 
-  const remainingHundredths = allocations.reduce((sum, item) => sum + item.marksHundredths, 0);
   const explanation =
     kind === "calculated"
-      ? `Calculated: ${allocations[0]!.formattedMarks} marks (printed section total ${printedText} ÷ ${basisQualifier})`
+      ? singleAllocationItemAssignedHundredths > 0
+        ? `Calculated: ${allocations[0]!.formattedMarks} marks (${perItemText} per question from printed section total ${printedText} ÷ ${basisShort} − ${formatMarkUnits(singleAllocationItemAssignedHundredths)} assigned)`
+        : `Calculated: ${allocations[0]!.formattedMarks} marks (printed section total ${printedText} ÷ ${basisQualifier})`
       : `Suggested split (not printed): ${perItemText} marks per question (printed section total ${printedText} ÷ ${basisQualifier})`;
 
   return {
@@ -390,6 +617,116 @@ function buildChooseSectionFillPlan(params: {
     remainingHundredths,
     explanation,
     allocations,
+    chooseConstraint: {
+      perQuestionHundredths: target.perItemHundredths,
+      questions: chooseQuestions,
+    },
+  };
+}
+
+/**
+ * Evaluates current inline edits inside a suggested mark-split panel without throwing on
+ * aggregate safe-integer overflow, enforcing equal per-question marks on choose-N sections,
+ * and computing the collapsed preview from the current edited values.
+ */
+export function evaluateSuggestedSplitEdits(
+  plan: MarkFillPlan,
+  overrides: Readonly<Record<string, string>>,
+): SuggestedSplitEvaluation {
+  const entries: SuggestedSplitEntryState[] = plan.allocations.map((alloc) => {
+    const key = normalizeId(alloc.leafId);
+    const rawMarks = overrides[key] ?? alloc.formattedMarks;
+    const parsedUnits = parseMarkUnits(rawMarks.trim());
+    return { alloc, key, rawMarks, parsedUnits };
+  });
+
+  const allValid = entries.every((entry) => entry.parsedUnits !== null);
+  let sumBigInt = 0n;
+  let overflowsSafeInteger = false;
+  if (allValid) {
+    for (const entry of entries) {
+      sumBigInt += BigInt(entry.parsedUnits!);
+    }
+    if (sumBigInt > MAX_SAFE_INTEGER_BIGINT) {
+      overflowsSafeInteger = true;
+    }
+  }
+
+  const currentSumHundredths = allValid && !overflowsSafeInteger ? Number(sumBigInt) : null;
+  const targetSumHundredths = plan.remainingHundredths;
+  const matchesTarget = currentSumHundredths === targetSumHundredths;
+
+  let chooseRuleError: string | null = null;
+  if (allValid && !overflowsSafeInteger && plan.chooseConstraint) {
+    const parsedByKey = new Map(entries.map((entry) => [entry.key, entry.parsedUnits!]));
+    const perQuestionBigInt = BigInt(plan.chooseConstraint.perQuestionHundredths);
+    const mismatched: string[] = [];
+
+    for (const question of plan.chooseConstraint.questions) {
+      let questionTotal = BigInt(question.existingAssignedHundredths);
+      for (const leafKey of question.leafIds) {
+        questionTotal += BigInt(parsedByKey.get(leafKey) ?? 0);
+      }
+      if (questionTotal > MAX_SAFE_INTEGER_BIGINT) {
+        overflowsSafeInteger = true;
+        break;
+      }
+      if (questionTotal !== perQuestionBigInt) {
+        mismatched.push(`${question.label}: ${formatMarkUnits(Number(questionTotal))}`);
+      }
+    }
+
+    if (!overflowsSafeInteger && mismatched.length > 0) {
+      const perQuestionText = formatMarkUnits(plan.chooseConstraint.perQuestionHundredths);
+      chooseRuleError = `Each optional question must total ${perQuestionText} marks (${mismatched.join(", ")}).`;
+    }
+  }
+
+  const displayValues = entries.map((entry) =>
+    entry.parsedUnits !== null ? formatMarkUnits(entry.parsedUnits) : entry.rawMarks.trim() || "—",
+  );
+  const uniqueDisplayValues = new Set(displayValues);
+  const summaryPreview =
+    allValid && uniqueDisplayValues.size === 1
+      ? `${displayValues[0]!} marks each across ${entries.length} parts`
+      : entries
+          .slice(0, 6)
+          .map((entry, idx) => `${entry.alloc.label}: ${displayValues[idx]!}`)
+          .join(" · ") + (entries.length > 6 ? ` · +${entries.length - 6} more` : "");
+
+  const canApply = allValid && !overflowsSafeInteger && chooseRuleError === null && matchesTarget;
+
+  let statusMessage: string;
+  let statusTone: "normal" | "warn";
+  if (!allValid) {
+    statusMessage = "Enter a positive mark for every part before applying.";
+    statusTone = "warn";
+  } else if (overflowsSafeInteger) {
+    statusMessage = `Split total exceeds the maximum supported value (${formatMarkUnits(Number(MAX_SAFE_INTEGER_BIGINT))} marks).`;
+    statusTone = "warn";
+  } else if (chooseRuleError !== null) {
+    statusMessage = chooseRuleError;
+    statusTone = "warn";
+  } else if (!matchesTarget) {
+    statusMessage = `Split total: ${formatMarkUnits(currentSumHundredths!)} marks (target ${formatMarkUnits(targetSumHundredths)} marks)`;
+    statusTone = "warn";
+  } else {
+    statusMessage = `Split total: ${formatMarkUnits(currentSumHundredths!)} of ${formatMarkUnits(targetSumHundredths)} marks`;
+    statusTone = "normal";
+  }
+
+  return {
+    entries,
+    allValid,
+    overflowsSafeInteger,
+    currentSumHundredths: overflowsSafeInteger ? null : currentSumHundredths,
+    targetSumHundredths,
+    matchesTarget: !overflowsSafeInteger && matchesTarget,
+    chooseRuleError: overflowsSafeInteger ? null : chooseRuleError,
+    canApply,
+    summaryPreview,
+    statusMessage,
+    statusTone,
   };
 }
 
@@ -445,7 +782,7 @@ export function computeMarkFillPlans(
               ownerKind: "subgroup",
               ownerLabel: labelFor(child.id, "Subgroup"),
               printedTotalHundredths: subTotal,
-              leaves: collectNodeLeaves(child, section.id),
+              stats: inspectScopedNodes(child.children, section.id, totalsByOwner, evaluation),
               evaluation,
               coveredLeafIds,
             }),
@@ -461,7 +798,7 @@ export function computeMarkFillPlans(
             ownerKind: "group",
             ownerLabel: labelFor(item.id, "Question"),
             printedTotalHundredths: groupTotal,
-            leaves: collectNodeLeaves(item, section.id),
+            stats: inspectScopedNodes(item.children, section.id, totalsByOwner, evaluation),
             evaluation,
             coveredLeafIds,
           }),
@@ -482,7 +819,7 @@ export function computeMarkFillPlans(
               ownerKind: "section",
               ownerLabel: labelFor(section.id, "Section"),
               printedTotalHundredths: secTotal,
-              leaves: collectSectionLeaves(section),
+              stats: inspectScopedNodes(section.items, section.id, totalsByOwner, evaluation),
               evaluation,
               coveredLeafIds,
             }),
@@ -495,6 +832,7 @@ export function computeMarkFillPlans(
             sectionLabel: labelFor(section.id, "Section"),
             requiredCount: secPolicy.requiredCount,
             totals: secTotals,
+            totalsByOwner,
             evaluation,
             coveredLeafIds,
           }),
@@ -513,14 +851,13 @@ export function computeMarkFillPlans(
       return policy?.status === "valid" && policy.mode === "all";
     });
   if (paperTotal !== undefined && allSectionsCompulsory) {
-    const allLeaves = draft.sections.flatMap(collectSectionLeaves);
     registerPlan(
       buildLinearFillPlan({
         ownerId: draft.id,
         ownerKind: "paper",
         ownerLabel: labelFor(draft.id, "Paper"),
         printedTotalHundredths: paperTotal,
-        leaves: allLeaves,
+        stats: inspectScopedSections(draft.sections, totalsByOwner, evaluation),
         evaluation,
         coveredLeafIds,
       }),

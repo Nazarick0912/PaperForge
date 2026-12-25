@@ -1028,4 +1028,89 @@ describe("Exam structure review editor", () => {
     expect(screen.getByLabelText("Section A · Q15 marks")).toHaveValue("4");
     expect(screen.queryByRole("group", { name: "Suggested mark split for Section A" })).toBeNull();
   });
+
+  it("keeps edited preview, mismatch warning, and disabled Apply all when collapsing an edited split", () => {
+    const sourceId = uid();
+    const items = Array.from({ length: 15 }, () => ({ id: uid(), kind: "question" as const }));
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Collapsed Edit Warning Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          statedTotals: [{ basis: "required", marksHundredths: 6000 }],
+          items,
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Section A" });
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Adjust parts" }));
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
+      target: { value: "14" },
+    });
+
+    // Collapse edited panel: must show edited summary + mismatch warning and keep Apply all disabled
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Hide parts" }));
+    expect(within(splitPanel).queryByText("4 marks each across 15 parts")).toBeNull();
+    expect(within(splitPanel).getByText(/Q1: 14 · Q2: 4/)).toBeVisible();
+    expect(within(splitPanel).getByText("Split total: 70 marks (target 60 marks)")).toBeVisible();
+    expect(within(splitPanel).getByRole("button", { name: "Apply all (15 parts)" })).toBeDisabled();
+  });
+
+  it("blocks unequal choose-N edits and handles aggregate safe-integer overflow without throwing", () => {
+    const sourceId = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "Synthetic Choose-2-of-3 Validation Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "choose", requiredCount: 2 },
+          statedTotals: [{ basis: "required", marksHundredths: 2000 }],
+          items: [
+            { id: uid(), kind: "question" },
+            { id: uid(), kind: "question" },
+            { id: uid(), kind: "question" },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    renderReview(detail);
+
+    const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Section A" });
+    const applyBtn = within(splitPanel).getByRole("button", { name: "Apply all (3 parts)" });
+    expect(applyBtn).toBeEnabled();
+
+    // Edit to 9, 11, 10 (same sum 30, but unequal per-question totals!)
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
+      target: { value: "9" },
+    });
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q2"), {
+      target: { value: "11" },
+    });
+    expect(
+      within(splitPanel).getByText(/Each optional question must total 10 marks/),
+    ).toBeVisible();
+    expect(applyBtn).toBeDisabled();
+
+    // Entering MAX_SAFE_INTEGER hundredths beside positive marks must render safely without RangeError
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
+      target: { value: "90071992547409.91" },
+    });
+    expect(
+      within(splitPanel).getByText(/Split total exceeds the maximum supported value/i),
+    ).toBeVisible();
+    expect(applyBtn).toBeDisabled();
+  });
 });

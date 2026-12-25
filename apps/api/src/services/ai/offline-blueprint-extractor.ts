@@ -23,6 +23,7 @@ import {
   type BlueprintValidationTrustContext,
   type MandatorySupplementalDependency,
 } from "./blueprint-validation.js";
+import { getActiveBlueprintExtractionSupplementalOverride } from "./gemini-blueprint.js";
 import type { ExamBlueprintExtractor } from "./index.js";
 import { checkGenerationCancellation } from "./operation.js";
 import {
@@ -47,6 +48,12 @@ type Section = Omit<ExamBlueprintCandidateSection, "items"> & {
   policyConflict?: boolean;
 };
 const romans = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
+
+const offlineExtractors = new WeakSet<ExamBlueprintExtractor>();
+
+export function isOfflineBlueprintExtractor(extractor: ExamBlueprintExtractor): boolean {
+  return offlineExtractors.has(extractor);
+}
 
 // The public candidate has no printed question identifiers. Keep the interpreter's
 // associations private to the issued context and the exact section trees it produced.
@@ -205,9 +212,17 @@ function interpret(
   let registerSegment: string | undefined;
   const sections: Section[] = [];
   const issues: ExamBlueprintExtractionIssue[] = [];
+  const sectionsBySegmentId = new Map<string, Set<string>>();
+  const trailingInferredSections = new Set<string>();
   let current: Section | undefined;
   let stack: Node[] = [];
   let previousNumber = 0;
+  const recordSegmentSection = (segmentId: string, sectionId: string) => {
+    const key = segmentId.toLowerCase();
+    const existing = sectionsBySegmentId.get(key);
+    if (existing) existing.add(sectionId);
+    else sectionsBySegmentId.set(key, new Set([sectionId]));
+  };
   const problem = (
     event: Signal,
     message: string,
@@ -352,6 +367,15 @@ function interpret(
       const forwardGap = level === 0 && siblings.length > 0 && Number(key) > previousNumber + 1;
       if (key !== expected && !restart && !forwardGap) {
         problem(event, "Question numbering is incomplete or out of sequence.", node.id);
+      }
+      if (level === 0 && event.trailingInferred && !trailingInferredSections.has(part.id)) {
+        trailingInferredSections.add(part.id);
+        problem(
+          event,
+          "Unmarked numbered lines at the end of this section were treated as questions. Confirm they are real questions rather than instructions or notes.",
+          part.id,
+          "UNREADABLE_STRUCTURE",
+        );
       }
       if (level === 0) previousNumber = Number(key);
       siblings.push(node);
@@ -510,6 +534,9 @@ function interpret(
         // Source observations own all explicitly scoped totals.
         break;
     }
+    if (event.kind !== "gap" && current) {
+      recordSegmentSection(event.segmentId, current.id);
+    }
   }
   applyRegisters();
 
@@ -559,18 +586,22 @@ function interpret(
   for (const part of sections)
     for (const node of part.nodes)
       if (node.children.length) labels.set(node.id, Number(node.label));
-  return { candidate: candidate.data, labels };
+  return { candidate: candidate.data, labels, sectionsBySegmentId };
 }
 
 export function createOfflineBlueprintExtractor(
   allocateId: () => string = randomUUID,
 ): ExamBlueprintExtractor {
-  return {
+  const extractor: ExamBlueprintExtractor = {
     async extractBlueprintCandidate(input, options) {
       const signal = options?.signal;
       checkGenerationCancellation(signal);
       const evidence = prepareStructuralEvidence(input?.structuralSources);
-      const allSupplemental = prepareSupplementalStructuralEvidence(input?.structuralSources);
+      const allowSupplemental =
+        getActiveBlueprintExtractionSupplementalOverride(input?.structuralSources) !== false;
+      const allSupplemental = allowSupplemental
+        ? prepareSupplementalStructuralEvidence(input?.structuralSources)
+        : [];
       const usableSupplemental = allSupplemental.filter(
         (entry) =>
           (entry.kind === "structured-table" &&
@@ -609,7 +640,7 @@ export function createOfflineBlueprintExtractor(
         }
       }
 
-      const { candidate, labels } = interpret(
+      const { candidate, labels, sectionsBySegmentId } = interpret(
         workingEvidence,
         allocateId,
         signal,
@@ -618,10 +649,35 @@ export function createOfflineBlueprintExtractor(
       checkGenerationCancellation(signal);
 
       if (supplementalEntries && workingEvidence !== evidence) {
-        mandatorySupplementalDependencies = usableSupplemental.map((supp) => ({
-          targetId: candidate.sections[0]?.id ?? candidate.id,
-          segmentId: supp.segmentId,
-        }));
+        const resolvePrecedingSectionId = (position: number): string | undefined => {
+          for (let i = workingEvidence.entries.length - 1; i >= 0; i -= 1) {
+            const entry = workingEvidence.entries[i]!;
+            if (entry.position >= position) continue;
+            const touched = sectionsBySegmentId.get(entry.segment.id.toLowerCase());
+            if (touched && touched.size > 0) {
+              return [...touched].at(-1);
+            }
+          }
+          return undefined;
+        };
+
+        mandatorySupplementalDependencies = [];
+        for (const supp of usableSupplemental) {
+          const touched = sectionsBySegmentId.get(supp.segmentId.toLowerCase());
+          if (touched && touched.size > 0) {
+            for (const sectionId of touched) {
+              mandatorySupplementalDependencies.push({
+                targetId: sectionId,
+                segmentId: supp.segmentId,
+              });
+            }
+          } else {
+            mandatorySupplementalDependencies.push({
+              targetId: resolvePrecedingSectionId(supp.position) ?? candidate.id,
+              segmentId: supp.segmentId,
+            });
+          }
+        }
       }
 
       const observations =
@@ -644,4 +700,6 @@ export function createOfflineBlueprintExtractor(
       return result;
     },
   };
+  offlineExtractors.add(extractor);
+  return extractor;
 }

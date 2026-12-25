@@ -24,6 +24,8 @@ export interface Signal {
   page?: number;
   /** A question number accepted from its neighbours because its own line prints no mark. */
   inferred?: boolean;
+  /** A question number inferred from a trailing unmarked numbered run with no following marked label. */
+  trailingInferred?: boolean;
 }
 
 // Match structural tokens, never free-form question prose. Order matters: consume
@@ -103,7 +105,7 @@ export function readAnsweringRule(text: string): AnsweringRule | undefined {
 const section = /\b(?:section|part)\s+(?:[a-z]|\d+|[ivx]+)\b/;
 const explicit = /\b(?:question|q)\s*\.?\s*\d{1,6}\b(?:\s*\([a-z]{1,5}\))*/;
 const numbered = /(?:^|(?<=\s))\d{1,6}(?:[.)](?=\s|$)|(?:\s*\([a-z]{1,5}\))+)/;
-const parenNumber = /(?:^|(?<=\s))\(\d{1,6}\)(?=\s|$)/;
+const parenNumber = /^\(\d{1,6}\)(?=\s|$)/;
 const subpart = /(?:^|(?<=\s))(?:\([a-z]{1,5}\))+/;
 const allocation =
   /(?:\[\s*(?:[+-]?\d+(?:\.\d+)?|[^\s\]]{1,32}\s+marks?)\s*\]|\(\s*[^\s()]{1,32}\s+marks?\s*\)|(?<![\w.])[+-]?\d+(?:\.\d+)?\s+marks?\b)/i;
@@ -298,9 +300,7 @@ function* scan(
         !/\([a-z]+\)/i.test(token) &&
         !fraction &&
         !allocation.test(
-          suffix
-            .split(/\s+(?:q(?:uestion)?\s*\d|\d+[.)]\s|\(\d+\)\s)/i, 1)[0]!
-            .replace(/\w\[\d+\]/g, ""),
+          suffix.split(/\s+(?:q(?:uestion)?\s*\d|\d+[.)]\s)/i, 1)[0]!.replace(/\w\[\d+\]/g, ""),
         )
       ) {
         if (!prefix) yield { ...event, kind: "uncertainNumber" };
@@ -506,6 +506,7 @@ function confirmNumberedQuestions(events: Signal[], hasHeadings: boolean) {
     for (const line of run) {
       line.kind = "label";
       line.inferred = true;
+      if (trailingSectionRun) line.trailingInferred = true;
     }
     last = previous;
     sectionStart = false;

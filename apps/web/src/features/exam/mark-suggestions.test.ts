@@ -5,7 +5,12 @@ import {
   type ExamBlueprintCandidate,
 } from "@paperforge/shared";
 import { evaluateWorkingDraft, normalizeId } from "./blueprint-draft";
-import { applyDraftLeafMarks, computeMarkFillPlans, splitMarkUnits } from "./mark-suggestions";
+import {
+  applyDraftLeafMarks,
+  computeMarkFillPlans,
+  evaluateSuggestedSplitEdits,
+  splitMarkUnits,
+} from "./mark-suggestions";
 
 const uid = () => crypto.randomUUID();
 
@@ -272,5 +277,136 @@ describe("computeMarkFillPlans", () => {
     const summary = computeMarkFillPlans(draft, candidate, evaluation);
     expect(summary.plansByOwnerId.has(normalizeId(groupId))).toBe(true);
     expect(summary.plansByOwnerId.has(normalizeId(sectionId))).toBe(false);
+  });
+
+  it("respects child group printed totals inside a wider compulsory section without proposing contradictory marks", () => {
+    const sectionId = uid();
+    const groupId = uid();
+    const q1aId = uid();
+    const q1bId = uid();
+    const q2Id = uid();
+    const { candidate, draft, evaluation } = buildFixture({
+      id: uid(),
+      title: "Synthetic Scoped Section Total Exam",
+      structuralSourceReferences: [{ documentId: uid() }],
+      sections: [
+        {
+          id: sectionId,
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          statedTotals: [{ basis: "required", marksHundredths: 2000 }],
+          items: [
+            {
+              id: groupId,
+              kind: "group",
+              statedTotals: [{ basis: "required", marksHundredths: 800 }],
+              children: [
+                { id: q1aId, kind: "question" },
+                { id: q1bId, kind: "question" },
+              ],
+            },
+            { id: q2Id, kind: "question" },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    const summary = computeMarkFillPlans(draft, candidate, evaluation);
+    const groupPlan = summary.plansByOwnerId.get(normalizeId(groupId));
+    expect(groupPlan?.kind).toBe("suggested");
+    expect(groupPlan?.allocations.map((a) => a.marksHundredths)).toEqual([400, 400]);
+
+    const sectionPlan = summary.plansByOwnerId.get(normalizeId(sectionId));
+    expect(sectionPlan).toMatchObject({
+      kind: "calculated",
+      printedTotalHundredths: 2000,
+      assignedHundredths: 800,
+      remainingHundredths: 1200,
+      explanation: "Calculated: 12 marks (printed total 20 − 8 assigned)",
+      allocations: [{ leafId: q2Id, marksHundredths: 1200, formattedMarks: "12" }],
+    });
+    expect(summary.calculatedByLeafId.get(normalizeId(q2Id))?.allocation.formattedMarks).toBe("12");
+  });
+
+  it("includes sibling subtraction in grouped choose-N calculated explanation and validates choose-N edits + overflow safely", () => {
+    const sectionId = uid();
+    const missingPartId = uid();
+    const { candidate, draft, evaluation } = buildFixture({
+      id: uid(),
+      title: "Synthetic Grouped Choose-N Exam",
+      structuralSourceReferences: [{ documentId: uid() }],
+      sections: [
+        {
+          id: sectionId,
+          title: "Section B",
+          answeringPolicy: { mode: "choose", requiredCount: 2 },
+          statedTotals: [{ basis: "required", marksHundredths: 2000 }],
+          items: [
+            {
+              id: uid(),
+              kind: "group",
+              children: [
+                { id: uid(), kind: "question", marksHundredths: 400 },
+                { id: missingPartId, kind: "question" },
+              ],
+            },
+            { id: uid(), kind: "question", marksHundredths: 1000 },
+            { id: uid(), kind: "question", marksHundredths: 1000 },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    const summary = computeMarkFillPlans(draft, candidate, evaluation);
+    const plan = summary.plansByOwnerId.get(normalizeId(sectionId));
+    expect(plan).toMatchObject({
+      kind: "calculated",
+      explanation:
+        "Calculated: 6 marks (10 per question from printed section total 20 ÷ 2 required − 4 assigned)",
+      allocations: [{ leafId: missingPartId, marksHundredths: 600, formattedMarks: "6" }],
+    });
+
+    // Choose-2-of-3 suggested plan rejects unequal question totals (9, 11, 10) and safe-integer overflow
+    const qIds = [uid(), uid(), uid()];
+    const chooseSecId = uid();
+    const chooseFixture = buildFixture({
+      id: uid(),
+      title: "Synthetic Choose-2-of-3 Exam",
+      structuralSourceReferences: [{ documentId: uid() }],
+      sections: [
+        {
+          id: chooseSecId,
+          title: "Section C",
+          answeringPolicy: { mode: "choose", requiredCount: 2 },
+          statedTotals: [{ basis: "required", marksHundredths: 2000 }],
+          items: qIds.map((id) => ({ id, kind: "question" as const })),
+        },
+      ],
+      extractionIssues: [],
+    });
+    const choosePlan = computeMarkFillPlans(
+      chooseFixture.draft,
+      chooseFixture.candidate,
+      chooseFixture.evaluation,
+    ).plansByOwnerId.get(normalizeId(chooseSecId))!;
+
+    const unequal = evaluateSuggestedSplitEdits(choosePlan, {
+      [normalizeId(qIds[0]!)]: "9",
+      [normalizeId(qIds[1]!)]: "11",
+      [normalizeId(qIds[2]!)]: "10",
+    });
+    expect(unequal.canApply).toBe(false);
+    expect(unequal.chooseRuleError).toMatch(/Each optional question must total 10 marks/);
+
+    const overflow = evaluateSuggestedSplitEdits(choosePlan, {
+      [normalizeId(qIds[0]!)]: "90071992547409.91",
+      [normalizeId(qIds[1]!)]: "10",
+      [normalizeId(qIds[2]!)]: "10",
+    });
+    expect(overflow.canApply).toBe(false);
+    expect(overflow.overflowsSafeInteger).toBe(true);
+    expect(overflow.statusMessage).toMatch(/exceeds the maximum supported value/i);
   });
 });

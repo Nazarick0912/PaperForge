@@ -5,8 +5,6 @@ import {
   computeExamBlueprintFindingContextFingerprint,
   computeExamBlueprintFindingKey,
   evaluateExamBlueprintFindingReview,
-  formatMarkUnits,
-  parseMarkUnits,
   type ExamBlueprintCandidateNodeMarksSummary,
   type ExamBlueprintCandidateSectionMarksSummary,
   type ExamBlueprintDraftDetailResponse as Detail,
@@ -36,6 +34,7 @@ import { Levels } from "./Plan";
 import {
   applyDraftLeafMarks,
   computeMarkFillPlans,
+  evaluateSuggestedSplitEdits,
   type MarkFillKind,
   type MarkFillPlan,
 } from "./mark-suggestions";
@@ -768,29 +767,8 @@ function SuggestedSplitPanel({
   const [expanded, setExpanded] = useState(plan.allocations.length <= 6);
 
   const overrides = editsBySig.sig === planSignature ? editsBySig.values : {};
-  const entries = plan.allocations.map((alloc) => {
-    const key = normalizeId(alloc.leafId);
-    const rawMarks = overrides[key] ?? alloc.formattedMarks;
-    const parsedUnits = parseMarkUnits(rawMarks.trim());
-    return { alloc, key, rawMarks, parsedUnits };
-  });
-
-  const allValid = entries.every((entry) => entry.parsedUnits !== null);
-  const currentSumHundredths = allValid
-    ? entries.reduce((sum, entry) => sum + entry.parsedUnits!, 0)
-    : null;
-  const targetSumHundredths = plan.remainingHundredths;
-  const matchesTarget = currentSumHundredths === targetSumHundredths;
-
-  const uniqueDefaultValues = new Set(plan.allocations.map((a) => a.formattedMarks));
-  const summaryPreview =
-    uniqueDefaultValues.size === 1
-      ? `${plan.allocations[0]!.formattedMarks} marks each across ${plan.allocations.length} parts`
-      : plan.allocations
-          .slice(0, 6)
-          .map((a) => `${a.label}: ${a.formattedMarks}`)
-          .join(" · ") +
-        (plan.allocations.length > 6 ? ` · +${plan.allocations.length - 6} more` : "");
+  const splitState = evaluateSuggestedSplitEdits(plan, overrides);
+  const { entries, canApply, summaryPreview, statusMessage, statusTone } = splitState;
 
   return (
     <div
@@ -817,7 +795,7 @@ function SuggestedSplitPanel({
           <Button
             compact
             variant="secondary"
-            disabled={!allValid}
+            disabled={!canApply}
             onClick={() =>
               onApply(
                 entries.map((entry) => ({
@@ -836,39 +814,34 @@ function SuggestedSplitPanel({
       {!expanded && <p className="text-xs text-ed-ink-2">{summaryPreview}</p>}
 
       {expanded && (
-        <>
-          <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
-            {entries.map(({ alloc, key, rawMarks, parsedUnits }) => (
-              <TextField
-                key={alloc.leafId}
-                label={alloc.label}
-                aria-label={`Suggested mark for ${alloc.label}`}
-                aria-invalid={parsedUnits === null ? true : undefined}
-                inputMode="decimal"
-                value={rawMarks}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  setEditsBySig((prev) => ({
-                    sig: planSignature,
-                    values: {
-                      ...(prev.sig === planSignature ? prev.values : {}),
-                      [key]: value,
-                    },
-                  }));
-                }}
-              />
-            ))}
-          </div>
-          <p
-            className={`text-xs ${!allValid || !matchesTarget ? "text-ed-warn" : "text-ed-ink-2"}`}
-          >
-            {!allValid
-              ? "Enter a positive mark for every part before applying."
-              : matchesTarget
-                ? `Split total: ${formatMarkUnits(currentSumHundredths!)} of ${formatMarkUnits(targetSumHundredths)} marks`
-                : `Split total: ${formatMarkUnits(currentSumHundredths!)} marks (target ${formatMarkUnits(targetSumHundredths)} marks)`}
-          </p>
-        </>
+        <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+          {entries.map(({ alloc, key, rawMarks, parsedUnits }) => (
+            <TextField
+              key={alloc.leafId}
+              label={alloc.label}
+              aria-label={`Suggested mark for ${alloc.label}`}
+              aria-invalid={parsedUnits === null ? true : undefined}
+              inputMode="decimal"
+              value={rawMarks}
+              onChange={(e) => {
+                const value = e.target.value;
+                setEditsBySig((prev) => ({
+                  sig: planSignature,
+                  values: {
+                    ...(prev.sig === planSignature ? prev.values : {}),
+                    [key]: value,
+                  },
+                }));
+              }}
+            />
+          ))}
+        </div>
+      )}
+
+      {(expanded || !canApply) && (
+        <p className={`text-xs ${statusTone === "warn" ? "text-ed-warn" : "text-ed-ink-2"}`}>
+          {statusMessage}
+        </p>
       )}
     </div>
   );

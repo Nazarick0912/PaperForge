@@ -21,6 +21,7 @@ import type { ExamBlueprintExtractor } from "../../services/ai/index.js";
 import { inferPresentationProfile } from "../../services/ai/infer-presentation-profile.js";
 import {
   createOfflineBlueprintExtractor,
+  isOfflineBlueprintExtractor,
   resolveOfflineValidationTrust,
 } from "../../services/ai/offline-blueprint-extractor.js";
 import {
@@ -78,6 +79,8 @@ export function createExamBlueprintExtraction(
     checkGenerationCancellation(signal);
     // Capture the same snapshot without extending the adapter context.
     let ingestion: SourceIngestionDetails | undefined;
+    const allowSupplementalOnly =
+      options?.allowSupplementalEvidence ?? isOfflineBlueprintExtractor(extractor);
     const structuralSources = resolveStructuralContext(
       references,
       {
@@ -87,7 +90,7 @@ export function createExamBlueprintExtraction(
           return saved;
         },
       },
-      options?.allowSupplementalEvidence,
+      allowSupplementalOnly,
       usesCompatibleBlueprintModel(extractor),
     );
     const initialEvidence = prepareStructuralEvidence(structuralSources);
