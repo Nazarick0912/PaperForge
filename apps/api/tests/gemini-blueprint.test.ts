@@ -1307,6 +1307,20 @@ describe("checking model answers against the paper", () => {
       ["2 Describe a cold front.", "2", "2", absentMark, true],
       ["2 Describe a cold front.", "2", "2 Describe a cold front.", absentMark, true],
       ["Question 2 Describe a cold front.", "Question 2", "Question 2", absentMark, true],
+      ["2. What is a cold front?", "2.", "2.", absentMark, true],
+      ["2) What is a cold front?", "2)", "2) What is a cold front?", absentMark, true],
+      ["Question 2 What is a cold front?", "Question 2", "Question 2", absentMark, true],
+      ["2. Explain. Marks: 4", "2.", "2.", absentMark, false],
+      ["2. Explain. [4?]", "2.", "2. Explain.", absentMark, false],
+      ["2. Explain. Marks: \u0664", "2.", "2.", absentMark, false],
+      ["2. Explain. (\uff14)", "2.", "2.", absentMark, false],
+      ["2. Explain. [?]", "2.", "2.", absentMark, false],
+      ["2. Explain. [four?]", "2.", "2.", absentMark, false],
+      ["2. Explain. Marks:", "2.", "2.", absentMark, false],
+      ["2\nmarks", "2", "2\nmarks", absentMark, false],
+      ["2 points", "2", "2 points", absentMark, false],
+      ["Marks:\n2", "2", "2", absentMark, false],
+      ["2", "2", "2", absentMark, false],
       ["2. Name 3 clouds.", "2.", "2. Name 3 clouds.", absentMark, false],
       ["2. Name 2 clouds.", "2.", "2.", absentMark, false],
       ["2. Describe a cold front. Worth 2.", "2.", "2.", absentMark, false],
@@ -1358,27 +1372,33 @@ describe("checking model answers against the paper", () => {
       },
     );
 
-    it("keeps a note when the quoted number is on another line than the label", async () => {
-      const payload = structuredClone(e1.response);
-      payload.statedTotals = [];
-      payload.sections[0]!.items = [topLeaf("2", null, "e3", "2")];
-      payload.uncertainties = [
-        {
-          category: "missing-marks",
-          severity: "blocking",
-          targetSectionIndex: 0,
-          targetItemIndex: 0,
-          evidenceAlias: "e4",
-          excerpt: "2",
-          message: absentMark,
-        },
-      ];
-      const source = paper(["Section A", "Answer all questions.", "2 Describe a cold front.", "2"]);
-      const candidate = await extractWith(kind, source, payload);
-      const report = candidate.extractionIssues.find(({ code }) => code === "MISSING_MARKS");
-      expect(report).toBeDefined();
-      expect(report?.resolution).toBeUndefined();
-    });
+    it.each([
+      ["another line than the label", "2", "2", "e4", "2 Describe a cold front.", "2"],
+      ["part of the label", "12.", "1", "e3", "12. Compare. [1?]", "End"],
+    ])(
+      "keeps a note when the quoted number is %s",
+      async (_name, label, excerpt, evidenceAlias, question, after) => {
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        payload.sections[0]!.items = [topLeaf(label, null, "e3", label)];
+        payload.uncertainties = [
+          {
+            category: "missing-marks",
+            severity: "blocking",
+            targetSectionIndex: 0,
+            targetItemIndex: 0,
+            evidenceAlias,
+            excerpt,
+            message: "No mark is printed for this question.",
+          },
+        ];
+        const source = paper(["Section A", "Answer all questions.", question, after]);
+        const candidate = await extractWith(kind, source, payload);
+        const report = candidate.extractionIssues.find(({ code }) => code === "MISSING_MARKS");
+        expect(report).toBeDefined();
+        expect(report?.resolution).toBeUndefined();
+      },
+    );
 
     it.each(["one", "several", "doubt", "withheld", "excerpt"] as const)(
       "reviews a group report about Q1(b) with %s",
