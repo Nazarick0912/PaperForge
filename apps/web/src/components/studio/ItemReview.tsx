@@ -102,22 +102,24 @@ function actions(props: PillProps) {
       return (
         <>
           {props.note && <span className="ed-item-review-note">{props.note}</span>}
-          <SegmentedControl<ReviewView>
-            label="Compare"
-            value={props.view}
-            onChange={props.onView}
-            options={[
-              { value: "suggested", label: "Suggested" },
-              { value: "original", label: "Original" },
-            ]}
-          />
-          <Button variant="ghost" onClick={props.onRevert}>
-            Revert
-          </Button>
-          <Button variant="primary" disabled={props.keepDisabled} onClick={props.onKeep}>
-            <Check />
-            Keep
-          </Button>
+          <span className="ed-item-pill-actions">
+            <SegmentedControl<ReviewView>
+              label="Compare"
+              value={props.view}
+              onChange={props.onView}
+              options={[
+                { value: "suggested", label: "Suggested" },
+                { value: "original", label: "Original" },
+              ]}
+            />
+            <Button variant="ghost" onClick={props.onRevert}>
+              Revert
+            </Button>
+            <Button variant="primary" disabled={props.keepDisabled} onClick={props.onKeep}>
+              <Check />
+              Keep
+            </Button>
+          </span>
         </>
       );
     case "error":

@@ -1,5 +1,6 @@
-import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import themeCss from "../../styles/theme.css?raw";
 import { clearNotices, toast, useNotices } from "../../lib/workspace/notifications";
 import { ItemPill, ItemStrip, ReviewSurface, type ReviewView } from "./ItemReview";
 import { RewritePopover } from "./RewritePopover";
@@ -183,11 +184,17 @@ it("reveals the focused review controls above a previous Undo without moving the
   expect(window.scrollY).toBe(0);
 });
 
-it("renders an optional review note inside the review pill without affecting review controls", () => {
+it("renders an optional review note outside the non-wrapping review actions container", () => {
   const { container, rerender } = render(
     <ItemPill phase="review" view="suggested" onView={noop} onKeep={noop} onRevert={noop} />,
   );
   expect(container.querySelector(".ed-item-review-note")).toBeNull();
+  const initialActions = container.querySelector<HTMLElement>(".ed-item-pill-actions");
+  expect(initialActions).not.toBeNull();
+  expect(within(initialActions!).getByRole("radiogroup", { name: "Compare" })).toBeVisible();
+  expect(within(initialActions!).getByRole("button", { name: "Revert" })).toBeVisible();
+  expect(within(initialActions!).getByRole("button", { name: "Keep" })).toBeVisible();
+
   rerender(
     <ItemPill
       phase="review"
@@ -203,8 +210,30 @@ it("renders an optional review note inside the review pill without affecting rev
       }
     />,
   );
+  const note = container.querySelector<HTMLElement>(".ed-item-review-note");
+  const actions = container.querySelector<HTMLElement>(".ed-item-pill-actions");
+  expect(note).not.toBeNull();
+  expect(actions).not.toBeNull();
+  expect(actions!.contains(note)).toBe(false);
   expect(screen.getByText("Cognitive level: Understand → Apply")).toBeVisible();
   expect(screen.getByText("Cognitive level: Understand to Apply")).toBeInTheDocument();
-  expect(screen.getByRole("radio", { name: "Suggested", checked: true })).toBeVisible();
-  expect(screen.getByRole("button", { name: "Keep" })).toBeVisible();
+  expect(within(actions!).getByRole("radio", { name: "Suggested", checked: true })).toBeVisible();
+  expect(within(actions!).getByRole("button", { name: "Revert" })).toBeVisible();
+  expect(within(actions!).getByRole("button", { name: "Keep" })).toBeVisible();
+});
+
+it("keeps review action buttons non-wrapping and touch-separated from wrapped sources", () => {
+  const pillRule = themeCss.match(/^\.ed-item-pill\s*\{([^}]*)\}/m)?.[1] ?? "";
+  const actionsRule = themeCss.match(/^\.ed-item-pill-actions\s*\{([^}]*)\}/m)?.[1] ?? "";
+  const touchBlock =
+    themeCss.match(/@media \(hover: none\), \(width < 640px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const touchStripGap = Number(
+    touchBlock.match(/\.ed-item-strip\s*\{[^}]*row-gap:\s*(\d+)px/)?.[1] ?? 0,
+  );
+
+  expect(pillRule).toMatch(/flex-wrap:\s*nowrap/);
+  expect(pillRule).not.toMatch(/flex-wrap:\s*wrap/);
+  expect(actionsRule).toMatch(/flex-wrap:\s*nowrap/);
+  expect(actionsRule).toMatch(/flex-shrink:\s*0/);
+  expect(touchStripGap).toBeGreaterThanOrEqual(10);
 });
