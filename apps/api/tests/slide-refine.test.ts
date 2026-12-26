@@ -473,6 +473,111 @@ it.each([
   expect(plan(instructions)).toEqual({ from: "text", to, structure, chartType });
 });
 
+it.each<
+  [string, string, SlideDiagram["structure"] | undefined, SlideChart["chartType"] | undefined]
+>([
+  // Different structures or chart types stay open, so the model picks the one the source supports.
+  ["Convert this table to a comparison or process diagram.", "diagram", undefined, undefined],
+  ["Convert this to a comparison or flow diagram", "diagram", undefined, undefined],
+  [
+    "Keep the labels short. A comparison or process diagram, please.",
+    "diagram",
+    undefined,
+    undefined,
+  ],
+  [
+    "Keep the labels short, a comparison or process diagram, please.",
+    "diagram",
+    undefined,
+    undefined,
+  ],
+  [
+    "Keep the labels short; comparison or process diagram, please.",
+    "diagram",
+    undefined,
+    undefined,
+  ],
+  ["Avoid charts or diagrams. A table or chart, please.", "table", undefined, undefined],
+  ["Change this to a process or timeline diagram", "diagram", undefined, undefined],
+  ["Show this as a comparison diagram or a process diagram", "diagram", undefined, undefined],
+  ["Make this a diagram or flowchart", "diagram", undefined, undefined],
+  ["Make this a cycle or network", "diagram", undefined, undefined],
+  ["Convert this to a process or comparison", "diagram", undefined, undefined],
+  ["Turn this into a comparison, process or timeline diagram", "diagram", undefined, undefined],
+  ["Turn this into a comparison, process, or timeline diagram", "diagram", undefined, undefined],
+  ["Turn this into a bar or line chart", "chart", undefined, undefined],
+  ["Turn this into a bar chart or a line chart", "chart", undefined, undefined],
+  ["Turn this into a bar, line, or curve chart", "chart", undefined, undefined],
+  ["Bar or line chart", "chart", undefined, undefined],
+  // Options that agree keep the structure or type they share.
+  ["Turn this into a process or flow chart", "diagram", "process", undefined],
+  ["Show this as a simple or clean flow chart", "diagram", "process", undefined],
+  ["Show this as a horizontal or vertical bar chart", "chart", undefined, "bar"],
+  ["Show this as a simple or clean diagram", "diagram", undefined, undefined],
+  // The first kind that Refine can make wins over a different one.
+  ["Convert this to a table or chart", "table", undefined, undefined],
+  ["Turn this into either a line chart or a table", "chart", undefined, "line"],
+  ["Convert this to a process or table", "diagram", "process", undefined],
+  ["Turn this into a pie or bar chart", "chart", undefined, "bar"],
+  ["Turn this into a histogram or table", "table", undefined, undefined],
+  // What a request rules out is not an option.
+  ["Make this a bar chart instead of a line or curve chart", "chart", undefined, "bar"],
+  ["Use a table rather than a comparison or process diagram", "table", undefined, undefined],
+  ["Make this a diagram, not a table or chart", "diagram", undefined, undefined],
+  ["Make this a diagram without long labels", "diagram", undefined, undefined],
+])("reads the options in %j as a %s", (instructions, to, structure, chartType) => {
+  const expected = { to, structure, chartType };
+  expect(plan(instructions)).toEqual({ from: "text", ...expected });
+  expect(plan(instructions, table, "visual")).toEqual({ from: "visual", ...expected });
+});
+
+it.each([", ", " or "])("quickly reads repeated terms joined by %j", (separator) => {
+  const instructions = Array(200).fill("cycle").join(separator);
+  const slide = slideWith();
+  const refine = refineSchema.parse({ selection: "text" });
+  // Measure list parsing after V8 compiles the request patterns.
+  for (let i = 0; i < 3; i++) planRefinement(slide, refine, "A cycle, process or timeline diagram");
+  const start = performance.now();
+  const result = planRefinement(slide, refine, instructions);
+  const elapsed = performance.now() - start;
+  expect(result).toBeUndefined();
+  expect(elapsed).toBeLessThan(50);
+});
+
+it.each([
+  "Don't use charts or diagrams",
+  "Avoid charts or diagrams",
+  "Never use charts or diagrams",
+  "Do not use charts or diagrams",
+  "Do not use charts, tables, or diagrams",
+  "Without charts or diagrams",
+  "Avoid jargon, tables or charts",
+  "Avoid these visuals:\ncharts or diagrams",
+  "Shorten titles, charts or diagrams",
+])("keeps the selected format for %j", (instructions) => {
+  expect(plan(instructions)).toBeUndefined();
+  expect(plan(instructions, table, "visual")).toEqual({
+    from: "visual",
+    to: "table",
+    structure: undefined,
+    simplify: false,
+  });
+});
+
+it("replaces a selected table with either diagram the request offers", async () => {
+  const { transport, send } = setup({ visual: draft(diagram) });
+  const slide = slideWith(table);
+  const response = await send(
+    slide,
+    { selection: "visual" },
+    "Convert this table to a comparison or process diagram. Use a few short labels grounded in the cited source.",
+  );
+  expect(await response.json()).toEqual([{ ...slide, visual: diagram }]);
+  const { systemInstruction } = transport.mock.calls[0]![0];
+  expect(systemInstruction).toContain("The requested kind is diagram.");
+  expect(systemInstruction).not.toContain("Use structure");
+});
+
 const chart: SlideChart = {
   kind: "chart",
   chartType: "bar",
@@ -579,6 +684,21 @@ it.each([
   "Simplify this table",
   "Make the visual simpler",
   "Turn the table into bullets",
+  "Keep the text or explain the table",
+  "Don't make a chart or diagram",
+  "Don't turn this into a bar or line chart",
+  "Don't use a chart, table or diagram",
+  "Avoid jargon, tables or charts",
+  "Rewrite this without a comparison or process diagram",
+  "Use short sentences instead of a table or chart",
+  "Add an example about a table or chart",
+  "Change this to a shorter sentence or remove table",
+  "Change this to a shorter version or explain the diagram",
+  "Give a simple or short process for solving it",
+  "Make this a process or step students can follow",
+  "Make this a line or paragraph",
+  "Change this to a table caption or chart title",
+  "Turn this into bullet points or a short paragraph",
 ])("leaves visuals alone for %j", (instructions) => {
   expect(plan(instructions)).toBeUndefined();
   expect(plan(instructions, table)).toBeUndefined();
@@ -614,6 +734,7 @@ it("works on the visual when it is selected or named", () => {
 
 it("says why a request can't be done", () => {
   expect(() => plan("Turn this into a pie chart")).toThrow("Refine can't make pie charts yet");
+  expect(() => plan("Turn this into a pie or radar chart")).toThrow("can't make pie charts yet");
   expect(() => plan("Show this as a histogram")).toThrow("Refine can't make histograms yet");
   expect(() => plan("Make it brighter", figure, "visual")).toThrow("comes from your source");
   expect(() => plan("Add a table", diagram)).toThrow("already has a diagram");

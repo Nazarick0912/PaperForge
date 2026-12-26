@@ -95,7 +95,14 @@ const chartTypes: [SlideChart["chartType"], RegExp][] = [
 ];
 const otherCharts =
   /\b(?:pie|donut|doughnut|scatter|radar|bubble|area|stacked|gantt|box|funnel|waterfall|candlestick)\b/u;
-const head = `(?<head>${heads.map(([, words]) => words).join("|")})`;
+const styles = [
+  ...structures.map(([, words]) => words.source),
+  ...chartTypes.map(([, words]) => words.source),
+  otherCharts.source,
+].join("|");
+const qualities =
+  "simpler?|basic|plain|minimal|clean(?:er)?|clear(?:er)?|neat(?:er)?|compact|concise|brief|short(?:er)?|small(?:er)?|large(?:r)?|quick|detailed|colou?rful|labell?ed|horizontal|vertical";
+const kinds = heads.map(([, words]) => words).join("|");
 // "In a table about cats" names a table. "An example about a table" does not.
 const small =
   "(?:about|of|for|from|to|into|in|on|as|with|by|and|or|the|an?|that|which|like|using|than|this|it|show|explain|describe|include|mention|match|fit)";
@@ -103,7 +110,24 @@ const words = (most: number) => `(?:(?!${small}\\b)[\\p{L}\\d'’-]+\\s+){0,${mo
 // "A process diagram" is a diagram. "A process step" and "a table caption" are not visuals.
 const ending =
   "\\b(?![-'’])(?!\\s+(?:of contents|captions?|titles?|labels?|headings?|headers?|rows?|columns?|cells?|names?|values?|data|steps?|stages?|examples?|diagrams?|charts?|graphs?|plots?|tables?))";
-const phrase = `(?<phrase>${words(3)}${head})${ending}`;
+// "A bar or line chart" offers two charts. "A sentence or remove table" offers none, so only a word
+// that describes a visual can come before "or" without naming a kind.
+const lead = `(?:${words(2)}(?:${styles}|${qualities})\\s+or\\s+(?:an?\\s+)?)`;
+const other = `(?:\\s+or\\s+(?:an?\\s+)?${lead}{0,3}${words(3)}(?:${kinds}|comparison)${ending})`;
+const option = `${words(3)}(?:${kinds})${ending}`;
+const phrase = `(?<phrase>${lead}{0,3}${option}${other}{0,3})`;
+const offeredKind = new RegExp(`(?<=^|\\s)(?:${kinds})$`, "u");
+// "A bar, line or curve chart" is one offer, so its commas must not split it into clauses.
+const listed = `\\b(?:${styles}|${kinds})\\b(?:\\s+(?:${kinds})\\b)?`;
+const listItem = new RegExp(`^(?:an? )?${listed}$`, "u");
+const listEnd = new RegExp(`^(?:an? )?${listed} or\\b`, "u");
+// What a request rules out, with every alternative: "instead of a bar or line chart".
+const excluded = new RegExp(
+  "\\b(?:instead of|rather than|(?<!\\bdo )not)\\s+(?:(?:an?|the|this)\\s+)?" +
+    `(?:${lead}{1,3}${option}${other}{0,3}|${option}${other}{1,3}|[\\p{L}-]+)`,
+  "gu",
+);
+const negation = /\b(?:don['’]?t|do not|never|without|avoid)\b/u;
 const conversion = new RegExp(
   "\\b(?<how>turn|convert|change|transform|make|switch|recast|reformat|format|restyle|rework|redraw|draw|show|present|display|put|express|rewrite|replace|summari[sz]e|organi[sz]e|arrange|structure|explain|illustrate|lay|visuali[sz]e|plot|graph)\\b" +
     "(?<object>.*?)\\b(?:(?:into|to|as)\\s+(?:an?\\s+)?|(?:in|with|by|using)\\s+an?\\s+)" +
@@ -117,7 +141,7 @@ const creation = new RegExp(
   "u",
 );
 const fragment = new RegExp(
-  `^(?:(?:back\\s+)?(?:as|in|into|to)\\s+)?(?:an?\\s+)?${phrase}(?:\\s+please)?$`,
+  `^(?<prefix>(?:(?:back\\s+)?(?:as|in|into|to)\\s+)?(?:an?\\s+)?)${phrase}(?:\\s+please)?$`,
   "u",
 );
 const simplification = new RegExp(
@@ -126,34 +150,112 @@ const simplification = new RegExp(
   "u",
 );
 
+/** Lists the visuals in a matched phrase, in the order offered. */
+function readOffers(phrase: string) {
+  const offers: (Pick<RefinePlan, "structure" | "chartType"> & {
+    to: RefinePlan["to"] | "unsupported";
+    name: string;
+  })[] = [];
+  // In "a comparison or process diagram", the first option takes its kind from the second.
+  let name = "comparison";
+  for (const option of phrase.split(/\s+or\s+(?:an?\s+)?/u).reverse()) {
+    const own = offeredKind.exec(option)?.[0];
+    name = own ?? name;
+    const shape = structures.find(([, words]) => words.test(option))?.[0];
+    const type = chartTypes.find(([, words]) => words.test(option))?.[0];
+    const otherChart = otherCharts.exec(option)?.[0];
+    // "A simple or clean diagram" offers one diagram.
+    if (!own && !shape && !type && !otherChart) continue;
+    const kind =
+      heads.find(([, words]) => new RegExp(`^(?:${words})$`, "u").test(name))?.[0] ?? "diagram";
+    const unsupported = kind === "chart" && otherChart;
+    // "An org chart" and "a network graph" are diagrams. "A comparison chart" compares values.
+    const drawn = shape && shape !== "comparison" && kind === "chart";
+    const to = unsupported ? "unsupported" : drawn ? "diagram" : kind;
+    offers.unshift({
+      to,
+      name: unsupported ? unsupported + " " + name : name,
+      structure: to === "diagram" ? shape : undefined,
+      chartType: to === "chart" ? type : undefined,
+    });
+  }
+  return offers;
+}
+
+/** The value every option shares. Undefined leaves the choice to the model and its evidence. */
+function shared<T>(values: T[]) {
+  return values.every((value) => value === values[0]) ? values[0] : undefined;
+}
+
+function splitCommaClauses(sentence: string) {
+  const parts = sentence.split(",").map((part) => part.trim());
+  const clauses: string[] = [];
+  for (let start = 0; start < parts.length;) {
+    let end = start + 1;
+    while (end < parts.length && listItem.test(parts[end]!)) end++;
+    const run = parts.slice(start, end);
+    const tail = parts[end];
+    const oxford = tail?.match(/^or\b */u);
+    if (tail && (oxford || listEnd.test(tail))) {
+      // The first item can follow a command. A style and a kind are at most two words each.
+      const suffix = run[0]!.split(" ").slice(-4);
+      if (!suffix.some((_, index) => listItem.test(suffix.slice(index).join(" "))))
+        clauses.push(run.shift()!);
+      if (run.length > (oxford ? 1 : 0)) {
+        clauses.push([...run, oxford ? tail.slice(oxford[0].length) : tail].join(" or "));
+        start = end + 1;
+        continue;
+      }
+    }
+    for (const part of run) clauses.push(part);
+    start = end;
+  }
+  return clauses;
+}
+
 function readRequest(instructions: string) {
   const clauses = instructions
     .normalize("NFKC")
     .toLowerCase()
-    .replace(/\b(?:instead of|rather than|not)\s+(?:(?:an?|the|this)\s+)?[\p{L}-]+/gu, " ")
-    .split(/[.,;:!?\n]+/u)
-    .map((clause) => clause.replace(/\s+/gu, " ").trim());
+    .replace(/\beither\s+/gu, "")
+    .replace(/:\s*\n\s*/gu, ": ")
+    .split(/[.;!?\n]+/u)
+    .flatMap((sentence) => {
+      let afterNegation = false;
+      return sentence
+        .replace(/\s+/gu, " ")
+        .split(":")
+        .flatMap(splitCommaClauses)
+        .map((part, index) => {
+          const clause = {
+            text: part.replace(excluded, " ").replace(/\s+/gu, " ").trim(),
+            afterNegation,
+            followsClause: index > 0,
+          };
+          afterNegation ||= negation.test(part);
+          return clause;
+        });
+    });
   for (const pattern of [conversion, creation, fragment])
-    for (const clause of clauses) {
+    for (const { text: clause, afterNegation, followsClause } of clauses) {
+      if (pattern === fragment && afterNegation) continue;
       const match = pattern.exec(clause);
       if (!match) continue;
-      const before = clause.slice(0, match.index) + (match.groups!.object ?? "");
-      if (/\b(?:don['’]?t|do not|never|without|avoid)\b/u.test(before)) continue;
-      const name = match.groups!.head!;
-      const wording = match.groups!.phrase!;
-      const shape = structures.find(([, words]) => words.test(wording))?.[0];
-      const [kind] = heads.find(([, words]) => new RegExp(`^(?:${words})$`, "u").test(name))!;
-      const unsupported = kind === "chart" && otherCharts.exec(wording)?.[0];
-      // "An org chart" and "a network graph" are diagrams. "A comparison chart" compares values.
-      const drawn = shape && shape !== "comparison" && kind === "chart";
-      const to = unsupported ? "unsupported" : drawn ? "diagram" : kind;
-      const structure = to === "diagram" ? shape : undefined;
-      const chartType =
-        to === "chart" ? chartTypes.find(([, words]) => words.test(wording))?.[0] : undefined;
       const end = match.index + match[0].length;
+      if (negation.test(clause.slice(0, end))) continue;
+      const wording = match.groups!.phrase!;
+      const offers = readOffers(wording);
+      // In "Shorten titles, charts or diagrams", the list continues the preceding command.
+      if (pattern === fragment && followsClause && !match.groups!.prefix && offers.length > 1)
+        continue;
+      const { to, name } = offers.find(({ to }) => to !== "unsupported") ?? offers[0]!;
+      const options = offers.filter((option) => option.to === to);
+      const structure = shared(options.map(({ structure }) => structure));
+      const chartType = shared(options.map(({ chartType }) => chartType));
       const verb = match.groups!.verb ?? "make";
       // "Make this a cycle" asks for a diagram. "Give a process for solving it" asks for text.
-      const styleOnly = !!structure && !/diagram|chart|graph|timeline/u.test(name);
+      const styleOnly =
+        to === "diagram" && !options.some(({ name }) => /diagram|chart|graph|timeline/u.test(name));
       if (
         styleOnly &&
         (!/^(?:make|create|draw|build)$/u.test(verb) ||
@@ -163,7 +265,7 @@ function readRequest(instructions: string) {
         continue;
       return {
         to,
-        name: unsupported ? unsupported + " " + name : name,
+        name,
         structure,
         chartType,
         object: (match.groups!.object ?? "").trim(),
@@ -173,7 +275,7 @@ function readRequest(instructions: string) {
         explains: /^(?:explain|summari[sz]e)$/u.test(match.groups!.how ?? ""),
       } as const;
     }
-  for (const clause of clauses) {
+  for (const { text: clause } of clauses) {
     const { object, other } = simplification.exec(clause)?.groups ?? {};
     if (object ?? other) return { simplify: true, object: (object ?? other)! } as const;
   }
