@@ -8,6 +8,9 @@ function key(value: string) {
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
 
+const HANDWRITING_LABEL = /^\s*(?:margin(?:\s+note)?|handwritten|handwriting|annotation)\s*[:：]/iu;
+
+// Removes lines made up of handwriting. A printed line that only mentions a note stays.
 export function handwritingFilter(handwrittenText: readonly string[]) {
   const notes = handwrittenText
     .flatMap((s) => s.split(/\r?\n/))
@@ -22,24 +25,33 @@ export function handwritingFilter(handwrittenText: readonly string[]) {
   function keepLines(lines: readonly string[]) {
     const keys = lines.map(key);
     const text = keys.join("");
-    const mask = new Uint8Array(text.length);
+    const lineAt = keys.flatMap((value, line) => Array<number>(value.length).fill(line));
+    let length = 0;
+    const ends = keys.map((value) => (length += value.length));
+    const copied = new Set<number>();
+    const wrappedPrint = new Set<number>();
     for (const phrase of phrases) {
       if (!phrase || !text.includes(phrase)) continue;
-      if (phrase.length < 5) {
-        ambiguous = true;
-        continue;
+      ambiguous = true;
+      if (phrase.length < 5) continue;
+      for (let at = text.indexOf(phrase); at >= 0; at = text.indexOf(phrase, at + 1)) {
+        const first = lineAt[at]!;
+        const last = lineAt[at + phrase.length - 1]!;
+        let start = ends[first]! - keys[first]!.length;
+        const label = HANDWRITING_LABEL.exec(lines[first]!)?.[0];
+        if (label && at === start + key(label).length) start = at;
+        // The match may cover part of a line. Every line it touches must be handwriting.
+        const handwritten = joined.includes(text.slice(start, ends[last]));
+        if (!handwritten && first === last) continue;
+        for (let line = first; line <= last; line++)
+          (handwritten ? copied : wrappedPrint).add(line);
       }
-      for (let at = text.indexOf(phrase); at >= 0; at = text.indexOf(phrase, at + 1))
-        mask.fill(1, at, at + phrase.length);
     }
-    let offset = 0;
-    return keys.map((value) => {
-      const start = offset;
-      offset += value.length;
+    return keys.map((value, line) => {
       if (!value) return true;
       if (
-        mask.subarray(start, offset).includes(1) ||
-        (value.length >= 5 && joined.includes(value))
+        copied.has(line) ||
+        (value.length >= 5 && joined.includes(value) && !wrappedPrint.has(line))
       ) {
         removed = true;
         return false;
