@@ -1593,6 +1593,22 @@ function planServer(stored?: string) {
       ? [{ ...meta(), title: draft.workingDraft.title, sectionCount: 1, leafCount: 1 }]
       : [],
   });
+  const summary = () => ({
+    id: draft.id,
+    sourceDocumentId: past,
+    sourceFileName: draft.sourceFileName,
+    title: draft.workingDraft.title,
+    extractionMode: "offline",
+    revision: draft.revision,
+    blockingFindingCount: 0,
+    unresolvedBlockingCount: 0,
+    warningCount: 0,
+    confirmationCount: Number(confirmed),
+    isCurrentRevisionConfirmed: confirmed,
+    isEligibleForConfirmation: !confirmed,
+    createdAt: now,
+    updatedAt: now,
+  });
   handle = (path, method, input) => {
     if (path.includes("/blueprint-extraction/capabilities"))
       return json({
@@ -1607,29 +1623,7 @@ function planServer(stored?: string) {
       draft.workingDraft.title = stored ?? (input as { title?: string }).title ?? "";
       return json(detail());
     }
-    if (path.endsWith("/blueprint-drafts"))
-      return json({
-        drafts: created
-          ? [
-              {
-                id: draft.id,
-                sourceDocumentId: past,
-                sourceFileName: draft.sourceFileName,
-                title: draft.workingDraft.title,
-                extractionMode: "offline",
-                revision: draft.revision,
-                blockingFindingCount: 0,
-                unresolvedBlockingCount: 0,
-                warningCount: 0,
-                confirmationCount: Number(confirmed),
-                isCurrentRevisionConfirmed: confirmed,
-                isEligibleForConfirmation: !confirmed,
-                createdAt: now,
-                updatedAt: now,
-              },
-            ]
-          : [],
-      });
+    if (path.endsWith("/blueprint-drafts")) return json({ drafts: created ? [summary()] : [] });
     if (path.endsWith("/confirm")) {
       confirmed = true;
       return json({
@@ -1651,12 +1645,28 @@ function planServer(stored?: string) {
       if (method === "PUT") {
         draft.workingDraft = SaveExamBlueprintDraftRequestSchema.parse(input).workingDraft;
         draft.revision++;
+        confirmed = false;
       }
       return json(detail());
     }
     return undefined;
   };
-  return draft;
+  return { draft, summary };
+}
+/** Serves a confirmed plan for each title and returns their IDs. */
+function confirmedPlans(...titles: string[]) {
+  const plans = titles.map((title) => {
+    const { draft, summary } = planServer(title);
+    const serve = handle;
+    serve("/exams/blueprint-drafts", "POST", {});
+    serve("/exams/blueprint-drafts/" + draft.id + "/confirm", "POST", {});
+    return { id: draft.id, summary, serve };
+  });
+  handle = (path, method, input) =>
+    path.endsWith("/blueprint-drafts")
+      ? json({ drafts: plans.map((plan) => plan.summary()) })
+      : plans.find((plan) => path.includes(plan.id))?.serve(path, method, input);
+  return plans.map((plan) => plan.id);
 }
 async function extractPlan() {
   change("Past paper for structure (optional)", past);
@@ -1672,7 +1682,7 @@ it.each([
   ["a new plan", undefined, "New final"],
   ["a plan saved with the past paper's title", "SYN101 Synthetic Methods Final", "Functions test"],
 ])("never brings back the past paper's title on resuming %s", async (_, stored, elsewhere) => {
-  const draft = planServer(stored);
+  const { draft } = planServer(stored);
   const composer = open("/exams/new?source=" + source);
   await screen.findByLabelText("Remove Functions.pdf");
   change("Title", "New final");
@@ -1689,7 +1699,7 @@ it.each([
   expect(screen.getByLabelText("Title")).toHaveValue(elsewhere);
 });
 it("keeps a confirmed plan's suggested title when its sources change", async () => {
-  const draft = planServer();
+  const { draft } = planServer();
   const composer = open("/exams/new?source=" + source);
   await screen.findByLabelText("Remove Functions.pdf");
   await extractPlan();
@@ -1712,6 +1722,98 @@ it("keeps a confirmed plan's suggested title when its sources change", async () 
   await compose();
   await resumePlan(draft.id);
   removeSource();
+});
+const examTitle = () => screen.getByLabelText("Title");
+it.each(["review", "exam setup"])(
+  "keeps a title typed in %s when the same confirmed plan is resumed",
+  async (step) => {
+    const [plan] = confirmedPlans("Plan A");
+    await compose();
+    await resumePlan(plan!);
+    expect(examTitle()).toHaveValue("Plan A");
+    if (step === "review") change("Title", "My own exam");
+    click("Back to exam setup");
+    if (step === "exam setup") change("Title", "My own exam");
+    expect(examTitle()).toHaveValue("My own exam");
+    await resumePlan(plan!);
+    expect(examTitle()).toHaveValue("My own exam");
+
+    click("Remove Functions.pdf");
+    expect(screen.queryByLabelText("Remove Functions.pdf")).toBeNull();
+    expect(examTitle()).toHaveValue("My own exam");
+  },
+);
+it("takes each confirmed plan's title until the educator types one", async () => {
+  const [a, b] = confirmedPlans("Plan A", "Plan B");
+  await compose();
+  expect(examTitle()).toHaveValue("Functions test");
+  await resumePlan(a!);
+  expect(examTitle()).toHaveValue("Plan A");
+  expect(screen.getByRole("button", { name: "Generate 1 question" })).toBeVisible();
+  click("Back to exam setup");
+  await resumePlan(b!);
+  expect(examTitle()).toHaveValue("Plan B");
+  expect(screen.getByRole("button", { name: "Generate 1 question" })).toBeVisible();
+  click("Remove Functions.pdf");
+  expect(screen.queryByLabelText("Remove Functions.pdf")).toBeNull();
+  expect(examTitle()).toHaveValue("Plan B");
+
+  click("Back to exam setup");
+  change("Title", "");
+  await resumePlan(a!);
+  expect(examTitle()).toHaveValue("Plan A");
+});
+it("keeps a title typed before any plan is resumed, and through a switch", async () => {
+  const [a, b] = confirmedPlans("Plan A", "Plan B");
+  await compose();
+  change("Title", "My own exam");
+  for (const plan of [a!, b!, a!]) {
+    await resumePlan(plan);
+    expect(examTitle()).toHaveValue("My own exam");
+    // The plan is still saved under its own title, so the new one needs a save first.
+    expect(screen.getByRole("button", { name: "Save plan" })).toBeEnabled();
+    click("Back to exam setup");
+  }
+});
+it("leaves a title saved into one plan behind when another is resumed", async () => {
+  const [a, b] = confirmedPlans("Plan A", "Plan B");
+  await compose();
+  await resumePlan(a!);
+  change("Title", "Renamed A");
+  click("Save plan");
+  await screen.findByRole("button", { name: "Confirm plan" });
+  click("Back to exam setup");
+  await resumePlan(b!);
+  expect(examTitle()).toHaveValue("Plan B");
+  click("Back to exam setup");
+  await resumePlan(a!);
+  expect(examTitle()).toHaveValue("Renamed A");
+});
+it("still tells a typed title from a plan's after a reload", async () => {
+  const [a, b] = confirmedPlans("Plan A", "Plan B");
+  const url = "/exams/new?source=" + source;
+  const key = uid();
+  const visit = async () => {
+    const composer = open(url, key);
+    await screen.findByLabelText("Resume a saved plan");
+    return composer;
+  };
+  let composer = await visit();
+  await resumePlan(a!);
+  click("Back to exam setup");
+  composer.unmount();
+
+  composer = await visit();
+  expect(examTitle()).toHaveValue("Plan A");
+  await resumePlan(b!);
+  expect(examTitle()).toHaveValue("Plan B");
+  change("Title", "My own exam");
+  click("Back to exam setup");
+  composer.unmount();
+
+  await visit();
+  await resumePlan(b!);
+  expect(examTitle()).toHaveValue("My own exam");
 });
 const listSources = (readiness: () => object | undefined) => (path: string) =>
   path === "/sources"
