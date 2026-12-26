@@ -444,7 +444,7 @@ function IssueLinks({ doc, items, close }: { doc: Doc; items: Outstanding[]; clo
           <Metadata
             items={(item.field === "rewrite"
               ? item.text + " This shows the original."
-              : item.text + "."
+              : item.text
             ).split("\u00a0· ")}
           />
         </Link>

@@ -27,6 +27,7 @@ import type { Doc, Issue, QuizQuestionDoc } from "./types";
  * Slide: title, subtitle, speakerNotes, body, leftHeading, rightHeading, leftColumn, rightColumn.
  */
 type Reviews = Record<string, Record<string, { pending?: unknown }>>;
+// Messages leave out the final full stop. `outstanding` adds it, so every issue is a sentence.
 type Report = (field: string, message: string, starter?: true) => void;
 const valid = (value: string) => PortableContentSchema.safeParse(richTextToContent(value)).success;
 const score = (value: number | "") => MarkUnitsSchema.safeParse(value).success;
@@ -50,7 +51,7 @@ function rich(
     field,
     !value.trim()
       ? "needs " + name
-      : "has unfinished text or maths. Fill empty lines and put display equations on their own line.",
+      : "has unfinished text or maths. Fill empty lines and put display equations on their own line",
   );
 }
 
@@ -130,19 +131,24 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
   const issues: Issue[] = [];
   function target(itemId: string, label: string): Report {
     const report: Report = (field, message, starter) => {
-      issues.push({ itemId, field, text: label + " " + message, ...(starter && { starter }) });
+      issues.push({
+        itemId,
+        field,
+        text: label + " " + message + ".",
+        ...(starter && { starter }),
+      });
     };
-    if (reviews?.[doc.id]?.[itemId]?.pending) report("rewrite", "has a rewrite waiting.");
+    if (reviews?.[doc.id]?.[itemId]?.pending) report("rewrite", "has a rewrite waiting");
     return report;
   }
   if (!doc.title.trim())
     issues.push(
       doc.kind === "slides"
-        ? { field: "deckTitle", text: "The slide deck needs a title" }
-        : { field: "documentTitle", text: "The " + doc.kind + " needs a title" },
+        ? { field: "deckTitle", text: "The slide deck needs a title." }
+        : { field: "documentTitle", text: "The " + doc.kind + " needs a title." },
     );
   if (doc.kind !== "quiz" && !doc.sections.length)
-    issues.push({ field: "add", text: "Add the first section" });
+    issues.push({ field: "add", text: "Add the first section." });
   let offered = 0;
   if (doc.kind === "exam") {
     for (const { section, label, questions } of numbered(doc)) {
@@ -160,12 +166,12 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
         )
           sectionIssue(
             "answeringPolicy",
-            "must ask for at least one question and fewer than the number offered. Otherwise choose Answer all.",
+            "must ask for at least one question and fewer than the number offered. Otherwise choose Answer all",
           );
         if (totals.some((m) => m !== totals[0]))
           sectionIssue(
             "answeringPolicy",
-            "needs the same total marks for each question so every choice is worth the same.",
+            "needs the same total marks for each question so every choice is worth the same",
           );
       }
       for (const { q, index, n } of questions) {
@@ -223,7 +229,7 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
       }
     }
   } else if (doc.kind === "quiz") {
-    if (!doc.questions.length) issues.push({ field: "add", text: "Add the first question" });
+    if (!doc.questions.length) issues.push({ field: "add", text: "Add the first question." });
     doc.questions.forEach((q, i) => {
       offered += q.marksHundredths || 0;
       checkQuiz(q, target(q.id, "Question " + (i + 1)));

@@ -2,7 +2,9 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { expect, it, vi } from "vitest";
 import { clearNotices, toast, toastWarning } from "../../lib/workspace/notifications";
 import { GenerationProgress, ExportDialog, Toaster } from "./Workflow";
+import { MemoryRouter } from "react-router";
 import { ApiError } from "../../lib/api/errors";
+import { newExam, newLeaf } from "../../lib/workspace/factories";
 import { useLayoutEffect, useRef, useState } from "react";
 it("starts a real job once under StrictMode and ignores completion after Cancel", async () => {
   let finish!: (value: string) => void;
@@ -54,6 +56,34 @@ it("shows the export failure and retries the selected format", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(close).toHaveBeenCalledOnce());
   expect(perform.mock.calls.map(([id]) => id)).toEqual(["xml", "xml"]);
+});
+
+it("ends every listed issue with one full stop", () => {
+  const doc = newExam("");
+  const section = doc.sections[0]!;
+  const leaf = newLeaf();
+  leaf.prompt = "Simplify $$x$$";
+  leaf.marksHundredths = "";
+  section.items = [leaf];
+  section.answeringPolicy = { mode: "choose", requiredCount: 1 };
+  render(
+    <MemoryRouter>
+      <ExportDialog
+        open
+        doc={doc}
+        onClose={vi.fn()}
+        formats={[{ id: "pdf", label: "PDF", filename: "Exam.pdf" }]}
+        perform={vi.fn()}
+      />
+    </MemoryRouter>,
+  );
+  const issues = screen.getAllByRole("link").map((link) => link.textContent!.trim());
+  expect(issues).toContain("The exam needs a title.");
+  expect(issues).toContain(
+    "Question 1 has unfinished text or maths. Fill empty lines and put display equations on their own line.",
+  );
+  expect(issues.some((text) => text.endsWith("Otherwise choose Answer all."))).toBe(true);
+  for (const text of issues) expect(text).toMatch(/[^.]\.$/);
 });
 
 function preventDismissal() {

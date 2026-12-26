@@ -23,6 +23,7 @@ function fails(doc: Doc, ...fields: string[]) {
   expect(toCanonical(doc)).toStrictEqual({ ok: false, issues });
   for (const issue of issues) {
     expect(issue.text).not.toMatch(/invalid input|expected|schema|uuid|hundredths|zod|too_small/i);
+    expect(issue.text).toMatch(/[^.]\.$/);
     expect(issue.field).toBeTruthy();
   }
   return issues;
@@ -81,7 +82,7 @@ it("shows the shortfall on the right marking point", () => {
     {
       field: "marking-0",
       itemId: leaf.id,
-      text: "Question 1 has 6 of 8 marks in the marking scheme",
+      text: "Question 1 has 6 of 8 marks in the marking scheme.",
     },
   ]);
 });
@@ -230,7 +231,7 @@ it("allows saving starter text but only flags whole starter sentences", () => {
   q.explanation = "Discuss the tip: Explain the answer here.";
   expect(toCanonical(doc).ok).toBe(true);
   expect(outstanding(doc).map((issue) => issue.text)).toEqual([
-    "Question 1 still has starter text in the prompt",
+    "Question 1 still has starter text in the prompt.",
   ]);
 });
 
