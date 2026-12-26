@@ -2088,6 +2088,40 @@ it("cancels the job when a file removed during its retry was accepted", async ()
   }
 });
 
+it.each(["refused", "accepted and cancelled"])(
+  "uploads a file added again after its removed retry was %s",
+  async (outcome) => {
+    try {
+      const { sent, states, free, respond } = await removeDuringRetry();
+      states["two.pdf"] = {};
+      free();
+      const answer = job;
+      job = (id, method) =>
+        id === jobId ? Response.json({ jobId, status: "cancelled" }) : answer(id, method);
+      await respond(
+        outcome === "refused"
+          ? refusal("INGESTION_BUSY", 409)
+          : Response.json({ jobId, status: "queued" }, { status: 202 }),
+      );
+      await advance(0);
+      expect(screen.queryByText("one")).toBeNull();
+      expect(row("two").getByText("Reading text and structure")).toBeVisible();
+      const cancels = cancelRequests().length;
+      expect(cancels).toBe(outcome === "refused" ? 0 : 1);
+
+      addFiles("one.pdf");
+      states["one.pdf"] = states["two.pdf"] = { status: "completed", sourceId: lastSource };
+      await advance(1000);
+      expect(row("one").getByText("Ready")).toBeVisible();
+      expect(screen.getByText("2 documents added.")).toBeVisible();
+      expect(sent).toEqual(["two.pdf", "one.pdf"]);
+      expect(cancelRequests()).toHaveLength(cancels);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
 it("shows the document if it was saved before its removal reached the server", async () => {
   try {
     const { free, respond } = await removeDuringRetry();

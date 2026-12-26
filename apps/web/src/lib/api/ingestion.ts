@@ -56,7 +56,8 @@ const MAX_BUSY_WAIT_SECONDS = 60;
 
 /** How long the server asked us to wait, or undefined if it did not refuse the upload as busy. */
 export function busyWaitMs(error: unknown): number | undefined {
-  if (!isApiClientError(error) || error.apiCode !== "INGESTION_BUSY") return undefined;
+  if (!isApiClientError(error) || error.status !== 409 || error.apiCode !== "INGESTION_BUSY")
+    return undefined;
   const header = error.headers?.get("Retry-After") ?? "";
   return /^\d+$/.test(header) ? Math.min(Number(header), MAX_BUSY_WAIT_SECONDS) * 1000 : 0;
 }

@@ -462,6 +462,7 @@ function UploadQueue({
         function drop() {
           pendingFiles.current.delete(key);
           current.started.delete(key);
+          current.removed.delete(key);
           recount(current);
           setRows((items) => items.filter((item) => item.key !== key));
           setAnnouncement(row.title + " removed.");
