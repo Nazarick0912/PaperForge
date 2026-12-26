@@ -328,10 +328,10 @@ it("responds to the first tap after a touch resize", () => {
   expect(boxes()!.visual!.y).toBe(y - 10);
 });
 
-/** Works out a handle's position in pixels. jsdom fills in the variables but has no sizes. */
-function handleCentre(handle: Element, width: number, height: number) {
+/** Works out a handle's place in pixels. jsdom fills in the variables but has no sizes. */
+function handleBox(handle: HTMLElement, width: number, height: number) {
   const style = getComputedStyle(handle);
-  return ["--x", "--y"].map((name) => {
+  const [x, y, w, h] = ["--x", "--y", "--width", "--height"].map((name) => {
     const js = style
       .getPropertyValue(name)
       .replaceAll("cqw", ` * ${width / 100}`)
@@ -339,8 +339,29 @@ function handleCentre(handle: Element, width: number, height: number) {
       .replaceAll("px", "")
       .replaceAll("calc", "");
     const clamp = (low: number, n: number, high: number) => Math.max(low, Math.min(n, high));
-    return (new Function("clamp", "return " + js) as (c: typeof clamp) => number)(clamp);
-  });
+    const run = new Function("clamp", "min", "max", "return " + js) as (
+      ...tools: unknown[]
+    ) => number;
+    return run(clamp, Math.min, Math.max);
+  }) as [number, number, number, number];
+  return {
+    name: handle.dataset.handle!,
+    left: x - w / 2,
+    right: x + w / 2,
+    top: y - h / 2,
+    bottom: y + h / 2,
+    width: w,
+    height: h,
+  };
+}
+
+/** The handles that show on a selected visual, placed from its top left corner. */
+function shownHandles(visual: { width: number; height: number }) {
+  const all = Array.from(document.querySelectorAll<HTMLElement>(".slide-handle"));
+  expect(all).toHaveLength(8);
+  return all
+    .map((handle) => handleBox(handle, visual.width / point, visual.height / point))
+    .filter((handle) => handle.width && handle.height);
 }
 
 it.each([
@@ -357,21 +378,49 @@ it.each([
   const article = canvas.querySelector("article")!;
   expect(parseFloat(getComputedStyle(article).overflowClipMargin)).toBeGreaterThanOrEqual(reach);
 
-  const [left, top, width, height] = [visual.x, visual.y, visual.width, visual.height].map(
-    (n) => n / point,
-  ) as [number, number, number, number];
-  const all = Array.from(document.querySelectorAll<HTMLElement>(".slide-handle"));
-  expect(all).toHaveLength(8);
-  for (const handle of all) {
-    expect(getComputedStyle(handle).width).toBe("44px");
-    const [x, y] = handleCentre(handle, width, height) as [number, number];
-    const name = handle.dataset.handle;
-    expect(left + x - 22, name).toBeGreaterThanOrEqual(-reach - 0.01);
-    expect(left + x + 22, name).toBeLessThanOrEqual(SLIDE + reach + 0.01);
-    expect(top + y - 22, name).toBeGreaterThanOrEqual(-reach - 0.01);
-    expect(top + y + 22, name).toBeLessThanOrEqual((SLIDE * 9) / 16 + reach + 0.01);
+  const x = visual.x / point;
+  const y = visual.y / point;
+  const shown = shownHandles(visual);
+  expect(shown).toHaveLength(8);
+  for (const { name, left, right, top, bottom, width, height } of shown) {
+    expect([width, height], name).toEqual([44, 44]);
+    expect(x + left, name).toBeGreaterThanOrEqual(-reach - 0.01);
+    expect(x + right, name).toBeLessThanOrEqual(SLIDE + reach + 0.01);
+    expect(y + top, name).toBeGreaterThanOrEqual(-reach - 0.01);
+    expect(y + bottom, name).toBeLessThanOrEqual((SLIDE * 9) / 16 + reach + 0.01);
   }
 });
+
+const corners = ["nw", "ne", "se", "sw"];
+it.each([
+  // Corners move inwards at the edge of the slide and would cover these side handles.
+  ["a narrow visual at the left edge", { x: 0, y: 160, width: 180, height: 300 }, ["e", "w"]],
+  ["a low visual at the top edge", { x: 180, y: 0, width: 600, height: 180 }, ["n", "s"]],
+  ["a narrow visual at the right edge", { x: 780, y: 100, width: 180, height: 300 }, ["e", "w"]],
+  // The same sizes away from the edges keep all of their handles.
+  ["a narrow visual inside the slide", { x: 390, y: 100, width: 180, height: 300 }, "nsew"],
+  ["a low visual inside the slide", { x: 180, y: 150, width: 600, height: 180 }, "nsew"],
+  ["the smallest visual", { x: 400, y: 200, width: 120, height: 60 }, []],
+] as const)(
+  "shows only the side handles that fit between the corners of %s",
+  (_, visual, sides) => {
+    open({ ...withVisual(table), boxes: { visual } });
+    fireEvent.click(button("Edit table"));
+    const shown = shownHandles(visual);
+    expect(shown.map(({ name }) => name).sort()).toEqual([...corners, ...sides].sort());
+    for (const side of shown.filter(({ name }) => !corners.includes(name))) {
+      expect([side.width, side.height]).toEqual([44, 44]);
+      for (const corner of shown.filter(({ name }) => corners.includes(name))) {
+        const apart =
+          side.right <= corner.left + 0.02 ||
+          corner.right <= side.left + 0.02 ||
+          side.bottom <= corner.top + 0.02 ||
+          corner.bottom <= side.top + 0.02;
+        expect(apart, side.name + " and " + corner.name).toBe(true);
+      }
+    }
+  },
+);
 
 it("moves and resizes a visual on a phone without dragging", () => {
   const boxes = open(withVisual(table));

@@ -106,9 +106,12 @@
   --at-y: 0.5;
   --out-x: 0;
   --out-y: 0;
+  --size: var(--hit);
+  --width: var(--size);
+  --height: var(--size);
   /* The handle and its dot sit just outside that point, or further in at the edge of the slide. */
-  --out: calc(var(--hit) / 2 - var(--inset));
-  --near: calc(var(--hit) / 2 - var(--room));
+  --out: calc(var(--size) / 2 - var(--inset));
+  --near: calc(var(--size) / 2 - var(--room));
   --x: clamp(
     var(--west) * 100cqw + var(--near),
     var(--at-x) * 100cqw + var(--out-x) * var(--out),
@@ -130,8 +133,9 @@
     var(--at-y) * 100cqh + var(--out-y) * 5px,
     var(--south) * 100cqh - var(--dot-near)
   );
-  width: var(--hit);
-  height: var(--hit);
+  width: var(--width);
+  height: var(--height);
+  overflow: clip;
   position: absolute;
   pointer-events: auto;
   touch-action: none;
@@ -155,18 +159,26 @@
   --at-x: 1;
   --out-x: 1;
 }
-.slide-handle:is(.nw, .ne, .sw, .se) {
-  z-index: 1;
+/* A side handle shrinks to nothing unless all of it fits between the two corner handles.
+   Corners reach further into the box at the edge of the slide, so measure from where they are. */
+.slide-frame .slide-handle:is(.n, .s, .e, .w) {
+  --corner: calc(var(--hit) / 2 - var(--inset));
+  --corner-near: calc(var(--hit) / 2 - var(--room));
+  --taken: calc((var(--hit) + var(--size)) / 2 - 0.01px);
 }
-@container slide-frame (height < 24px) {
-  .slide-frame .slide-handle:is(.e, .w) {
-    display: none;
-  }
+.slide-frame .slide-handle:is(.n, .s) {
+  --space: min(
+    50cqw - max(var(--west) * 100cqw + var(--corner-near), -1 * var(--corner)),
+    min(var(--east) * 100cqw - var(--corner-near), 100cqw + var(--corner)) - 50cqw
+  );
+  --width: clamp(0px, (var(--space) - var(--taken)) * 9999, var(--size));
 }
-@container slide-frame (width < 24px) {
-  .slide-frame .slide-handle:is(.n, .s) {
-    display: none;
-  }
+.slide-frame .slide-handle:is(.e, .w) {
+  --space: min(
+    50cqh - max(var(--north) * 100cqh + var(--corner-near), -1 * var(--corner)),
+    min(var(--south) * 100cqh - var(--corner-near), 100cqh + var(--corner)) - 50cqh
+  );
+  --height: clamp(0px, (var(--space) - var(--taken)) * 9999, var(--size));
 }
 .slide-handle:is(.nw, .se) {
   cursor: nwse-resize;
@@ -220,7 +232,7 @@
   }
   /* Beside the title there is no space above the text, so take less of it. */
   .slide-frame:not([data-role="visual"]) .slide-handle:is(.n, .s) {
-    --hit: 24px;
+    --size: 24px;
   }
   /* The inside of a visual is one large button, so its handles can cover some of it. */
   .slide-frame[data-role="visual"] {
@@ -241,21 +253,6 @@
   }
   .slide-frame .edge {
     display: none;
-  }
-  @container slide-frame (height < 32px) {
-    .slide-frame .slide-handle:is(.e, .w) {
-      display: none;
-    }
-  }
-  @container slide-frame (height < 68px) {
-    .slide-frame[data-role="visual"] .slide-handle:is(.e, .w) {
-      display: none;
-    }
-  }
-  @container slide-frame (width < 68px) {
-    .slide-frame[data-role="visual"] .slide-handle:is(.n, .s) {
-      display: none;
-    }
   }
 }
 
