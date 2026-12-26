@@ -16,6 +16,8 @@
 Lecturers can enter any values. A generated or refined visual must pass these checks against the slide's cited passages.
 
 - **Chart values.** One table, one source chart or the running text must state every value for exactly that category and series. Two different readings of one point reject the chart. Nothing is estimated, interpolated, rounded or converted.
+- **Formulas.** In `P(beta | alpha) = 0.01` the value belongs to the outcome `beta` under the condition `alpha`. It never counts for `alpha`. This holds for prose and for equations stored as structured evidence. A formula inside a sum, a product or a negated statement supports nothing.
+- **Matrices.** If a table marks no header cells, its first row can name the columns when it holds only labels. So can its last row, below a blank or empty-prefix corner. Single letters that start at an empty prefix such as `#` also stand for the word spelled so far. The series must name one row or column.
 - **Units and precision.** The chart must show the unit that the source gives. A series that contains an estimate must be marked `approximate`. The legend then says so. All series on one axis share a unit. If a source table holds a value in another unit, its running text cannot support the value instead. A series the source calls unavailable is refused.
 - **Names.** Category and series names use words from the passages. Axis labels may also use words from the approved outline. A chart title with other words is dropped, since the slide has its own title.
 - **Links.** A network link needs a statement, a table row or a listing that connects those two labels, with the same weight and direction. Weights come from the clause that names the target. A link through something the diagram leaves out does not count. A timeline keeps each event on its own date, in date order, and any month, quarter or day in a label must match too. A comparison keeps each property on the side the source gives it. A link the source denies is refused in every structure except a comparison, which refuses denied properties.
@@ -31,6 +33,10 @@ The writer first corrects failed visuals in one request, as ADR-0015 describes. 
 - a diagram whose links break the rules of its structure is tried as a process, a hierarchy or a network
 
 A draft that fails a source check is never reshaped, because its facts are in doubt. Text without a visual remains the last resort. Funded Gemini still sends one request. Only the local forms apply there.
+
+The speaker notes were written for the planned visual, so they are checked once the final visual is known. Sentences that need a missing visual, or a value that is no longer on the slide, are removed. If a table replaces a chart, the notes name the table. If nothing is left, the approved summary or the slide's points take their place. Refine does the same for a visual it replaces or removes, but keeps every other note and never writes new ones. The names of visuals are recognised in English. A visual that passes at once leaves its notes unchanged.
+
+The server log records the slide number, the planned and used kinds, and a reason code for each rejected draft. Refine writes a similar line without a slide number. Neither contains source text, and the studio never shows the codes.
 
 ## PowerPoint
 

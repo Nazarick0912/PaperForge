@@ -106,6 +106,21 @@ export function visibleLines(content: SlideContent) {
   );
 }
 
+/** The text of a content slide in reading order, without its title. */
+export function slideLines(slide: Extract<Slide, { visual?: unknown }>) {
+  switch (slide.layout) {
+    case "titleAndContent":
+      return visibleLines(slide.body);
+    case "callout":
+      return [slide.statement, ...(slide.explanation ? visibleLines(slide.explanation) : [])];
+    case "twoColumn":
+      return [slide.leftColumn, slide.rightColumn].flatMap(({ heading, content }) => [
+        ...(heading ? [heading] : []),
+        ...visibleLines(content),
+      ]);
+  }
+}
+
 export function bullets(points: string[], previous?: SlideContent): SlideContent {
   // Preserve rich text, paragraph breaks and numbering when the model echoes a body.
   if (previous) {

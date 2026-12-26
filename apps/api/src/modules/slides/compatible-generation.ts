@@ -3,9 +3,12 @@ import {
   alternativeKinds,
   checkedVisual,
   draftVisual,
+  logVisualOutcome,
   settleVisual,
   visualEvidence,
   visualRules,
+  type VisualOutcome,
+  type VisualRejection,
   type VisualSlide,
   type VisualSources,
 } from "./generated-visual.js";
@@ -26,7 +29,8 @@ import type { StructuredModelClient } from "../../services/ai/structured-model.j
 import { createCompatibleOutline } from "./compatible-outline.js";
 import { citations, createSlideRequest, index, invalid, line } from "./compatible-request.js";
 import { providerTitles } from "./provider-titles.js";
-import { bullets, TEXT_ONLY } from "./gemini-deck.js";
+import { bullets, slideLines, TEXT_ONLY } from "./gemini-deck.js";
+import { reconcileNotes, visualNumbers } from "./slide-notes.js";
 
 const columnSchema = z.strictObject({ heading: line, points: z.array(line).min(1).max(3) });
 const bodiesSchema = z.strictObject({
@@ -49,8 +53,9 @@ const bodiesSchema = z.strictObject({
 export function createCompatibleSlideGeneration(
   model: StructuredModelClient | undefined,
   sources?: VisualSources,
+  onVisualOutcome?: (outcome: VisualOutcome) => void,
 ) {
-  return slideGeneration(model, sources);
+  return slideGeneration(model, sources, false, false, onVisualOutcome);
 }
 
 function slideGeneration(
@@ -58,6 +63,7 @@ function slideGeneration(
   sources?: VisualSources,
   serial = false,
   funded = false,
+  onVisualOutcome: (outcome: VisualOutcome) => void = logVisualOutcome,
 ): SlideGeneration {
   const request = createSlideRequest(model);
   const planOutline = createCompatibleOutline(request, sources, serial, funded);
@@ -114,6 +120,7 @@ function slideGeneration(
       ).map((passage, i) => ({ id: i + 1, ...passage }));
       type Row = z.infer<typeof bodiesSchema>["slides"][number];
       const missing = new Map<number, Row>();
+      const lostFigures = new Set<number>();
       let canCorrect = false;
       const sections = await request(
         {
@@ -141,6 +148,7 @@ function slideGeneration(
           retries: funded ? 0 : 1,
           convert: (answer, canRetry) => {
             missing.clear();
+            lostFigures.clear();
             canCorrect = canRetry;
             return build(answer.slides);
           },
@@ -199,6 +207,7 @@ function slideGeneration(
         const slide = built[position - 1] as VisualSlide;
         const plan = plans[position - 1]!;
         if (!plan.visualSuggestion || plan.visualSuggestion.kind === "figure") continue;
+        const rejections: VisualRejection[] = [];
         const visual = settleVisual(
           drafts.get(position)!,
           slide,
@@ -208,8 +217,45 @@ function slideGeneration(
           undefined,
           sources,
           plan.summary,
+          (rejection) => rejections.push(rejection),
         );
         if (visual) slide.visual = visual;
+        onVisualOutcome({
+          slide: position,
+          planned: plan.visualSuggestion.kind,
+          used: visual?.kind,
+          rejections,
+        });
+        settleNotes(slide, plan, drafts.get(position)!);
+      }
+      for (const position of lostFigures) {
+        onVisualOutcome({
+          slide: position,
+          planned: "figure",
+          rejections: [{ attempt: 1, kind: "figure", problem: "missing" }],
+        });
+        settleNotes(built[position - 1] as VisualSlide, plans[position - 1]!, []);
+      }
+      /** The notes were written for the first draft. Keep what is still true of the slide. */
+      function settleNotes(
+        slide: VisualSlide,
+        plan: (typeof plans)[number],
+        tried: Row["visual"][],
+      ) {
+        const text = [slide.title, slide.subtitle ?? "", ...slideLines(slide)];
+        const reconcile = (notes: string | undefined) =>
+          reconcileNotes(notes, {
+            written: [plan.visualSuggestion!.kind],
+            visual: slide.visual,
+            text,
+            removed: tried.flatMap((draft) => (draft ? visualNumbers(draft) : [])),
+            generated: slide.visual?.kind !== plan.visualSuggestion!.kind,
+          });
+        // The approved summary and the slide's own points need no visual and add no new facts.
+        slide.speakerNotes =
+          reconcile(slide.speakerNotes) ??
+          reconcile(plan.summary) ??
+          slideLines(slide).join("\n").trim();
       }
       function check(slide: VisualSlide, row: Row, draft: Row["visual"]) {
         const plan = plans[row.id - 1]!;
@@ -247,7 +293,10 @@ function slideGeneration(
               const suggestion = plan.visualSuggestion;
               if (!suggestion) return slide;
               const visual = check(slide, row, row.visual);
-              if (!visual && suggestion.kind !== "figure") missing.set(position, row);
+              if (!visual) {
+                if (suggestion.kind === "figure") lostFigures.add(position);
+                else missing.set(position, row);
+              }
               return visual ? { ...slide, visual } : slide;
             };
             if (layout === "twoColumn") {

@@ -20,13 +20,14 @@ import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transp
 import { ServiceError } from "../../services/errors.js";
 import { transportModel } from "./compatible-generation.js";
 import { createSlideRequest, line, type Passages } from "./compatible-request.js";
-import { bullets, TEXT_ONLY, visibleLines } from "./gemini-deck.js";
+import { bullets, slideLines, TEXT_ONLY, visibleLines } from "./gemini-deck.js";
 import {
   draftVisual,
   inspectVisual,
+  logVisualOutcome,
   visualEvidence,
   visualRules,
-  type VisualProblem,
+  type VisualRejection,
   type VisualSlide,
   type VisualSources,
 } from "./generated-visual.js";
@@ -34,6 +35,7 @@ import { providerTitles } from "./provider-titles.js";
 import { visualNames, type RefinePlan } from "./refine-request.js";
 import { equationTree } from "./slide-equation.js";
 import { slideEvidence } from "./slide-evidence.js";
+import { reconcileNotes, visualNumbers } from "./slide-notes.js";
 import { measurementSupport } from "./slide-precision.js";
 import { words } from "./source-text.js";
 import { cycleSupported } from "./visual-grounding.js";
@@ -66,7 +68,10 @@ const missing = {
 
 /** A draft that failed a check. Its message tells the lecturer what stopped the change. */
 class Refusal extends ServiceError {
-  constructor(plan: RefinePlan, problem: VisualProblem | "unchanged" | "text" | "cycle") {
+  constructor(
+    plan: RefinePlan,
+    readonly problem: VisualRejection["problem"],
+  ) {
     const { from, to, structure, simplify } = plan;
     const lead = simplify
       ? "Couldn't simplify this visual"
@@ -171,21 +176,6 @@ function withPoints(body: SlideContent, points: string[]): SlideContent {
   return { blocks: [...body.blocks, ...bullets(added).blocks] };
 }
 
-/** The text a visual can replace or grow from. A callout keeps its statement either way. */
-function slideLines(slide: VisualSlide) {
-  switch (slide.layout) {
-    case "titleAndContent":
-      return visibleLines(slide.body);
-    case "callout":
-      return [slide.statement, ...(slide.explanation ? visibleLines(slide.explanation) : [])];
-    case "twoColumn":
-      return [slide.leftColumn, slide.rightColumn].flatMap(({ heading, content }) => [
-        ...(heading ? [heading] : []),
-        ...visibleLines(content),
-      ]);
-  }
-}
-
 function withText(slide: VisualSlide, plan: RefinePlan, points: string[]): VisualSlide {
   if (plan.to !== "text" && plan.from !== "text") return slide;
   const change = (content: SlideContent | undefined) =>
@@ -200,11 +190,24 @@ function withText(slide: VisualSlide, plan: RefinePlan, points: string[]): Visua
   }
 }
 
-/** Applies a checked change. Identity, notes and every other box stay as they were. */
+/**
+ * Applies a checked change. Identity and every other box stay as they were. Notes only lose what
+ * they said about a visual or a value that is no longer there.
+ */
 function apply(slide: VisualSlide, plan: RefinePlan, result: Refined, theme: SlideThemeId): Slide {
-  const { visual: _visual, boxes, ...rest } = withText(slide, plan, result.points);
+  const changed = withText(slide, plan, result.points);
+  const { visual: replaced, boxes, speakerNotes, ...rest } = changed;
+  const notes = replaced
+    ? reconcileNotes(speakerNotes, {
+        written: [replaced.kind],
+        visual: result.visual,
+        text: [slide.title, slide.subtitle ?? "", ...slideLines(changed)],
+        removed: visualNumbers(replaced),
+      })
+    : speakerNotes;
   const next: VisualSlide = {
     ...rest,
+    ...(notes && { speakerNotes: notes }),
     ...(result.visual && { visual: result.visual }),
     ...(result.sourceReferences && { sourceReferences: result.sourceReferences }),
   };
@@ -377,7 +380,19 @@ export function createVisualRefiner(
         () => 1,
       ),
     );
-    let result: Refined;
+    const rejections: VisualRejection[] = [];
+    let attempt = 0;
+    const checkAndNote = (answer: z.infer<typeof answerSchema>) => {
+      attempt += 1;
+      try {
+        return check(answer);
+      } catch (error) {
+        if (error instanceof Refusal)
+          rejections.push({ attempt, kind: plan.to, problem: error.problem });
+        throw error;
+      }
+    };
+    let result: Refined | undefined;
     try {
       result = await request(
         {
@@ -389,13 +404,16 @@ export function createVisualRefiner(
           ],
           input,
           retries,
-          convert: check,
+          convert: checkAndNote,
         },
         signal,
       );
     } catch (error) {
       if (error instanceof Refusal) throw new ServiceError("INVALID_INPUT", error.message);
       throw error;
+    } finally {
+      if (rejections.length)
+        logVisualOutcome({ planned: plan.to, used: result && plan.to, rejections });
     }
     if (cache.size >= 32) cache.delete(cache.keys().next().value!);
     cache.set(key, { result, expires: Date.now() + 15 * 60_000 });

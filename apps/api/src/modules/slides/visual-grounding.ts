@@ -2,6 +2,14 @@ import type { SlideDiagram, SlideTable, SourceTable } from "@paperforge/shared";
 import type { Passages } from "./compatible-request.js";
 import type { Evidence } from "./slide-evidence.js";
 import { linksSupported } from "./diagram-grounding.js";
+import { unmarkedHeaderRow } from "./chart-axes.js";
+import {
+  plainMath,
+  probabilitiesFor,
+  readProbabilities,
+  sameEvent,
+  type StatedProbability,
+} from "./probability.js";
 import { knownUnit, normalize, phrase, words } from "./source-text.js";
 
 export function containsFormula(text: string, latex: string) {
@@ -160,7 +168,9 @@ function matchedLine(line: string, labels: string[], label: string, cell: string
 }
 
 function structuredRows(visual: SlideTable, table: SourceTable) {
-  const headings = table.cells.filter((c) => c.role === "header" && c.columnSpan === 1);
+  const labels = unmarkedHeaderRow(table);
+  const isHeading = (c: SourceTable["cells"][number]) => c.role === "header" || c.row === labels;
+  const headings = table.cells.filter((c) => isHeading(c) && c.columnSpan === 1);
   const columns = visual.header.map((header, i) => {
     if (!header.trim() && i === 0) return { index: 1, name: "" };
     const matches = headings.filter(
@@ -176,8 +186,7 @@ function structuredRows(visual: SlideTable, table: SourceTable) {
     return false;
   const rows = new Map<number, Map<number, string>>();
   for (const cell of table.cells) {
-    if (cell.role === "header" || cell.columnSpan !== 1 || cell.content.state === "unreadable")
-      continue;
+    if (isHeading(cell) || cell.columnSpan !== 1 || cell.content.state === "unreadable") continue;
     for (let r = cell.row; r < cell.row + cell.rowSpan; r++) {
       const row = rows.get(r) ?? new Map<number, string>();
       row.set(cell.column, cell.content.state === "empty" ? "" : cell.content.text);
@@ -200,17 +209,48 @@ function structuredRows(visual: SlideTable, table: SourceTable) {
   );
 }
 
-function rowsSupported(visual: SlideTable, lines: string[], evidence: Evidence[]) {
+/** Whether formulas such as P(beta | alpha) = 0.01 state this cell. Undefined if none concerns it. */
+function statedCell(visual: SlideTable, row: string[], i: number, stated: StatedProbability[]) {
+  if (!i) return;
+  const found = probabilitiesFor(stated, row[0]!, visual.header[i]!);
+  const events = found.filter(({ outcome, given }) =>
+    // A column with the previous word has to agree with the condition.
+    row.every(
+      (cell, c) =>
+        !c ||
+        /\d/u.test(cell) ||
+        !stated.some((s) => s.given && sameEvent(s.given, cell)) ||
+        [outcome, given].some((event) => event && sameEvent(event, cell)),
+    ),
+  );
+  if (!found.length) return;
+  return (
+    events.length === found.length &&
+    found.every(({ value }) => matchesValue(value, row[i]!, visual.header[i]!))
+  );
+}
+
+function rowsSupported(
+  visual: SlideTable,
+  lines: string[],
+  evidence: Evidence[],
+  stated: StatedProbability[],
+) {
   const tables = evidence.flatMap(({ data }) => (data.table ? [data.table] : []));
-  if (tables.length) return tables.some((table) => structuredRows(visual, table));
+  if (tables.some((table) => structuredRows(visual, table))) return true;
+  if (tables.length)
+    return visual.rows.every((row) =>
+      row.every((_, i) => !i || statedCell(visual, row, i, stated)),
+    );
   const labels = [...new Set(visual.rows.map((row) => normalize(row[0]!)))];
   return visual.rows.every((row) =>
     row.every(
       (cell, i) =>
         !/\d/u.test(cell) ||
-        lines.some((line) =>
-          matchedLine(line, labels, normalize(row[0]!), cell, visual.header[i]!),
-        ),
+        (statedCell(visual, row, i, stated) ??
+          lines.some((line) =>
+            matchedLine(line, labels, normalize(row[0]!), cell, visual.header[i]!),
+          )),
     ),
   );
 }
@@ -226,7 +266,7 @@ export function relationshipsSupported(
     .sort((a, b) => a.source - b.source || a.ordinal - b.ordinal)
     .map((p) => p.text)
     .join("\n");
-  const vocabulary = new Set(words(text));
+  const vocabulary = new Set([...words(text), ...words(plainMath(text))]);
   const phrases = visual.kind === "table" ? visual.rows.flat() : visual.labels;
   if (phrases.some((value) => words(value).some((word) => !vocabulary.has(word)))) return false;
   const lines = text.split(/\n|[;。！？]|[.!?,](?=\s|$)/u);
@@ -241,13 +281,19 @@ export function relationshipsSupported(
     if (!linksSupported(visual, text, evidence, ordered)) return false;
     return visual.labels.every((label) => matchesValue(text, label, ""));
   }
-  for (const word of approved.flatMap(words)) vocabulary.add(word);
+  // The nearest label in P(beta | alpha) = 0.01 is alpha, but the value belongs to beta.
+  const { stated, rest } = readProbabilities(text);
+  const own = stated.length ? ["probability", "probabilities", "conditional"] : [];
+  for (const word of [...own, ...approved.flatMap(words)]) vocabulary.add(word);
   if (visual.header.some((value) => words(value).some((word) => !vocabulary.has(word))))
     return false;
   return rowsSupported(
     visual,
-    lines.flatMap((line) => line.split(/\s+(?:and|while|whereas|but|versus)\s+/iu)),
+    rest
+      .split(/\n|[;。！？]|[.!?,](?=\s|$)/u)
+      .flatMap((line) => line.split(/\s+(?:and|while|whereas|but|versus)\s+/iu)),
     evidence,
+    stated,
   );
 }
 
