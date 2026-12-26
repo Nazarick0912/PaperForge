@@ -1,5 +1,6 @@
 import { useId, useState, type ReactNode } from "react";
 import {
+  ChartColumn,
   Lightbulb,
   List,
   ListMinus,
@@ -23,6 +24,7 @@ const wording: [string, LucideIcon][] = [
 ];
 const icons: Partial<Record<string, LucideIcon>> = {
   "to-table": Table2,
+  "to-chart": ChartColumn,
   "to-diagram": Network,
   "diagram-style": Network,
   "to-text": List,

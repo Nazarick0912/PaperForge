@@ -86,7 +86,13 @@ export function diagramBreakpoints(count: number) {
   };
 }
 
-export function diagramLayout(diagram: SlideDiagram, rect: VisualRect, font: SlideFont = "Arial") {
+/** `spacing` widens the gaps for link labels at one type size. */
+export function gridLayout(
+  diagram: SlideDiagram,
+  rect: VisualRect,
+  font: SlideFont,
+  spacing?: { gapX: number; gapY: number; size: number },
+) {
   const { labels, links, structure } = diagram;
   const children = labels.map<number[]>(() => []);
   for (const { from, to } of links) children[from]!.push(to);
@@ -129,12 +135,12 @@ export function diagramLayout(diagram: SlideDiagram, rect: VisualRect, font: Sli
       current = children[current]![0] ?? start;
     }
   }
-  const gapX = columns > 4 ? 24 : 40,
-    gapY = rows > 4 ? 18 : 36;
+  const gapX = spacing?.gapX ?? (columns > 4 ? 24 : 40),
+    gapY = spacing?.gapY ?? (rows > 4 ? 18 : 36);
   const width = Math.min(350, (rect.width - gapX * (columns - 1)) / columns);
   if (width < 60) return;
   const available = (rect.height - gapY * (rows - 1)) / rows;
-  for (let size = 18; size >= 12; size--) {
+  for (let size = spacing?.size ?? 18; size >= (spacing?.size ?? 12); size--) {
     const needed =
       12 +
       Math.ceil(

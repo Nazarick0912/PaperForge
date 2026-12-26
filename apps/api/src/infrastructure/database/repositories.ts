@@ -16,6 +16,7 @@ import {
   SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
   slideFigures,
+  slideVisual,
   type SlideFigure,
   SourceDocumentSchema,
   SourceListSchema,
@@ -469,11 +470,8 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
           validate(section.sourceReferences, "section");
           for (const slide of section.slides) {
             validate(slide.sourceReferences, "slide");
-            if (
-              slide.layout === "titleAndContent" &&
-              slide.visual?.kind === "figure" &&
-              !readFigure(slide.visual)
-            )
+            const visual = slideVisual(slide);
+            if (visual?.kind === "figure" && !readFigure(visual))
               throw new SlideSourceUnavailableError("slide", "figure");
           }
         }

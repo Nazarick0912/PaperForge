@@ -1,10 +1,12 @@
 import { ownerKey } from "../../infrastructure/database/ownership.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  layoutHoldsVisual,
   MAX_DECK_SLIDES,
   SlideDeckSchema,
   SlideLayoutKindSchema,
   SlideSchema,
+  slideVisual,
   type Slide,
   type SlideContent,
   type SlideGenerationConfig,
@@ -31,6 +33,7 @@ const rowSchema = z.strictObject({
   right: z.array(line).max(8).optional(),
   leftHeading: line.optional(),
   rightHeading: line.optional(),
+  statement: line.optional(),
   example: line.optional(),
   refs: z.array(z.int().positive()).min(1).max(64),
 });
@@ -59,6 +62,7 @@ const responseJsonSchema = {
           right: lines,
           leftHeading: string,
           rightHeading: string,
+          statement: string,
           example: string,
           refs: { type: "array", items: { type: "integer" } },
         },
@@ -76,7 +80,7 @@ const systemInstruction = [
   "Identify key concepts across the entire evidence in reading order. Group related slides under the same descriptive section. Explain mechanisms, definitions, relationships and important caveats. Retain technical terms, formulas and numbers. Rejoin wrapped lines.",
   "Write complete explanations. Keep conditions with rules and steps with their outcomes. When a topic needs more space, split it at a teaching boundary. Avoid repeated points, fragments and generic filler.",
   "Summarize in your own words. Use only supplied evidence for facts. Include relevant worked examples in example when supported. Never invent missing, uncertain or omitted material. Cite supporting evidence IDs in refs for every slide.",
-  "Use title or sectionDivider sparingly with a short subtitle in points. Prefer titleAndContent with 2–5 brief bullets. Use twoColumn for comparisons with left points, a nonempty right list, and a short leftHeading and rightHeading naming what each column covers. Omit unused fields. No markup or bullet symbols.",
+  "Use title or sectionDivider sparingly with a short subtitle in points. Prefer titleAndContent with 2–5 brief bullets. Use twoColumn for comparisons with left points, a nonempty right list, and a short leftHeading and rightHeading naming what each column covers. Use callout sparingly for one definition, theorem or key finding, with the source's own terms in statement and 1–3 points that explain it. Omit unused fields. No markup or bullet symbols.",
   TEXT_ONLY,
   "For new slides number id from 1. When slideCount is specified return exactly that many slides for this batch. Otherwise cover each major topic with its own slides, up to maxSlides for this batch. Do not repeat cover slides across batches. Include substantive content in every batch.",
   "For revisions return exactly the supplied slide IDs, using only each slide's allowed refs. Change only what the educator requested. Copy unaffected titles, headings, points and layouts exactly. Add examples only when directly supported by that slide's own evidence.",
@@ -142,10 +146,10 @@ function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
       : [...new Set(cited.map((entry) => entry.citation))].join("\n"),
     subtitle: previous?.layout === row.layout ? previous.subtitle : undefined,
   };
-  const visual = previous?.layout === "titleAndContent" ? previous.visual : undefined;
+  const visual = previous && slideVisual(previous);
   if (visual) {
-    if (row.layout !== "titleAndContent") invalid("a layout that cannot keep the visual");
-    base.sourceReferences = previous!.sourceReferences;
+    if (row.layout !== previous.layout) invalid("a layout that cannot keep the visual");
+    base.sourceReferences = previous.sourceReferences;
   }
   const points = previous ? [...row.points] : [...new Set(row.points)];
   const right = previous ? [...(row.right ?? [])] : [...new Set(row.right)];
@@ -160,9 +164,23 @@ function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
       layout: row.layout,
       leftColumn: reviseColumn(points, row.leftHeading, columns?.leftColumn),
       rightColumn: reviseColumn(right, row.rightHeading, columns?.rightColumn),
+      ...(visual && { visual }),
     };
   }
   if (row.right?.length) invalid("unexpected column content");
+  if (row.layout === "callout") {
+    const callout = previous?.layout === "callout" ? previous : undefined;
+    const statement = row.statement ?? callout?.statement ?? points.shift();
+    // The model has to return points, so a callout without an explanation repeats its statement.
+    const lines = points.filter((point) => point !== statement);
+    return {
+      ...base,
+      layout: row.layout,
+      statement: statement ?? invalid("an empty callout"),
+      ...(lines.length && { explanation: bullets(lines, callout?.explanation) }),
+      ...(visual && { visual }),
+    };
+  }
   return row.layout === "titleAndContent"
     ? {
         ...base,
@@ -176,6 +194,7 @@ function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
 function slideInput(slide: Slide, evidence: Evidence[], index: number) {
   const { title, subtitle, layout } = slide;
   const columns = slide.layout === "twoColumn" ? slide : undefined;
+  const callout = slide.layout === "callout" ? slide : undefined;
   const refs = new Set(
     slide.sourceReferences.map(
       (ref) => ref.documentId.toLowerCase() + ":" + ref.segmentId?.toLowerCase(),
@@ -188,10 +207,15 @@ function slideInput(slide: Slide, evidence: Evidence[], index: number) {
     layout,
     leftHeading: columns?.leftColumn.heading,
     rightHeading: columns?.rightColumn.heading,
+    statement: callout?.statement,
     points:
       slide.layout === "titleAndContent"
         ? visibleLines(slide.body)
-        : columns && visibleLines(columns.leftColumn.content),
+        : callout
+          ? callout.explanation
+            ? visibleLines(callout.explanation)
+            : [callout.statement]
+          : columns && visibleLines(columns.leftColumn.content),
     right: columns && visibleLines(columns.rightColumn.content),
     refs: evidence.flatMap(({ reference }, i) =>
       refs.has(reference.documentId.toLowerCase() + ":" + reference.segmentId.toLowerCase())
@@ -217,7 +241,7 @@ function compareLines(lines: string[], previous: string[] = []) {
 function revisedText(row: Row, previous?: ReturnType<typeof slideInput>) {
   const sameLayout = previous?.layout === row.layout ? previous : undefined;
   const points = sameLayout?.points ?? sameLayout?.subtitle?.split("\n");
-  const { title, leftHeading, rightHeading, example } = row;
+  const { title, leftHeading, rightHeading, statement, example } = row;
   return [
     // The section returned for a revision is ignored.
     ...(previous ? [] : [{ text: row.section, kept: false }]),
@@ -227,6 +251,9 @@ function revisedText(row: Row, previous?: ReturnType<typeof slideInput>) {
       : []),
     ...(rightHeading
       ? [{ text: rightHeading, kept: rightHeading.trim() === sameLayout?.rightHeading?.trim() }]
+      : []),
+    ...(statement
+      ? [{ text: statement, kept: statement.trim() === sameLayout?.statement?.trim() }]
       : []),
     ...(sameLayout?.points && sameLayout.subtitle
       ? sameLayout.subtitle.split("\n").map((text) => ({ text, kept: true }))
@@ -304,11 +331,7 @@ export function createGeminiDeckGenerator(
     if (count && count !== rows.length)
       invalid(rows.length + (rows.length === 1 ? " slide" : " slides") + " instead of " + count);
     if (settings.maxSlides && rows.length > settings.maxSlides) invalid("too many slides");
-    if (
-      !slides &&
-      !rows.some((row) => row.layout === "titleAndContent" || row.layout === "twoColumn")
-    )
-      invalid("only headings");
+    if (!slides && !rows.some((row) => layoutHoldsVisual(row.layout))) invalid("only headings");
     const seen = new Set<number>();
     for (const row of rows) {
       if (seen.has(row.id) || row.id > rows.length) invalid("incorrect slide IDs");

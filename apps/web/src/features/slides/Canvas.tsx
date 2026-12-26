@@ -1,5 +1,6 @@
 import {
   slidePresentation,
+  slideVisual,
   type SlideBoxRole,
   type SlideTextArea,
   type SlidePage,
@@ -15,7 +16,7 @@ import { EditableText, scale, type TextTools } from "./EditableText";
 import { sameValue, type SlideDoc, type SlidesDoc } from "../../lib/workspace";
 import { BoxFrame, Guides, handleHoles, type Drag } from "./BoxFrame";
 import { sameBox, withBox } from "./boxes";
-import { previewSlide } from "./deck";
+import { holdsVisual, previewSlide } from "./deck";
 import { inRefineArea, refineControls } from "./refineSelection";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
@@ -31,6 +32,7 @@ import {
   addTableColumn,
   addTableRow,
   applyVisualToSlide,
+  canAddNode,
   ordered,
   validateVisualDraft,
   type CitationFor,
@@ -44,6 +46,8 @@ const labels = {
   rightHeading: "Right heading",
   leftColumn: "Left column",
   rightColumn: "Right column",
+  statement: "Callout statement",
+  explanation: "Explanation",
 };
 const slideText = "[data-visual-overlay] ~ [contenteditable]";
 function focusControl(toolbar: HTMLElement | null, selector: string) {
@@ -53,7 +57,22 @@ function focusControl(toolbar: HTMLElement | null, selector: string) {
 }
 
 type Field = keyof typeof labels;
+const isRich = (field: Field) =>
+  field === "body" || field === "explanation" || field.endsWith("Column");
 type Box = Pick<SlideTextArea, "x" | "width" | "lineHeight" | "pointSize" | "paragraphs">;
+
+/** Adds an empty field with a hint at `y`. */
+function add(page: Map<Field, Box>, key: Field, box: Box, y: number, lineHeight: number) {
+  const empty: SlideParagraph = {
+    inlines: [],
+    lines: [[]],
+    lineStarts: [0],
+    indent: 0,
+    gapAfter: 0,
+    y,
+  };
+  page.set(key, { ...box, lineHeight, pointSize: lineHeight / 1.2, paragraphs: [empty] });
+}
 
 function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
   const boxes = pages.map((page) => {
@@ -82,6 +101,16 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
       page.get("body")?.paragraphs[0]?.y ??
       slidePresentation.height - 36;
     const subtitle = values.subtitle === "" && page.has("title") && !boxes[index + 1]?.has("title");
+    // The hint sits between the callout panel and whatever comes next.
+    const statement = page.get("statement");
+    if (values.explanation === "" && statement && !boxes[index + 1]?.has("statement")) {
+      const panel = pages[index]!.rules[0]!;
+      const y = panel.y + panel.height;
+      const space = (pages[index]!.visual?.y ?? slidePresentation.height - 36) - y;
+      const lineHeight = Math.max(14, Math.min(26, space * 0.8));
+      const box = { ...statement, x: 60, width: 840 };
+      add(page, "explanation", box, y + Math.min(10, (space - lineHeight) / 2), lineHeight);
+    }
     const headings = (["left", "right"] as const).filter(
       (side) =>
         values[`${side}Heading`] === "" &&
@@ -96,23 +125,14 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
     const space = both && !shared ? gap / 2 : gap;
     const lineHeight = Math.max(16, Math.min(26, space * 0.8));
     const inset = Math.max(0, Math.min(10, (space - lineHeight) / 2));
-    function add(key: Field, box: Box, y: number) {
-      const empty: SlideParagraph = {
-        inlines: [],
-        lines: [[]],
-        lineStarts: [0],
-        indent: 0,
-        gapAfter: 0,
-        y,
-      };
-      page.set(key, { ...box, lineHeight, pointSize: lineHeight / 1.2, paragraphs: [empty] });
-    }
     if (subtitle) {
       const title = page.get("title")!;
       add(
+        page,
         "subtitle",
         shared ? { ...title, width: title.width / 3 } : title,
         Math.min(494 - lineHeight, bottom + inset),
+        lineHeight,
       );
     }
     for (const side of headings) {
@@ -124,7 +144,8 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
             width: shared.width / 3,
           }
         : column;
-      add(`${side}Heading`, box, Math.max(0, column.paragraphs[0]!.y - 12 - inset - lineHeight));
+      const y = Math.max(0, column.paragraphs[0]!.y - 12 - inset - lineHeight);
+      add(page, `${side}Heading`, box, y, lineHeight);
     }
   }
   return boxes;
@@ -133,6 +154,8 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
 function fields(slide: SlideDoc): Partial<Record<Field, string>> {
   const common = { title: slide.title, subtitle: slide.subtitle ?? "" };
   if (slide.layout === "titleAndContent") return { ...common, body: slide.body };
+  if (slide.layout === "callout")
+    return { ...common, statement: slide.statement, explanation: slide.explanation ?? "" };
   if (slide.layout === "twoColumn")
     return {
       ...common,
@@ -148,6 +171,12 @@ function change(slide: SlideDoc, key: Field, value: string): SlideDoc {
   if (key === "subtitle")
     return { ...(value ? slide : withBox(slide, "subtitle")), subtitle: value || undefined };
   if (key === "body") return slide.layout === "titleAndContent" ? { ...slide, body: value } : slide;
+  if (key === "statement")
+    return slide.layout === "callout" ? { ...slide, statement: value } : slide;
+  if (key === "explanation")
+    return slide.layout === "callout"
+      ? { ...(value ? slide : withBox(slide, key)), explanation: value || undefined }
+      : slide;
   if (slide.layout !== "twoColumn") return slide;
   const side = key.startsWith("left") ? "leftColumn" : "rightColumn";
   return {
@@ -203,6 +232,8 @@ export function Canvas({
   const [figureAnchor, setFigureAnchor] = useState<HTMLDivElement | null>(null);
   const [activeCell, setActiveCell] = useState({ row: 0, col: 0 });
   const [activeNode, setActiveNode] = useState(0);
+  const [activeLink, setActiveLink] = useState(0);
+  const [linkRequest, setLinkRequest] = useState(0);
   const [focusRequest, setFocusRequest] = useState(0);
   const [draftState, setDraftState] = useState<{
     base: SlideVisual | undefined;
@@ -217,13 +248,21 @@ export function Canvas({
   const [citation, setCitation] = useState("");
   const [selected, setSelected] = useState<SlideBoxRole>();
   const [drag, setDrag] = useState<Drag>();
-  const savedVisual = slide.layout === "titleAndContent" ? slide.visual : undefined;
+  const savedVisual = slideVisual(slide);
   // Every edit and save clones the deck, so only a changed value replaces the draft.
   const activeDraft =
     draftState && sameValue(draftState.base, savedVisual) ? draftState : undefined;
   if (draftState && !activeDraft) setDraftState(undefined);
   const shownVisual = activeDraft?.value ?? savedVisual;
   const displayVisual = shownVisual && readable(shownVisual);
+  /** The link controls follow the selected label, unless they already show one of its links. */
+  function selectNode(index: number) {
+    setActiveNode(index);
+    if (displayVisual?.kind !== "diagram") return;
+    const { links } = displayVisual;
+    const touches = (link?: (typeof links)[number]) => link?.from === index || link?.to === index;
+    setActiveLink((now) => (touches(links[now]) ? now : Math.max(0, links.findIndex(touches))));
+  }
   const isEditingVisual = !readOnly && editingVisual && !!savedVisual;
   const effectiveCitation = citationFor?.(slide) || citation || undefined;
   const citationOf: CitationFor = (next) =>
@@ -239,6 +278,7 @@ export function Canvas({
     setSelected(undefined);
     setActiveCell({ row: 0, col: 0 });
     setActiveNode(0);
+    setActiveLink(0);
     setEditingVisual(true);
     setFigurePopoverOpen(savedVisual.kind === "figure");
     setFocusRequest((n) => n + 1);
@@ -256,6 +296,11 @@ export function Canvas({
         ?.querySelector<HTMLElement>("input:enabled,textarea:enabled,select:enabled")
         ?.focus();
   }, [focusRequest, narrow]);
+
+  // The label field appears with the toolbar, so move into it once both are there.
+  useLayoutEffect(() => {
+    if (linkRequest) focusControl(toolbar.current, "[data-visual-toolbar] [data-link-label]");
+  }, [linkRequest]);
 
   useEffect(() => {
     if (!isEditingVisual) return;
@@ -384,7 +429,7 @@ export function Canvas({
   }
 
   function changeVisual(nextVisual: SlideVisual, coalesceKey?: string) {
-    if (slide.layout !== "titleAndContent") return;
+    if (!holdsVisual(slide)) return;
     const result = validateVisualDraft(slide, nextVisual, theme, citationOf);
     if (!result.ok) {
       setDraftState({ base: savedVisual, value: nextVisual, error: result.error });
@@ -393,7 +438,7 @@ export function Canvas({
     setDraftState(undefined);
     update(
       (currentSlide) =>
-        currentSlide.layout === "titleAndContent"
+        holdsVisual(currentSlide)
           ? applyVisualToSlide(currentSlide, result.visual, theme, citationOf)
           : currentSlide,
       coalesceKey,
@@ -406,9 +451,7 @@ export function Canvas({
     setFigurePopoverOpen(false);
     setSelected(undefined);
     update((currentSlide) =>
-      currentSlide.layout === "titleAndContent"
-        ? applyVisualToSlide(currentSlide, undefined, theme)
-        : currentSlide,
+      holdsVisual(currentSlide) ? applyVisualToSlide(currentSlide, undefined, theme) : currentSlide,
     );
   }
 
@@ -474,14 +517,15 @@ export function Canvas({
         tools={tools}
         toolbar={toolbar}
         title={key === "title"}
-        rich={key === "body" || key.endsWith("Column")}
+        rich={isRich(key)}
         holes={current && handleHoles(current, box.x, box.paragraphs[0]!.y)}
         style={{
           left: scale(box.x),
           width: scale(box.width),
           top: scale(box.paragraphs[0]!.y),
-          fontFamily: key === "title" ? page.heading.family : page.body.family,
-          fontWeight: key === "title" || key.endsWith("Heading") ? 700 : 400,
+          fontFamily:
+            key === "title" || key === "statement" ? page.heading.family : page.body.family,
+          fontWeight: key === "title" || key === "statement" || key.endsWith("Heading") ? 700 : 400,
           fontSize: scale(box.pointSize),
           lineHeight: box.lineHeight / box.pointSize,
         }}
@@ -515,7 +559,7 @@ export function Canvas({
         }
         onDeactivate={deactivateVisual}
         onFocusCell={(row, col) => setActiveCell({ row, col })}
-        onFocusNode={(nodeIndex) => setActiveNode(nodeIndex)}
+        onFocusNode={selectNode}
         onChange={changeVisual}
         onAddRow={() => {
           if (displayVisual.kind !== "table" || displayVisual.rows.length >= 8) return;
@@ -532,11 +576,20 @@ export function Canvas({
           setFocusRequest((n) => n + 1);
         }}
         onAddNode={() => {
-          if (displayVisual.kind !== "diagram" || displayVisual.labels.length >= 8) return;
+          if (displayVisual.kind !== "diagram" || !canAddNode(displayVisual)) return;
           const { diagram, nextIndex } = addDiagramNode(displayVisual, activeNode);
           changeVisual(diagram);
           setActiveNode(nextIndex);
           setFocusRequest((n) => n + 1);
+        }}
+        onPickCell={(row, col) => {
+          setActiveCell({ row, col });
+          activateVisual(true);
+        }}
+        onPickLink={(link) => {
+          setActiveLink(link);
+          activateVisual();
+          setLinkRequest((n) => n + 1);
         }}
         onFigureAnchor={setFigureAnchor}
         onOpenSheet={activateVisual}
@@ -592,7 +645,7 @@ export function Canvas({
           error={visualError}
           hasDraft={!!activeDraft}
           onFocusCell={(row, col) => setActiveCell({ row, col })}
-          onFocusNode={(nodeIndex) => setActiveNode(nodeIndex)}
+          onFocusNode={selectNode}
           onChange={changeVisual}
           onSource={onSource}
           onRevertDraft={() => setDraftState(undefined)}
@@ -671,6 +724,8 @@ export function Canvas({
             visual={displayVisual}
             activeCell={activeCell}
             activeNode={activeNode}
+            activeLink={activeLink}
+            onSelectLink={setActiveLink}
             error={visualError}
             hasDraft={!!activeDraft}
             onChange={changeVisual}
@@ -679,7 +734,7 @@ export function Canvas({
               if (shouldFocus) setFocusRequest((n) => n + 1);
             }}
             onSelectNode={(nodeIndex, shouldFocus) => {
-              setActiveNode(nodeIndex);
+              selectNode(nodeIndex);
               if (shouldFocus) setFocusRequest((n) => n + 1);
             }}
             onToggleFigurePicker={() => {
@@ -695,7 +750,8 @@ export function Canvas({
         {editing === "title" && slide.title === "Untitled" && (
           <span role="status">A title is required. Type to replace “Untitled”.</span>
         )}
-        {(editing === "body" || editing?.endsWith("Column")) &&
+        {editing &&
+          isRich(editing) &&
           (
             [
               ["bold", "Bold", Bold],

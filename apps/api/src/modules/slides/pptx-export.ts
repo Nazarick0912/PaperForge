@@ -1,12 +1,12 @@
 import {
   SlideLayoutKindSchema,
   slidePresentation,
+  slideVisual,
   type Slide,
   type SlideArtwork,
   type SlideDeck,
   type SlideLayoutKind,
   type SlideTextArea,
-  type SlideThemeId,
   type SourceDocument,
 } from "@paperforge/shared";
 import type { SlideDeckRepository } from "./persistence-routes.js";
@@ -54,6 +54,7 @@ const layoutNames: Record<SlideLayoutKind, string> = {
   sectionDivider: "Section",
   titleAndContent: "Content",
   twoColumn: "Two columns",
+  callout: "Callout",
 };
 const areaNames: Record<SlideTextArea["role"], string> = {
   title: "Title",
@@ -62,6 +63,8 @@ const areaNames: Record<SlideTextArea["role"], string> = {
   body: "Content",
   leftColumn: "Left column",
   rightColumn: "Right column",
+  statement: "Statement",
+  explanation: "Explanation",
 };
 
 /** The prompts a new slide shows in PowerPoint. Their layout also gives each placeholder its position. */
@@ -72,6 +75,8 @@ function promptSlide(layout: SlideLayoutKind): Slide {
   if (layout === "titleAndContent") return { ...base, layout, body: content };
   if (layout === "twoColumn")
     return { ...base, layout, leftColumn: { content }, rightColumn: { content } };
+  if (layout === "callout")
+    return { ...base, layout, statement: "Click to add statement", explanation: content };
   return { ...base, layout, subtitle: "Click to add subtitle" };
 }
 
@@ -91,10 +96,14 @@ function shapeOptions({ stroke, opacity = 1, ...shape }: SlideArtwork) {
 }
 
 /** Adds one PowerPoint layout per slide layout and returns the styles PptxGenJS cannot hold. */
-function defineLayouts(presentation: Presentation, theme: SlideThemeId): PackageStyle["layouts"] {
+function defineLayouts(presentation: Presentation, deck: SlideDeck): PackageStyle["layouts"] {
+  const { theme } = deck;
   const footer = slidePresentation.footer(theme);
   const styles: PackageStyle["layouts"] = {};
+  const used = new Set(deck.sections.flatMap(({ slides }) => slides.map(({ layout }) => layout)));
   for (const layout of SlideLayoutKindSchema.options) {
+    // Decks without a callout keep the four layouts they were always exported with.
+    if (layout === "callout" && !used.has(layout)) continue;
     const { artwork, areas } = slidePresentation.layout(promptSlide(layout), theme)[0]!;
     const { background, text: color } = schemeColors(layout);
     const placeholders: { name: string; text: string; style: PlaceholderStyle }[] = areas.map(
@@ -105,7 +114,7 @@ function defineLayouts(presentation: Presentation, theme: SlideThemeId): Package
           ...box,
           color,
           anchor: anchor === "top" ? "t" : "b",
-          heading: role === "title",
+          heading: role === "title" || role === "statement",
           bullet: !!paragraphs[0]!.list,
           pointSize: paragraphs[0]!.list ? 24 : pointSize,
         },
@@ -132,7 +141,7 @@ function defineLayouts(presentation: Presentation, theme: SlideThemeId): Package
             options: {
               name,
               objectName: name,
-              type: heading ? "title" : "body",
+              type: name === "Title" ? "title" : "body",
               fontFace: heading ? "+mj-lt" : "+mn-lt",
               bold: heading,
               color,
@@ -203,7 +212,7 @@ export async function exportSlideDeck(
   presentation.title = xmlText(deck.title);
   presentation.author = "PaperForge";
   presentation.theme = { headFontFace: theme.heading.label, bodyFontFace: theme.body.label };
-  const layouts = defineLayouts(presentation, deck.theme);
+  const layouts = defineLayouts(presentation, deck);
   const footer = slidePresentation.footer(deck.theme, deck.footer);
 
   const anchors = new Map<number, Record<string, string>>();
@@ -296,6 +305,9 @@ export async function exportSlideDeck(
     }
   }
 
+  const hasChart = deck.sections.some(({ slides }) =>
+    slides.some((slide) => slideVisual(slide)?.kind === "chart"),
+  );
   const file = await presentation.write({ outputType: "arraybuffer" });
   if (!(file instanceof ArrayBuffer)) throw new TypeError("Expected PPTX bytes");
   return finishPackage(file, {
@@ -307,6 +319,9 @@ export async function exportSlideDeck(
       dk2: rgb(theme.divider),
       lt2: rgb(theme.dividerText),
       accent1: rgb(theme.accent),
+      ...(hasChart
+        ? Object.fromEntries(theme.series.map((color, i) => ["accent" + (i + 2), rgb(color)]))
+        : {}),
     },
     layouts,
   });

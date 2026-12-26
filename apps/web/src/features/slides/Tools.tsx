@@ -7,6 +7,7 @@ import {
   PanelBottom,
   PanelTop,
   Palette,
+  Quote,
   RotateCcw,
   Plus,
   TextCursorInput,
@@ -28,6 +29,7 @@ const icons = {
 
   titleAndContent: List,
   sectionDivider: PanelTop,
+  callout: Quote,
 };
 export function LayoutMenu({
   current,

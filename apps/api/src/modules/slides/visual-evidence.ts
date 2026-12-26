@@ -16,7 +16,14 @@ export function visualMeasurementsSupported(
     case "code":
       return supported(visual.block.text);
     case "diagram":
-      return visual.labels.every((text) => supported(text));
+      return [...visual.labels, ...visual.links.flatMap(({ label }) => label ?? [])].every((text) =>
+        supported(text),
+      );
+    case "chart":
+      // `checkChart` ties the plotted values to their labels, which is stricter.
+      return [visual.title, visual.xLabel, visual.yLabel, ...visual.categories].every(
+        (text) => !text || supported(text),
+      );
     case "table": {
       const units = visual.header.map((label) => /\(([%\p{L}°µ/²³]+)\)\s*$/u.exec(label)?.[1]);
       return (

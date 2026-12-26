@@ -13,6 +13,7 @@ import {
   type SlideOutline,
   type SlideGenerationConfig,
   type SlideThemeId,
+  slideVisual,
 } from "@paperforge/shared";
 import {
   Button,
@@ -516,9 +517,7 @@ export function SlidesComposer() {
             const missing = saved.sections
               .flatMap((s) => s.slides)
               .flatMap((slide, i) =>
-                slide.outlineSlideId &&
-                requested.has(slide.outlineSlideId) &&
-                !(slide.layout === "titleAndContent" && slide.visual)
+                slide.outlineSlideId && requested.has(slide.outlineSlideId) && !slideVisual(slide)
                   ? [i + 1]
                   : [],
               );

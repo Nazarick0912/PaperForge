@@ -186,6 +186,7 @@ describe("Semantic slide layouts and SlideSchema discriminated union", () => {
       "sectionDivider",
       "titleAndContent",
       "twoColumn",
+      "callout",
     ]);
 
     expect(TitleSlideSchema.safeParse(titleSlide).success).toBe(true);

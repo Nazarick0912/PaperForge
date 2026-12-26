@@ -1235,9 +1235,16 @@ it("keeps code and citations across undo, redo, a rewrite and a warned layout ch
   expect(screen.getByLabelText("Code")).toHaveValue(text);
   fireEvent.keyDown(screen.getByLabelText("Code"), { key: "Escape" });
   click("Layout");
-  fireEvent.click(screen.getByRole("menuitem", { name: "Two columns" }));
-  expect(screen.getByText(/This removes the visual/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Section" }));
+  expect(screen.getByText(/This removes the slide body, and the visual/)).toBeInTheDocument();
   click("Cancel");
+  // Layouts with room for a visual keep it, so they need no warning.
+  click("Layout");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Callout" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("textbox", { name: "Callout statement" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Edit code" })).toBeInTheDocument();
+  click("Undo");
   fireEvent.keyDown(button("Move Slide title"), { key: "ArrowRight" });
   click("Refine");
   click("Add an example");

@@ -1,9 +1,12 @@
 import {
   candidates,
+  alternativeKinds,
   checkedVisual,
   draftVisual,
+  settleVisual,
   visualEvidence,
   visualRules,
+  type VisualSlide,
   type VisualSources,
 } from "./generated-visual.js";
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
@@ -34,6 +37,7 @@ const bodiesSchema = z.strictObject({
         visual: draftVisual,
         points: z.array(line).max(5).optional(),
         columns: z.array(columnSchema).max(2).optional(),
+        statement: z.string().trim().min(1).max(240).optional(),
         notes: z.string().trim().min(1).max(500),
         refs: z.array(index).min(1).max(4),
       }),
@@ -118,6 +122,7 @@ function slideGeneration(
           instructions: [
             `Write exactly ${slides.length} slide bodies in the given order with the supplied numeric IDs. Follow each title, summary and layout. Use and cite only that slide's allowedRefs, 1 to 4 of them in refs.`,
             "For title or sectionDivider give one short subtitle in points. For titleAndContent give 2 to 5 brief, concrete teaching points. For twoColumn omit points and give exactly two columns, left then right, each with a short heading naming what it covers and 1 to 3 parallel points. Otherwise omit columns.",
+            "For callout put the one definition, theorem, rule or key finding in statement, keeping the source's conditions and terms, and give 0 to 3 short points that explain it. Otherwise omit statement.",
             ...(wantsVisual ? visualRules : [TEXT_ONLY]),
             "Aim for under 14 words per point. Explain mechanisms, conditions and consequences. In notes give the lecturer a short explanation or supported example beyond the visible text. Do not write citations in notes. Use plain text without markup or bullet symbols.",
             ...(otherSlides?.length
@@ -142,6 +147,11 @@ function slideGeneration(
         },
         options?.signal,
       );
+      const alternatives = (id: number) => {
+        const kind = plans[id - 1]!.visualSuggestion?.kind;
+        return kind ? alternativeKinds(kind) : [];
+      };
+      const drafts = new Map([...missing].map(([position, row]) => [position, [row.visual]]));
       if (canCorrect && missing.size) {
         const refs = new Set([...missing.values()].flatMap((r) => r.refs));
         try {
@@ -150,33 +160,30 @@ function slideGeneration(
               name: "slide_visuals",
               schema: z.strictObject({
                 slides: z
-                  .array(z.looseObject({ id: index, visual: draftVisual }))
+                  .array(z.looseObject({ id: index, visual: draftVisual, fallback: draftVisual }))
                   .max(missing.size),
               }),
               instructions: [
-                "Correct only the failed visuals listed in slides. Return each original id with its visual. The text and citations are fixed. Keep every label and table row in source order. For tables copy the source column headings and matching cells from one table. Never combine rows or split a column. Use a blank corner header if needed.",
+                "Correct only the failed visuals listed in slides. Return each original id with its visual. When a slide lists alternatives, also return fallback, a visual of one of those kinds or a plainer diagram that shows the same evidence. Omit visual if the evidence cannot support the requested kind. The text and citations are fixed. Keep every label and table row in source order. For tables copy the source column headings and matching cells from one table. Never combine rows or split a column. Use a blank corner header if needed.",
                 ...visualRules,
               ],
               input: {
                 slides: [...missing.values()].map(({ id, points, refs }) => ({
                   ...slides[id - 1],
                   points,
+                  ...(alternatives(id).length && { alternatives: alternatives(id) }),
                   allowedRefs: refs,
                 })),
                 evidence: evidence.filter(({ id }) => refs.has(id)),
               },
               retries: 0,
-              convert: ({ slides }) => new Map(slides.map((row) => [row.id, row.visual])),
+              convert: ({ slides }) =>
+                new Map(slides.map((row) => [row.id, [row.visual, row.fallback]])),
             },
             options?.signal,
           );
-          const built = sections.flatMap((section) => section.slides);
-          for (const [position, row] of missing) {
-            const slide = built[position - 1]!;
-            if (slide.layout !== "titleAndContent") continue;
-            const visual = check(slide, row, corrected.get(position));
-            if (visual) slide.visual = visual;
-          }
+          for (const [position, row] of missing)
+            drafts.set(position, [...(corrected.get(position) ?? []), row.visual]);
         } catch (error) {
           if (
             options?.signal?.aborted ||
@@ -186,11 +193,25 @@ function slideGeneration(
             throw error;
         }
       }
-      function check(
-        slide: Extract<Slide, { layout: "titleAndContent" }>,
-        row: Row,
-        draft: Row["visual"],
-      ) {
+      // An answer that cannot be corrected still gets the plainer forms of its own visuals.
+      const built = sections.flatMap((section) => section.slides);
+      for (const [position, row] of missing) {
+        const slide = built[position - 1] as VisualSlide;
+        const plan = plans[position - 1]!;
+        if (!plan.visualSuggestion || plan.visualSuggestion.kind === "figure") continue;
+        const visual = settleVisual(
+          drafts.get(position)!,
+          slide,
+          plan.visualSuggestion,
+          row.refs.map((id) => passages[id - 1]!),
+          theme,
+          undefined,
+          sources,
+          plan.summary,
+        );
+        if (visual) slide.visual = visual;
+      }
+      function check(slide: VisualSlide, row: Row, draft: Row["visual"]) {
         const plan = plans[row.id - 1]!;
         return checkedVisual(
           slide,
@@ -222,26 +243,38 @@ function slideGeneration(
             };
             const layout = plan.layout ?? "titleAndContent";
             const { points = [], columns = [] } = row;
-            if (layout === "twoColumn") {
-              const [left, right] = columns;
-              if (!left || !right || points.length) invalid("an invalid comparison");
-              return {
-                ...base,
-                layout,
-                leftColumn: { heading: left.heading, content: bullets(left.points) },
-                rightColumn: { heading: right.heading, content: bullets(right.points) },
-              };
-            }
-            if (columns.length) invalid("unexpected columns");
-            if (!points.length) invalid("an empty slide");
-            if (layout === "titleAndContent") {
-              const slide = { ...base, layout, body: bullets(points) } as const;
+            const withVisual = (slide: VisualSlide): Slide => {
               const suggestion = plan.visualSuggestion;
               if (!suggestion) return slide;
               const visual = check(slide, row, row.visual);
               if (!visual && suggestion.kind !== "figure") missing.set(position, row);
               return visual ? { ...slide, visual } : slide;
+            };
+            if (layout === "twoColumn") {
+              const [left, right] = columns;
+              if (!left || !right || points.length) invalid("an invalid comparison");
+              return withVisual({
+                ...base,
+                layout,
+                leftColumn: { heading: left.heading, content: bullets(left.points) },
+                rightColumn: { heading: right.heading, content: bullets(right.points) },
+              });
             }
+            if (columns.length) invalid("unexpected columns");
+            if (layout === "callout") {
+              const [first, ...others] = points;
+              const statement = row.statement ?? first ?? invalid("an empty callout");
+              const explanation = row.statement ? points : others;
+              return withVisual({
+                ...base,
+                layout,
+                statement,
+                ...(explanation.length && { explanation: bullets(explanation) }),
+              });
+            }
+            if (!points.length) invalid("an empty slide");
+            if (layout === "titleAndContent")
+              return withVisual({ ...base, layout, body: bullets(points) });
             if (points.length !== 1) invalid("more than one subtitle");
             return { ...base, layout, subtitle: points[0] };
           });

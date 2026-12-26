@@ -112,3 +112,40 @@ export function unwrapText(lines: WrappedLine[]): TextInlineNode[] {
   return inlines;
 }
 const newline: TextInlineNode = { type: "text", text: "\n" };
+
+/** One line of plain text per wrapped line. */
+export function textLines(
+  text: string,
+  width: number,
+  size: number,
+  font: SlideFont,
+  bold = false,
+) {
+  return wrapText(measureText([{ type: "text", text }], font, bold), size, width).map((line) =>
+    line.inlines
+      .map((inline) => inline.text)
+      .join("")
+      .trimEnd(),
+  );
+}
+
+export function textWidth(text: string, size: number, font: SlideFont, bold = false) {
+  return measureText([{ type: "text", text }], font, bold).reduce(
+    (sum, glyph) => sum + glyph.width * size,
+    0,
+  );
+}
+
+/** Wraps a label only between words. A word that is too wide for its space has no result. */
+export function wrapWords(
+  text: string,
+  width: number,
+  size: number,
+  font: SlideFont,
+  bold = false,
+) {
+  const widest = Math.max(
+    ...text.split(/(?<=[-–—])|\s+/u).map((word) => textWidth(word, size, font, bold)),
+  );
+  return widest > 0.99 * width ? undefined : textLines(text, width, size, font, bold);
+}

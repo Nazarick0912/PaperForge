@@ -5,7 +5,9 @@ import { Figures } from "./FigurePicker";
 import { SourceFigure } from "../../components/studio/SourceFigure";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import {
+  layoutHoldsVisual,
   MAX_DECK_SLIDES,
+  type SlideLayoutKind,
   type SlideOutline,
   type SlideOutlineSlide,
   type SlideVisualSuggestion,
@@ -146,12 +148,13 @@ export function Outline({
                         aria-label={"Layout " + n}
                         className="text-[13px]"
                         value={row.layout ?? "titleAndContent"}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const layout = e.target.value as SlideLayoutKind;
                           patch({
-                            layout: e.target.value as SlideOutlineSlide["layout"],
-                            visualSuggestion: undefined,
-                          })
-                        }
+                            layout,
+                            ...(!layoutHoldsVisual(layout) && { visualSuggestion: undefined }),
+                          });
+                        }}
                       >
                         {layoutKeys.map((k) => (
                           <option key={k} value={k}>
@@ -159,7 +162,7 @@ export function Outline({
                           </option>
                         ))}
                       </Select>
-                      {(!row.layout || row.layout === "titleAndContent") && (
+                      {layoutHoldsVisual(row.layout ?? "titleAndContent") && (
                         <Suggestion
                           row={row}
                           n={n}
@@ -298,6 +301,7 @@ function Suggestion({
       >
         <option value="">No visual</option>
         <option value="figure">Figure</option>
+        <option value="chart">Chart</option>
         <option value="table">Table</option>
         <option value="diagram">Diagram</option>
         <option value="code">Code</option>

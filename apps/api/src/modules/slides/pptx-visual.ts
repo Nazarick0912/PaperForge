@@ -1,9 +1,12 @@
 import {
+  chartLayout,
+  chartSeriesLabel,
   diagramLayout,
   slidePresentation,
   type SlideThemeId,
   tableLayout,
-  type SlideDiagram,
+  type DiagramLayout,
+  type SlideChart,
   type SlideVisual,
   type VisualRect,
 } from "@paperforge/shared";
@@ -19,7 +22,7 @@ function position({ x, y, width, height }: VisualRect) {
   return { x: x / 72, y: y / 72, w: width / 72, h: height / 72 };
 }
 
-function connect(xml: string, diagram: SlideDiagram, boxes: VisualRect[], accent: string) {
+function connect(xml: string, layout: DiagramLayout, cycle: boolean, accent: string) {
   const ids = new Map<string, number>();
   let last = 0;
   for (const match of xml.matchAll(/<p:cNvPr id="(\d+)" name="([^"]*)"/g)) {
@@ -27,19 +30,137 @@ function connect(xml: string, diagram: SlideDiagram, boxes: VisualRect[], accent
     ids.set(match[2]!, id);
     last = Math.max(last, id);
   }
+  const count = layout.boxes.length;
+  const shapeId = (index: number) => {
+    const id = ids.get(index < count ? "Node " + index : "Dot " + (index - count));
+    if (!id) throw new Error("Missing PowerPoint diagram node.");
+    return id;
+  };
   const emu = (n: number) => Math.round(n * 12700);
-  const connectors = diagram.links
-    .map(({ from, to }, index) => {
-      const both = diagram.structure === "cycle" && boxes.length === 2;
-      if (both && index) return "";
-      const start = ids.get("Node " + from),
-        end = ids.get("Node " + to);
-      if (!start || !end) throw new Error("Missing PowerPoint diagram node.");
-      const { site, x1, x2, y1, y2 } = slidePresentation.connection(boxes[from]!, boxes[to]!);
-      return `<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="${++last}" name="Link ${index}"/><p:cNvCxnSpPr><a:stCxn id="${start}" idx="${site}"/><a:endCxn id="${end}" idx="${(site + 2) % 4}"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm flipH="${Number(x1 > x2)}" flipV="${Number(y1 > y2)}"><a:off x="${emu(Math.min(x1, x2))}" y="${emu(Math.min(y1, y2))}"/><a:ext cx="${emu(Math.abs(x2 - x1))}" cy="${emu(Math.abs(y2 - y1))}"/></a:xfrm><a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom><a:ln w="38100"><a:solidFill><a:srgbClr val="${accent}"/></a:solidFill>${both ? '<a:headEnd type="triangle" w="lg" len="lg"/>' : ""}<a:tailEnd type="triangle" w="lg" len="lg"/></a:ln></p:spPr></p:cxnSp>`;
-    })
-    .join("");
-  return xml.replace("</p:spTree>", connectors + "</p:spTree>");
+  function line(
+    { x1, y1, x2, y2, from, to, sites }: DiagramLayout["stems"][number],
+    name: string,
+    width: number,
+    ends: string,
+  ) {
+    const glue = sites
+      ? `<a:stCxn id="${shapeId(from)}" idx="${sites[0]}"/><a:endCxn id="${shapeId(to)}" idx="${sites[1]}"/>`
+      : "";
+    return `<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="${++last}" name="${name}"/><p:cNvCxnSpPr>${glue}</p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm flipH="${Number(x1 > x2)}" flipV="${Number(y1 > y2)}"><a:off x="${emu(Math.min(x1, x2))}" y="${emu(Math.min(y1, y2))}"/><a:ext cx="${emu(Math.abs(x2 - x1))}" cy="${emu(Math.abs(y2 - y1))}"/></a:xfrm><a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom><a:ln w="${width}"><a:solidFill><a:srgbClr val="${accent}"/></a:solidFill>${ends}</a:ln></p:spPr></p:cxnSp>`;
+  }
+  const both = cycle && count === 2;
+  const head = (end: "headEnd" | "tailEnd") => `<a:${end} type="triangle" w="lg" len="lg"/>`;
+  const connectors = [
+    ...layout.stems.map((stem, index) => line(stem, "Stem " + index, 12700, "")),
+    ...layout.edges.map((edge, index) =>
+      both && index
+        ? ""
+        : line(
+            edge,
+            "Link " + index,
+            layout.edges.length > 8 ? 25400 : 38100,
+            edge.arrow ? (both ? head("headEnd") : "") + head("tailEnd") : "",
+          ),
+    ),
+  ].join("");
+  // Link labels cover part of their line, so the lines go underneath them.
+  const label = xml.indexOf('name="Link label ');
+  const at = label < 0 ? xml.indexOf("</p:spTree>") : xml.lastIndexOf("<p:sp>", label);
+  return xml.slice(0, at) + connectors + xml.slice(at);
+}
+
+/** Describes the chart for a screen reader, including every value. */
+function chartAltText(chart: SlideChart) {
+  const values = chart.series.map(
+    (series) =>
+      chartSeriesLabel(series) +
+      ": " +
+      series.values.map((value, i) => `${chart.categories[i]} ${value}`).join(", "),
+  );
+  return [chart.title ?? `${chart.chartType} chart`, ...values].join(". ");
+}
+
+/** A native chart. Its numbers stay in an embedded worksheet that PowerPoint can edit. */
+function addChart(page: Page, chart: SlideChart, rect: VisualRect, themeId: SlideThemeId) {
+  const layout = chartLayout(chart, rect, slidePresentation.themes[themeId].body.label);
+  if (!layout) throw new Error("The chart does not fit at 12 pt.");
+  const { size, ticks, labelValues, fixedAxis } = layout;
+  const text = { color: "tx1", fontFace: "+mn-lt" };
+  const values = chart.series.flatMap((series) => series.values);
+  const bars = chart.chartType === "bar";
+  const step = Math.abs(ticks[1]!.value - ticks[0]!.value);
+  page.addChart(
+    bars ? "bar" : "line",
+    chart.series.map((series) => ({
+      name: chartSeriesLabel(series),
+      labels: chart.categories,
+      values: series.values,
+    })),
+    {
+      ...position(rect),
+      objectName: "Teaching chart",
+      altText: chartAltText(chart),
+      // PowerPoint places the plot area. A fixed one makes the axis titles cover the numbers.
+      chartArea: { roundedCorners: false },
+      chartColors: chart.series.map((_, i) => "accent" + (i + 2)),
+      ...(bars
+        ? { barDir: "col", barGapWidthPct: Math.min(500, layout.gapWidth), barOverlapPct: -6 }
+        : {
+            lineSmooth: chart.chartType === "curve",
+            lineSize: 2,
+            lineDataSymbol: "circle",
+            lineDataSymbolSize: 8,
+          }),
+      showTitle: !!chart.title,
+      title: chart.title,
+      titleBold: true,
+      titleFontSize: size,
+      titleColor: text.color,
+      titleFontFace: text.fontFace,
+      showLegend: layout.legend.length > 0,
+      legendPos: "t",
+      legendFontSize: size,
+      legendColor: text.color,
+      legendFontFace: text.fontFace,
+      showCatAxisTitle: !!chart.xLabel,
+      catAxisTitle: chart.xLabel,
+      catAxisTitleFontSize: size,
+      catAxisTitleColor: text.color,
+      catAxisTitleFontFace: text.fontFace,
+      catAxisLabelFontSize: size,
+      catAxisLabelColor: text.color,
+      catAxisLabelFontFace: text.fontFace,
+      catAxisMajorTickMark: "none",
+      showValAxisTitle: !!chart.yLabel,
+      valAxisTitle: chart.yLabel,
+      valAxisTitleRotate: 270,
+      valAxisTitleFontSize: size,
+      valAxisTitleColor: text.color,
+      valAxisTitleFontFace: text.fontFace,
+      valAxisLabelFontSize: size,
+      valAxisLabelColor: text.color,
+      valAxisLabelFontFace: text.fontFace,
+      valAxisMajorUnit: step,
+      // A format without decimals would round the steps an edited chart may need.
+      valAxisLabelFormatCode: step >= 1000 ? "#,##0" : "General",
+      valAxisLineShow: false,
+      valAxisMajorTickMark: "none",
+      valGridLine: { color: "808080", size: 0.5 },
+      // PowerPoint picks the far end itself, so a value edited later is never cut off.
+      ...(fixedAxis
+        ? { valAxisMinVal: ticks[0]!.value, valAxisMaxVal: ticks.at(-1)!.value }
+        : bars && values.every((value) => value >= 0)
+          ? { valAxisMinVal: 0 }
+          : bars && values.every((value) => value <= 0)
+            ? { valAxisMaxVal: 0 }
+            : {}),
+      showValue: labelValues,
+      dataLabelFontSize: size,
+      dataLabelColor: text.color,
+      dataLabelFontFace: text.fontFace,
+      dataLabelFormatCode: chart.series[0]!.approximate ? '"≈"General' : "General",
+    } as Parameters<Page["addChart"]>[2],
+  );
 }
 
 function replaceParagraphs(name: string, paragraphs: string): Finish {
@@ -123,6 +244,12 @@ export function addSlideVisual(
     case "diagram": {
       const layout = diagramLayout(visual, rect, theme.body.label);
       if (!layout) throw new Error("The diagram does not fit at 12 pt.");
+      for (const [i, group] of layout.groups.entries())
+        page.addShape("rect", {
+          ...position(group),
+          objectName: "Side " + i,
+          fill: { color: accent, transparency: 90 },
+        });
       layout.boxes.forEach((box, i) =>
         page.addText(visual.labels[i]!, {
           ...position(box),
@@ -138,8 +265,31 @@ export function addSlideVisual(
           fill: { color: accent },
         }),
       );
-      return (xml) => connect(xml, visual, layout.boxes, accent);
+      for (const [i, dot] of layout.dots.entries())
+        page.addShape("ellipse", {
+          ...position(dot),
+          objectName: "Dot " + i,
+          fill: { color: accent },
+        });
+      for (const [i, { label }] of layout.edges.entries())
+        if (label)
+          page.addText(visual.links[i]!.label!, {
+            ...position(label),
+            objectName: "Link label " + i,
+            fontFace: theme.body.label,
+            fontSize: label.size,
+            margin: 0,
+            align: "center",
+            valign: "middle",
+            wrap: label.lines.length > 1,
+            color: fg,
+            fill: { color: bg },
+          });
+      return (xml) => connect(xml, layout, visual.structure === "cycle", accent);
     }
+    case "chart":
+      addChart(page, visual, rect, themeId);
+      return (xml) => xml;
     case "code": {
       const layout = slidePresentation.codeLayout(visual.block.text, rect);
       if (!layout) throw new Error("The code does not fit at 12 pt.");

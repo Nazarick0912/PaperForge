@@ -6,7 +6,9 @@ export * from "./schemas/presentation-profile.js";
 export * from "./schemas/question-rewrite.js";
 export * from "./schemas/slides/library.js";
 export { slideFigures } from "./slide-figures.js";
-export { diagramLayout, tableLayout, type VisualRect } from "./slide-visual-layout.js";
+export { tableLayout, type VisualRect } from "./slide-visual-layout.js";
+export { diagramLayout, type DiagramLayout } from "./slide-diagram-layout.js";
+export { chartLayout, chartSeriesLabel } from "./slide-chart-layout.js";
 export {
   AssessmentBaseSchema,
   CognitiveLevelSchema,
@@ -196,8 +198,10 @@ export {
 export {
   MAX_DECK_SLIDES,
   MAX_SLIDES_PER_REQUEST,
+  CalloutSlideSchema,
   SectionDividerSlideSchema,
   SlideAspectRatioSchema,
+  SlideChartSchema,
   SlideColumnSchema,
   SlideContentBlockSchema,
   SlideContentSchema,
@@ -225,13 +229,17 @@ export {
   TitleSlideSchema,
   TwoColumnSlideSchema,
   checkSlideOutlineConformity,
+  layoutHoldsVisual,
   replaceSlide,
   replaceSlideSection,
+  slideVisual,
+  type CalloutSlide,
   type ReplaceSlideOptions,
   type ReplaceSlideSectionOptions,
   type SectionDividerSlide,
   type Slide,
   type SlideAspectRatio,
+  type SlideChart,
   type SlideColumn,
   type SlideContent,
   type SlideContentBlock,

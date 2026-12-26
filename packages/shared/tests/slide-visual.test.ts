@@ -84,11 +84,13 @@ describe("Slide visuals", () => {
     );
   });
 
-  it("keeps one visual beside the body on titleAndContent only", () => {
+  it("keeps one visual on every layout except title and section slides", () => {
     for (const section of scenarioFAllLayoutsDeckFixture.sections) {
       for (const original of section.slides) {
         const input = { ...original, sourceReferences: [citation], visual: figure };
-        expect(SlideSchema.safeParse(input).success).toBe(original.layout === "titleAndContent");
+        expect(SlideSchema.safeParse(input).success).toBe(
+          original.layout === "titleAndContent" || original.layout === "twoColumn",
+        );
       }
     }
     for (const visual of [[figure, table], null, { kind: "unknown" }]) {
@@ -140,13 +142,13 @@ describe("Slide visuals", () => {
         visualSuggestion: { kind: "table", description: "Compare" },
       }).success,
     ).toBe(true);
-    for (const kind of ["table", "diagram", "maths", "code"] as const) {
+    for (const kind of ["table", "diagram", "maths", "code", "chart"] as const) {
       planned.visualSuggestion = { kind, description: "Compare the paths" };
       expect(SlideOutlineSchema.parse(plan)).toStrictEqual(plan);
     }
     delete planned.visualSuggestion;
     expect(SlideOutlineSchema.parse(plan)).toStrictEqual(scenarioBOutlineFixture);
-    for (const layout of ["title", "sectionDivider", "twoColumn"]) {
+    for (const layout of ["title", "sectionDivider"]) {
       expect(
         SlideOutlineSlideSchema.safeParse({ ...row, layout, visualSuggestion: figure }).success,
       ).toBe(false);

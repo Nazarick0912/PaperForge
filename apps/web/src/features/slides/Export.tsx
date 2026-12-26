@@ -96,7 +96,9 @@ export function DeckExport({
               slide.rightColumn.heading,
               slide.rightColumn.content,
             ]
-          : []),
+          : slide.layout === "callout"
+            ? [slide.statement, slide.explanation]
+            : []),
     ].some((text) => text && unsupported(text)),
   );
   async function perform(_: "pptx", signal: AbortSignal) {

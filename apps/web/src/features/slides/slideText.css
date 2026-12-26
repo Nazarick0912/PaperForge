@@ -207,3 +207,34 @@
     display: none;
   }
 }
+
+/* Fields that sit over the labels and values of a chart while it is edited. */
+.slide-chart-field {
+  z-index: 6;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  resize: none;
+  border: 1px dashed color-mix(in srgb, currentColor 45%, transparent);
+  border-radius: 2px;
+  text-align: center;
+}
+.slide-chart-field::placeholder {
+  color: inherit;
+  opacity: 0.55;
+}
+.ed-root .slide-chart-field:focus {
+  outline: 2px solid #2563eb;
+  outline-offset: 0;
+}
+.slide-chart-field[aria-invalid] {
+  border: 1px solid var(--color-ed-danger);
+}
+.slide-chart-legend {
+  z-index: 6;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.slide-chart-legend[aria-pressed="true"] {
+  box-shadow: 0 0 0 1.5px #2563eb;
+}

@@ -27,6 +27,7 @@ import {
   visualEvidence,
   visualRules,
   type VisualProblem,
+  type VisualSlide,
   type VisualSources,
 } from "./generated-visual.js";
 import { providerTitles } from "./provider-titles.js";
@@ -34,9 +35,9 @@ import { visualNames, type RefinePlan } from "./refine-request.js";
 import { equationTree } from "./slide-equation.js";
 import { slideEvidence } from "./slide-evidence.js";
 import { measurementSupport } from "./slide-precision.js";
-import { cycleSupported, words } from "./visual-grounding.js";
+import { words } from "./source-text.js";
+import { cycleSupported } from "./visual-grounding.js";
 
-type ContentSlide = Extract<Slide, { layout: "titleAndContent" }>;
 interface Refined {
   visual?: SlideVisual;
   points: string[];
@@ -50,12 +51,16 @@ const answerSchema = z.strictObject({
 });
 
 const missing = {
+  chart: "the source doesn't give enough matching values to plot",
   table: "the source doesn't contain enough matching items to compare",
   maths: "the cited source has no matching formula",
   code: "the cited source has no matching code",
   process: "the source doesn't describe steps in a clear order",
   hierarchy: "the source doesn't describe a clear parent and child structure",
   cycle: "the source doesn't describe steps that repeat in a clear order",
+  network: "the source doesn't say how the items connect",
+  timeline: "the source doesn't date the events or put them in a clear order",
+  comparison: "the source doesn't set two things side by side",
   diagram: "the source doesn't describe a clear order or hierarchy",
 };
 
@@ -78,7 +83,9 @@ class Refusal extends ServiceError {
         case "relationships":
           return to === "diagram"
             ? "the links weren't supported by the cited source"
-            : "some cells weren't supported by the cited source";
+            : to === "chart"
+              ? "the cited source doesn't tie its labels to those values"
+              : "some cells weren't supported by the cited source";
         case "cycle":
           return "the cited source doesn't describe a repeating cycle";
         case "size":
@@ -108,7 +115,12 @@ function contentLength(visual: SlideVisual) {
     case "table":
       return [...visual.header, ...visual.rows.flat()].join("").length;
     case "diagram":
-      return visual.labels.join("").length;
+      return [...visual.labels, ...visual.links.map(({ label }) => label ?? "")].join("").length;
+    case "chart":
+      return [
+        ...visual.categories,
+        ...visual.series.flatMap(({ name, values }) => [name, ...values.map(String)]),
+      ].join("").length;
     case "maths":
       return visual.block.latex.length;
     case "code":
@@ -119,13 +131,17 @@ function contentLength(visual: SlideVisual) {
 }
 
 /** The task for one change. The shared visual rules follow it. */
-function task({ from, to, structure, simplify }: RefinePlan, current?: SlideVisual) {
+function task({ from, to, structure, chartType, simplify }: RefinePlan, current?: SlideVisual) {
   if (to === "text")
     return [
       "Write what currentVisual shows as 1 to 6 short points and omit visual. They are added below the slide's existing points, so do not repeat those.",
       TEXT_ONLY,
     ];
-  const style = structure ? ` Use structure ${structure}.` : "";
+  const style = structure
+    ? ` Use structure ${structure}.`
+    : chartType
+      ? ` Use chartType ${chartType}.`
+      : "";
   const goal =
     from === "text"
       ? `Turn the slide's points into ${visualNames[to]}. Return visual, and 1 to 3 short points saying what students should notice. Those points replace the current ones, so do not repeat every cell or label.`
@@ -155,18 +171,40 @@ function withPoints(body: SlideContent, points: string[]): SlideContent {
   return { blocks: [...body.blocks, ...bullets(added).blocks] };
 }
 
+/** The text a visual can replace or grow from. A callout keeps its statement either way. */
+function slideLines(slide: VisualSlide) {
+  switch (slide.layout) {
+    case "titleAndContent":
+      return visibleLines(slide.body);
+    case "callout":
+      return [slide.statement, ...(slide.explanation ? visibleLines(slide.explanation) : [])];
+    case "twoColumn":
+      return [slide.leftColumn, slide.rightColumn].flatMap(({ heading, content }) => [
+        ...(heading ? [heading] : []),
+        ...visibleLines(content),
+      ]);
+  }
+}
+
+function withText(slide: VisualSlide, plan: RefinePlan, points: string[]): VisualSlide {
+  if (plan.to !== "text" && plan.from !== "text") return slide;
+  const change = (content: SlideContent | undefined) =>
+    plan.to === "text" && content ? withPoints(content, points) : bullets(points);
+  switch (slide.layout) {
+    case "titleAndContent":
+      return { ...slide, body: change(slide.body) };
+    case "callout":
+      return { ...slide, explanation: change(slide.explanation) };
+    case "twoColumn":
+      return slide;
+  }
+}
+
 /** Applies a checked change. Identity, notes and every other box stay as they were. */
-function apply(slide: ContentSlide, plan: RefinePlan, result: Refined, theme: SlideThemeId): Slide {
-  const { visual: _visual, boxes, ...rest } = slide;
-  const body =
-    plan.to === "text"
-      ? withPoints(slide.body, result.points)
-      : plan.from === "text"
-        ? bullets(result.points)
-        : slide.body;
-  const next: ContentSlide = {
+function apply(slide: VisualSlide, plan: RefinePlan, result: Refined, theme: SlideThemeId): Slide {
+  const { visual: _visual, boxes, ...rest } = withText(slide, plan, result.points);
+  const next: VisualSlide = {
     ...rest,
-    body,
     ...(result.visual && { visual: result.visual }),
     ...(result.sourceReferences && { sourceReferences: result.sourceReferences }),
   };
@@ -200,8 +238,8 @@ export function createVisualRefiner(
     theme: SlideThemeId = "academic-clean",
     signal?: AbortSignal,
   ): Promise<Slide> {
-    if (slide.layout !== "titleAndContent")
-      throw new ServiceError("INVALID_INPUT", "Only the Content layout can hold a visual.");
+    if (slide.layout === "title" || slide.layout === "sectionDivider")
+      throw new ServiceError("INVALID_INPUT", "This layout can't hold a visual.");
     if (!slide.sourceReferences.length || slide.sourceReferences.some((ref) => !ref.segmentId))
       throw new ServiceError(
         "INVALID_INPUT",
@@ -221,7 +259,7 @@ export function createVisualRefiner(
     type Grounds = ReturnType<typeof ground>;
     const cited = ground(slide.sourceReferences);
     const current = slide.visual;
-    const points = visibleLines(slide.body);
+    const points = slideLines(slide);
     const input = {
       request: instructions,
       slide: {
@@ -258,19 +296,26 @@ export function createVisualRefiner(
       if (!answer.visual) throw new Refusal(plan, "missing");
       if (plan.structure && answer.visual.structure !== plan.structure)
         throw new Refusal(plan, "missing");
+      const draft = plan.chartType
+        ? { ...answer.visual, chartType: plan.chartType }
+        : answer.visual;
       if (plan.from === "text" && !written.length) throw new Refusal(plan, "text");
       const edited = plan.from === "visual" ? current : undefined;
-      const headers = edited?.kind === "table" ? edited.header : [];
+      const headers =
+        edited?.kind === "table"
+          ? edited.header
+          : edited?.kind === "chart"
+            ? [edited.title, edited.xLabel, edited.yLabel].flatMap((text) => text ?? [])
+            : [];
       const { visual, problem } = inspectVisual(
         {
-          ...content,
+          ...withText(content, plan, written),
           sourceReferences: references,
           visual: undefined,
           boxes: content.boxes && { ...content.boxes, visual: undefined },
-          body: plan.from === "text" ? bullets(written) : content.body,
         },
         { kind: plan.to, description: instructions },
-        answer.visual,
+        draft,
         passages,
         theme,
         undefined,

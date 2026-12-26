@@ -96,6 +96,8 @@ export function newSlide(layout: SlideLayoutKind): SlideDoc {
       return { ...base, layout, body: "" };
     case "twoColumn":
       return { ...base, layout, leftColumn: { content: "" }, rightColumn: { content: "" } };
+    case "callout":
+      return { ...base, layout, statement: "" };
   }
 }
 export function newSlideSection(title = "New section"): SlideSectionDoc {

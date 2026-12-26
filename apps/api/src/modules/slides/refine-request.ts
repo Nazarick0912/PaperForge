@@ -1,4 +1,11 @@
-import { SlideDiagramSchema, type Slide, type SlideDiagram } from "@paperforge/shared";
+import {
+  layoutHoldsVisual,
+  SlideDiagramSchema,
+  slideVisual,
+  type Slide,
+  type SlideChart,
+  type SlideDiagram,
+} from "@paperforge/shared";
 import { z } from "zod";
 import { ServiceError } from "../../services/errors.js";
 
@@ -12,6 +19,7 @@ export const refineSchema = z
       .enum([
         "rewrite",
         "to-table",
+        "to-chart",
         "to-diagram",
         "diagram-style",
         "to-text",
@@ -38,19 +46,21 @@ export const refineSchema = z
 export type SlideRefinement = z.infer<typeof refineSchema>;
 
 /** Visuals the model can write. A source figure needs its stored image, so it is never a target. */
-export type WrittenVisual = "table" | "diagram" | "maths" | "code";
+export type WrittenVisual = "table" | "chart" | "diagram" | "maths" | "code";
 
 export interface RefinePlan {
   /** What the change starts from. A visual leaves the slide text as it is. */
   from: "text" | "visual";
   to: WrittenVisual | "text";
   structure?: Structure;
+  chartType?: SlideChart["chartType"];
   simplify?: boolean;
 }
 
 /** Names a visual in messages. */
 export const visualNames = {
   table: "a table",
+  chart: "a chart",
   diagram: "a diagram",
   maths: "a formula",
   code: "a code excerpt",
@@ -59,21 +69,32 @@ export const visualNames = {
 
 // Words that name each target in a typed request. Adding a kind here makes it reachable by typing.
 const heads: [RefinePlan["to"] | "unsupported", string][] = [
-  ["diagram", "diagrams?|flow[ -]?charts?|cycle|hierarchy|process|tree"],
+  ["diagram", "diagrams?|flow[ -]?charts?|cycle|hierarchy|process|tree|timelines?|network"],
+  ["chart", "charts?|graphs?|plots?|curves?"],
   ["table", "tables?"],
   ["code", "code"],
   ["maths", "equation|formula|maths?"],
   ["text", "bullet(?:ed)?[ -](?:points?|lists?)|bullets|lists?|points|text|prose|paragraphs?"],
   [
     "unsupported",
-    "charts?|graphs?|plots?|images?|pictures?|photos?|illustrations?|infographics?|timelines?|mind ?maps?|videos?|animations?",
+    "histograms?|heat ?maps?|images?|pictures?|photos?|illustrations?|infographics?|mind ?maps?|videos?|animations?",
   ],
 ];
 const structures: [Structure, RegExp][] = [
   ["cycle", /\b(?:cycle|cyclic(?:al)?|circular|loop)\b/u],
   ["hierarchy", /\b(?:hierarch\w*|tree|org|organi[sz]ation(?:al)?)\b/u],
+  ["timeline", /\btimelines?\b/u],
+  ["network", /\b(?:network|nodes?)\b/u],
+  ["comparison", /\bcomparison\b/u],
   ["process", /\b(?:process|flow\w*|sequence|step\S*)\b/u],
 ];
+const chartTypes: [SlideChart["chartType"], RegExp][] = [
+  ["bar", /\b(?:bar|column)\b/u],
+  ["curve", /\b(?:curves?|curved|smooth)\b/u],
+  ["line", /\bline\b/u],
+];
+const otherCharts =
+  /\b(?:pie|donut|doughnut|scatter|radar|bubble|area|stacked|gantt|box|funnel|waterfall|candlestick)\b/u;
 const head = `(?<head>${heads.map(([, words]) => words).join("|")})`;
 // "In a table about cats" names a table. "An example about a table" does not.
 const small =
@@ -81,10 +102,10 @@ const small =
 const words = (most: number) => `(?:(?!${small}\\b)[\\p{L}\\d'’-]+\\s+){0,${most}}?`;
 // "A process diagram" is a diagram. "A process step" and "a table caption" are not visuals.
 const ending =
-  "\\b(?![-'’])(?!\\s+(?:of contents|captions?|titles?|labels?|headings?|headers?|rows?|columns?|cells?|names?|values?|data|steps?|stages?|examples?|diagrams?|charts?))";
+  "\\b(?![-'’])(?!\\s+(?:of contents|captions?|titles?|labels?|headings?|headers?|rows?|columns?|cells?|names?|values?|data|steps?|stages?|examples?|diagrams?|charts?|graphs?|plots?|tables?))";
 const phrase = `(?<phrase>${words(3)}${head})${ending}`;
 const conversion = new RegExp(
-  "\\b(?<how>turn|convert|change|transform|make|switch|recast|reformat|format|restyle|rework|redraw|draw|show|present|display|put|express|rewrite|replace|summari[sz]e|organi[sz]e|arrange|structure|explain|illustrate|lay|visuali[sz]e)\\b" +
+  "\\b(?<how>turn|convert|change|transform|make|switch|recast|reformat|format|restyle|rework|redraw|draw|show|present|display|put|express|rewrite|replace|summari[sz]e|organi[sz]e|arrange|structure|explain|illustrate|lay|visuali[sz]e|plot|graph)\\b" +
     "(?<object>.*?)\\b(?:(?:into|to|as)\\s+(?:an?\\s+)?|(?:in|with|by|using)\\s+an?\\s+)" +
     phrase,
   "u",
@@ -122,13 +143,17 @@ function readRequest(instructions: string) {
       const wording = match.groups!.phrase!;
       const shape = structures.find(([, words]) => words.test(wording))?.[0];
       const [kind] = heads.find(([, words]) => new RegExp(`^(?:${words})$`, "u").test(name))!;
-      // "An org chart" is a diagram, but "a bar chart" is not supported yet.
-      const to = shape && /^charts?$/u.test(name) ? "diagram" : kind;
+      const unsupported = kind === "chart" && otherCharts.exec(wording)?.[0];
+      // "An org chart" and "a network graph" are diagrams. "A comparison chart" compares values.
+      const drawn = shape && shape !== "comparison" && kind === "chart";
+      const to = unsupported ? "unsupported" : drawn ? "diagram" : kind;
       const structure = to === "diagram" ? shape : undefined;
+      const chartType =
+        to === "chart" ? chartTypes.find(([, words]) => words.test(wording))?.[0] : undefined;
       const end = match.index + match[0].length;
       const verb = match.groups!.verb ?? "make";
       // "Make this a cycle" asks for a diagram. "Give a process for solving it" asks for text.
-      const styleOnly = !!structure && !/diagram|chart/u.test(name);
+      const styleOnly = !!structure && !/diagram|chart|graph|timeline/u.test(name);
       if (
         styleOnly &&
         (!/^(?:make|create|draw|build)$/u.test(verb) ||
@@ -138,8 +163,9 @@ function readRequest(instructions: string) {
         continue;
       return {
         to,
-        name,
+        name: unsupported ? unsupported + " " + name : name,
         structure,
+        chartType,
         object: (match.groups!.object ?? "").trim(),
         /** "Change this to a cycle" can restyle a diagram that is already there. */
         styleOnly,
@@ -157,7 +183,10 @@ function readRequest(instructions: string) {
 /** How a request refers to the slide's visual, if it does. */
 function reference(object: string, kind: keyof typeof visualNames) {
   const names = heads
-    .filter(([head]) => head === kind || (kind === "figure" && head === "unsupported"))
+    .filter(
+      ([head]) =>
+        head === kind || (kind === "figure" && (head === "unsupported" || head === "chart")),
+    )
     .map(([, words]) => words);
   const name = `(?:${["visual", ...(kind === "figure" ? [kind] : []), ...names].join("|")})\\b`;
   // "This process diagram" is the visual itself. "The paragraph about the table" mentions it.
@@ -176,7 +205,7 @@ export function planRefinement(
   { selection, action, diagramStructure }: SlideRefinement,
   instructions: string,
 ): RefinePlan | undefined {
-  const visual = slide.layout === "titleAndContent" ? slide.visual : undefined;
+  const visual = slideVisual(slide);
   if (action === "rewrite") return;
   if (selection === "visual" && !visual) refuse("This slide no longer has a visual.");
   const current = visual && visual.kind !== "figure" ? visual.kind : undefined;
@@ -186,12 +215,14 @@ export function planRefinement(
     switch (action) {
       case "to-table":
         return { from: selection, to: "table" };
+      case "to-chart":
+        return { from: selection, to: "chart" };
       case "to-diagram":
         return { from: selection, to: "diagram", structure: diagramStructure };
       case "to-text":
         return { from: "visual", to: "text" };
       case "diagram-style":
-        if (!restyle) refuse("Only a diagram has a process, hierarchy or cycle style.");
+        if (!restyle) refuse("Only a diagram has a style such as a process or a timeline.");
         return { from: "visual", to: "diagram", structure: diagramStructure };
       case "simplify-visual":
         if (!current) refuse("A figure from your source can't be simplified.");
@@ -211,24 +242,30 @@ export function planRefinement(
     if (request?.to) {
       if (request.to === "unsupported")
         refuse(
-          `Refine can't make ${request.name.replace(/s$/u, "")}s yet. Ask for a table, a diagram or bullet points.`,
+          `Refine can't make ${request.name.replace(/s$/u, "")}s yet. Ask for a bar, line or curve chart, a table, a diagram or bullet points.`,
         );
       if (request.to === "text") return { from: "visual", to: "text" };
       if (request.adds && visual && from === "text")
         refuse(
           `A slide holds one visual, and this one already has ${visualNames[visual.kind]}. Select the visual to change it, or remove it first.`,
         );
-      return { from, to: request.to, structure: request.structure };
+      const { to, structure, chartType } = request;
+      return { from, to, structure, chartType };
     }
     if (!current)
       refuse(
-        "This figure comes from your source, so Refine can't redraw it. Choose another figure from Visual, or ask for a table, a diagram or bullet points.",
+        "This figure comes from your source, so Refine can't redraw it. Choose another figure from Visual, or ask for a chart, a table, a diagram or bullet points.",
       );
     return { from: "visual", to: current, structure: restyle, simplify: !!request };
   }
 
   const plan = planned();
-  if (plan && slide.layout !== "titleAndContent")
-    refuse("Only the Content layout can hold a visual. Change this slide's layout first.");
+  if (plan && !layoutHoldsVisual(slide.layout))
+    refuse("This layout can't hold a visual. Change this slide's layout to Content first.");
+  // Two columns have no single block of text to replace with a visual or to add points to.
+  if (plan && slide.layout === "twoColumn" && (plan.from === "text" || plan.to === "text"))
+    refuse(
+      "Refine can't move content between two columns and a visual. Change this slide's layout to Content first.",
+    );
   return plan;
 }

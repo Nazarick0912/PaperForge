@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { slidePresentation, type SlideThemeId, type SourceDocument } from "@paperforge/shared";
+import {
+  slidePresentation,
+  slideVisual,
+  type SlideThemeId,
+  type SourceDocument,
+} from "@paperforge/shared";
 import { measureEquation } from "../../components/studio/VisualPreview";
 import { requestSource } from "../../lib/api/sources";
 import type { SlideDoc } from "../../lib/workspace";
@@ -79,8 +84,9 @@ export function fitVisualBox<T extends SlideDoc>(
   citation?: string,
 ): T {
   const rect = slide.boxes?.visual;
-  if (!rect || slide.layout !== "titleAndContent" || !slide.visual) return slide;
-  const { visual } = slide;
+  const shown = slideVisual(slide);
+  if (!rect || !shown) return slide;
+  const visual = shown;
   const font = slidePresentation.themes[theme].body.label;
   const cited = slide.sourceReferences.length > 0;
   const { right, bottom } = slidePresentation.boxLimits.visual;
