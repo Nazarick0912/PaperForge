@@ -65,7 +65,8 @@ export function useGenerationTask<T>() {
   const trigger = useRef<HTMLButtonElement>(null);
   function start(next: T | undefined) {
     // Disabling the composer can blur the trigger before the progress dialog mounts.
-    if (next !== undefined) {
+    // A task that replaces a failed one starts from its dialog, so keep the first trigger.
+    if (next !== undefined && task === undefined) {
       const active = document.activeElement;
       trigger.current = active instanceof HTMLButtonElement ? active : null;
     }

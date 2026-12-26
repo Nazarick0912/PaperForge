@@ -35,6 +35,7 @@ import { indexPrintedMarks } from "./compatible-blueprint-marks.js";
 import { citedSignals, readQuotedRule } from "./blueprint-signals.js";
 import {
   MAX_BLUEPRINT_CANDIDATE_BYTES,
+  supplementalReviewIssues,
   type MandatorySupplementalDependency,
   type VerifiedSourceAnchor,
   type VerifiedTotalAnchor,
@@ -350,6 +351,7 @@ export function buildGeminiBlueprintResponseSchema(): Record<string, unknown> {
 export interface ConvertedBlueprintResult {
   readonly candidate: ExamBlueprintCandidate;
   readonly verifiedGroupLabels: Map<string, number>;
+  readonly verifiedGroupTotals: Map<string, StatedMarkTotal[]>;
   readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
   readonly mandatorySupplementalDependencies: readonly MandatorySupplementalDependency[];
   readonly mandatoryBlockingIssues: readonly ExamBlueprintExtractionIssue[];
@@ -1286,16 +1288,7 @@ export function convertGeminiBlueprintResponse(
   const mandatorySupplementalDependencies: MandatorySupplementalDependency[] = [
     ...supplementalDepsByKey.values(),
   ];
-  for (const dep of mandatorySupplementalDependencies) {
-    issues.push({
-      code: "UNREADABLE_STRUCTURE",
-      severity: "blocking",
-      targetId: dep.targetId,
-      message: "Verify structure derived from AI-recovered or complex table evidence.",
-      sourceReference: { documentId, segmentId: dep.segmentId },
-      ...(dep.evidenceText !== undefined ? { evidenceText: dep.evidenceText } : {}),
-    });
-  }
+  issues.push(...supplementalReviewIssues(documentId, mandatorySupplementalDependencies));
 
   const rootStatedTotals: StatedMarkTotal[] = rootStatedTotalLinks.map((link) => link.statedTotal);
 
@@ -1354,6 +1347,7 @@ export function convertGeminiBlueprintResponse(
   return {
     candidate: validated.data,
     verifiedGroupLabels: associations.verifiedGroupLabels,
+    verifiedGroupTotals: associations.verifiedGroupTotals,
     admittedSupplementalSegmentIds,
     mandatorySupplementalDependencies,
     mandatoryBlockingIssues,

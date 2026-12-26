@@ -56,6 +56,7 @@ import {
 import {
   MAX_STRUCTURAL_TEXT,
   MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES,
+  MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES,
   prepareSupplementalStructuralEvidence,
   resolveStructuralContext,
 } from "../src/services/ai/structural-evidence.js";
@@ -1994,7 +1995,7 @@ describe("checking model answers against the paper", () => {
     const sent = (contents: string) =>
       JSON.parse(contents) as {
         evidenceEntries: { uncertainty?: unknown; limitations?: unknown }[];
-        supplementalEvidence: { text: string }[];
+        supplementalEvidence: { text: string; lines?: [string, number, string][] }[];
         observedFacts: { unsupportedConstraints: unknown[] };
       };
     async function compatibleContents(source: SourceDocument) {
@@ -2036,7 +2037,9 @@ describe("checking model answers against the paper", () => {
       );
       requests.length = 0;
       const many = await compatibleContents(withAiText(native, lines(600)));
-      expect(many.supplementalEvidence.length).toBeGreaterThan(300);
+      const included = many.supplementalEvidence.flatMap((group) => group.lines ?? []);
+      expect(included).toHaveLength(MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES);
+      expect(included[1]).toEqual(["r2", 3, "Q2 Explain [2]"]);
     });
 
     it("leaves the Gemini pilot's projection and rule reading unchanged", () => {

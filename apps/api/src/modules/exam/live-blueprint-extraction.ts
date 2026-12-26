@@ -1200,7 +1200,7 @@ export function createLiveBlueprintExtractionController(
           throw new LiveBlueprintExtractionHttpError(
             422,
             "HTTP_ERROR",
-            "Couldn't read this paper's structure. No automatic retry was performed. Set up sections manually.",
+            "Couldn't read this paper's structure. No automatic retry was performed. Try offline extraction or set up sections manually.",
           );
         }
 

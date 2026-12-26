@@ -6,6 +6,7 @@ import {
   EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS,
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
+  ExamBlueprintExtractionIssueSchema,
   ExamBlueprintExtractionModeSchema,
   ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
@@ -195,6 +196,43 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
     const q2FpRemoved = computeExamBlueprintFindingContextFingerprint(removeQ2, Q2);
     expect(q2FpRemoved).not.toBe(q2FpBefore);
     expect(q2FpRemoved).toMatch(/^ctx:[0-9a-f]{16}$/);
+  });
+
+  it("leaves the title out of paper-wide fingerprints and can still reproduce the older form", () => {
+    const draft = createWorkingDraftFromCandidate(makeCandidate());
+    const renamed = { ...draft, title: "Renamed paper" };
+    const paper = (value: typeof draft, includeTitle?: boolean) =>
+      computeExamBlueprintFindingContextFingerprint(value, undefined, undefined, includeTitle);
+    expect(paper(renamed)).toBe(paper(draft));
+    expect(paper(renamed, true)).not.toBe(paper(draft, true));
+    expect(paper(draft, true)).not.toBe(paper(draft));
+
+    const reworded = structuredClone(draft);
+    reworded.sections[0]!.title = "Section Z";
+    expect(paper(reworded)).not.toBe(paper(draft));
+  });
+
+  it("accepts further references on a finding and keeps keys without them unchanged", () => {
+    const [issue] = makeCandidate().extractionIssues;
+    const grouped = {
+      ...issue!,
+      additionalSourceReferences: [{ documentId: DOC_ID, segmentId: Q1 }],
+    };
+    expect(ExamBlueprintExtractionIssueSchema.parse(grouped)).toEqual(grouped);
+    expect(
+      ExamBlueprintExtractionIssueSchema.safeParse({
+        ...grouped,
+        additionalSourceReferences: [
+          ...grouped.additionalSourceReferences,
+          ...grouped.additionalSourceReferences,
+        ],
+      }).success,
+    ).toBe(false);
+    // The key of an ungrouped finding is stored with existing plans.
+    expect(computeExamBlueprintFindingKey(issue!, 0)).toBe("f0:missing_marks:2244c242ae6b90d9");
+    expect(computeExamBlueprintFindingKey(grouped, 0)).not.toBe(
+      "f0:missing_marks:2244c242ae6b90d9",
+    );
   });
 
   it("rejects unknown fields on lifecycle request schemas", () => {

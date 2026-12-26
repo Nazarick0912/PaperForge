@@ -118,6 +118,36 @@ it("keeps a failed generation open until explicit cancellation", async () => {
   expect(cancel).toHaveBeenCalledOnce();
 });
 
+it("offers another way forward for the failures it applies to", async () => {
+  const refused = new ApiError({ kind: "http", status: 422, message: "The paper is too long." });
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce(new ApiError({ kind: "http", status: 503, message: "Busy." }))
+    .mockRejectedValueOnce(refused);
+  const onSelect = vi.fn();
+  render(
+    <GenerationProgress
+      title="Reading the past paper"
+      run={run}
+      onComplete={vi.fn()}
+      onCancel={vi.fn()}
+      fallback={(error) =>
+        error === refused ? { label: "Try offline extraction", onSelect } : undefined
+      }
+    />,
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("Busy.");
+  expect(screen.queryByRole("button", { name: "Try offline extraction" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent("The paper is too long."),
+  );
+  expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Try offline extraction" }));
+  expect(onSelect).toHaveBeenCalledOnce();
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
 it.each([false, true])(
   "restores focus to the re-enabled generation trigger unless focus moves elsewhere (%s)",
   async (moveFocus) => {

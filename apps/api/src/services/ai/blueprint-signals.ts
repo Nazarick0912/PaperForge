@@ -1,4 +1,11 @@
 import type { StructuralEntry } from "./structural-evidence.js";
+import {
+  attemptMark,
+  normalizePart,
+  readLineForms,
+  type LineForm,
+  type LineForms,
+} from "./blueprint-line-forms.js";
 import { confirmedFractions, fractionMark } from "./fraction-marks.js";
 
 export interface Signal {
@@ -14,7 +21,9 @@ export interface Signal {
     | "register"
     | "continuation"
     | "row"
-    | "title";
+    | "title"
+    // Read only while resolving the other signals, and removed before they are returned.
+    | "multipleChoice";
   text: string;
   segmentId: string;
   excerpt?: string;
@@ -26,6 +35,22 @@ export interface Signal {
   inferred?: boolean;
   /** Part of an inferred run of numbers that ends its section, so it may be instructions. */
   trailingInferred?: boolean;
+  /** A number left out of the questions that its section announced, so it may be one of them. */
+  unread?: boolean;
+}
+/** Extra facts about where a token was printed, used only while resolving signals. */
+interface ScannedSignal extends Signal {
+  /** Marks for each question rather than a sum, such as "Each question carries 5 marks". */
+  rate?: boolean;
+  /** Marks inside prose, not in a heading, an answering rule or on their own line. */
+  prose?: boolean;
+  /** Marks read from a quiz review line. */
+  attempt?: boolean;
+  /** Nothing follows this question number on its line. */
+  bare?: boolean;
+  /** The lines after this question number list answers to choose from. */
+  choices?: boolean;
+  count?: number;
 }
 
 // Match structural tokens, never free-form question prose. Order matters: consume
@@ -162,12 +187,15 @@ interface Line {
   indent: number;
   joins?: { start: number; segmentId: string }[];
   fraction?: Signal;
+  /** Original wording of the labels and marks that were rewritten for scanning. */
+  printed?: ReadonlyMap<string, string>;
+  form?: LineForm;
 }
 
 function* scan(
-  { text, entry, indent, joins, fraction }: Line,
+  { text, entry, indent, joins, fraction, printed, form }: Line,
   literalRules: boolean,
-): Generator<Signal> {
+): Generator<ScannedSignal> {
   const isSimpleRule = (rule: string) => simpleRule.test(literalRules ? rule : plainRule(rule));
   const segmentId = entry.segment.id;
   const page =
@@ -192,8 +220,16 @@ function* scan(
   const visible = text.replace(/"[^"]*"|“[^”]*”|‘[^’]*’|'[^']*'|\x60[^\x60]*\x60/g, (m) =>
     "~".repeat(m.length),
   );
+  // An announcement in a heading belongs to the section that the heading opens.
+  let announcement: ScannedSignal | undefined = form?.multipleChoice && {
+    kind: "multipleChoice",
+    text,
+    segmentId,
+    count: form.multipleChoice.count,
+  };
   let lastBoundary = 0;
   let hasLabel = false;
+  let headed = false;
   const scanner = new RegExp(literalRules ? literalTokens : localTokens);
   for (let match = scanner.exec(visible); match; match = scanner.exec(visible)) {
     let token = match[0].trim();
@@ -212,6 +248,12 @@ function* scan(
         token = token.slice(0, inline);
         scanner.lastIndex = match.index + inline;
       }
+      // "Answer all questions (30 marks)" ends its rule at the marks.
+      const marked = literalRules ? -1 : token.search(/\s*\(\s*\d+(?:\.\d+)?\s*marks?\s*\)/i);
+      if (marked > 0 && isSimpleRule(token.slice(0, marked))) {
+        token = token.slice(0, marked);
+        scanner.lastIndex = match.index + marked;
+      }
     }
     const prefix = visible.slice(0, match.index).trimEnd();
     const suffix = visible.slice(scanner.lastIndex);
@@ -222,13 +264,27 @@ function* scan(
       segmentId,
       page,
       indent,
-      excerpt: entry.segment.text.includes(token) ? token : undefined,
+      excerpt: printed?.get(token) ?? (entry.segment.text.includes(token) ? token : undefined),
     };
     const group = match.groups!;
     if (group.total) {
       if (!atBoundary && !/[(:;.—\])]$/.test(prefix)) continue;
+      // "Total mark 8 out of 10" is what someone scored in an attempt.
+      if (!literalRules && /^\s*(?:marks?\s*)?(?:out\s+of|\/)\s*\d/i.test(suffix)) continue;
       yield { ...event, kind: "total" };
     } else if (group.policy) {
+      // "Choose the best answer for each question" explains the questions, not how many to answer.
+      if (
+        !literalRules &&
+        /^(?:choose|select)\s+(?:the|one)\s+(?:single\s+)?(?:correct|best|right|most\s+\w+)\b/i.test(
+          token,
+        )
+      ) {
+        // Resume at the marks printed after it, as in "Choose the best answer (1 mark)".
+        const mark = token.search(allocation);
+        if (mark > 0) scanner.lastIndex = match.index + mark;
+        continue;
+      }
       // Consume references in the instruction as a unit, including unsupported qualifiers.
       // A stem verb may instead introduce examples or algorithms. Resume scanning its marks.
       const rule = isSimpleRule(token);
@@ -264,6 +320,7 @@ function* scan(
           .filter((part) => part.excerpt);
         yield { ...event, kind: rule ? "policy" : "unsupported", fragments };
       } else yield { ...event, kind: rule ? "policy" : "unsupported" };
+      headed = true;
     } else if (group.unsupported) {
       yield { ...event, kind: "unsupported" };
     } else if (group.section) {
@@ -272,6 +329,9 @@ function* scan(
         /^\s*[:—–-]\s*(?!answer\b|attempt\b|choose\b|select\b|q(?:uestion)?\s*\d)([a-z][^()[\].:]{0,80}?)(?=\s+(?:answer|attempt|choose|select|q(?:uestion)?\s*\d)\b|[.:([]|$)/i,
       );
       yield { ...event, kind: "section", text: token + (name ? " — " + name[1]!.trim() : "") };
+      if (announcement) yield announcement;
+      announcement = undefined;
+      headed = true;
     } else if (group.allocation) {
       if (/\b(?:award|awards|worth a maximum of)$/i.test(prefix)) continue;
       if (!/marks?/i.test(token)) {
@@ -288,8 +348,19 @@ function* scan(
         )
           continue;
       }
-      yield { ...event, kind: "allocation" };
+      yield {
+        ...event,
+        kind: "allocation",
+        rate:
+          /^\s*(?:each|per|for\s+(?:each|every))\b/i.test(suffix) ||
+          /[x×*]$|\b(?:each|every|all|both|carry)\b|\b(?:choose|select)\s+(?:the|one)\b/i.test(
+            separator,
+          ),
+        prose: !headed && !atBoundary,
+        attempt: printed?.has(token),
+      };
     } else {
+      if (group.subpart && form?.option) continue;
       if (group.parenNumber && (prefix || !/^\s+\S/.test(suffix))) continue;
       if (!atBoundary && !(/[.?!]$/.test(prefix) && group.explicit && /^\s*[[(]/.test(suffix)))
         continue;
@@ -299,11 +370,18 @@ function* scan(
         (group.numbered || group.parenNumber) &&
         !/\([a-z]+\)/i.test(token) &&
         !fraction &&
+        (literalRules || form?.option || !/^\s*\([a-z]\)(?=\s|$)/i.test(suffix)) &&
         !allocation.test(
           suffix.split(/\s+(?:q(?:uestion)?\s*\d|\d+[.)]\s)/i, 1)[0]!.replace(/\w\[\d+\]/g, ""),
         )
       ) {
-        if (!prefix) yield { ...event, kind: "uncertainNumber" };
+        if (!prefix)
+          yield {
+            ...event,
+            kind: "uncertainNumber",
+            bare: !suffix.trim(),
+            choices: form?.choices,
+          };
         continue;
       }
       const continued = /^\s*(?:[-–—:]\s*)?\(?continued\b\)?/i.test(suffix);
@@ -312,6 +390,7 @@ function* scan(
     }
     lastBoundary = scanner.lastIndex;
   }
+  if (announcement) yield announcement;
   if (fraction) yield fraction;
 }
 
@@ -334,7 +413,8 @@ function* scanEntries(
   entries: StructuralEntry[],
   denominators: ReadonlyMap<number, number>,
   literalRules: boolean,
-): Generator<Signal> {
+  forms?: LineForms,
+): Generator<ScannedSignal> {
   let prior = -1;
   let pending: Line | undefined;
   let marking = false;
@@ -362,7 +442,8 @@ function* scanEntries(
       }
       continue;
     }
-    for (const raw of entry.segment.text.split(/\r?\n/)) {
+    for (const [index, raw] of entry.segment.text.split(/\r?\n/).entries()) {
+      const form = forms?.get(entry)?.[index];
       let text = raw.trim();
       if (!text) continue;
       if (/^(?:marking scheme|model answers?|grading criteria|answer key|rubric)\b/i.test(text))
@@ -393,6 +474,13 @@ function* scanEntries(
               excerpt: mark.token,
             }
           : undefined;
+      let printed: Map<string, string> | undefined;
+      const available = literalRules ? undefined : attemptMark(text);
+      if (available) {
+        const marks = `[${available.marks} marks]`;
+        text = text.replace(available.printed, () => marks);
+        printed = new Map([[marks, available.printed]]);
+      } else if (form?.part) ({ text, printed } = normalizePart(text));
       if (
         pending &&
         !pending.fraction &&
@@ -407,7 +495,8 @@ function* scanEntries(
         continue;
       }
       if (pending) yield* scan(pending, literalRules);
-      pending = { text, entry, indent: raw.length - raw.trimStart().length, fraction };
+      const indent = raw.length - raw.trimStart().length;
+      pending = { text, entry, indent, fraction, printed, form };
     }
   }
   if (pending) yield* scan(pending, literalRules);
@@ -425,7 +514,7 @@ export function citedSignals(entry: StructuralEntry, denominators: ReadonlyMap<n
   return scanEntries([{ ...entry, segment: { ...entry.segment, text } }], denominators, false);
 }
 
-const printedNumber = ({ text }: Signal) => Number(text.match(/\d+/)?.[0]);
+const printedNumber = ({ text }: Pick<Signal, "text">) => Number(text.match(/\d+/)?.[0]);
 const betweenQuestions = new Set<Signal["kind"]>([
   "allocation",
   "policy",
@@ -433,7 +522,274 @@ const betweenQuestions = new Set<Signal["kind"]>([
   "title",
   "total",
   "unsupported",
+  "multipleChoice",
 ]);
+
+/** Reads "Section A (30 marks)" as a printed section total, not as marks for a question. */
+function readHeadingTotals(events: ScannedSignal[]) {
+  const totals = new Map<string | undefined, string>();
+  const repeats = new Set<ScannedSignal>();
+  for (let i = 0; i < events.length; i++) {
+    if (events[i]!.kind !== "section") continue;
+    const key = sectionKey(events[i]!.text);
+    const marks: ScannedSignal[] = [];
+    for (let j = i + 1; j < events.length; j++) {
+      const next = events[j]!;
+      if (next.kind === "allocation") marks.push(next);
+      else if (!["policy", "multipleChoice", "total", "unsupported"].includes(next.kind)) break;
+    }
+    const [mark, another] = marks.filter(({ rate }) => !rate);
+    if (!mark || another || mark.prose) continue;
+    const value = allocationValue(mark.text);
+    if (totals.get(key) === value) repeats.add(mark);
+    else {
+      totals.set(key, value);
+      mark.kind = "total";
+      mark.text = `Section total: ${value} marks`;
+    }
+  }
+  return events.filter((event) => !repeats.has(event));
+}
+
+/** Keeps the marks of a quiz attempt only where a question is open and prints no such mark itself. */
+function readAttemptMarks(events: ScannedSignal[]) {
+  let marks: ScannedSignal[] | undefined;
+  const dropped = new Set<ScannedSignal>();
+  function settle() {
+    const kept: ScannedSignal[] = marks?.filter(({ attempt }) => !attempt) ?? [];
+    for (const mark of marks ?? []) {
+      if (!mark.attempt) continue;
+      const value = Number(allocationValue(mark.text));
+      if (kept.some(({ text }) => Number(allocationValue(text)) === value)) dropped.add(mark);
+      else kept.push(mark);
+    }
+    marks = undefined;
+  }
+  for (const event of events) {
+    if (event.kind === "label") {
+      settle();
+      marks = [];
+    } else if (event.kind === "section" || event.kind === "gap" || event.kind === "row") settle();
+    else if (event.kind === "allocation") {
+      if (marks) marks.push(event);
+      else if (event.attempt) dropped.add(event);
+    }
+  }
+  settle();
+  return events.filter((event) => !dropped.has(event));
+}
+
+/** Each list inside a section can restart at 1. Trying every one would be slow on a hostile file. */
+const MAX_RUN_STARTS = 100;
+const numberStyle = (text: string) => text.replace(/\d+/, "1");
+
+/**
+ * Adds the questions whose number is printed in another style, such as "6)" after "5.". The number
+ * has to fill a hole in the run or follow its end. A list that starts again at 1 stays out.
+ */
+function joinOtherStyles(run: ScannedSignal[], numbers: ScannedSignal[], limit: number) {
+  const known = new Set(run);
+  const joined: ScannedSignal[] = [];
+  const added: ScannedSignal[] = [];
+  let listed = 0;
+  for (const line of numbers) {
+    if (known.has(line)) {
+      joined.push(line);
+      listed = 0;
+      continue;
+    }
+    const number = printedNumber(line);
+    const prior = joined.at(-1);
+    if (number === listed + 1) listed = number;
+    else {
+      listed = 0;
+      const next = run[joined.length - added.length];
+      if (
+        prior &&
+        number === printedNumber(prior) + 1 &&
+        number <= limit &&
+        (!next || number < printedNumber(next))
+      ) {
+        joined.push(line);
+        added.push(line);
+      }
+    }
+  }
+  return { joined, added };
+}
+
+/**
+ * Returns the numbered lines between two questions that are safe to leave out: page numbers, and
+ * a list inside the question before them. Any other line may be a question, so it stays for review.
+ * `closed` says that the question before them already printed its answers or its mark.
+ */
+function linesInsideQuestion(
+  lines: ScannedSignal[],
+  closed: boolean | undefined,
+  next: ScannedSignal | undefined,
+  accepted: ReadonlySet<number>,
+) {
+  // Without a question before them, these lines may be questions from an earlier run.
+  if (closed === undefined) return lines.some(({ choices }) => choices) ? [] : lines.slice(1);
+  const pageNumbers = lines.filter(
+    (line) => line.bare && !line.choices && accepted.has(printedNumber(line)),
+  );
+  const list = lines.filter((line) => !pageNumbers.includes(line));
+  const countsFromOne = list.every((line, i) => {
+    const number = printedNumber(line);
+    return number === 1 || (i > 0 && number === printedNumber(list[i - 1]!) + 1);
+  });
+  if (!countsFromOne) return pageNumbers;
+  // Answers after a list belong to the question that holds it. A run of questions has them on
+  // every line instead.
+  const withAnswers = list.filter(({ choices }) => choices);
+  if (withAnswers.length)
+    return !closed && list.length > 1 && withAnswers.length === 1 && list.at(-1)!.choices
+      ? lines
+      : pageNumbers;
+  if (closed) return pageNumbers;
+  // The mark of the question follows its list.
+  return next?.kind === "allocation" ? lines : [...pageNumbers, ...list.slice(1)];
+}
+
+/**
+ * Finds the questions of a section that numbers them but prints no mark beside them, as
+ * multiple-choice sections do. The section has to say what to expect: how many questions there
+ * are, that they are multiple choice, or what they total. Otherwise only the numbers followed by
+ * a list of answers count. One number may be missing here and there. Numbers that restart, repeat
+ * or jump belong to lists inside the questions.
+ */
+function confirmSectionRuns(events: ScannedSignal[]) {
+  const dropped = new Set<ScannedSignal>();
+  let previousLast = 0;
+  let start = 0;
+  while (start < events.length) {
+    const key = events[start]!.kind === "section" ? sectionKey(events[start]!.text) : undefined;
+    let end = start + 1;
+    while (
+      end < events.length &&
+      (events[end]!.kind !== "section" || sectionKey(events[end]!.text) === key)
+    )
+      end++;
+    const scope = events.slice(start, end);
+    start = end;
+    const numbers = scope.filter(
+      ({ kind, text }) =>
+        kind === "uncertainNumber" ||
+        (kind === "label" && /\d/.test(text) && !/\([a-z]/i.test(text)),
+    );
+    const last = printedNumber(numbers.at(-1) ?? { text: "0" });
+    if (
+      !numbers.some(({ kind }) => kind === "uncertainNumber") ||
+      scope.some(({ kind, text }) => kind === "label" && /^q/i.test(text))
+    ) {
+      if (numbers.length) previousLast = last;
+      continue;
+    }
+
+    const styles = numbers.map(({ text }) => numberStyle(text));
+    let run: ScannedSignal[] = [];
+    let strays = 0;
+    let starts = 0;
+    for (const [at, first] of numbers.entries()) {
+      const opens = printedNumber(first);
+      if (opens !== 1 && !(at === 0 && opens === previousLast + 1)) continue;
+      if (++starts > MAX_RUN_STARTS) break;
+      const found = [first];
+      const same = numbers.filter((_, index) => index > at && styles[index] === styles[at]);
+      let skipped = 0;
+      for (const [index, next] of same.entries()) {
+        const prior = found.at(-1)!;
+        const step = printedNumber(next) - printedNumber(prior);
+        if (step === 1) found.push(next);
+        else if (
+          step === 2 &&
+          (index === same.length - 1 ||
+            same
+              .slice(index + 1, index + 8)
+              .some((later) => printedNumber(later) === printedNumber(next) + 1))
+        )
+          found.push(next);
+        else {
+          skipped++;
+          // A number alone on its line may be a page number or a reference to the real question.
+          if (step === 0 && prior.bare && !next.bare) found[found.length - 1] = next;
+        }
+      }
+      if (found.length >= run.length) [run, strays] = [found, skipped];
+    }
+    if (!run.length) continue;
+
+    const before = scope.slice(0, scope.indexOf(run[0]!));
+    const announced = before.filter(({ kind }) => kind === "multipleChoice");
+    const counts = before.flatMap(({ kind, text }) => {
+      const rule = kind === "policy" ? readAnsweringRule(text) : undefined;
+      return (rule?.mode === "all" ? rule.count : rule?.offered) ?? [];
+    });
+    const expected = announced.find(({ count }) => count)?.count ?? counts[0];
+    const { joined, added } = joinOtherStyles(
+      run,
+      numbers,
+      expected === undefined ? Infinity : printedNumber(run[0]!) + expected - 1,
+    );
+    const style = numberStyle(run[0]!.text);
+    strays -= added.filter(({ text }) => numberStyle(text) === style).length;
+    run = joined;
+    const gaps = run.filter(
+      (line, i) => i > 0 && printedNumber(line) - printedNumber(run[i - 1]!) > 1,
+    ).length;
+    const span = printedNumber(run.at(-1)!) - printedNumber(run[0]!) + 1;
+    const regular =
+      gaps <= Math.max(1, Math.floor(run.length / 10)) && strays <= Math.floor(run.length / 5);
+    const counted =
+      expected !== undefined && run.length > 1 && run.length >= expected * 0.8 && span <= expected;
+    const multipleChoice = announced.length > 0 && run.length >= 5 && expected === undefined;
+    const totalled =
+      before.some(({ kind }) => kind === "total") &&
+      expected === undefined &&
+      run.length >= 3 &&
+      !gaps &&
+      !strays;
+    const announcedRun = counted || multipleChoice || totalled;
+    if (!regular || !(announcedRun || run.some(({ choices }) => choices))) {
+      previousLast = last;
+      continue;
+    }
+    previousLast = printedNumber(run.at(-1)!);
+    const questions = new Set(run);
+    const accepted = new Set(run.map(printedNumber));
+    const unsure = strays > 0 || added.some(({ choices }) => !choices);
+    let owner: ScannedSignal | undefined;
+    let between: ScannedSignal[] = [];
+    for (const line of [...numbers, undefined]) {
+      if (line && !questions.has(line)) {
+        if (line.kind === "uncertainNumber") between.push(line);
+        continue;
+      }
+      if (announcedRun && between.length) {
+        const after = (line: ScannedSignal) => scope[scope.indexOf(line) + 1];
+        const closed = owner && (!!owner.choices || after(owner)?.kind === "allocation");
+        const next = after(between.at(-1)!);
+        const inside = new Set(linesInsideQuestion(between, closed, next, accepted));
+        for (const line of between) {
+          if (inside.has(line)) dropped.add(line);
+          else line.unread = true;
+        }
+      }
+      owner = line;
+      between = [];
+    }
+    for (const line of run) {
+      if (line.kind === "uncertainNumber" && (announcedRun || line.choices)) {
+        line.kind = "label";
+        line.inferred = true;
+        // Weaker runs ask for one confirmation per section.
+        if (unsure || (totalled && !line.choices)) line.trailingInferred = true;
+      }
+    }
+  }
+  return events.filter((event) => !dropped.has(event));
+}
 
 /**
  * A line such as "2. Explain" prints no mark, so alone it could be a list step. It is a question
@@ -535,7 +891,8 @@ export function readSignals(
 ): Signal[] {
   // The original scan is authoritative for the provider and for any paper
   // with ordinary allocations. A fraction in a stem may be data or a date.
-  let events = Array.from(scanEntries(entries, new Map(), literalRules));
+  const forms = literalRules ? undefined : readLineForms(entries);
+  let events = Array.from(scanEntries(entries, new Map(), literalRules, forms));
   if (
     mode === "local" &&
     !events.some((event) => event.kind === "allocation" || event.kind === "row") &&
@@ -548,12 +905,16 @@ export function readSignals(
         entry.rows ? [] : entry.segment.text.split(/\r?\n/).map((line) => line.trim()),
       ),
     );
-    if (fractions.size) events = Array.from(scanEntries(entries, fractions, literalRules));
+    if (fractions.size) events = Array.from(scanEntries(entries, fractions, literalRules, forms));
   }
+  if (!literalRules) events = confirmSectionRuns(readHeadingTotals(events));
   const headings = new Set(
     events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
   );
-  if (!literalRules) confirmNumberedQuestions(events, headings.size > 0);
+  if (!literalRules) {
+    confirmNumberedQuestions(events, headings.size > 0);
+    events = readAttemptMarks(events).filter(({ kind }) => kind !== "multipleChoice");
+  }
   let preamble = true;
   let paperRule: string | undefined;
   const result: Signal[] = [];
@@ -597,7 +958,15 @@ export function readSignals(
         continue;
       }
     }
-    result.push(event);
+    const {
+      rate: _rate,
+      prose: _prose,
+      attempt: _attempt,
+      bare: _bare,
+      choices: _choices,
+      ...signal
+    } = event;
+    result.push(signal);
   }
   return result;
 }

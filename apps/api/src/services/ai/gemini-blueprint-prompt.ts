@@ -4,7 +4,7 @@ import {
   type SourceLocator,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
-import type { SourceContext } from "../source-context.js";
+import type { SelectedSourceSegmentEvidence, SourceContext } from "../source-context.js";
 import {
   buildSourceStructureIndex,
   type AliasResolutionLike,
@@ -79,11 +79,17 @@ export interface BuildGeminiBlueprintPromptOptions {
   readonly admitSupplementalEvidence?: boolean;
   /** The Gemini pilot authorizes its exact request, so the defaults here must not change it. */
   readonly compatibleEntryLimit?: number;
+  /**
+   * Groups consecutive lines so a long paper fits one compatible request. Every line keeps its own
+   * alias, so each citation still resolves to one source segment. The Gemini pilot never uses this.
+   */
+  readonly compact?: boolean;
 }
 
 export interface BlueprintPromptPlan {
   readonly promptVersion: typeof GEMINI_BLUEPRINT_PROMPT_VERSION;
   readonly admitSupplementalEvidence: boolean;
+  readonly compact: boolean;
   readonly evidence: StructuralEvidence;
   readonly observations: Observations;
   readonly sourceIndex: SourceStructureIndex;
@@ -206,6 +212,60 @@ function projectLocation(
   return undefined;
 }
 
+/** Drops the position within a page, which costs more to send than most exam lines. */
+function pageLocation(location?: ProjectedLocation) {
+  if (location?.kind === "pdf") return { kind: location.kind, pageNumber: location.pageNumber };
+  if (location?.kind === "pptx") return { kind: location.kind, slideNumber: location.slideNumber };
+  return location && { kind: location.kind };
+}
+
+interface CompactLine {
+  readonly alias: string;
+  readonly position: number;
+  readonly breakBefore: boolean;
+  readonly origin: string;
+  readonly text: string;
+  readonly location?: ProjectedLocation;
+  readonly notes?: Pick<
+    SelectedSourceSegmentEvidence,
+    "uncertainty" | "limitations" | "extractionLosses"
+  >;
+}
+
+/** Groups consecutive lines that share a page, an origin and the same reading limitations. */
+function createCompactGroups(kind: "text-lines" | "recovered-text-lines", project: NoteProjector) {
+  const groups: unknown[] = [];
+  let open: { key: string; lines: [string, number, string][] } | undefined;
+  return {
+    groups,
+    addEntry(entry: unknown) {
+      groups.push(entry);
+      open = undefined;
+    },
+    addLine({ alias, position, breakBefore, origin, text, location, notes = {} }: CompactLine) {
+      const place = pageLocation(location);
+      const { uncertainty, limitations, extractionLosses } = notes;
+      const key = JSON.stringify([origin, place, uncertainty, limitations, extractionLosses]);
+      if (!open || open.key !== key || breakBefore) {
+        open = { key, lines: [] };
+        groups.push({
+          kind,
+          origin,
+          ...(breakBefore ? { breakBefore } : {}),
+          ...(place ? { location: place } : {}),
+          uncertainty: project(alias, uncertainty),
+          limitations: project(alias, limitations),
+          extractionLosses,
+          lines: open.lines,
+        });
+      }
+      open.lines.push([alias, position, text]);
+    },
+  };
+}
+
+type NoteProjector = <T>(alias: string, value: T | undefined) => T | { sameAs: string } | undefined;
+
 function validateEducatorGuidance(guidance: unknown): string | null {
   if (guidance === undefined) return null;
   if (typeof guidance !== "string") {
@@ -257,14 +317,16 @@ export function buildGeminiBlueprintPrompt(
 ): BlueprintPromptPlan {
   const evidence = prepareStructuralEvidence(input?.structuralSources);
   const educatorGuidance = validateEducatorGuidance(input?.guidance);
-  if (evidence.entries.length > MAX_BLUEPRINT_PROVIDER_ENTRIES) {
+  const { compatibleEntryLimit } = options;
+  const compact = options.compact === true && compatibleEntryLimit !== undefined;
+  // A compact request is bounded by its size instead, which the compatible adapter checks.
+  if (!compact && evidence.entries.length > MAX_BLUEPRINT_PROVIDER_ENTRIES) {
     throw new ServiceError(
       "INVALID_INPUT",
       `Structural evidence exceeds the ${MAX_BLUEPRINT_PROVIDER_ENTRIES}-entry provider projection limit.`,
     );
   }
 
-  const { compatibleEntryLimit } = options;
   const wireSignals = readSignals(evidence.entries, "provider", compatibleEntryLimit === undefined);
   const observations = observeStructuralEvidence(evidence, wireSignals);
   const sourceIndex = buildSourceStructureIndex(evidence, wireSignals);
@@ -274,10 +336,7 @@ export function buildGeminiBlueprintPrompt(
 
   // Scans can repeat a whole page of limitations on every line. Keep a reference to the first copy.
   const firstOccurrence = new Map<string, string>();
-  function projectNote(
-    alias: string,
-    value: SupplementalStructuralEntry["uncertainty"] | SupplementalStructuralEntry["limitations"],
-  ) {
+  function projectNote<T>(alias: string, value: T | undefined) {
     if (!value || compatibleEntryLimit === undefined) return value;
     const key = JSON.stringify(value);
     const prior = firstOccurrence.get(key);
@@ -286,7 +345,8 @@ export function buildGeminiBlueprintPrompt(
     return value;
   }
 
-  const projectedNativeEntries = evidence.entries.map((entry, index) => {
+  const nativeLines = createCompactGroups("text-lines", projectNote);
+  const projectedNativeEntries = evidence.entries.flatMap<unknown>((entry, index) => {
     const alias = `e${index + 1}`;
     const segKey = entry.segment.id.toLowerCase();
     aliases.set(alias, {
@@ -299,6 +359,20 @@ export function buildGeminiBlueprintPrompt(
     nativeAliasBySegmentId.set(segKey, alias);
 
     const location = projectLocation(entry.evidence?.provenance, entry.segment.locator);
+    const origin = entry.evidence ? ("native" as const) : ("legacy-unverified" as const);
+    if (compact && !entry.rows) {
+      const { position, breakBefore, segment, evidence: notes } = entry;
+      nativeLines.addLine({
+        alias,
+        position,
+        breakBefore,
+        origin,
+        text: segment.text,
+        location,
+        notes,
+      });
+      return [];
+    }
     const meta = {
       uncertainty: projectNote(alias, entry.evidence?.uncertainty),
       limitations: projectNote(alias, entry.evidence?.limitations),
@@ -309,7 +383,7 @@ export function buildGeminiBlueprintPrompt(
 
     if (entry.rows) {
       const caption = entry.evidence?.kind === "table" ? entry.evidence.table.caption : undefined;
-      return {
+      const register = {
         alias,
         position: entry.position,
         breakBefore: entry.breakBefore,
@@ -322,31 +396,37 @@ export function buildGeminiBlueprintPrompt(
         },
         ...meta,
       };
+      if (!compact) return [register];
+      nativeLines.addEntry(register);
+      return [];
     }
 
-    return {
-      alias,
-      position: entry.position,
-      breakBefore: entry.breakBefore,
-      origin: entry.evidence ? ("native" as const) : ("legacy-unverified" as const),
-      kind: "text" as const,
-      ...(location ? { location } : {}),
-      text: entry.segment.text,
-      ...meta,
-    };
+    return [
+      {
+        alias,
+        position: entry.position,
+        breakBefore: entry.breakBefore,
+        origin,
+        kind: "text" as const,
+        ...(location ? { location } : {}),
+        text: entry.segment.text,
+        ...meta,
+      },
+    ];
   });
 
   // Optionally project bounded eligible supplemental records (AI-recovered text, native/AI tables)
   // while strictly preserving origin, uncertainty, extraction losses, and explicit cell states.
   const admitSupplementalEvidence = options.admitSupplementalEvidence === true;
   const admittedSupplementalSegmentIds = new Set<string>();
+  const supplementalLines = createCompactGroups("recovered-text-lines", projectNote);
   const projectedSupplementalEntries: unknown[] = [];
   if (admitSupplementalEvidence) {
     const candidates = prepareSupplementalStructuralEvidence(input.structuralSources);
     let combinedTextUnits = evidence.textUnits;
     for (const supp of candidates) {
       if (
-        projectedSupplementalEntries.length >=
+        admittedSupplementalSegmentIds.size >=
         (compatibleEntryLimit ?? MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES)
       ) {
         break;
@@ -355,7 +435,7 @@ export function buildGeminiBlueprintPrompt(
         continue;
       }
       combinedTextUnits += supp.textUnits;
-      const alias = `r${projectedSupplementalEntries.length + 1}`;
+      const alias = `r${admittedSupplementalSegmentIds.size + 1}`;
       const segKey = supp.segmentId.toLowerCase();
       const frozenSupp = deepFreeze(structuredClone(supp));
       aliases.set(alias, {
@@ -369,6 +449,19 @@ export function buildGeminiBlueprintPrompt(
       admittedSupplementalSegmentIds.add(segKey);
 
       const location = projectLocation(supp.provenance);
+      if (compact && supp.kind === "recovered-text") {
+        const { position, breakBefore, origin, recoveredText: text } = supp;
+        supplementalLines.addLine({
+          alias,
+          position,
+          breakBefore,
+          origin,
+          text,
+          location,
+          notes: supp,
+        });
+        continue;
+      }
       const meta = {
         uncertainty: projectNote(alias, supp.uncertainty),
         limitations: projectNote(alias, supp.limitations),
@@ -384,6 +477,30 @@ export function buildGeminiBlueprintPrompt(
           kind: "recovered-text" as const,
           ...(location ? { location } : {}),
           text: supp.recoveredText,
+          ...meta,
+        });
+      } else if (compact) {
+        const place = pageLocation(location);
+        supplementalLines.addEntry({
+          alias,
+          position: supp.position,
+          breakBefore: supp.breakBefore,
+          origin: supp.origin,
+          kind: "structured-table" as const,
+          ...(place ? { location: place } : {}),
+          table: {
+            caption: supp.table.caption,
+            rowCount: supp.table.rowCount,
+            columnCount: supp.table.columnCount,
+            cells: supp.table.cells.map(({ row, column, rowSpan, columnSpan, role, content }) => ({
+              row,
+              column,
+              ...(rowSpan !== 1 ? { rowSpan } : {}),
+              ...(columnSpan !== 1 ? { columnSpan } : {}),
+              ...(role !== "data" ? { role } : {}),
+              ...(content.state === "text" ? { text: content.text } : { state: content.state }),
+            })),
+          },
           ...meta,
         });
       } else {
@@ -420,7 +537,7 @@ export function buildGeminiBlueprintPrompt(
     position: number;
     kind: string;
     origin: string;
-    location?: ProjectedLocation;
+    location?: ReturnType<typeof pageLocation>;
   }> = [];
   let totalExcludedCount = 0;
   for (const omission of evidence.omissions) {
@@ -431,7 +548,8 @@ export function buildGeminiBlueprintPrompt(
     const key = `${omission.origin} ${omission.kind}`;
     excludedCountByKindOrigin[key] = (excludedCountByKindOrigin[key] ?? 0) + 1;
     if (excludedOmissionEntries.length < MAX_BLUEPRINT_OMISSION_DETAILS) {
-      const location = projectLocation(omission.provenance);
+      const place = projectLocation(omission.provenance);
+      const location = compact ? pageLocation(place) : place;
       excludedOmissionEntries.push({
         position: omission.position,
         kind: omission.kind,
@@ -509,8 +627,8 @@ export function buildGeminiBlueprintPrompt(
         /numbering is incomplete/i.test(issue.message),
       ),
     },
-    evidenceEntries: projectedNativeEntries,
-    supplementalEvidence: projectedSupplementalEntries,
+    evidenceEntries: compact ? nativeLines.groups : projectedNativeEntries,
+    supplementalEvidence: compact ? supplementalLines.groups : projectedSupplementalEntries,
     educatorGuidance,
   };
 
@@ -536,6 +654,7 @@ export function buildGeminiBlueprintPrompt(
   const plan: BlueprintPromptPlan = Object.freeze({
     promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
     admitSupplementalEvidence,
+    compact,
     evidence,
     observations: localObservations,
     sourceIndex: localIndex,

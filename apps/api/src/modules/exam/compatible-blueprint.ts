@@ -1,7 +1,10 @@
 import { ownerKey } from "../../infrastructure/database/ownership.js";
 import type { ExamBlueprintExtractionResponse } from "@paperforge/shared";
 import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
-import { createCompatibleBlueprintExtractor } from "../../services/ai/gemini-blueprint.js";
+import {
+  BlueprintTooLargeError,
+  createCompatibleBlueprintExtractor,
+} from "../../services/ai/gemini-blueprint.js";
 import { GEMINI_BLUEPRINT_PROMPT_VERSION } from "../../services/ai/gemini-blueprint-prompt.js";
 import { GEMINI_BLUEPRINT_SCHEMA_VERSION } from "../../services/ai/gemini-blueprint-response.js";
 import {
@@ -31,6 +34,13 @@ function plainFailure(error: ServiceError, timedOut: boolean) {
   // The browser treats 408 as an unknown outcome. Nothing was staged, so a timeout is a failure.
   if (timedOut)
     return new HttpError(503, "HTTP_ERROR", "Reading this paper took too long. Try again" + manual);
+  if (error instanceof BlueprintTooLargeError)
+    return new HttpError(
+      422,
+      "HTTP_ERROR",
+      "This paper is too long for the AI service to read in one go. Try offline extraction, use a shorter copy" +
+        manual,
+    );
   switch (error.code) {
     case "CANCELLED":
       return new HttpError(408, "HTTP_ERROR", "Reading this paper was cancelled.");
@@ -44,7 +54,7 @@ function plainFailure(error: ServiceError, timedOut: boolean) {
       return new HttpError(
         422,
         "HTTP_ERROR",
-        "Couldn't read this paper's structure. Try again" + manual,
+        "Couldn't read this paper's structure. Try again, try offline extraction" + manual,
       );
     default:
       return new HttpError(

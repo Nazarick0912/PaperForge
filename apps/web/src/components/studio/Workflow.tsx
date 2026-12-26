@@ -277,6 +277,7 @@ export function GenerationProgress<T>({
   onComplete,
   onCancel,
   onError,
+  fallback,
   steps = [{ id: "request", label: title, state: "active" }],
   sources,
   preview,
@@ -288,12 +289,14 @@ export function GenerationProgress<T>({
   onComplete: (value: T) => void;
   onCancel: () => void;
   onError?: (message: string) => void;
+  /** Another way to finish the job, offered ahead of Retry after this failure. */
+  fallback?: (error: unknown) => { label: string; onSelect: () => void } | undefined;
   steps?: readonly ProgressStep[];
   sources?: string[];
   preview?: ReactNode;
   delay?: boolean;
 }) {
-  const [error, setError] = useState("");
+  const [failure, setFailure] = useState<{ cause: unknown }>();
   const [visible, show] = useState(!delay);
   const [attempt, setAttempt] = useState(0);
   const [startedAt, setStartedAt] = useState(Date.now);
@@ -302,9 +305,9 @@ export function GenerationProgress<T>({
   const current = useRef<AbortController | null>(null);
   const start = useEffectEvent(run);
   const complete = useEffectEvent(onComplete);
-  const fail = useEffectEvent((message: string) => {
-    setError(message);
-    onError?.(message);
+  const fail = useEffectEvent((cause: unknown) => {
+    setFailure({ cause });
+    onError?.(errorMessage(cause));
   });
   useEffect(() => {
     if (!delay) return;
@@ -332,7 +335,7 @@ export function GenerationProgress<T>({
         });
         if (!signal.aborted) complete(result);
       } catch (e) {
-        if (!signal.aborted) fail(errorMessage(e));
+        if (!signal.aborted) fail(e);
       } finally {
         settled = true;
       }
@@ -346,6 +349,8 @@ export function GenerationProgress<T>({
     current.current?.abort();
     onCancel();
   }
+  const error = failure && errorMessage(failure.cause);
+  const other = failure && fallback?.(failure.cause);
   if (!visible && !error) return null;
   const progress: readonly ProgressStep[] = saving
     ? [
@@ -371,9 +376,9 @@ export function GenerationProgress<T>({
           <Button onClick={cancel}>Cancel</Button>
           {error && (
             <Button
-              variant="primary"
+              variant={other ? "secondary" : "primary"}
               onClick={() => {
-                setError("");
+                setFailure(undefined);
                 setWorking("");
                 show(true);
                 setStartedAt(Date.now());
@@ -381,6 +386,11 @@ export function GenerationProgress<T>({
               }}
             >
               {saving ? "Try again" : "Retry"}
+            </Button>
+          )}
+          {other && (
+            <Button variant="primary" onClick={other.onSelect}>
+              {other.label}
             </Button>
           )}
         </>

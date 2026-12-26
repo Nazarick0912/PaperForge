@@ -26,6 +26,7 @@ import {
 } from "./blueprint-validation.js";
 import {
   buildGeminiBlueprintPrompt,
+  MAX_BLUEPRINT_PROVIDER_ENTRIES,
   MAX_BLUEPRINT_REQUEST_BYTES,
   readAuthoritativeBlueprintPlan,
   type BlueprintPromptPlan,
@@ -103,6 +104,7 @@ interface StoredVerifiedExtraction {
   readonly sectionsSnapshot: ExamBlueprintCandidate["sections"];
   readonly rootStatedTotalsSnapshot: readonly StatedMarkTotal[] | undefined;
   readonly verifiedGroupLabels: ReadonlyMap<string, number>;
+  readonly verifiedGroupTotals: ReadonlyMap<string, readonly StatedMarkTotal[]>;
   readonly mandatorySupplementalDependencies: readonly MandatorySupplementalDependency[];
   readonly mandatoryBlockingIssues: readonly ExamBlueprintExtractionIssue[];
   readonly verifiedTotalAnchors: readonly VerifiedTotalAnchor[];
@@ -294,7 +296,12 @@ export function resolveVerifiedExtractionTrust(
   }
 
   return {
-    ...(sectionsIntact ? { groupLabels: new Map(record.verifiedGroupLabels) } : {}),
+    ...(sectionsIntact
+      ? {
+          groupLabels: new Map(record.verifiedGroupLabels),
+          groupTotals: structuredClone(record.verifiedGroupTotals),
+        }
+      : {}),
     strictTopLevelGroups: true,
     ...(!sectionsIntact ? { sectionsMutated: true } : {}),
     ...(!rootTotalsIntact ? { rootStatedTotalsMutated: true } : {}),
@@ -595,6 +602,15 @@ const COMPATIBLE_RULES = [
   "The lecturer already sees every sourceWarnings entry and each entry's uncertainty and limitations. Do not repeat them in uncertainties. Report only a problem with a named question, section or total.",
 ].join("\n");
 
+// Sent only with a compact request, so shorter papers keep the wording above.
+const COMPACT_RULES =
+  "\n" +
+  [
+    "This paper is long, so evidenceEntries and supplementalEvidence hold groups of consecutive lines from one page. Each line in a group is [alias, position, text]. Cite the alias of the line itself.",
+    "A group's origin, location, uncertainty, limitations and extractionLosses apply to every line in it. position gives the reading order across both lists.",
+    "In a table cell, a missing rowSpan or columnSpan is 1, a missing role is data and a missing state is text.",
+  ].join("\n");
+
 function logOutput(
   outcome: "rejected" | "flagged" | "reworded",
   reason: string,
@@ -613,13 +629,23 @@ function logOutput(
   );
 }
 
-const compatibleRequest = ({ systemInstruction, contents }: BlueprintPromptPlan, repair = "") => ({
+const compatibleRequest = (
+  { systemInstruction, contents, compact }: BlueprintPromptPlan,
+  repair = "",
+) => ({
   schemaName: "blueprint",
-  systemInstruction: systemInstruction + COMPATIBLE_RULES + repair,
+  systemInstruction: systemInstruction + COMPATIBLE_RULES + (compact ? COMPACT_RULES : "") + repair,
   userText: contents,
   jsonSchema: buildGeminiBlueprintResponseSchema(),
   maxTextBytes: MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
 });
+
+/** The paper does not fit one request, so sending it again cannot succeed. */
+export class BlueprintTooLargeError extends ServiceError {
+  constructor() {
+    super("INVALID_INPUT", "The paper exceeds the blueprint request size limit.");
+  }
+}
 
 // Keep exactly the same evidence and aliases on repair. Budget for the field diagnostics up front.
 const REPAIR_RESERVE = 4096;
@@ -629,20 +655,26 @@ function buildCompatiblePrompt(
   modelId: string,
 ) {
   let compatibleEntryLimit = MAX_WIDE_SUPPLEMENTAL_STRUCTURAL_ENTRIES;
+  let compact =
+    prepareStructuralEvidence(input?.structuralSources).entries.length >
+    MAX_BLUEPRINT_PROVIDER_ENTRIES;
   for (;;) {
     const plan = buildGeminiBlueprintPrompt(input, {
       admitSupplementalEvidence,
       compatibleEntryLimit,
+      compact,
     });
     const bytes = compatibleRequestBytes(modelId, compatibleRequest(plan));
     if (bytes + REPAIR_RESERVE <= MAX_BLUEPRINT_REQUEST_BYTES) return plan;
+    // Shorten the format before leaving any evidence out.
+    if (!compact) {
+      compact = true;
+      continue;
+    }
     const entries = plan.admittedSupplementalBySegmentId.size;
     if (entries === 0) {
       if (bytes <= MAX_BLUEPRINT_REQUEST_BYTES) return plan;
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "The paper exceeds the blueprint request size limit.",
-      );
+      throw new BlueprintTooLargeError();
     }
     compatibleEntryLimit = Math.floor(
       (entries * (MAX_BLUEPRINT_REQUEST_BYTES - REPAIR_RESERVE)) / bytes,
@@ -783,6 +815,7 @@ function createVerifiedBlueprintExtractor(
           authPlan.observations,
           () => ({
             groupLabels: converted.verifiedGroupLabels,
+            groupTotals: converted.verifiedGroupTotals,
             strictTopLevelGroups: true,
             ...(freshSupplementalMap ? { supplementalEntries: freshSupplementalMap } : {}),
             ...(converted.mandatorySupplementalDependencies.length > 0
@@ -828,6 +861,7 @@ function createVerifiedBlueprintExtractor(
                 ? deepFreeze(structuredClone(validated.statedTotals))
                 : undefined,
             verifiedGroupLabels: new Map(converted.verifiedGroupLabels),
+            verifiedGroupTotals: structuredClone(converted.verifiedGroupTotals),
             mandatorySupplementalDependencies: deepFreeze(
               structuredClone(converted.mandatorySupplementalDependencies),
             ),

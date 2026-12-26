@@ -366,6 +366,15 @@ export function computeExamBlueprintFindingKey(
     issue.sourceReference?.segmentId ? normalizeUuid(issue.sourceReference.segmentId) : null,
     issue.evidenceText ?? null,
     issue.message,
+    // Appended only when present, so keys stored before grouped findings existed stay valid.
+    ...(issue.additionalSourceReferences
+      ? [
+          issue.additionalSourceReferences.map(({ documentId, segmentId }) => [
+            normalizeUuid(documentId),
+            segmentId ? normalizeUuid(segmentId) : null,
+          ]),
+        ]
+      : []),
   ]);
   return `f${index}:${issue.code.toLowerCase()}:${fnv1a64Hex(canonical)}`;
 }
@@ -433,10 +442,13 @@ function serializeNormalizedSectionForFingerprint(section: ExamBlueprintDraftSec
   };
 }
 
-function serializeWholeDraftForFingerprint(draft: ExamBlueprintWorkingDraft) {
+function serializeWholeDraftForFingerprint(
+  draft: ExamBlueprintWorkingDraft,
+  includeTitle: boolean,
+) {
   return {
     id: normalizeUuid(draft.id),
-    title: draft.title.trim() || null,
+    ...(includeTitle ? { title: draft.title.trim() || null } : {}),
     targetDifficulty: draft.targetDifficulty ?? null,
     sections: draft.sections.map(serializeNormalizedSectionForFingerprint),
   };
@@ -446,6 +458,9 @@ function serializeWholeDraftForFingerprint(draft: ExamBlueprintWorkingDraft) {
  * Computes a deterministic fingerprint of the draft state relevant to a historical extraction
  * finding. When subsequent educator edits alter the finding's targeted leaf, group, section, or
  * paper-wide structure, the fingerprint changes so outdated review decisions are detected.
+ *
+ * The paper title names the new exam and says nothing about the structure read from the source, so
+ * it is left out. `includeTitle` reproduces the older form that stored decisions may still carry.
  */
 export function computeExamBlueprintFindingContextFingerprint(
   draft: Pick<
@@ -454,13 +469,14 @@ export function computeExamBlueprintFindingContextFingerprint(
   >,
   targetId?: string,
   totalContext?: string,
+  includeTitle = false,
 ): string {
   if (totalContext) {
     const target = computeExamBlueprintFindingContextFingerprint(draft, targetId);
     return "ctx:" + fnv1a64Hex(JSON.stringify([target, totalContext]));
   }
   if (targetId === undefined || normalizeUuid(targetId) === normalizeUuid(draft.id)) {
-    return `ctx:${fnv1a64Hex(JSON.stringify({ scope: "paper", state: serializeWholeDraftForFingerprint(draft) }))}`;
+    return `ctx:${fnv1a64Hex(JSON.stringify({ scope: "paper", state: serializeWholeDraftForFingerprint(draft, includeTitle) }))}`;
   }
 
   const normalizedTarget = normalizeUuid(targetId);
@@ -864,6 +880,7 @@ export const ExamBlueprintReviewDecisionSnapshotEntrySchema = z.strictObject({
   findingMessage: nonWhitespaceString("Finding message must not be empty"),
   targetId: UuidV4Schema.optional(),
   sourceReference: SourceReferenceSchema.optional(),
+  additionalSourceReferences: SourceReferenceListSchema.optional(),
   evidenceText: nonWhitespaceString("Finding evidence text must not be empty").optional(),
   status: ExamBlueprintReviewDecisionStatusSchema,
   note: z.string().max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxReviewNoteLength),

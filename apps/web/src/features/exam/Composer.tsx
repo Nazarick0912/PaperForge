@@ -2,7 +2,7 @@ import type { ProgressReporter } from "../../components/studio/Steps";
 import { GenerationPreview } from "../../components/studio/GenerationPreview";
 import { count as questionCount } from "../../components/studio/documents";
 import { outcomeUnknown, isApiClientError } from "../../lib/api/errors";
-import { useState, useEffect, useRef, type ReactNode } from "react";
+import { useState, useEffect, useRef, type ComponentProps, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router";
 import {
   ExamBlueprintDraftDetailResponseSchema,
@@ -53,7 +53,14 @@ import {
   generateExamAssessment,
 } from "../../lib/api/exams";
 import { Plan, PlanPreview, blueprint, usePlan } from "./Plan";
-import { Structure, Findings, useReview, ReviewPreview } from "./Review";
+import {
+  Structure,
+  Findings,
+  useReview,
+  readCarriedNotes,
+  ReviewPreview,
+  type CarriedNotes,
+} from "./Review";
 
 // A cancelled request can still finish on the server. Keep looking up the
 // original operation on Retry, including after dismissing the progress dialog.
@@ -100,6 +107,7 @@ type Task = {
   preview?: ReactNode;
   sources?: string[];
   run: (signal: AbortSignal, progress: ProgressReporter) => Promise<() => void>;
+  fallback?: ComponentProps<typeof GenerationProgress>["fallback"];
 };
 type Start = (task: Task) => void;
 type DetailsState = ReturnType<typeof useSourceDetails>;
@@ -422,54 +430,69 @@ function Extract({
   const [pending, setPending, clearPending] = useEntryState("pendingExtraction:" + pastId, "");
   const request = useRef(pending);
   const triedAI = useRef(!!pending);
+  const lastMode = useRef<ExamBlueprintExtractionResponse["mode"]>(undefined);
   const [offline, setOffline] = useState<Task>();
   const staged = useRef<ExamBlueprintExtractionResponse | undefined>(undefined);
   const title = "Reading the past paper";
-  async function run(signal: AbortSignal, progress: ProgressReporter): Promise<() => void> {
-    async function extract(
-      mode: ExamBlueprintExtractionResponse["mode"],
-      signal: AbortSignal,
-      progress: ProgressReporter,
-    ) {
-      let result = staged.current;
-      if (!result) {
-        if (mode === "offline")
-          result = await extractExamBlueprintCandidate(pastId, signal, { mode });
-        else {
-          triedAI.current = true;
-          const requestId = request.current.split(":")[1] || crypto.randomUUID();
-          result = await recoverable(
-            signal,
-            !!request.current,
-            (recoverOnly) =>
-              extractExamBlueprintCandidate(pastId, signal, {
-                mode,
-                requestId,
-                externalProviderAcknowledged: true,
-                recoverOnly,
-              }),
-            (recovering) => {
-              request.current = recovering ? mode + ":" + requestId : "";
-              setPending(request.current);
-            },
-            true,
-          );
-        }
-        if (!result)
-          throw new Error("No saved result was found. Retry to check extraction options.");
-        staged.current = result;
+  async function extract(
+    mode: ExamBlueprintExtractionResponse["mode"],
+    signal: AbortSignal,
+    progress: ProgressReporter,
+  ) {
+    let result = staged.current;
+    lastMode.current = mode;
+    if (!result) {
+      if (mode === "offline")
+        result = await extractExamBlueprintCandidate(pastId, signal, { mode });
+      else {
+        triedAI.current = true;
+        const requestId = request.current.split(":")[1] || crypto.randomUUID();
+        result = await recoverable(
+          signal,
+          !!request.current,
+          (recoverOnly) =>
+            extractExamBlueprintCandidate(pastId, signal, {
+              mode,
+              requestId,
+              externalProviderAcknowledged: true,
+              recoverOnly,
+            }),
+          (recovering) => {
+            request.current = recovering ? mode + ":" + requestId : "";
+            setPending(request.current);
+          },
+          true,
+        );
       }
-      progress.saving("Saving your plan");
-      const detail = await createExamBlueprintDraft(pastId, signal, {
-        mode: result.mode,
-        stagedCandidateId: result.stagedCandidateId,
-      });
-      return () => {
-        request.current = "";
-        clearPending();
-        open(detail);
-      };
+      if (!result) throw new Error("No saved result was found. Retry to check extraction options.");
+      staged.current = result;
     }
+    progress.saving("Saving your plan");
+    const detail = await createExamBlueprintDraft(pastId, signal, {
+      mode: result.mode,
+      stagedCandidateId: result.stagedCandidateId,
+    });
+    return () => {
+      request.current = "";
+      clearPending();
+      open(detail);
+    };
+  }
+  const offlineTask: Task = {
+    title: "Reading the past paper offline",
+    run: (signal, progress) => extract("offline", signal, progress),
+  };
+  // The AI service answered and refused this paper, so sending it again is unlikely to help.
+  const fallback: Task["fallback"] = (error) =>
+    isApiClientError(error) &&
+    error.status === 422 &&
+    lastMode.current &&
+    lastMode.current !== "offline" &&
+    !staged.current
+      ? { label: "Try offline extraction", onSelect: () => start(offlineTask) }
+      : undefined;
+  async function run(signal: AbortSignal, progress: ProgressReporter): Promise<() => void> {
+    lastMode.current = undefined;
     if (staged.current) return extract(staged.current.mode, signal, progress);
     if (request.current)
       return extract(
@@ -485,7 +508,7 @@ function Extract({
         caps.documentAuthorization ||
         caps.unavailableCode === "authorization-already-consumed"
       )
-        return () => setOffline({ title, run: (s, report) => extract("offline", s, report) });
+        return () => setOffline(offlineTask);
       return extract("offline", signal, progress);
     }
     const { defaultMode } = await getExamGenerationCapabilities(undefined, signal);
@@ -494,6 +517,7 @@ function Extract({
     return () =>
       setPermission({
         title,
+        fallback,
         run: (s, report) => {
           // Approval covers one dispatch. Retry rechecks pending recovery or asks again.
           if (!approved) return run(s, report);
@@ -504,7 +528,11 @@ function Extract({
   }
   return (
     <>
-      <Button variant="primary" disabled={!!problem} onClick={() => start({ title, run })}>
+      <Button
+        variant="primary"
+        disabled={!!problem}
+        onClick={() => start({ title, run, fallback })}
+      >
         Extract structure
       </Button>
       <Dialog
@@ -550,14 +578,16 @@ function Review({
   back,
   start,
   save,
+  carried,
 }: {
   details: DetailsState;
   detail: Detail;
   back: () => void;
   start: Start;
-  save: (detail: Detail) => void;
+  save: (detail: Detail, notes?: CarriedNotes) => void;
+  carried?: CarriedNotes;
 }) {
-  const state = useReview(detail, details.title);
+  const state = useReview(detail, details.title, carried);
   const { draft, eligibility, confirmations } = detail;
   const current =
     eligibility.isCurrentRevisionConfirmed &&
@@ -612,7 +642,8 @@ function Review({
                   )
                     throw new Error("Add at least three characters to each resolution note.");
                   const next = await saveExamBlueprintDraft(draft.id, state.input, signal);
-                  return () => save(next);
+                  const { id: draftId, revision } = next.draft;
+                  return () => save(next, { draftId, revision, decisions: state.staleNotes });
                 },
               })
             }
@@ -677,12 +708,16 @@ export function ExamComposer() {
   }
   const [pastId, setPast] = useEntryState("pastId", "");
   const [saved, setSaved] = useEntryState("examReview", "");
+  const [carried, setCarried] = useEntryState("examReviewNotes", "");
   const detail = readDetail(saved);
   const navigate = useNavigate();
   const { state } = useLocation();
   const library = useLibrary("sources");
   const [task, start, trigger] = useGenerationTask<Task>();
-  const save = (detail: Detail) => setSaved(JSON.stringify(detail));
+  const save = (detail: Detail, notes?: CarriedNotes) => {
+    setSaved(JSON.stringify(detail));
+    if (notes) setCarried(notes.decisions.length ? JSON.stringify(notes) : "");
+  };
   function open(detail: Detail, resume = false) {
     setPast(detail.draft.sourceDocumentId);
     details.setTitle(
@@ -710,6 +745,7 @@ export function ExamComposer() {
             back={() => setSaved("")}
             start={start}
             save={save}
+            carried={readCarriedNotes(carried)}
           />
         ) : (
           <Composer
@@ -789,6 +825,7 @@ export function ExamComposer() {
       </fieldset>
       {task && (
         <GenerationProgress
+          key={task.title}
           {...task}
           returnFocus={trigger}
           delay={!task.steps}

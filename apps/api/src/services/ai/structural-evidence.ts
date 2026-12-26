@@ -165,6 +165,27 @@ export interface StructuralEvidence {
   issues: ExamBlueprintExtractionIssue[];
 }
 
+/** Tells the reviewer what was left out of the reading, one issue per kind of evidence. */
+export function omissionIssues(
+  documentId: string,
+  omissions: StructuralEvidence["omissions"],
+): ExamBlueprintExtractionIssue[] {
+  const counts = new Map<string, number>();
+  for (const { origin, kind } of omissions) {
+    const key = origin + " " + kind;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return Array.from(counts, ([key, count]) => {
+    const blocking = /text|table/.test(key);
+    return {
+      code: blocking ? "UNREADABLE_STRUCTURE" : "OTHER_EXTRACTION_ISSUE",
+      severity: blocking ? "blocking" : "warning",
+      message: "Excluded " + count + " " + key + " evidence entries. Review the original source.",
+      sourceReference: { documentId },
+    };
+  });
+}
+
 const issued = new WeakMap<
   SourceContext,
   {
@@ -276,7 +297,6 @@ export function resolveStructuralContext(
   const entries: StructuralEntry[] = [];
   const omissions: StructuralEvidence["omissions"] = [];
   const supplemental: SupplementalStructuralEntry[] = [];
-  const omitted = new Map<string, number>();
   let textUnits = 0;
   let supplementalTextUnits = 0;
   let previousPage = 0;
@@ -335,8 +355,6 @@ export function resolveStructuralContext(
     if (evidence && (evidence.origin !== "native" || (evidence.kind !== "text" && !rows))) {
       const { segmentId, kind, origin, provenance } = evidence;
       omissions.push({ position, segmentId, kind, origin, provenance });
-      const key = evidence.origin + " " + evidence.kind;
-      omitted.set(key, (omitted.get(key) ?? 0) + 1);
       if (supplemental.length < maxSupplementalEntries) {
         const sharedMeta = {
           ...(evidence.uncertainty !== undefined ? { uncertainty: evidence.uncertainty } : {}),
@@ -441,12 +459,7 @@ export function resolveStructuralContext(
         segmentId,
       );
     }
-  for (const [key, count] of omitted) {
-    report(
-      "Excluded " + count + " " + key + " evidence entries. Review the original source.",
-      /text|table/.test(key),
-    );
-  }
+  issues.push(...omissionIssues(documentId, omissions));
   if (!entries.length && !(allowSupplementalOnly && supplemental.length))
     return unusable("No supported native evidence in this examination source.");
   // Retain original selection separately from the filtered, adapter-visible passage set.
