@@ -608,6 +608,47 @@ describe("offline reading", () => {
     expect(candidate.sections[0]!.items.map(tree)).toEqual([{ totals: [], parts }]);
   });
 
+  it.each([
+    ["Answer both parts.", "Predict the change. [5 marks]", 500],
+    ["Answer both parts.", "Paint change. [1 mark]", 100],
+    ["Study the wall.", "Prune the plants beside it. [1 mark]", 100],
+    ["Study the wall.", "State two causes of rust. [1 mark]", 100],
+    ["Study the wall.", "What holds it up? [1 mark]", 100],
+    ["Study the wall, which is old.", "Suggest a repair. [1 mark]", 100],
+    ["What is a wall?", "Sketch one. [5 marks]", 500],
+    ["Study the wall.", "Strength [5 marks]", 500],
+  ])("keeps the parts of %j when only %j prints a mark", async (stem, last, marks) => {
+    const candidate = await readOffline([
+      "Section A",
+      "Answer all questions.",
+      `1. ${stem}`,
+      "a) Calculate the mass.",
+      `b) ${last}`,
+    ]);
+    expect(candidate.sections[0]!.items.map(tree)).toEqual([{ totals: [], parts: [null, marks] }]);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({ code: "MISSING_MARKS", severity: "blocking" }),
+    );
+  });
+
+  it.each([
+    [["Red paint", "Blue paint"]],
+    [["The wall is red.", "The wall is blue."]],
+    [["Water boils at the top", "Water cools at the top"]],
+    [["Painting the wall", "Cleaning the wall"]],
+    [["Design first", "Test later", "Plan ahead"]],
+  ])("reads %j as answers worth one mark together", async (texts) => {
+    const candidate = await readOffline([
+      "Section A",
+      "Answer all questions.",
+      "1. Consider the paint.",
+      ...texts.map((text, i) => `${"abc"[i]}) ${text}`),
+      "[1 mark]",
+    ]);
+    expect(candidate.sections[0]!.items.map(tree)).toEqual([100]);
+    expect(candidate.extractionIssues).toEqual([]);
+  });
+
   describe("numbering that changes inside a multiple-choice section", () => {
     const question = (number: string) => [
       `${number} Which colour is it?`,
@@ -643,6 +684,25 @@ describe("offline reading", () => {
       const candidate = await read(...numbers);
       expect(candidate.sections[0]!.items).toHaveLength(5);
       expect(unread(candidate)).toEqual(reported);
+    });
+
+    const inline = (number: string, mark = "") =>
+      `${number} Which is smallest? A. 3 B. 4 C. 5${mark}`;
+    const marked = [1, 2, 3, 4, 5].map((n) => inline(`${n})`, " [1 mark]"));
+    const early = [inline("1."), inline("2.")];
+    const plain = ["1. Name the smallest.", "2. Name the largest."];
+    const rule = "Answer all questions.";
+    it.each<[string, string[], string[]]>([
+      ["before a restart", [rule, ...early, ...marked], ["1.", "2."]],
+      ["before a restart without an answering rule", [...early, ...marked], ["1.", "2."]],
+      ["after a run with inline answers", [rule, ...marked, ...early], ["1.", "2."]],
+      // Without answers these can be instructions, so one check covers the list.
+      ["before a restart without answers", [rule, ...plain, ...marked], ["1."]],
+    ])("reports the questions left out %s", async (_name, lines, reported) => {
+      const candidate = await readOffline(["Section A: Multiple Choice Questions", ...lines]);
+      expect(candidate.sections[0]!.items.map(tree)).toEqual(Array(5).fill(100));
+      expect(unread(candidate)).toEqual(reported);
+      expect(candidate.extractionIssues.some(({ severity }) => severity === "blocking")).toBe(true);
     });
 
     it("does not report a list that belongs to a question", async () => {

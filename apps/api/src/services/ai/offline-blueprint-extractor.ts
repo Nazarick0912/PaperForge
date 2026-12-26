@@ -523,7 +523,7 @@ function interpret(
         else if (!current.nodes.length) applyPolicy(current, event);
         break;
       case "uncertainNumber":
-        if (current?.nodes.length || current?.answeringPolicy) {
+        if (current && (current.nodes.length || current.answeringPolicy || event.unread)) {
           problem(event, "Review a numbered line without an identifiable allocation.", current.id);
           stack = [];
         }

@@ -35,6 +35,8 @@ export interface Signal {
   inferred?: boolean;
   /** Part of an inferred run of numbers that ends its section, so it may be instructions. */
   trailingInferred?: boolean;
+  /** A number left out of the questions that its section announced, so it may be one of them. */
+  unread?: boolean;
 }
 /** Extra facts about where a token was printed, used only while resolving signals. */
 interface ScannedSignal extends Signal {
@@ -619,13 +621,16 @@ function joinOtherStyles(run: ScannedSignal[], numbers: ScannedSignal[], limit: 
 /**
  * Returns the numbered lines between two questions that are safe to leave out: page numbers, and
  * a list inside the question before them. Any other line may be a question, so it stays for review.
+ * `closed` says that the question before them already printed its answers or its mark.
  */
 function linesInsideQuestion(
   lines: ScannedSignal[],
-  owner: ScannedSignal | undefined,
+  closed: boolean | undefined,
   next: ScannedSignal | undefined,
   accepted: ReadonlySet<number>,
 ) {
+  // Without a question before them, these lines may be questions from an earlier run.
+  if (closed === undefined) return lines.some(({ choices }) => choices) ? [] : lines.slice(1);
   const pageNumbers = lines.filter(
     (line) => line.bare && !line.choices && accepted.has(printedNumber(line)),
   );
@@ -634,12 +639,17 @@ function linesInsideQuestion(
     const number = printedNumber(line);
     return number === 1 || (i > 0 && number === printedNumber(list[i - 1]!) + 1);
   });
-  // Answers end a question, so a list after them is not part of it.
-  if (!countsFromOne || owner?.choices) return pageNumbers;
-  if (!owner) return list.some(({ choices }) => choices) ? pageNumbers : lines;
-  // The answers or the mark of the question follow its list.
-  if (list.at(-1)?.choices || next?.kind === "allocation") return lines;
-  return [...pageNumbers, ...list.slice(1)];
+  if (!countsFromOne) return pageNumbers;
+  // Answers after a list belong to the question that holds it. A run of questions has them on
+  // every line instead.
+  const withAnswers = list.filter(({ choices }) => choices);
+  if (withAnswers.length)
+    return !closed && list.length > 1 && withAnswers.length === 1 && list.at(-1)!.choices
+      ? lines
+      : pageNumbers;
+  if (closed) return pageNumbers;
+  // The mark of the question follows its list.
+  return next?.kind === "allocation" ? lines : [...pageNumbers, ...list.slice(1)];
 }
 
 /**
@@ -757,9 +767,14 @@ function confirmSectionRuns(events: ScannedSignal[]) {
         continue;
       }
       if (announcedRun && between.length) {
-        const next = scope[scope.indexOf(between.at(-1)!) + 1];
-        for (const inside of linesInsideQuestion(between, owner, next, accepted))
-          dropped.add(inside);
+        const after = (line: ScannedSignal) => scope[scope.indexOf(line) + 1];
+        const closed = owner && (!!owner.choices || after(owner)?.kind === "allocation");
+        const next = after(between.at(-1)!);
+        const inside = new Set(linesInsideQuestion(between, closed, next, accepted));
+        for (const line of between) {
+          if (inside.has(line)) dropped.add(line);
+          else line.unread = true;
+        }
       }
       owner = line;
       between = [];

@@ -34,10 +34,34 @@ const dotted = /^([a-z])\.(?=\s)/i;
 const printedMark =
   /[[(]\s*\d+(?:\.\d+)?\s*(?:marks?|markah|m)?\s*[\])]|\b\d+(?:\.\d+)?\s*(?:marks?|markah)\b/i;
 const choiceStem =
-  /\b(?:which|choose|select|pick|circle|tick|underline)\b|\?\s*$|_{2,}|\b(?:is|are|was|were|by|as|to|called)\s*[:.…]*$/i;
-// "a) Explain its use" sets work of its own. "a) red" and "a) True" do not.
-const task =
-  /^(?:analy[sz]e|apply|argue|assess|briefly|calculate|comment|compare|compute|construct|contrast|convert|define|demonstrate|derive|describe|design|determine|differentiate|discuss|distinguish|draw|estimate|evaluate|explain|express|find|give|how|identify|illustrate|implement|interpret|justify|label|list|name|outline|propose|prove|provide|show|simplify|sketch|solve|state|suggest|summari[sz]e|test|trace|verify|what|when|where|who|why|write)\s+\S/i;
+  /(?:^|[.?!:)]\s+|(?<!,\s)\b(?:at|by|for|from|in|of|on|to)\s+)which\b|\b(?:choose|select|pick|circle|tick|underline)\b|\?\s*$|_{2,}|\b(?:is|are|was|were|by|as|to|called)\s*[:.…]*$/i;
+// "1. Answer both parts." says what the lines after it are.
+const partsCue =
+  /\b(?:answer|attempt|complete|do|solve)\b[^.?]*\b(?:sub-?)?(?:parts|questions|tasks|following\s*:)/i;
+const truthValue = /^(?:true|false|yes|no)\b/i;
+const taskVerb =
+  /^(?:analy[sz]e|apply|argue|assess|briefly|calculate|classify|comment|compare|compute|construct|contrast|convert|critique|deduce|define|demonstrate|derive|describe|determine|differentiate|discuss|distinguish|evaluate|examine|explain|explore|express|find|formulate|generate|give|how|identify|illustrate|implement|infer|interpret|investigate|justify|modify|obtain|organi[sz]e|predict|propose|prove|provide|recommend|simplify|solve|specify|suggest|summari[sz]e|verify|what|when|where|which|who|why|write)\s+\S/i;
+// These also start answers such as "Design first", so they need a longer line or a full stop.
+const nounOrVerb =
+  /^(?:annotate|balance|complete|design|draw|estimate|factori[sz]e|label|list|measure|name|outline|plan|plot|prepare|rank|recall|record|rewrite|show|simulate|sketch|state|substitute|tabulate|test|trace|translate)\s+\S+(?:\s+\S|.*\.$)/i;
+// Any other verb shows itself by what follows it, as in "Paint the wall" but not "Red paint".
+const imperative =
+  /^(?!(?:about|above|after|all|and|at|before|below|both|by|either|for|from|if|in|inside|into|it|neither|no|not|of|on|only|onto|or|outside|over|that|the|then|there|these|they|this|those|through|to|under|when|with|within|without)\b)(?![a-z]*(?:ing|ed|[^s]s)\s)[a-z]+\s+(?:a|an|all|any|both|each|every|how|its|one|the|their|these|this|those|three|two|what|whether|why|your)\s+\S/i;
+
+/** "Explain its use" and "What is a wall?" set work of their own. "red" and "The wall" do not. */
+function setsTask(printed: string) {
+  const text = printed.replace(printedMark, "").trim();
+  return (
+    taskVerb.test(text) ||
+    nounOrVerb.test(text) ||
+    imperative.test(text) ||
+    /\S\s+\S.*\?$/.test(text)
+  );
+}
+
+// Answers printed on one line, as in "Which is red? A. brick B. grass" or "a) brick b) grass".
+const inlineAnswers =
+  /(?:^|\s)(?:A\.\s*\S.*\sB\.|a\.\s*\S.*\sb\.|\(?A\)\s*\S.*\s\(?B\)|a\)\s*\S.*\sb\))\s*\S/;
 
 const status =
   /(?:correct|incorrect|partially correct|complete|finished|not (?:yet )?answered|not graded|requires grading|answer saved)/;
@@ -64,6 +88,14 @@ export function attemptMark(line: string): { printed: string; marks: string } | 
   };
 }
 
+/** The marks printed on a line. Zero when it prints none. */
+function marksOn(line: string) {
+  const printed =
+    attemptMark(line)?.marks ?? printedMark.exec(line)?.[0].match(/\d+(?:\.\d+)?/)?.[0];
+  // "(1945)" is a year.
+  return Number(printed) <= 100 ? Number(printed) : 0;
+}
+
 /** Rewrites "a) Explain" as "(a) Explain". `printed` maps each rewritten label to the original. */
 export function normalizePart(line: string): { text: string; printed: Map<string, string> } {
   const printed = new Map<string, string>();
@@ -81,7 +113,7 @@ export function normalizePart(line: string): { text: string; printed: Map<string
 interface Member {
   form: LineForm;
   text: string;
-  marked: boolean;
+  marks: number;
   children: LineForm[];
 }
 interface Group {
@@ -96,31 +128,39 @@ export function readLineForms(entries: readonly StructuralEntry[]): LineForms {
   let inMultipleChoice = false;
   let section: string | undefined;
   let questionsSeen = false;
-  let question: { stem: string[]; marked: boolean; form: LineForm } | undefined;
+  let question: { stem: string[]; marks: number; form: LineForm } | undefined;
   let group: Group | undefined;
 
   function close() {
     if (!group || !question) return;
     const { members, style, upper } = group;
     const few = members.length > 1 && members.length < 7;
-    const marked = members.filter((member) => member.marked).length;
+    const marked = members.filter(({ marks }) => marks).length;
     // A single mark after the last line can belong to that line or to the whole question.
-    const endMark = marked === 1 && members.length > 1 && members.at(-1)!.marked;
+    const endMark = marked === 1 && members.length > 1 && members.at(-1)!.marks > 0;
     const listed = few && members.length > 2 && (!marked || endMark);
-    const asksForChoice = choiceStem.test(question.stem.join(" ").replace(printedMark, "").trim());
-    // Parts carry their own marks, have parts of their own, or set separate tasks. Without any of
-    // these, "a)" and "b)" read as answers, so the question keeps its printed mark.
+    const stem = question.stem.join(" ").replace(printedMark, "").trim();
+    const asksForChoice = choiceStem.test(stem);
+    const worth = Math.max(question.marks, members.at(-1)!.marks);
+    // Parts carry their own marks, have parts of their own, are announced, or set separate tasks.
+    // Without any of these, "a)" and "b)" read as answers and the question keeps its printed mark.
+    // Parts read by mistake ask for their marks. Answers read by mistake would hide the parts, so
+    // a question worth more than one mark needs less to be read as parts.
     const separate =
       (marked > 0 && !endMark) ||
       members.some(({ children }) => children.length > 1) ||
-      (!asksForChoice &&
-        !(listed && question.marked) &&
-        members.every(({ text }) => task.test(text)));
+      partsCue.test(stem) ||
+      (members.every(({ text }) => setsTask(text)) &&
+        (worth > 1 || (!asksForChoice && !(listed && question.marks)))) ||
+      (endMark &&
+        worth > 1 &&
+        !asksForChoice &&
+        !members.some(({ text }) => truthValue.test(text)));
     const options =
       (inMultipleChoice && marked < 2) ||
       (style === "bracketed" ? listed && asksForChoice && upper : upper || !separate);
     const parts = !options && (style === "bracketed" || (style === "loose" && members.length > 1));
-    if (options && few && (listed || endMark || (!marked && question.marked)))
+    if (options && few && (listed || endMark || (!marked && question.marks)))
       question.form.choices = true;
     for (const { form, children } of members) {
       if (options) form.option = true;
@@ -169,22 +209,23 @@ export function readLineForms(entries: readonly StructuralEntry[]): LineForms {
       if (opens) {
         close();
         questionsSeen = true;
-        question = { stem: [], marked: false, form: (found[index] ??= {}) };
+        question = { stem: [], marks: 0, form: (found[index] ??= {}) };
       }
       const opener = lead.exec(line);
       const number = opener?.[1] ?? "";
       const markers = opener?.[2] ?? dotted.exec(line)?.[0];
       const letters = markers?.match(/[a-z]+/gi) ?? [];
       const first = letters[0]?.toLowerCase();
-      const marked = printedMark.test(line);
+      const marks = marksOn(line);
+      if (question && inlineAnswers.test(line)) question.form.choices = true;
       if (!question || !first || (opens && !number)) {
         const last = group?.members.at(-1);
         if (last) {
-          last.marked ||= marked;
+          last.marks ||= marks;
           last.text ||= line;
         } else if (question) {
           question.stem.push(line);
-          question.marked ||= marked || attemptMark(line) !== undefined;
+          question.marks ||= marks;
         }
         continue;
       }
@@ -199,21 +240,21 @@ export function readLineForms(entries: readonly StructuralEntry[]): LineForms {
       const last = group?.members.at(-1);
       const nested =
         group && (group.upper !== upper || (group.style === "dotted") !== (style === "dotted"));
-      if (last && nested) last.marked ||= marked;
+      if (last && nested) last.marks ||= marks;
       else if (first === expected || first === "a") {
         if (first !== expected) close();
         group ??= { members: [], style, upper };
         group.members.push({
           form,
           text: line.slice((opener ?? dotted.exec(line)!)[0].length).trim(),
-          marked,
+          marks,
           // "a) i) Explain" opens the first nested part on the same line.
           children: letters.length > 1 ? [{}] : [],
         });
       } else if (last && first === roman[last.children.length]) {
         last.children.push(form);
-        last.marked ||= marked;
-      } else if (last) last.marked ||= marked;
+        last.marks ||= marks;
+      } else if (last) last.marks ||= marks;
       if (opens) question.stem.push(line.slice(opener![0].length));
     }
   }
