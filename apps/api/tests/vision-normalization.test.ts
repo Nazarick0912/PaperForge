@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 import { buildSyntheticPdf, pdfRectOp, pdfTextOp } from "./helpers/synthetic-pdf.js";
 import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
+import { handwritingFilter } from "../src/services/documents/vision/handwriting.js";
 import {
   COMPATIBLE_PROMPT_VERSION_V2,
   COMPATIBLE_SYSTEM_INSTRUCTION_V2,
@@ -1607,6 +1608,133 @@ it("keeps ambiguous short or repeated print and tells the lecturer to check it",
     reasons: [{ code: "handwriting", severity: "gap" }],
   });
   expect(understanding.readiness.reasons[0]!.message).not.toContain("left out");
+});
+
+describe("handwriting that shares words with print", () => {
+  const removed = expect.stringContaining("matching handwriting was left out");
+  const overlap = expect.stringMatching(/^Some handwriting may still be included/);
+
+  it.each([
+    ["one identifier", ["renderViewport"], ["Question 1: Explain what renderViewport returns."]],
+    ["a short stem", ["renderViewport"], ["Define renderViewport."]],
+    [
+      "two identifiers in one sentence",
+      ["renderViewport", "projectMatrix"],
+      ["Explain how renderViewport calls projectMatrix."],
+    ],
+    [
+      "two identifiers after a label",
+      ["renderViewport", "projectMatrix"],
+      ["Functions: renderViewport, projectMatrix"],
+    ],
+    [
+      "identifiers across wrapped lines",
+      ["renderViewport", "projectMatrix"],
+      ["Explain why renderViewport must run before", "projectMatrix when the window is resized."],
+    ],
+    [
+      "a phrase split by a line break",
+      ["projection matrix"],
+      ["State the size of the projection", "matrix"],
+    ],
+    ["lettered choices", ["renderViewport"], ["A. renderViewport", "B. projectMatrix"]],
+    ["a labelled term", ["renderViewport"], ["Answer: renderViewport"]],
+    ["a phrase in a question", ["projection matrix"], ["Question 1: Define projection matrix"]],
+    ["a long number", ["12345"], ["Convert 12345 to binary"]],
+  ])("keeps printed lines containing %s", (_name, handwrittenText, lines) => {
+    const filter = handwritingFilter(handwrittenText);
+    expect(filter.keepLines(lines)).toEqual(lines.map(() => true));
+    expect(filter.limitation).toEqual(overlap);
+  });
+
+  it.each([
+    ["an exact term", ["renderViewport"], ["renderViewport"]],
+    ["case and punctuation variants", ["renderViewport()"], ["- RENDERVIEWPORT."]],
+    ["a sentence", ["It scales the scene."], ["it scales the scene"]],
+    ["a labelled sentence", ["It scales the scene"], ["Answer: It scales the scene"]],
+    [
+      "a labelled sentence that wraps",
+      ["It scales the scene"],
+      ["Answer: It scales", "the", "scene"],
+    ],
+    [
+      "a note wrapped at different words",
+      ["It scales the scene", "to fit the window"],
+      ["It scales", "the scene to fit", "the", "window"],
+    ],
+    ["part of a wrapped note", ["It scales the scene to fit"], ["scales the scene"]],
+  ])("removes copies of %s", (_name, handwrittenText, copies) => {
+    const filter = handwritingFilter(handwrittenText);
+    expect(filter.keepLines(["Question 1", ...copies, "Question 2"])).toEqual([
+      true,
+      ...copies.map(() => false),
+      true,
+    ]);
+    expect(filter.limitation).toEqual(removed);
+  });
+
+  it("removes a standalone answer below print that mentions it", () => {
+    const filter = handwritingFilter(["renderViewport", "projectMatrix"]);
+    expect(filter.keepLines(["Which function follows renderViewport", "projectMatrix"])).toEqual([
+      true,
+      false,
+    ]);
+  });
+
+  it("reports nothing when the note and print share no text", () => {
+    const filter = handwritingFilter(["renderViewport"]);
+    expect(filter.keepLines(["Define a vertex"])).toEqual([true]);
+    expect(filter.limitation).toBeUndefined();
+  });
+
+  it.each([["Yes"], ["42"]])("keeps the short note %j and warns about the overlap", (note) => {
+    const filter = handwritingFilter([note]);
+    expect(filter.keepLines([note, "Select " + note])).toEqual([true, true]);
+    expect(filter.limitation).toEqual(overlap);
+  });
+
+  const stem = [
+    "Question 1: Explain how renderViewport uses",
+    "projectMatrix to scale a scene.",
+    "Name one input of renderViewport.",
+  ];
+  const answer = "It scales every vertex";
+
+  it("keeps native print on a mixed page and removes the handwritten lines", () => {
+    const { doc, document, understanding } = readPage(
+      [...stem, "renderViewport", "It scales", "every vertex"],
+      { handwrittenText: ["renderViewport", "projectMatrix", answer] },
+      "mixed",
+    );
+    expect(checkOutputs(document, "Question", ["scales every"]).split("\n")).toEqual(stem);
+    expect(document.segments.map((s) => s.id)).toEqual(doc.segments.slice(0, 3).map((s) => s.id));
+    expect(document.ingestion!.auxiliaryContent[0]).toMatchObject({ kind: "handwriting" });
+    expect(understanding.readiness.state).toBe("needs-check");
+  });
+
+  it("keeps recovered print, cells and labels on a scan", () => {
+    const { document, understanding } = readPage([], {
+      handwrittenText: ["renderViewport", "projectMatrix", answer],
+      newlyRecoveredText: [...stem, answer],
+      tables: [
+        {
+          headers: ["Function"],
+          caption: "Calls made by renderViewport",
+          rows: [
+            [{ status: "present", displayText: "Runs projectMatrix once" }],
+            [{ status: "present", displayText: answer }],
+          ],
+        },
+      ],
+    });
+    const text = checkOutputs(document, "Question", [answer]);
+    for (const line of [...stem, "Calls made by renderViewport", "Runs projectMatrix once"])
+      expect(text).toContain(line);
+    expect(understanding.readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "handwriting", message: removed }],
+    });
+  });
 });
 
 const continuationTable = {
