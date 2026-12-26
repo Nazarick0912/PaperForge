@@ -149,7 +149,7 @@ export function codeSections(value: string) {
   return sections;
 }
 
-const listPrefix = /^(?:- |1\. )/;
+export const listPrefix = /^(?:- |1\. )/;
 function renderInlines(nodes: InlineNode[], blank = false) {
   return nodes
     .map((node, i) => {

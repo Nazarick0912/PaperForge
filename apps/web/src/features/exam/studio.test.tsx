@@ -913,6 +913,29 @@ it("supports nested parts and undo, and links to incomplete marking points", asy
   expect(body(writes()[0]!).sections[0].items[0].marking.criteria[0].marksHundredths).toBe(325);
 });
 
+it("saves and offers to export an equation inserted on its own line", async () => {
+  open();
+  await screen.findByLabelText("Exam title");
+  const stem = screen.getByLabelText("Question 1");
+  stem.focus();
+  window.getSelection()!.collapse(stem, stem.childNodes.length);
+  fireEvent.keyDown(stem, { altKey: true, key: "=" });
+  change("Equation in LaTeX", "\\frac{3}{4} + x^2");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Show on its own line" }));
+  click("Apply");
+  expect(screen.queryByText(/to finish/)).toBeNull();
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("button", { name: "Download" })).toBeEnabled();
+  fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  click("Save");
+  await screen.findByText("Saved");
+  expect(body(writes()[0]!).sections[0].items[0].prompt.blocks).toEqual([
+    { type: "paragraph", inlines: [{ type: "text", text: "Find the derivative." }] },
+    { type: "blockMath", latex: "\\frac{3}{4} + x^2" },
+  ]);
+});
+
 it("leaves the first criterion unfinished when converting starter guidance", async () => {
   const starter = { ...q, marking: { ...q.marking, guidance: text(starterText.guidance) } };
   const sections = [{ ...exam.sections[0], items: [starter] }];

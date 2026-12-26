@@ -17,6 +17,7 @@ import { inlineSegments, type InlinePiece } from "@paperforge/shared";
 import { Button, TextArea } from "./Controls";
 import { Popover } from "./Overlays";
 import { overlapsCode, styleCode, updateCode } from "./editableCode";
+import { closeRow, displaysIn, isolate, separateRows } from "./displayRows";
 
 const richFormat = "application/x-paperforge-richtext";
 import {
@@ -220,10 +221,14 @@ function read(node: Node, context?: Element | null) {
   visit(node, !!context?.closest("strong,b"), !!context?.closest("em,i"));
   return parts.map(encode).join("");
 }
-// Chromium treats the final line break as a placeholder and types before it.
+// Chromium treats the final line break as a placeholder and types before it. It has
+// no caret position after a final display equation and types at the start of the field.
 function ensureLastLine(el: HTMLElement) {
   const last = el.lastChild;
-  if (last?.nodeType === Node.TEXT_NODE && last.textContent?.endsWith("\n"))
+  if (
+    (last?.nodeType === Node.TEXT_NODE && last.textContent?.endsWith("\n")) ||
+    (last && displaysIn(last).length)
+  )
     el.append(document.createElement("br"));
 }
 function caretAfter(node: Node) {
@@ -239,6 +244,8 @@ function selection(root: HTMLElement) {
     return selected.getRangeAt(0).cloneRange();
   const end = new Range();
   end.selectNodeContents(root);
+  // Stay on the last line, before its placeholder.
+  if (root.lastChild instanceof HTMLBRElement) end.setEndBefore(root.lastChild);
   end.collapse(false);
   return end;
 }
@@ -530,9 +537,14 @@ function ProseField({
     range.deleteContents();
     const end = node instanceof DocumentFragment ? node.lastChild : node;
     if (!end) return;
+    const displayed = displaysIn(node);
     range.insertNode(node);
     if (end.nextSibling instanceof Text && !end.nextSibling.length) end.nextSibling.remove();
     caretAfter(end);
+    for (const formula of displayed) isolate(el, formula);
+    separateRows(el);
+    // Taking an equation out of bold or italic text moves it past the caret.
+    if (displayed.some((formula) => formula === end)) caretAfter(end);
     ensureLastLine(el);
     discreteEdit(el);
   }
@@ -590,7 +602,31 @@ function ProseField({
         }
       }
     }
+    if (event instanceof InputEvent && !event.isComposing) keepRows(el, event.inputType);
     emit(el);
+  }
+  /** Typing beside a display equation, or deleting its line break, must not join their rows. */
+  function keepRows(el: HTMLElement, inputType: string) {
+    if (!/^(insert|delete)/.test(inputType)) return false;
+    const range = selection(el);
+    const beside = [adjacent(range, true), adjacent(range, false)];
+    const added = separateRows(el);
+    // The deleted line break is back. Move the caret past it so the key still has an effect.
+    const line = added.find(
+      (line) =>
+        beside.includes(line.previousSibling as HTMLElement) ||
+        beside.includes(line.nextSibling as HTMLElement),
+    );
+    if (line && inputType.startsWith("delete")) {
+      if (inputType.endsWith("Forward")) caretAfter(line);
+      else {
+        range.setStartBefore(line);
+        range.collapse(true);
+        window.getSelection()?.removeAllRanges();
+        window.getSelection()?.addRange(range);
+      }
+    }
+    return added.length > 0;
   }
   function edit(el: HTMLElement) {
     const range = new Range();
@@ -600,6 +636,7 @@ function ProseField({
   function remove(el: HTMLElement) {
     editingNodes.current = null;
     const marker = document.createTextNode("");
+    closeRow(el);
     el.replaceWith(marker);
     root.current?.focus({ preventScroll: true });
     caretAfter(marker);
@@ -641,6 +678,9 @@ function ProseField({
         suppressContentEditableWarning
         className={"ed-rich ed-inline " + className}
         onInput={(e) => typed(e.currentTarget, e.nativeEvent)}
+        onCompositionEnd={(e) => {
+          if (keepRows(e.currentTarget, "insertCompositionText")) emit(e.currentTarget);
+        }}
         onFocus={(e) => {
           if (editingNodes.current && e.target === e.currentTarget) {
             e.currentTarget.replaceChildren(...editingNodes.current);

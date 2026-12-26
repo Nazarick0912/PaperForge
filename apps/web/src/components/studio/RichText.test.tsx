@@ -1,6 +1,12 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
-import { blankToRichText, richTextToBlank } from "../../lib/workspace/rich-text";
+import { PortableContentSchema } from "@paperforge/shared";
+import { describe, expect, it, vi } from "vitest";
+import {
+  blankToRichText,
+  contentToRichText,
+  richTextToBlank,
+  richTextToContent,
+} from "../../lib/workspace/rich-text";
 import { parseRichText, serialiseRichText, RichTextField, RichTextView } from "./RichText";
 it("round trips escaped prices, inline and display maths, and line breaks", () => {
   const text = "Pay \\$5 for $x^2$.\n$$\\frac{A}{B}$$";
@@ -158,7 +164,7 @@ it.each(["copy", "cut"] as const)(
   "preserves formulas on %s while sharing readable text",
   (action) => {
     const onChange = vi.fn();
-    const value = "Rate $x^2$ and $$y$$.";
+    const value = "Rate $x^2$ and\n$$y$$\n.";
     render(<RichTextField label="Question" value={value} onChange={onChange} />);
     const field = screen.getByRole("textbox");
     field.focus();
@@ -172,7 +178,7 @@ it.each(["copy", "cut"] as const)(
       },
     };
     fireEvent[action](field, { clipboardData });
-    expect(data.get("text/plain")).toBe("Rate x^2 and y.");
+    expect(data.get("text/plain")).toBe("Rate x^2 and\ny\n.");
     if (action === "cut") expect(onChange).toHaveBeenLastCalledWith("");
     else window.getSelection()!.selectAllChildren(field);
     fireEvent.paste(field, { clipboardData });
@@ -463,4 +469,242 @@ it("opens and pastes a thousand code spans without splitting live text", () => {
 it("shows backticks as text in a field without equations", () => {
   render(<RichTextField label="Slide" equations={false} value="Use `a`" onChange={vi.fn()} />);
   expect(screen.getByRole("textbox").innerHTML).toBe("Use `a`");
+});
+
+describe("display equations", () => {
+  const latex = "\\frac{3}{4} + x^2";
+  const shown = "$$" + latex + "$$";
+  const own = () => screen.getByRole("checkbox", { name: "Show on its own line" });
+  function apply(value?: string) {
+    if (value) fireEvent.change(screen.getByLabelText("Equation in LaTeX"), { target: { value } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  }
+  function openAt(field: HTMLElement, node: Node, offset: number) {
+    field.focus();
+    window.getSelection()!.collapse(node, offset);
+    fireEvent.keyDown(field, { altKey: true, key: "=" });
+  }
+  /** Inserts a display equation at the | in `marked`. */
+  function insertAt(marked: string) {
+    const at = marked.indexOf("|");
+    const view = editable(marked.replace("|", ""));
+    if (view.field.firstChild) {
+      const { node, offset } = placeCaret(view.field, at);
+      openAt(view.field, node, offset);
+    } else openAt(view.field, view.field, 0);
+    fireEvent.click(own());
+    apply(latex);
+    return view;
+  }
+  function type(field: HTMLElement, data: string) {
+    const range = window.getSelection()!.getRangeAt(0);
+    const text = document.createTextNode(data);
+    range.insertNode(text);
+    window.getSelection()!.collapse(text, data.length);
+    fireEvent.input(field, { inputType: "insertText", data });
+  }
+  function saves(value: string) {
+    const content = richTextToContent(value);
+    expect(PortableContentSchema.safeParse(content).error).toBeUndefined();
+    expect(richTextToContent(contentToRichText(content))).toEqual(content);
+    return content.blocks.map((block) => block.type);
+  }
+
+  it.each([
+    ["an empty field", "|", shown, ["blockMath"]],
+    ["the end", "Simplify|", "Simplify\n" + shown, ["paragraph", "blockMath"]],
+    ["the start", "|Simplify", shown + "\nSimplify", ["blockMath", "paragraph"]],
+    [
+      "the middle",
+      "Simplify| fully.",
+      "Simplify\n" + shown + "\n fully.",
+      ["paragraph", "blockMath", "paragraph"],
+    ],
+    ["an empty last line", "Simplify\n|", "Simplify\n" + shown, ["paragraph", "blockMath"]],
+    [
+      "an empty line between lines",
+      "One\n|\nTwo",
+      "One\n" + shown + "\nTwo",
+      ["paragraph", "blockMath", "paragraph"],
+    ],
+    [
+      "the end of an earlier line",
+      "One|\nTwo",
+      "One\n" + shown + "\nTwo",
+      ["paragraph", "blockMath", "paragraph"],
+    ],
+    [
+      "the start of a later line",
+      "One\n|Two",
+      "One\n" + shown + "\nTwo",
+      ["paragraph", "blockMath", "paragraph"],
+    ],
+    ["a line of spaces", "One\n  | ", "One\n" + shown, ["paragraph", "blockMath"]],
+    ["the end of a list item", "- One|", "- One\n" + shown, ["unorderedList", "blockMath"]],
+    ["an empty list item", "- One\n- |", "- One\n" + shown, ["unorderedList", "blockMath"]],
+    ["an empty first list item", "1. |", shown, ["blockMath"]],
+    ["the start of a list item", "- |One", shown + "\n- One", ["blockMath", "unorderedList"]],
+    [
+      "the middle of a list item",
+      "1. One| two\n1. Three",
+      "1. One\n" + shown + "\n two\n1. Three",
+      ["orderedList", "blockMath", "paragraph", "orderedList"],
+    ],
+    [
+      "the middle of inline code",
+      "Use `a|b`",
+      "Use `a\n" + shown + "\nb`",
+      ["paragraph", "blockMath", "paragraph"],
+    ],
+  ])("gives an equation inserted at %s its own row", (_, marked, expected, blocks) => {
+    const { field, change } = insertAt(marked);
+    expect(change).toHaveBeenLastCalledWith(expected);
+    expect(saves(expected)).toEqual(blocks);
+    // The caret stays beside the equation.
+    const { anchorNode, anchorOffset } = window.getSelection()!;
+    expect(anchorNode).toBe(field);
+    expect(field.childNodes[anchorOffset - 1]).toHaveAttribute("data-latex", latex);
+  });
+
+  it.each([true, false])("separates it from inline maths and other equations (before: %s)", (b) => {
+    for (const other of ["$y$", "$$y$$"]) {
+      const { field, change, unmount } = editable(other);
+      openAt(field, field, b ? 0 : 1);
+      fireEvent.click(own());
+      apply(latex);
+      const expected = b ? shown + "\n" + other : other + "\n" + shown;
+      expect(change).toHaveBeenLastCalledWith(expected);
+      saves(expected);
+      unmount();
+    }
+  });
+
+  it("splits bold and italic text around it", () => {
+    const { field, change } = editable("Find \\bi8:the area now");
+    const { node } = placeCaret(field, 8);
+    openAt(field, node, 3);
+    fireEvent.click(own());
+    apply(latex);
+    const expected = "Find \\bi3:the\n" + shown + "\n\\bi5: area now";
+    expect(change).toHaveBeenLastCalledWith(expected);
+    saves(expected);
+    expect(field.querySelectorAll("strong em")).toHaveLength(2);
+    expect(field.querySelector("strong [data-latex]")).toBeNull();
+  });
+
+  it("replaces a selection in the middle of a line", () => {
+    const { field, change } = editable("Find old now");
+    field.focus();
+    window.getSelection()!.setBaseAndExtent(field.firstChild!, 5, field.firstChild!, 8);
+    fireEvent.keyDown(field, { altKey: true, key: "=" });
+    fireEvent.click(own());
+    apply(latex);
+    expect(change).toHaveBeenLastCalledWith("Find \n" + shown + "\n now");
+  });
+
+  it("uses the last caret position when opened from the toolbar", () => {
+    const { field, change } = editable("Simplify fully.");
+    placeCaret(field, 8);
+    const button = screen.getByRole("button", { name: "Insert equation" });
+    button.focus();
+    fireEvent.click(button);
+    fireEvent.click(own());
+    apply(latex);
+    expect(change).toHaveBeenLastCalledWith("Simplify\n" + shown + "\n fully.");
+  });
+
+  it("converts an inline equation, reopens it without adding rows and converts it back", () => {
+    const { field, change } = editable("Solve $x$ now");
+    const open = (name: string) =>
+      fireEvent.click(screen.getByRole("button", { name: "Edit equation " + name }));
+    open("x");
+    fireEvent.click(own());
+    apply();
+    expect(change).toHaveBeenLastCalledWith("Solve \n$$x$$\n now");
+    saves(change.mock.lastCall![0]);
+    open("x");
+    expect(own()).toBeChecked();
+    apply(latex);
+    expect(change).toHaveBeenLastCalledWith("Solve \n" + shown + "\n now");
+    open(latex);
+    fireEvent.click(own());
+    apply();
+    expect(change).toHaveBeenLastCalledWith("Solve \n$" + latex + "$\n now");
+    saves(change.mock.lastCall![0]);
+    expect(field.querySelectorAll("[data-latex]")).toHaveLength(1);
+  });
+
+  it.each([
+    ["Simplify|", "Simplify"],
+    ["|Simplify", "Simplify"],
+    ["Simplify| fully.", "Simplify\n fully."],
+    ["|", ""],
+  ])("leaves no empty row when an equation inserted at %j is removed", (marked, expected) => {
+    const { change } = insertAt(marked);
+    fireEvent.click(screen.getByRole("button", { name: "Edit equation " + latex }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(change).toHaveBeenLastCalledWith(expected);
+  });
+
+  it("starts a new row for text typed after a new equation", () => {
+    const { field, change } = insertAt("Simplify|");
+    // Chromium needs this placeholder to type after the equation.
+    expect(field.lastChild).toBeInstanceOf(HTMLBRElement);
+    type(field, "f");
+    expect(change).toHaveBeenLastCalledWith("Simplify\n" + shown + "\nf");
+    type(field, "ully");
+    const expected = "Simplify\n" + shown + "\nfully";
+    expect(change).toHaveBeenLastCalledWith(expected);
+    expect(caretOffset(field)).toBe(field.textContent!.length);
+    saves(expected);
+  });
+
+  it("adds an equation on the last line of a field that was never focused", () => {
+    for (const value of ["Simplify\n", "Simplify\n$$y$$"]) {
+      const { change, unmount } = editable(value);
+      fireEvent.click(screen.getByRole("button", { name: "Insert equation" }));
+      fireEvent.click(own());
+      apply(latex);
+      expect(change).toHaveBeenLastCalledWith(value + (value.endsWith("\n") ? "" : "\n") + shown);
+      unmount();
+    }
+  });
+
+  it("starts a new row for text composed before an equation", () => {
+    const { field, change } = editable(shown);
+    const text = document.createTextNode("か");
+    field.focus();
+    field.prepend(text);
+    window.getSelection()!.collapse(text, 1);
+    fireEvent.input(field, { inputType: "insertCompositionText", data: "か", isComposing: true });
+    expect(field.childNodes[1]).toHaveAttribute("data-latex");
+    fireEvent.compositionEnd(field);
+    expect(change).toHaveBeenLastCalledWith("か\n" + shown);
+    expect(window.getSelection()!.anchorNode).toBe(text);
+  });
+
+  it.each([
+    ["Backspace", "deleteContentBackward", 2],
+    ["Delete", "deleteContentForward", 0],
+  ])("keeps rows apart on %s, then removes the equation", (key, inputType, index) => {
+    const { field, change } = editable("One\n" + shown + "\nTwo");
+    field.focus();
+    const text = field.childNodes[index] as Text;
+    const at = index ? 0 : 3;
+    text.deleteData(at, 1);
+    window.getSelection()!.collapse(text, at);
+    fireEvent.input(field, { inputType });
+    expect(change).toHaveBeenLastCalledWith("One\n" + shown + "\nTwo");
+    expect(fireEvent.keyDown(field, { key })).toBe(false);
+    expect(change).toHaveBeenLastCalledWith("One\nTwo");
+  });
+
+  it("gives a pasted equation its own row", () => {
+    const { field, change } = editable("Simplify fully.");
+    placeCaret(field, 8);
+    fireEvent.paste(field, {
+      clipboardData: { types: ["application/x-paperforge-richtext"], getData: () => shown },
+    });
+    expect(change).toHaveBeenLastCalledWith("Simplify\n" + shown + "\n fully.");
+  });
 });
