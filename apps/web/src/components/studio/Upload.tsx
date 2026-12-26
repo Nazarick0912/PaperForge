@@ -25,8 +25,13 @@ import { AddCourse } from "./AddCourse";
 import { count } from "./documents";
 import { listCourses } from "../../lib/api/courses";
 import { getCurrentUser } from "../../lib/api/auth";
-import { isApiClientError } from "../../lib/api/errors";
-import { requestCapabilities, requestJob, uploadDocument } from "../../lib/api/ingestion";
+import { isApiClientError, outcomeUnknown } from "../../lib/api/errors";
+import {
+  busyWaitMs,
+  requestCapabilities,
+  requestJob,
+  uploadDocument,
+} from "../../lib/api/ingestion";
 import { requestSource } from "../../lib/api/sources";
 import {
   errorMessage,
@@ -45,6 +50,10 @@ const POLL_INTERVAL = 500;
 // Doubling from the poll interval, this waits about 24 seconds for the server to come back.
 const RETRY_LIMIT = 8;
 const MAX_RETRY_DELAY = 4000;
+// Reading a long document can take minutes, so a busy server is retried until the user cancels.
+const BUSY_INTERVAL = 1000;
+const MAX_BUSY_DELAY = 15_000;
+const busyMessage = "Waiting for another upload to finish…";
 const stages = {
   upload: "Uploading",
   text: "Reading text and structure",
@@ -88,8 +97,12 @@ type Run = {
   // Files not started yet. Removing a file here is what stops it from being sent.
   queue: Row[];
   started: Set<string>;
+  // Removing the file that is waiting for a busy server ends its wait.
+  wait?: AbortController;
+  // Files removed while a retry was on its way. The run drops each one once the server answers.
+  removed: Set<string>;
 };
-type Active = { key: string; position: number; total: number };
+type Active = { key: string; position: number; total: number; serverBusy: boolean };
 
 async function uploadAccount(signal: AbortSignal) {
   try {
@@ -377,10 +390,19 @@ function UploadQueue({
   }
   function remove(key: string) {
     const current = run.current;
-    // The upload may have started after the button was drawn.
-    if (current?.started.has(key)) return;
+    // A retry may already be on its way. Aborting it could leave an accepted job running unseen.
+    if (current?.started.has(key)) {
+      current.removed.add(key);
+      setRows((items) =>
+        items.map((row) =>
+          row.key === key && !row.sourceId && !row.error ? { ...row, message: "Removing…" } : row,
+        ),
+      );
+      return;
+    }
     pendingFiles.current.delete(key);
     if (current) {
+      if (current.queue[0]?.key === key) current.wait?.abort();
       current.queue = current.queue.filter((row) => row.key !== key);
       recount(current);
     }
@@ -402,6 +424,7 @@ function UploadQueue({
       cancel: new AbortController(),
       queue: [...items],
       started: new Set(),
+      removed: new Set(),
     };
     if (sendCancel) current.cancel.abort();
     const { signal } = current.controller;
@@ -426,10 +449,24 @@ function UploadQueue({
       current.controller.abort();
       signal.throwIfAborted();
     }
+    let busyRow: Row | undefined;
+    let busyReplies = 0;
     try {
       while (current.queue.length > 0 && !signal.aborted) {
         const row = current.queue[0]!;
         const { key } = row;
+        if (row !== busyRow) busyReplies = 0;
+        function stopRequested() {
+          return cancelled.aborted || current.removed.has(key);
+        }
+        function drop() {
+          pendingFiles.current.delete(key);
+          current.started.delete(key);
+          current.removed.delete(key);
+          recount(current);
+          setRows((items) => items.filter((item) => item.key !== key));
+          setAnnouncement(row.title + " removed.");
+        }
         function start() {
           current.queue.shift();
           current.started.add(key);
@@ -438,6 +475,7 @@ function UploadQueue({
           key,
           position: current.started.size + 1,
           total: current.started.size + current.queue.length,
+          serverBusy: busyReplies > 0,
         });
         let { jobId, sourceId } = row;
         let cancelling = row.cancelling === true;
@@ -450,6 +488,7 @@ function UploadQueue({
               ? "Reading slide images"
               : stages.visuals;
         function showStage(stage: Stage, detail?: string) {
+          if (current.removed.has(key)) return;
           const label = stage === "visuals" ? visualStage : stages[stage];
           update(key, { progress: detail ? label + ", " + detail : label, message: undefined });
         }
@@ -470,7 +509,8 @@ function UploadQueue({
               const file = pendingFiles.current.get(key);
               if (!file) throw new Error("Choose the file again.");
               if (courseId && !target) setCourseRemoved(true);
-              showStage("upload");
+              // A retry keeps its waiting row, so focus stays on the remove button.
+              if (busyReplies === 0) showStage("upload");
               update(key, { jobStatus: "unconfirmed" });
               const accepted = await uploadDocument(file, signal, {
                 owner,
@@ -480,13 +520,14 @@ function UploadQueue({
               });
               signal.throwIfAborted();
               jobId = accepted.jobId;
+              setActive((value) => value && { ...value, serverBusy: false });
               showStage("text");
               update(key, { jobId, jobStatus: "accepted", textOnly });
             }
             let failures = 0;
             while (!sourceId) {
               signal.throwIfAborted();
-              const cancel = cancelled.aborted && !cancelling;
+              const cancel = stopRequested() && !cancelling;
               let job: IngestionJob;
               try {
                 job = await requestJob(jobId, signal, cancel);
@@ -513,7 +554,7 @@ function UploadQueue({
                   break;
                 }
                 // The user may have cancelled while this check was in flight. Still tell the server.
-                if (cancelled.aborted && !cancel && !cancelling) continue;
+                if (stopRequested() && !cancel && !cancelling) continue;
                 if (cancelled.aborted || !isTransient(error) || failures === RETRY_LIMIT)
                   throw error;
                 update(key, { message: "Connection lost. Trying again" });
@@ -533,6 +574,10 @@ function UploadQueue({
               if (job.status === "cancelling") update(key, { message: "Cancelling" });
               if (job.status === "failed" || job.status === "cancelled") {
                 jobId = undefined;
+                if (current.removed.has(key)) {
+                  drop();
+                  break;
+                }
                 setAnnouncement(
                   row.title + (job.status === "failed" ? " could not be read." : " cancelled."),
                 );
@@ -595,6 +640,27 @@ function UploadQueue({
             update(key, { progress: undefined, jobStatus: row.jobStatus });
             setChangedAccount("switched");
             break;
+          }
+          if (current.removed.has(key) && !jobId && !sourceId && !outcomeUnknown(e)) {
+            drop();
+            if (cancelled.aborted) break;
+            continue;
+          }
+          const busyWait = jobId || sourceId ? undefined : busyWaitMs(e);
+          if (busyWait !== undefined) {
+            // The server refused before accepting the file, so it is still first in the queue.
+            busyRow = row;
+            current.started.delete(key);
+            current.queue.unshift(row);
+            update(key, { progress: undefined, jobStatus: row.jobStatus });
+            setActive((value) => value && { ...value, serverBusy: true });
+            if (busyReplies === 0)
+              setAnnouncement(row.title + " is waiting for another upload to finish.");
+            const backoff = Math.min(BUSY_INTERVAL * 2 ** busyReplies++, MAX_BUSY_DELAY);
+            current.wait = new AbortController();
+            await pause(Math.max(busyWait, backoff), signal, cancelled, current.wait.signal);
+            if (cancelled.aborted) break;
+            continue;
           }
           setAnnouncement(row.title + " needs attention. Open uploads to check it.");
           let error = errorMessage(e);
@@ -732,9 +798,11 @@ function UploadQueue({
             <LoaderCircle aria-hidden className="motion-safe:animate-spin" />
             {stopping
               ? "Cancelling uploads"
-              : position
-                ? "Reading " + position + (active?.total === 1 ? " document" : " documents")
-                : "Uploading documents"}
+              : active?.serverBusy
+                ? busyMessage
+                : position
+                  ? "Reading " + position + (active?.total === 1 ? " document" : " documents")
+                  : "Uploading documents"}
           </Button>
         ) : (
           <>
@@ -1033,7 +1101,9 @@ function UploadQueue({
                   </div>
                   {reason && <p className="col-start-2 mt-1 text-[13px] text-ed-ink-2">{reason}</p>}
                   {isWaiting(row) && (
-                    <p className="col-start-2 mt-1 text-[13px] text-ed-ink-3">Waiting</p>
+                    <p className="col-start-2 mt-1 text-[13px] text-ed-ink-3">
+                      {active?.serverBusy && row.key === activeKey ? busyMessage : "Waiting"}
+                    </p>
                   )}
                   {busy && row.key === activeKey && row.progress && !row.message && (
                     <p className="col-start-2 mt-1 flex items-center gap-2 text-[13px] font-medium text-ed-accent">

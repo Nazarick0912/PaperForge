@@ -102,7 +102,7 @@ let capabilities: () => Response;
 let addCourse: (init?: RequestInit) => Response;
 let items: SourceList["sources"];
 const fetcher = vi.fn<typeof fetch>();
-let upload: (url: string, init?: RequestInit) => Response;
+let upload: (url: string, init?: RequestInit) => Response | Promise<Response>;
 let job: (id: string, method?: string) => Response;
 let patch: (init?: RequestInit, id?: string) => Response;
 let removal: (init?: RequestInit) => Response;
@@ -1868,6 +1868,372 @@ it("stops retrying when the upload provider unmounts", async () => {
     cleanup();
     await advance(60_000);
     expect(polls).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+const waitingText = "Waiting for another upload to finish…";
+/** Refuses uploads as busy until `free` is called. */
+function busyServer(retryAfter?: string) {
+  const { sent, states } = queueUploads();
+  const accept = upload;
+  const attempts: string[] = [];
+  let busy = true;
+  upload = (url, init) => {
+    attempts.push(((init?.body as FormData).get("file") as File).name);
+    if (!busy) return accept(url, init);
+    return Response.json(
+      { error: { code: "INGESTION_BUSY", message: "PaperForge is reading another document." } },
+      { status: 409, headers: retryAfter ? { "Retry-After": retryAfter } : {} },
+    );
+  };
+  return { sent, states, attempts, free: () => (busy = false) };
+}
+
+it("keeps a batch queued while the server is busy, then uploads every file in order", async () => {
+  const { sent, states, attempts, free } = busyServer("5");
+  states["one.pdf"] = { status: "completed", sourceId };
+  states["two.pdf"] = states["three.pdf"] = { status: "completed", sourceId: lastSource };
+  try {
+    await startUpload("one.pdf", "two.pdf", "three.pdf");
+    expect(row("one").getByText(waitingText)).toBeVisible();
+    expect(row("two").getByText("Waiting")).toBeVisible();
+    expect(row("three").getByText("Waiting")).toBeVisible();
+    expect(screen.getByText("Document 1 of 3")).toBeVisible();
+    expect(warnsOnReload()).toBe(true);
+    await advance(4999);
+    expect(attempts).toEqual(["one.pdf"]);
+    await advance(1);
+    expect(attempts).toEqual(["one.pdf", "one.pdf"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Upload failed")).toBeNull();
+
+    click("Continue in background");
+    expect(screen.getByRole("button", { name: waitingText })).toBeVisible();
+    free();
+    await advance(5000);
+    await advance(2000);
+    expect(screen.getByText("3 documents added. 1 needs a check.")).toBeVisible();
+    expect(sent).toEqual(["one.pdf", "two.pdf", "three.pdf"]);
+    expect(attempts).toHaveLength(5);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("backs off up to 15 seconds when a busy server names no delay", async () => {
+  const { attempts } = busyServer();
+  try {
+    await startUpload("one.pdf");
+    let expected = 1;
+    for (const delay of [1000, 2000, 4000, 8000, 15_000, 15_000]) {
+      await advance(delay - 1);
+      expect(attempts).toHaveLength(expected);
+      await advance(1);
+      expect(attempts).toHaveLength(++expected);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("cancels at once while waiting for a busy server and can upload again", async () => {
+  const { sent, states, attempts, free } = busyServer("5");
+  states["one.pdf"] = states["two.pdf"] = { status: "completed", sourceId: lastSource };
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    click("Cancel uploads");
+    await advance(0);
+    expect(screen.queryByText(waitingText)).toBeNull();
+    expect(row("one").getByText("Waiting")).toBeVisible();
+    expect(warnsOnReload()).toBe(false);
+    await advance(60_000);
+    expect(attempts).toEqual(["one.pdf"]);
+    expect(cancelRequests()).toEqual([]);
+    free();
+    click("Upload");
+    await advance(2000);
+    expect(screen.getByText("2 documents added.")).toBeVisible();
+    expect(sent).toEqual(["one.pdf", "two.pdf"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("removes the file that is waiting for a busy server and moves on to the next", async () => {
+  const { attempts } = busyServer("5");
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    removeButton("two")!.focus();
+    await advance(5000);
+    removeButton("one")!.focus();
+    await advance(5000);
+    expect(removeButton("one")).toHaveFocus();
+    expect(attempts).toEqual(["one.pdf", "one.pdf", "one.pdf"]);
+    click("Remove one");
+    await advance(0);
+    expect(attempts.at(-1)).toBe("two.pdf");
+    expect(row("two").getByText(waitingText)).toBeVisible();
+    click("Remove two");
+    await advance(0);
+    expect(screen.getByRole("button", { name: /Drop files here/ })).toBeVisible();
+    await advance(60_000);
+    expect(attempts).toHaveLength(4);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("starts a fresh backoff for the next file when the waiting file is removed", async () => {
+  const { attempts } = busyServer();
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    await advance(1000);
+    await advance(2000);
+    await advance(4000);
+    expect(attempts).toHaveLength(4);
+    click("Remove one");
+    await advance(0);
+    expect(attempts.slice(4)).toEqual(["two.pdf"]);
+    await advance(999);
+    expect(attempts).toHaveLength(5);
+    await advance(1);
+    expect(attempts.slice(4)).toEqual(["two.pdf", "two.pdf"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/** Leaves the first file's second POST unanswered and removes the file meanwhile. */
+async function removeDuringRetry() {
+  const server = busyServer("5");
+  server.states["two.pdf"] = { status: "completed", sourceId: lastSource };
+  await startUpload("one.pdf", "two.pdf");
+  const send = upload;
+  let respond!: (response: Response) => void;
+  let signal: AbortSignal | null | undefined;
+  upload = (_, init) => {
+    signal = init?.signal;
+    upload = send;
+    return new Promise<Response>((resolve) => {
+      respond = resolve;
+    });
+  };
+  await advance(5000);
+  expect(row("one").getByText(waitingText)).toBeVisible();
+  removeButton("one")!.focus();
+  click("Remove one");
+  expect(row("one").getByText("Removing…")).toBeVisible();
+  expect(removeButton("one")).toBeNull();
+  expect(removeButton("two")).toHaveFocus();
+  // An aborted request could still have been accepted, with no job ID to cancel.
+  expect(signal?.aborted).toBe(false);
+  return {
+    ...server,
+    respond: (response: Response) => act(async () => respond(response)),
+  };
+}
+const refusal = (code: string, status: number) =>
+  Response.json({ error: { code, message: "Refused." } }, { status });
+
+it.each([
+  ["busy", "INGESTION_BUSY", 409],
+  ["unavailable", "HTTP_ERROR", 503],
+])("drops a file removed during its retry when the server answers %s", async (_, code, status) => {
+  try {
+    const { sent, attempts, free, respond } = await removeDuringRetry();
+    free();
+    await respond(refusal(code, status));
+    await advance(0);
+    expect(screen.queryByText("one")).toBeNull();
+    await advance(60_000);
+    expect(screen.getByText("1 document added.")).toBeVisible();
+    expect(sent).toEqual(["two.pdf"]);
+    expect(attempts).toEqual(["one.pdf", "two.pdf"]);
+    expect(cancelRequests()).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("cancels the job when a file removed during its retry was accepted", async () => {
+  try {
+    const { sent, free, respond } = await removeDuringRetry();
+    free();
+    const answer = job;
+    const requests: string[] = [];
+    let outage = true;
+    job = (id, method = "GET") => {
+      if (id !== jobId) return answer(id, method);
+      requests.push(method);
+      if (outage) {
+        outage = false;
+        return new Response(null, { status: 502 });
+      }
+      return Response.json({ jobId, status: method === "DELETE" ? "cancelling" : "cancelled" });
+    };
+    await respond(Response.json({ jobId, status: "queued" }, { status: 202 }));
+    expect(screen.queryByText("Reading text and structure")).toBeNull();
+    await advance(500);
+    expect(row("one").getByText("Cancelling")).toBeVisible();
+    await advance(500);
+    expect(requests).toEqual(["DELETE", "DELETE", "GET"]);
+    expect(screen.queryByText("one")).toBeNull();
+    await advance(1000);
+    expect(screen.getByText("1 document added.")).toBeVisible();
+    expect(sent).toEqual(["two.pdf"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["refused", "accepted and cancelled"])(
+  "uploads a file added again after its removed retry was %s",
+  async (outcome) => {
+    try {
+      const { sent, states, free, respond } = await removeDuringRetry();
+      states["two.pdf"] = {};
+      free();
+      const answer = job;
+      job = (id, method) =>
+        id === jobId ? Response.json({ jobId, status: "cancelled" }) : answer(id, method);
+      await respond(
+        outcome === "refused"
+          ? refusal("INGESTION_BUSY", 409)
+          : Response.json({ jobId, status: "queued" }, { status: 202 }),
+      );
+      await advance(0);
+      expect(screen.queryByText("one")).toBeNull();
+      expect(row("two").getByText("Reading text and structure")).toBeVisible();
+      const cancels = cancelRequests().length;
+      expect(cancels).toBe(outcome === "refused" ? 0 : 1);
+
+      addFiles("one.pdf");
+      states["one.pdf"] = states["two.pdf"] = { status: "completed", sourceId: lastSource };
+      await advance(1000);
+      expect(row("one").getByText("Ready")).toBeVisible();
+      expect(screen.getByText("2 documents added.")).toBeVisible();
+      expect(sent).toEqual(["two.pdf", "one.pdf"]);
+      expect(cancelRequests()).toHaveLength(cancels);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("shows the document if it was saved before its removal reached the server", async () => {
+  try {
+    const { free, respond } = await removeDuringRetry();
+    free();
+    const answer = job;
+    job = (id, method) =>
+      id === jobId ? Response.json({ jobId, status: "completed", sourceId }) : answer(id, method);
+    await respond(Response.json({ jobId, status: "queued" }, { status: 202 }));
+    await advance(1000);
+    expect(row("one").getByText("Needs check")).toBeVisible();
+    expect(screen.queryByText("Removing…")).toBeNull();
+    expect(screen.getByText("2 documents added. 1 needs a check.")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps a removed file visible when its retry ends without an answer", async () => {
+  try {
+    const { respond } = await removeDuringRetry();
+    await respond(new Response("Bad Gateway", { status: 502 }));
+    expect(row("one").getByText("Upload failed")).toBeVisible();
+    expect(row("one").getByRole("alert")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["failure", "cancellation"])(
+  "reuses image consent for busy retries of one file only, not after a %s",
+  async (ending) => {
+    const posts: [string, string | null, string | null][] = [];
+    let reply = () => refusal("INGESTION_BUSY", 409);
+    upload = (_, init) => {
+      const headers = new Headers(init?.headers);
+      posts.push([
+        ((init?.body as FormData).get("file") as File).name,
+        headers.get(INGESTION_EXTRACTION_MODE_HEADER),
+        headers.get(INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER),
+      ]);
+      return reply();
+    };
+    const authorized = ["one.pdf", "hybrid", INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE];
+    try {
+      await startUpload("one.pdf");
+      await advance(1000);
+      expect(posts).toEqual([authorized, authorized]);
+      if (ending === "failure") {
+        reply = () => refusal("HTTP_ERROR", 409);
+        await advance(2000);
+        expect(row("one").getByText("Upload failed")).toBeVisible();
+      } else {
+        click("Cancel uploads");
+        await advance(0);
+      }
+      const spent = posts.length;
+      await advance(60_000);
+      expect(posts).toHaveLength(spent);
+
+      // A new submission shows the disclosure and follows the setting as it is now.
+      expect(screen.getByText(/Images and text from your documents are sent/)).toBeVisible();
+      click("Reading options");
+      fireEvent.click(screen.getByRole("checkbox", { name: "Read figures and scanned pages" }));
+      click(ending === "failure" ? "Retry uploads" : "Upload");
+      await advance(0);
+      expect(posts.slice(spent)).toEqual([["one.pdf", null, null]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["unmount", "account switch"])("stops waiting for a busy server on %s", async (change) => {
+  const { attempts } = busyServer("5");
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    if (change === "unmount") cleanup();
+    else {
+      account = crypto.randomUUID();
+      await advance(5000);
+      expect(screen.getByRole("dialog", { name: "Upload stopped" })).toBeVisible();
+      expect(screen.getByRole("alert")).toHaveTextContent("2 files not uploaded");
+    }
+    await advance(60_000);
+    expect(attempts).toEqual(["one.pdf"]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("still reports a lasting failure after a busy reply and continues the queue", async () => {
+  const { states, free } = busyServer("5");
+  states["two.pdf"] = { status: "completed", sourceId: lastSource };
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    free();
+    const accept = upload;
+    upload = (url, init) => {
+      const { name } = (init?.body as FormData).get("file") as File;
+      if (name === "two.pdf") return accept(url, init);
+      return Response.json(
+        { error: { code: "HTTP_ERROR", message: "This request conflicts." } },
+        { status: 409 },
+      );
+    };
+    await advance(5000);
+    await advance(1000);
+    expect(row("one").getByText("Upload failed")).toBeVisible();
+    expect(row("one").getByRole("alert")).toHaveTextContent("This request conflicts.");
+    expect(row("two").getByText("Ready")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retry uploads" })).toBeEnabled();
   } finally {
     vi.useRealTimers();
   }

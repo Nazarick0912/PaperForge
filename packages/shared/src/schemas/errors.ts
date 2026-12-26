@@ -6,6 +6,7 @@ export const ApiErrorCodeSchema = z.enum([
   "NOT_FOUND",
   "INTERNAL_ERROR",
   "RATE_LIMITED",
+  "INGESTION_BUSY",
   "HTTP_ERROR",
 ]);
 
