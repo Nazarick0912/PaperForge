@@ -1,7 +1,13 @@
 import { createPortal } from "react-dom";
-import { Move } from "lucide-react";
-import { useRef, type PointerEvent } from "react";
-import type { SlideBoxes, SlideBoxRole, VisualRect } from "@paperforge/shared";
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Move } from "lucide-react";
+import { useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import {
+  slidePresentation,
+  type SlideBoxes,
+  type SlideBoxRole,
+  type VisualRect,
+} from "@paperforge/shared";
+import { Button, IconButton } from "../../components/studio";
 import { adjustBox, type Handle } from "./boxes";
 import { scale } from "./EditableText";
 
@@ -9,9 +15,19 @@ const handles = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
 type Motion = ReturnType<typeof adjustBox>;
 export type Drag = Motion & { role: SlideBoxRole };
 
+/** Points moved by one tap on a phone, where a slide point is under half a pixel. */
+const TAP_STEP = 10;
+const taps = [
+  { x: -1, y: 0, Icon: ArrowLeft, move: "left", size: "narrower" },
+  { x: 1, y: 0, Icon: ArrowRight, move: "right", size: "wider" },
+  { x: 0, y: -1, Icon: ArrowUp, move: "up", size: "shorter" },
+  { x: 0, y: 1, Icon: ArrowDown, move: "down", size: "taller" },
+];
+
 /**
  * Clips the active frame's handles out of an empty hint at x, y, so they work through it.
  * The sizes match .slide-handle, including the side handles that hide on small frames.
+ * On a phone the handles are larger and sit above the hints instead.
  */
 export function handleHoles(frame: VisualRect, x: number, y: number) {
   const half = (side: number) => `clamp(0px, (${scale(side)} - 23.99px) * 999, 12px)`;
@@ -46,6 +62,7 @@ export function BoxFrame({
   label,
   active,
   gripSlot,
+  steps,
   boxes,
   select,
   preview,
@@ -57,6 +74,8 @@ export function BoxFrame({
   label: string;
   active: boolean;
   gripSlot: HTMLSpanElement | null;
+  /** Adds buttons beside the grip that move and resize the box without a drag. */
+  steps: boolean;
   boxes: SlideBoxes;
   select: (active: boolean) => void;
   preview: (drag?: Drag) => void;
@@ -65,6 +84,7 @@ export function BoxFrame({
   onActivate?: () => void;
 }) {
   const box = boxes[role]!;
+  const [sizing, setSizing] = useState(false);
   const start = useRef<{
     id: number;
     x: number;
@@ -78,12 +98,19 @@ export function BoxFrame({
     start.current = null;
     preview();
   }
+  /** The browser took the pointer away. Other fingers on the screen don't end the drag. */
+  function interrupt(e: PointerEvent) {
+    if (start.current?.id === e.pointerId) cancel();
+  }
   function move(e: PointerEvent) {
     const drag = start.current;
     if (!drag || e.pointerId !== drag.id) return;
-    const dx = (e.clientX - drag.x) * drag.scale,
-      dy = (e.clientY - drag.y) * drag.scale;
-    if (!drag.last && Math.abs(dx) + Math.abs(dy) < 2) return;
+    const right = e.clientX - drag.x,
+      down = e.clientY - drag.y;
+    // Screen pixels, because on a phone one pixel is more than two slide points.
+    if (!drag.last && Math.hypot(right, down) < (e.pointerType === "touch" ? 5 : 2)) return;
+    const dx = right * drag.scale,
+      dy = down * drag.scale;
     const motion = adjustBox(drag.boxes, role, drag.handle, dx, dy, e.altKey ? -1 : 5 * drag.scale);
     if (!fits(motion.box)) return;
     drag.last = motion;
@@ -98,17 +125,28 @@ export function BoxFrame({
     )
       commit(next, key);
   }
-  return (
+  function step(dx: number, dy: number, resize: boolean) {
+    const next = adjustBox(boxes, role, resize ? (dx ? "e" : "s") : "move", dx, dy).box;
+    if (fits(next)) apply(next, box, (resize ? "resize:" : "move:") + role);
+  }
+  const frame = (
     <div
       className="slide-frame"
       data-role={role}
       data-selected={active || undefined}
-      style={{
-        left: scale(box.x),
-        top: scale(box.y),
-        width: scale(box.width),
-        height: scale(box.height),
-      }}
+      style={
+        {
+          left: scale(box.x),
+          top: scale(box.y),
+          width: scale(box.width),
+          height: scale(box.height),
+          // The edges of the slide, measured in boxes from this one's top left corner.
+          "--west": -box.x / box.width,
+          "--east": (slidePresentation.width - box.x) / box.width,
+          "--north": -box.y / box.height,
+          "--south": (slidePresentation.height - box.y) / box.height,
+        } as CSSProperties
+      }
       onFocus={() => select(true)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) {
@@ -147,10 +185,8 @@ export function BoxFrame({
         cancel();
         if (drag.last) apply(drag.last.box, drag.boxes[role]!);
       }}
-      onLostPointerCapture={() => {
-        if (start.current) cancel();
-      }}
-      onPointerCancel={cancel}
+      onLostPointerCapture={interrupt}
+      onPointerCancel={interrupt}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -178,8 +214,7 @@ export function BoxFrame({
         e.preventDefault();
         const dx = e.key === "ArrowLeft" ? -4 : e.key === "ArrowRight" ? 4 : 0;
         const dy = e.key === "ArrowUp" ? -4 : e.key === "ArrowDown" ? 4 : 0;
-        const next = adjustBox(boxes, role, e.shiftKey ? (dx ? "e" : "s") : "move", dx, dy).box;
-        if (fits(next)) apply(next, box, (e.shiftKey ? "resize:" : "move:") + role);
+        step(dx, dy, e.shiftKey);
       }}
     >
       <button
@@ -198,7 +233,7 @@ export function BoxFrame({
         createPortal(
           <span
             data-visual-grip={role === "visual" ? "" : undefined}
-            className="hidden sm:inline-flex items-center gap-1 px-2 h-8 cursor-move touch-none select-none rounded-sm text-ed-accent hover:bg-ed-desk"
+            className="inline-flex items-center gap-1 px-2 h-11 sm:h-8 cursor-move touch-none select-none rounded-sm text-ed-accent hover:bg-ed-desk"
             title={"Drag to move " + label}
             aria-hidden="true"
           >
@@ -219,6 +254,43 @@ export function BoxFrame({
           />
         ))}
     </div>
+  );
+  // The buttons go outside the frame, so that a tap on them does not start a drag.
+  return (
+    <>
+      {frame}
+      {steps &&
+        gripSlot &&
+        createPortal(
+          <span
+            role="group"
+            aria-label={"Position and size of " + label}
+            data-visual-grip=""
+            className="order-1 inline-flex items-center gap-1"
+            // Keep the focus where it is, so the frame stays selected.
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            {taps.map(({ x, y, Icon, move, size }) => (
+              <IconButton
+                key={move}
+                label={sizing ? `Make ${label} ${size}` : `Move ${label} ${move}`}
+                onClick={() => step(x * TAP_STEP, y * TAP_STEP, sizing)}
+              >
+                <Icon size={16} />
+              </IconButton>
+            ))}
+            <Button
+              compact
+              variant={sizing ? "secondary" : "ghost"}
+              aria-pressed={sizing}
+              onClick={() => setSizing(!sizing)}
+            >
+              Resize
+            </Button>
+          </span>,
+          gripSlot,
+        )}
+    </>
   );
 }
 

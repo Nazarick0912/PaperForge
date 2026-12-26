@@ -465,6 +465,7 @@ export function Canvas({
         label={role === "visual" ? "Visual" : labels[role]}
         active={role === active}
         gripSlot={gripSlot}
+        steps={narrow && role === "visual" && isEditingVisual}
         select={(on) => setSelected(on ? role : undefined)}
         preview={setDrag}
         onActivate={role === "visual" ? () => activateVisual(true) : undefined}
@@ -635,27 +636,6 @@ export function Canvas({
               }
         }
       />
-      {showMobileSheet && displayVisual && (
-        <VisualMobileSheet
-          ref={sheet}
-          visual={displayVisual}
-          deck={deck}
-          activeCell={activeCell}
-          activeNode={activeNode}
-          error={visualError}
-          hasDraft={!!activeDraft}
-          onFocusCell={(row, col) => setActiveCell({ row, col })}
-          onFocusNode={selectNode}
-          onChange={changeVisual}
-          onSource={onSource}
-          onRevertDraft={() => setDraftState(undefined)}
-          onRemove={removeVisual}
-          onClose={() => {
-            tap.current?.focus();
-            deactivateVisual();
-          }}
-        />
-      )}
       {!readOnly &&
         !narrow &&
         !drag &&
@@ -713,7 +693,7 @@ export function Canvas({
         className="row-start-3 flex min-h-11 flex-wrap items-center justify-center gap-1 py-1 text-sm text-ed-ink-2"
       >
         <span className="sr-only" aria-live="polite">
-          {selected &&
+          {(selected || (narrow && active === "visual")) &&
             current &&
             !drag &&
             `Position ${Math.round(current.x)}, ${Math.round(current.y)}. Width ${Math.round(current.width)}, height ${Math.round(current.height)} points.`}
@@ -770,6 +750,27 @@ export function Canvas({
             </IconButton>
           ))}
       </div>
+      {showMobileSheet && displayVisual && (
+        <VisualMobileSheet
+          ref={sheet}
+          visual={displayVisual}
+          deck={deck}
+          activeCell={activeCell}
+          activeNode={activeNode}
+          error={visualError}
+          hasDraft={!!activeDraft}
+          onFocusCell={(row, col) => setActiveCell({ row, col })}
+          onFocusNode={selectNode}
+          onChange={changeVisual}
+          onSource={onSource}
+          onRevertDraft={() => setDraftState(undefined)}
+          onRemove={removeVisual}
+          onClose={() => {
+            tap.current?.focus();
+            deactivateVisual();
+          }}
+        />
+      )}
     </>
   );
 }
