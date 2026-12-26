@@ -20,9 +20,10 @@ import {
 } from "@paperforge/shared";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Steps } from "../../components/studio";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { Drawer, Steps } from "../../components/studio";
 import { reload, setWorkspaceUser } from "../../lib/workspace";
+import { EducatorEvidence } from "./EducatorEvidence";
 import { SourcesPage } from "./index";
 import { makeRichHybridSource } from "./evidence.fixture";
 
@@ -632,6 +633,122 @@ it("loads all pages, filters the library, and respects deep links to extracted c
   expect(screen.getByText("No matching sources")).toBeVisible();
   click("Clear filters");
   expect(screen.getByText("Seminar slides")).toBeVisible();
+});
+
+/** jsdom has no layout or modal focus, so record scrolls and focus the first button as browsers do. */
+function trackReveals() {
+  const reveals: { heading: string | null; shown: boolean; options: unknown }[] = [];
+  const dialog = HTMLDialogElement.prototype;
+  const saved = {
+    showModal: Object.getOwnPropertyDescriptor(dialog, "showModal"),
+    scroll: Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView"),
+  };
+  Object.defineProperty(dialog, "showModal", {
+    configurable: true,
+    value(this: HTMLDialogElement) {
+      this.open = true;
+      this.querySelector("button")?.focus();
+    },
+  });
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    value(this: Element, options: unknown) {
+      const shown = this.closest("dialog")?.open ?? false;
+      reveals.push({ heading: this.textContent, shown, options });
+    },
+  });
+  onTestFinished(() => {
+    if (saved.showModal) Object.defineProperty(dialog, "showModal", saved.showModal);
+    else Reflect.deleteProperty(dialog, "showModal");
+    if (saved.scroll) Object.defineProperty(Element.prototype, "scrollIntoView", saved.scroll);
+    else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  });
+  return reveals;
+}
+const revealed = { heading: "Extracted content", shown: true, options: { block: "start" } };
+
+it.each([1, 6])("scrolls to cited page %i once its details load", async (page) => {
+  const reveals = trackReveals();
+  open("/sources?open=" + sourceId + "&page=" + page);
+  await screen.findByRole("dialog", { name: "Teaching notes" });
+  expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
+  expect(reveals).toEqual([]);
+  expect(await screen.findByRole("article", { name: "Page " + page })).toBeVisible();
+  expect(reveals).toEqual([revealed]);
+  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
+
+  fireEvent.focus(window);
+  await act(() => reload());
+  expect(reveals).toHaveLength(1);
+});
+
+it("scrolls to a cited page after the drawer opens when its details are already available", () => {
+  const reveals = trackReveals();
+  render(
+    <Drawer open title="Teaching notes" onClose={() => {}}>
+      <EducatorEvidence source={document} location={6} />
+    </Drawer>,
+  );
+  expect(screen.getByRole("article", { name: "Page 6" })).toBeVisible();
+  expect(reveals).toEqual([revealed]);
+  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
+});
+
+it.each(["", "&page=", "&page=0", "&page=-2", "&page=abc", "&page=2.5", "&page=99"])(
+  "stays at the top of the source when the address has no matching page (%j)",
+  async (suffix) => {
+    const reveals = trackReveals();
+    open("/sources?open=" + sourceId + suffix);
+    expect(await screen.findByRole("article", { name: "Page 1" })).toBeVisible();
+    expect(reveals).toEqual([]);
+    expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
+  },
+);
+
+it("follows the cited page while the same source stays open", async () => {
+  const reveals = trackReveals();
+  let go!: ReturnType<typeof useNavigate>;
+  function Navigation() {
+    go = useNavigate();
+    return null;
+  }
+  render(
+    <MemoryRouter initialEntries={["/sources?open=" + sourceId]}>
+      <UploadProvider>
+        <Navigation />
+        <SourcesPage />
+      </UploadProvider>
+    </MemoryRouter>,
+  );
+  await screen.findByRole("article", { name: "Page 1" });
+  expect(reveals).toEqual([]);
+  for (const page of [6, 11]) {
+    act(() => void go("/sources?open=" + sourceId + "&page=" + page));
+    expect(screen.getByRole("article", { name: "Page " + page })).toBeVisible();
+  }
+  expect(reveals).toEqual([revealed, revealed]);
+  act(() => void go("/sources?open=" + sourceId));
+  expect(screen.getByRole("article", { name: "Page 1" })).toBeVisible();
+  expect(reveals).toHaveLength(2);
+});
+
+it("does not pull focus from an edit started before the cited page loads", async () => {
+  const reveals = trackReveals();
+  const respond = fetcher.getMockImplementation()!;
+  let sendDetails!: () => void;
+  const details = new Promise<void>((resolve) => (sendDetails = resolve));
+  fetcher.mockImplementation(async (input, init) => {
+    if (input === "/api/v1/sources/" + sourceId) await details;
+    return respond(input, init);
+  });
+  open("/sources?open=" + sourceId + "&page=6");
+  await screen.findByRole("dialog", { name: "Teaching notes" });
+  click("Edit title and course");
+  expect(screen.getByLabelText("Title")).toHaveFocus();
+  sendDetails();
+  expect(await screen.findByRole("article", { name: "Page 6" })).toBeVisible();
+  expect(screen.getByLabelText("Title")).toHaveFocus();
+  expect(reveals).toEqual([]);
 });
 
 it.each(["Previous source", "Next source", "Close", "Create quiz"])(

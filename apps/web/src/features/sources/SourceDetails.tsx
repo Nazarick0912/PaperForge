@@ -402,7 +402,12 @@ export function SourceDetails({
             )}
             {(detail.source.segments.length > 0 ||
               !!detail.source.ingestion?.visualAssets.length) && (
-              <EducatorEvidence source={detail.source} overview={detail.overview} location={page} />
+              <EducatorEvidence
+                key={page}
+                source={detail.source}
+                overview={detail.overview}
+                location={page}
+              />
             )}
           </>
         ) : (

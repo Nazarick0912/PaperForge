@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { SourceDocument, SourceOverview, SourceVisualAsset } from "@paperforge/shared";
 import {
   ImageReadingLabel,
@@ -173,21 +173,24 @@ export function EducatorEvidence({
   );
   const [page, setPage] = useState(Math.max(0, firstGroup));
   const heading = useRef<HTMLHeadingElement>(null);
-  const paginating = useRef(false);
+  const reveal = useRef(firstGroup >= 0);
   const current = Math.min(page, groups.length - 1);
   const group = groups[current];
   const assets = useMemo(
     () => new Map(source.ingestion?.visualAssets.map((asset) => [asset.id.toLowerCase(), asset])),
     [source],
   );
-  useLayoutEffect(() => {
-    if (!paginating.current) return;
-    paginating.current = false;
+  // The drawer opens and takes focus in a layout effect, so reveal the content after that.
+  useEffect(() => {
+    if (!reveal.current) return;
+    reveal.current = false;
+    // Details can arrive while the source is being edited. Leave that form in view and focused.
+    if (document.activeElement?.closest("form")) return;
     heading.current?.focus({ preventScroll: true });
     heading.current?.scrollIntoView?.({ block: "start" });
   }, [current]);
   function goToPage(next: number) {
-    paginating.current = true;
+    reveal.current = true;
     setPage(next);
   }
   return (
