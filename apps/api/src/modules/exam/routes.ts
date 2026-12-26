@@ -960,6 +960,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             documentId,
             extractionMode: acquired.staged.extractionMode,
             candidate: acquired.staged.candidate,
+            title: parsedRequest.data.title,
           });
         } catch (error) {
           // Pre-commit failure only: release lock and preserve staged candidate for retry.
@@ -1055,7 +1056,11 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
       inFlight += 1;
       try {
-        const detail = await lifecycleService.createDraftFromSource(documentId, { signal });
+        const detail = await lifecycleService.createDraftFromSource(
+          documentId,
+          { signal },
+          parsedRequest.data.title,
+        );
         if (timeoutController.signal.aborted) {
           return createErrorResponse(
             c,

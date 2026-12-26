@@ -295,7 +295,7 @@ it.each(["unavailable", "failed"])("uploads text only when visual reading is %s"
   job = () => Response.json({ jobId, status: "completed", sourceId });
   open("/sources?upload=1");
   await choose("Week_2__notes.docx");
-  expect(screen.queryByRole("button", { name: "Reading options" })).toBeNull();
+  expect(screen.queryByRole("checkbox", { name: "Read figures and scanned pages" })).toBeNull();
   if (state === "failed") expect(screen.getByText(/Uploads will use text only/)).toBeVisible();
   else expect(screen.queryByText(/Uploads will use text only/)).toBeNull();
   click("Upload");
@@ -847,19 +847,25 @@ it("shows the AI disclosure and uploads sequentially, respecting the text-only c
   open("/sources?upload=1&course=" + encodeURIComponent(course.code));
   const dialog = screen.getByRole("dialog", { name: "Upload documents" });
   const dialogScope = within(dialog);
-  const options = await dialogScope.findByRole("button", { name: "Reading options" });
-  expect(options).toHaveAttribute("aria-expanded", "false");
+  // The setting and what it means are visible without opening anything.
+  const consent = await dialogScope.findByRole("checkbox", {
+    name: "Read figures and scanned pages",
+  });
+  expect(consent).toBeVisible();
+  expect(dialogScope.queryByRole("button", { name: "Reading options" })).toBeNull();
   expect(
     dialogScope.getByText(/Images and text from your documents are sent to the AI service/),
   ).toBeVisible();
+  expect(consent).toHaveAccessibleDescription(/^Slower\. .*sent to the AI service/);
   expect(dialogScope.getByRole("button", { name: "Cancel" })).toBeVisible();
   expect(dialogScope.getByLabelText("Add to course")).toHaveValue(course.code);
-  fireEvent.click(options);
-  const consent = dialogScope.getByRole("checkbox", { name: "Read figures and scanned pages" });
   expect(consent).toBeChecked();
   fireEvent.click(consent);
   await choose("broken.docx");
   expect(consent).not.toBeChecked();
+  expect(consent).toHaveAccessibleDescription(
+    /^Faster, but figures and scanned pages are not read\. Text only\./,
+  );
   expect(dialogScope.getByText(/Nothing is sent to the AI service during upload/)).toBeVisible();
   click("Upload");
   expect(await dialogScope.findByText("This Office file is damaged.")).toBeVisible();
@@ -983,7 +989,6 @@ it("appends replacements, keeps finished rows and applies changed settings to ne
     );
   open("/sources?upload=1");
   await choose("saved.pdf", "bad.pdf");
-  click("Reading options");
   fireEvent.click(screen.getByRole("checkbox"));
   click("Upload");
   expect(await screen.findByText("The file could not be read.")).toBeVisible();
@@ -2183,7 +2188,6 @@ it.each(["failure", "cancellation"])(
 
       // A new submission shows the disclosure and follows the setting as it is now.
       expect(screen.getByText(/Images and text from your documents are sent/)).toBeVisible();
-      click("Reading options");
       fireEvent.click(screen.getByRole("checkbox", { name: "Read figures and scanned pages" }));
       click(ending === "failure" ? "Retry uploads" : "Upload");
       await advance(0);
@@ -2376,7 +2380,6 @@ it("explains unusable text-only scans in the result, table and details and count
   items = [{ ...source, readiness }];
   open("/sources?upload=1");
   await choose("scan.pdf");
-  click("Reading options");
   fireEvent.click(screen.getByLabelText("Read figures and scanned pages"));
   click("Upload");
   await screen.findByText("1 document added. 1 can't be used.");

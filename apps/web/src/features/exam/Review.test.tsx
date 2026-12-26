@@ -220,7 +220,9 @@ describe("Exam structure review editor", () => {
     renderReview(detail);
 
     const sectionA = screen.getByRole("region", { name: "Section A" });
-    const sectionAToggle = within(sectionA).getByRole("button", { name: /^Section A/ });
+    const sectionAToggle = within(sectionA).getByRole("button", {
+      name: /^Section A(?!.* actions$)/,
+    });
     expect(sectionAToggle).toHaveAttribute("aria-expanded", "true");
     expect(sectionAToggle).toHaveTextContent("15 marks");
 
@@ -244,7 +246,7 @@ describe("Exam structure review editor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Collapse sections" }));
     const sectionBToggle = within(screen.getByRole("region", { name: "Section B" })).getByRole(
       "button",
-      { name: /^Section B/ },
+      { name: /^Section B(?!.* actions$)/ },
     );
     expect(sectionBToggle).toHaveAttribute("aria-expanded", "false");
     expect(sectionBToggle).toHaveTextContent("Marks incomplete (1 missing)");
@@ -374,7 +376,7 @@ describe("Exam structure review editor", () => {
     // Collapse both Q2 group and Section B so the missing mark is hidden inside two collapsed ancestors
     const sectionB = screen.getByRole("region", { name: "Section B" });
     fireEvent.click(within(sectionB).getByRole("button", { name: /^Q2/ }));
-    fireEvent.click(within(sectionB).getByRole("button", { name: /^Section B/ }));
+    fireEvent.click(within(sectionB).getByRole("button", { name: /^Section B(?!.* actions$)/ }));
     expect(screen.queryByLabelText("Section B · Q2(a) marks")).toBeNull();
 
     // First click on Next expands Section B and Q2, then focuses Q2(a) marks input
@@ -563,7 +565,7 @@ describe("Exam structure review editor", () => {
 
     // Collapse Section A, then click "Go to mark" in Findings to expand and focus Q1 marks
     const sectionA = screen.getByRole("region", { name: "Section A" });
-    const toggle = within(sectionA).getByRole("button", { name: /^Section A/ });
+    const toggle = within(sectionA).getByRole("button", { name: /^Section A(?!.* actions$)/ });
     const controlsId = toggle.getAttribute("aria-controls");
     expect(controlsId && document.getElementById(controlsId)).toBeTruthy();
 
@@ -613,7 +615,9 @@ describe("Exam structure review editor", () => {
     renderReview(detail);
 
     const sectionA = screen.getByRole("region", { name: "Section A" });
-    const sectionToggle = within(sectionA).getByRole("button", { name: /^Section A/ });
+    const sectionToggle = within(sectionA).getByRole("button", {
+      name: /^Section A(?!.* actions$)/,
+    });
     const q1bToggle = within(sectionA).getByRole("button", { name: /^Q1\(b\)/ });
 
     const q1bBadgeLabel = within(q1bToggle).getByText("Marks incomplete (2 missing)");
@@ -625,10 +629,10 @@ describe("Exam structure review editor", () => {
     const q1bHeaderRow = q1bToggle.parentElement!;
     expect(q1bHeaderRow.className).toContain("flex-wrap");
     expect(q1bHeaderRow.className).toContain("justify-between");
-    const moveUp = within(q1bHeaderRow).getByRole("button", {
-      name: "Move Section A · Q1(b) (subgroup) up",
+    const actions = within(q1bHeaderRow).getByRole("button", {
+      name: "Section A · Q1(b) (subgroup) actions",
     });
-    expect(q1bToggle.contains(moveUp)).toBe(false);
+    expect(q1bToggle.contains(actions)).toBe(false);
 
     const sectionHeaderRow = sectionToggle.parentElement!;
     expect(sectionHeaderRow.className).toContain("flex-wrap");
@@ -637,6 +641,116 @@ describe("Exam structure review editor", () => {
     expect(sectionBadge.className).not.toContain("shrink-0");
     expect(sectionBadge.className).toContain("max-w-full");
     expect(sectionBadge.className).toContain("whitespace-normal");
+  });
+
+  function nestedPaper() {
+    const leaf = (marksHundredths: number, level: object = {}) => ({
+      id: uid(),
+      kind: "question",
+      marksHundredths,
+      ...level,
+    });
+    return makeDetail({
+      id: uid(),
+      title: "SYN202 Synthetic Nested Paper",
+      structuralSourceReferences: [{ documentId: uid() }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            leaf(100, { cognitiveLevel: "analyze", difficulty: "easy" }),
+            {
+              id: uid(),
+              kind: "group",
+              children: [leaf(50), { id: uid(), kind: "group", children: [leaf(100), leaf(1250)] }],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+  }
+
+  it("ends every nested mark field at the same right edge with right-aligned figures", () => {
+    renderReview(nestedPaper());
+    const marks = ["Q1", "Q2(a)", "Q2(b)(i)", "Q2(b)(ii)"].map((name) =>
+      screen.getByLabelText(`Section A · ${name} marks`),
+    );
+    const columns = marks.map((mark) => {
+      expect(mark).toHaveClass("text-right", "tabular-nums");
+      const row = mark.closest("[data-mark-row]")!;
+      expect(row.lastElementChild).toContainElement(mark);
+      return row.className;
+    });
+    expect(new Set(columns).size).toBe(1);
+    // Anything between a nested field and its question card may only add space on the left.
+    const card = marks[1]!.closest(".rounded-ed-control.border")!;
+    for (const mark of marks.slice(1))
+      for (
+        let box = mark.closest("[data-mark-row]")!.parentElement!;
+        box !== card;
+        box = box.parentElement!
+      )
+        expect(box.className).not.toMatch(
+          /(^|[\s:])(p|px|pr|m|mx|mr|border|border-r|border-x)(-\d|\s|$)/,
+        );
+  });
+
+  it("moves and removes nested parts from one labelled menu per row", () => {
+    let state: ReturnType<typeof useReview> | undefined;
+    renderReview(nestedPaper(), (next) => (state = next));
+    const parts = () => {
+      const group = state!.draft.sections[0]!.items[1]!;
+      if (group.kind !== "group") throw new Error("Expected a group");
+      return group.children.map((child) => child.kind);
+    };
+    expect(screen.queryByRole("button", { name: /^(Move|Remove) / })).toBeNull();
+    const openMenu = (name: string) => {
+      const trigger = screen.getByRole("button", { name: name + " actions" });
+      trigger.focus();
+      fireEvent.click(trigger);
+      return within(screen.getByRole("menu"));
+    };
+    expect(parts()).toEqual(["question", "group"]);
+    let menu = openMenu("Section A · Q2(a)");
+    expect(menu.getByRole("menuitem", { name: "Move up" })).toBeDisabled();
+    fireEvent.click(menu.getByRole("menuitem", { name: "Move down" }));
+    expect(parts()).toEqual(["group", "question"]);
+    menu = openMenu("Section A · Q2(b)");
+    expect(menu.getByRole("menuitem", { name: "Move down" })).toBeDisabled();
+    fireEvent.click(menu.getByRole("menuitem", { name: "Remove" }));
+    expect(parts()).toEqual(["group"]);
+  });
+
+  it("uses the singular only for exactly one mark", () => {
+    renderReview(nestedPaper());
+    const mark = screen.getByLabelText("Section A · Q1 marks");
+    const row = mark.closest(".rounded-ed-control.border")!;
+    for (const [value, label] of [
+      ["1", "1 mark"],
+      ["2", "2 marks"],
+      ["0.5", "0.5 marks"],
+    ] as const) {
+      fireEvent.change(mark, { target: { value } });
+      expect(within(row as HTMLElement).getByText(label)).toBeVisible();
+    }
+    expect(document.body.textContent).not.toMatch(/(^|[^\d.])1 marks/);
+  });
+
+  it("hides the cognitive level and keeps it when the difficulty changes", () => {
+    let state: ReturnType<typeof useReview> | undefined;
+    renderReview(nestedPaper(), (next) => (state = next));
+    expect(screen.queryByText("Cognitive level")).toBeNull();
+    expect(screen.queryByLabelText(/cognitive level/i)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Section A · Q1 difficulty"), {
+      target: { value: "hard" },
+    });
+    expect(state!.input.workingDraft.sections[0]!.items[0]).toMatchObject({
+      cognitiveLevel: "analyze",
+      difficulty: "hard",
+    });
   });
 
   it("keeps pre-populated guidance and instructions mounted and focused when cleared", () => {
@@ -736,7 +850,9 @@ describe("Exam structure review editor", () => {
     renderReview(detail);
 
     const sectionA = screen.getByRole("region", { name: "Section A" });
-    const sectionToggle = within(sectionA).getByRole("button", { name: /^Section A/ });
+    const sectionToggle = within(sectionA).getByRole("button", {
+      name: /^Section A(?!.* actions$)/,
+    });
     const q1Toggle = within(sectionA).getByRole("button", { name: /^Q1/ });
 
     fireEvent.change(screen.getByLabelText("Section A · Q1(b) marks"), {

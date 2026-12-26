@@ -15,6 +15,7 @@ import {
   TextField,
   TextArea,
   IconButton,
+  Menu,
   useEntryState,
 } from "../../components/studio";
 import { count as describeCount } from "../../components/studio/documents";
@@ -26,11 +27,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Ellipsis,
   Plus,
   Trash2,
 } from "lucide-react";
-import { formatMarks } from "../../lib/workspace";
-import { Levels } from "./Plan";
+import { countMarks, formatMarks } from "../../lib/workspace";
 import {
   applyDraftLeafMarks,
   computeMarkFillPlans,
@@ -213,10 +214,10 @@ function formatSectionMarks(
   const invalidCount = counts?.invalidLeafCount ?? summary.invalidLeafCount;
   const missingCount = counts?.missingLeafCount ?? summary.missingLeafCount;
   if (invalidCount === 0 && missingCount === 0 && summary.required.status === "exact") {
-    return { label: `${formatMarks(summary.required.marksHundredths)} marks`, tone: "normal" };
+    return { label: countMarks(summary.required.marksHundredths), tone: "normal" };
   }
   const assigned = summary.assignedMarksHundredths;
-  const assignedText = assigned && assigned > 0 ? `${formatMarks(assigned)} marks` : "";
+  const assignedText = assigned && assigned > 0 ? countMarks(assigned) : "";
   if (invalidCount > 0 && missingCount > 0) {
     const parts = [
       ...(assignedText ? [assignedText] : []),
@@ -261,7 +262,7 @@ function formatNodeMarks(
 ): MarkSummaryBadge {
   if (!isGroup) {
     if (leafState?.kind === "valid") {
-      return { label: `${formatMarks(leafState.units)} marks`, tone: "normal" };
+      return { label: countMarks(leafState.units), tone: "normal" };
     }
     if (leafState?.kind === "invalid") {
       return { label: "Invalid mark", tone: "danger" };
@@ -272,10 +273,10 @@ function formatNodeMarks(
   const invalidCount = counts?.invalidLeafCount ?? summary.invalidLeafCount;
   const missingCount = counts?.missingLeafCount ?? summary.missingLeafCount;
   if (invalidCount === 0 && missingCount === 0 && summary.marks.status === "exact") {
-    return { label: `${formatMarks(summary.marks.marksHundredths)} marks`, tone: "normal" };
+    return { label: countMarks(summary.marks.marksHundredths), tone: "normal" };
   }
   const assigned = summary.assignedMarksHundredths;
-  const assignedText = assigned && assigned > 0 ? `${formatMarks(assigned)} marks` : "";
+  const assignedText = assigned && assigned > 0 ? countMarks(assigned) : "";
   if (invalidCount > 0 && missingCount > 0) {
     const parts = [
       ...(assignedText ? [assignedText] : []),
@@ -719,7 +720,8 @@ function MarkBadge({ summary }: { summary: MarkSummaryBadge }) {
   );
 }
 
-function Tools({
+/** One menu per row keeps nested rows calm. Its label says which row the actions apply to. */
+function RowActions({
   name,
   index,
   length,
@@ -733,22 +735,25 @@ function Tools({
   remove: () => void;
 }) {
   return (
-    <div className="ml-auto flex shrink-0 items-center">
-      <IconButton compact label={"Move " + name + " up"} disabled={!index} onClick={() => move(-1)}>
-        <ArrowUp />
-      </IconButton>
-      <IconButton
-        compact
-        label={"Move " + name + " down"}
-        disabled={index === length - 1}
-        onClick={() => move(1)}
-      >
-        <ArrowDown />
-      </IconButton>
-      <IconButton compact label={"Remove " + name} onClick={remove}>
-        <Trash2 />
-      </IconButton>
-    </div>
+    <Menu
+      label={name + " actions"}
+      align="end"
+      trigger={
+        <IconButton compact className="ml-auto shrink-0" label={name + " actions"}>
+          <Ellipsis />
+        </IconButton>
+      }
+      items={[
+        { label: "Move up", disabled: index === 0, icon: <ArrowUp />, onSelect: () => move(-1) },
+        {
+          label: "Move down",
+          disabled: index === length - 1,
+          icon: <ArrowDown />,
+          onSelect: () => move(1),
+        },
+        { label: "Remove", danger: true, icon: <Trash2 />, onSelect: remove },
+      ]}
+    />
   );
 }
 
@@ -756,14 +761,17 @@ function Difficulty({
   value,
   onChange,
   name,
+  label = name + " difficulty",
 }: {
   value?: string;
   onChange: (value: BlueprintWorkingDraft["targetDifficulty"]) => void;
   name: string;
+  label?: string;
 }) {
   return (
     <Select
-      label={name + " difficulty"}
+      label={label}
+      aria-label={name + " difficulty"}
       value={value ?? ""}
       onChange={(e) =>
         onChange(DIFFICULTY_LEVEL_OPTIONS.find((x) => x.value === e.target.value)?.value)
@@ -863,7 +871,7 @@ function SuggestedSplitPanel({
               )
             }
           >
-            Apply all ({plan.allocations.length} parts)
+            Apply all ({describeCount(plan.allocations.length, "part")})
           </Button>
         </div>
       </div>
@@ -1045,12 +1053,11 @@ export function Structure({ state }: { state: ReviewState }) {
       const guidanceKey = `guidance:${key}`;
       const showGuidance = item.guidance.length > 0 || openOptionalFields.has(guidanceKey);
 
+      // Nested rows indent on the left only, so every mark field ends at the same right edge.
       const cardClass =
         depth === 0
           ? "grid min-w-0 gap-2.5 rounded-ed-control border border-ed-line bg-ed-canvas p-2.5 sm:p-3"
-          : depth === 1
-            ? "grid min-w-0 gap-2 rounded-ed-control border border-ed-line/90 bg-ed-surface p-2 sm:p-2.5"
-            : "grid min-w-0 gap-2 rounded-ed-control border border-ed-line/70 bg-ed-canvas/70 p-2";
+          : "grid min-w-0 gap-2 border-t border-ed-line pt-2 first:border-t-0 first:pt-0";
 
       const directFindings = findingsByTargetId.get(key) ?? [];
       const groupMarkFindings = ancestorGroupIds.flatMap((gid) =>
@@ -1151,7 +1158,7 @@ export function Structure({ state }: { state: ReviewState }) {
                 {appliedSource && <AppliedMarkTag kind={appliedSource} />}
               </div>
             )}
-            <Tools
+            <RowActions
               name={fullName}
               index={index}
               length={list.length}
@@ -1219,10 +1226,22 @@ export function Structure({ state }: { state: ReviewState }) {
                 </>
               ) : (
                 <>
-                  <div className="grid min-w-0 gap-2 sm:grid-cols-[6.5rem_minmax(0,1fr)_minmax(0,1fr)]">
+                  <div
+                    data-mark-row
+                    className="grid min-w-0 grid-cols-[minmax(0,1fr)_5.5rem] gap-2 sm:grid-cols-[minmax(0,1fr)_6.5rem]"
+                  >
+                    <Difficulty
+                      name={fullName}
+                      label="Difficulty"
+                      value={item.difficulty}
+                      onChange={(difficulty) =>
+                        change(updateDraftLeaf(draft, sid, id, (x) => ({ ...x, difficulty })))
+                      }
+                    />
                     <TextField
                       id={inputId}
-                      label="Marks"
+                      label={<span className="block text-right">Marks</span>}
+                      className="text-right tabular-nums"
                       aria-label={fullName + " marks"}
                       aria-invalid={markPrompt ? true : undefined}
                       aria-describedby={markPrompt ? markPromptId : undefined}
@@ -1237,20 +1256,6 @@ export function Structure({ state }: { state: ReviewState }) {
                           })),
                         );
                       }}
-                    />
-                    <Levels
-                      name={fullName}
-                      level={item.cognitiveLevel}
-                      difficulty={item.difficulty}
-                      change={(level, difficulty) =>
-                        change(
-                          updateDraftLeaf(draft, sid, id, (x) => ({
-                            ...x,
-                            cognitiveLevel: level,
-                            difficulty: difficulty === "balanced" ? undefined : difficulty,
-                          })),
-                        )
-                      }
                     />
                   </div>
                   {markPrompt && (
@@ -1433,7 +1438,7 @@ export function Structure({ state }: { state: ReviewState }) {
                   </span>
                   <MarkBadge summary={sectionMarks} />
                 </button>
-                <Tools
+                <RowActions
                   name={displayTitle}
                   index={i}
                   length={draft.sections.length}
@@ -1684,7 +1689,7 @@ export function ReviewPreview({ state }: { state: ReviewState }) {
       ))}
       <p>{describeCount(evaluation.counts.leaves, "graded question")}</p>
       {evaluation.canonicalMarks && (
-        <p>{formatMarks(evaluation.canonicalMarks.requiredMarksHundredths)} marks</p>
+        <p>{countMarks(evaluation.canonicalMarks.requiredMarksHundredths)}</p>
       )}
     </>
   );

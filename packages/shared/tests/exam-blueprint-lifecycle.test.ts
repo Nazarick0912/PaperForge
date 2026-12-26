@@ -92,6 +92,47 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
     expect(draft.sections[1]?.rawRequiredCount).toBe("1");
   });
 
+  it("leaves the past paper's course out of the working draft and keeps the rest of its format", () => {
+    const base = makeCandidate();
+    const withHeader = (headerMeta: object) =>
+      ExamBlueprintCandidateSchema.parse({
+        ...base,
+        presentationProfile: { confidentialityLabel: "SULIT", headerMeta },
+      });
+    const course = {
+      courseCode: "SYN101",
+      courseTitle: "Synthetic Methods",
+      runningCode: "SYN101/A",
+    };
+    const candidate = withHeader({ ...course, institution: "Example University" });
+    const before = structuredClone(candidate);
+    const draft = createWorkingDraftFromCandidate(candidate);
+    expect(ExamBlueprintWorkingDraftSchema.parse(draft)).toEqual(draft);
+    expect(draft.presentationProfile).toEqual({
+      ...candidate.presentationProfile,
+      headerMeta: { institution: "Example University" },
+    });
+    expect(candidate).toEqual(before);
+
+    const onlyCourse = createWorkingDraftFromCandidate(withHeader(course));
+    expect(onlyCourse.presentationProfile).toMatchObject({ confidentialityLabel: "SULIT" });
+    expect(onlyCourse.presentationProfile).not.toHaveProperty("headerMeta");
+  });
+
+  it("titles the working draft for the new exam, never from the past paper", () => {
+    const candidate = { ...makeCandidate(), title: "SYN101 Synthetic Methods Final" };
+    const untitled = createWorkingDraftFromCandidate(candidate);
+    expect(ExamBlueprintWorkingDraftSchema.parse(untitled).title).toBe("");
+    expect(createWorkingDraftFromCandidate(candidate, "New final").title).toBe("New final");
+    expect(candidate.title).toBe("SYN101 Synthetic Methods Final");
+
+    const request = (title?: string) =>
+      CreateExamBlueprintDraftRequestSchema.safeParse({ documentId: DOC_ID, title }).success;
+    expect(request()).toBe(true);
+    expect(request("S".repeat(EXAM_BLUEPRINT_DRAFT_LIMITS.maxTextLength))).toBe(true);
+    expect(request("S".repeat(EXAM_BLUEPRINT_DRAFT_LIMITS.maxTextLength + 1))).toBe(false);
+  });
+
   it("allows incomplete/invalid raw mark and policy inputs while enforcing strict bounds and UUID uniqueness", () => {
     const candidate = makeCandidate();
     const draft = createWorkingDraftFromCandidate(candidate);

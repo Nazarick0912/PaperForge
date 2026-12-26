@@ -49,7 +49,9 @@ export function secondarySourceFileName(source: Source) {
   if (normalise(title) !== normalise(stem) && normalise(title) !== normalise(fileName))
     return fileName;
 }
-export const canUseForStructure = (s: Source) => s.status !== "unusable" && s.segmentCount > 0;
+// An unread scan can keep a few segments, such as page numbers, and still have nothing to extract.
+export const canUseForStructure = (s: Source) =>
+  s.status !== "unusable" && s.segmentCount > 0 && s.readiness?.state !== "unusable";
 export const canUseForTeaching = (s: Source) =>
   canUseForStructure(s) && s.generationEligible !== false;
 type Resource = "courses" | "sources" | "assessments" | "slides";

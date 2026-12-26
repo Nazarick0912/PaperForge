@@ -2,7 +2,7 @@ import type { ProgressReporter } from "../../components/studio/Steps";
 import { GenerationPreview } from "../../components/studio/GenerationPreview";
 import { count as questionCount } from "../../components/studio/documents";
 import { outcomeUnknown, isApiClientError } from "../../lib/api/errors";
-import { useState, useEffect, useRef, type ComponentProps, type ReactNode } from "react";
+import { useState, useEffect, useId, useRef, type ComponentProps, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router";
 import {
   ExamBlueprintDraftDetailResponseSchema,
@@ -339,6 +339,7 @@ function PastSelection({
   const [drafts, setDrafts] = useState<ExamBlueprintDraftSummary[]>([]);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const unreadableId = useId();
   useEffect(() => {
     const controller = new AbortController();
     void listExamBlueprintDrafts(controller.signal).then(
@@ -355,17 +356,28 @@ function PastSelection({
     <>
       <Select
         label="Past paper for structure (optional)"
+        aria-describedby={details.sources.every(canUseForStructure) ? undefined : unreadableId}
         value={pastId}
         onChange={(e) => setPast(e.target.value)}
       >
         <option value="">No past paper</option>
-        {details.sources.filter(canUseForStructure).map((s) => (
-          <option key={s.id} value={s.id} disabled={details.selected.includes(s)}>
-            {sourceTitle(s)}
-            {details.selected.includes(s) ? " (in Sources)" : ""}
-          </option>
-        ))}
+        {details.sources.map((s) => {
+          const readable = canUseForStructure(s);
+          const taken = details.selected.includes(s);
+          return (
+            <option key={s.id} value={s.id} disabled={!readable || taken}>
+              {sourceTitle(s)}
+              {!readable ? " (no readable text)" : taken ? " (in Sources)" : ""}
+            </option>
+          );
+        })}
       </Select>
+      {!details.sources.every(canUseForStructure) && (
+        <p id={unreadableId} className="text-sm text-ed-ink-2">
+          Files marked “no readable text” can't provide a structure. Upload the scan again with
+          “Read figures and scanned pages” on, or use a copy with selectable text.
+        </p>
+      )}
       <p className="text-sm text-ed-ink-2">
         Use a different file from your teaching sources. Only the structure comes from the past
         paper.
@@ -417,11 +429,13 @@ function PastSelection({
 }
 function Extract({
   pastId,
+  examTitle,
   start,
   open,
   problem,
 }: {
   pastId: string;
+  examTitle: string;
   start: Start;
   open: (detail: Detail) => void;
   problem: string;
@@ -471,6 +485,8 @@ function Extract({
     const detail = await createExamBlueprintDraft(pastId, signal, {
       mode: result.mode,
       stagedCandidateId: result.stagedCandidateId,
+      // The review reports a title that can't be saved.
+      title: titleProblem(examTitle) ? undefined : examTitle,
     });
     return () => {
       request.current = "";
@@ -563,6 +579,23 @@ function Extract({
     </>
   );
 }
+function titleProblem(title: string) {
+  if (!title.trim()) return "Enter a title.";
+  if (title.length > 2000) return "Shorten the title to 2,000 characters or fewer.";
+  return "";
+}
+/**
+ * The title the educator gave a saved plan. Older plans started with the past paper's title, so an
+ * untouched one counts as having none.
+ */
+function ownTitle({ draft, eligibility }: Detail) {
+  const { title } = draft.workingDraft;
+  const inherited =
+    draft.revision === 1 &&
+    !eligibility.isCurrentRevisionConfirmed &&
+    title === draft.originalCandidate.title;
+  return inherited ? "" : title.trim() && title;
+}
 function sourceError(details: DetailsState, pastId: string) {
   if (details.selected.some((s) => s.id === pastId))
     return "Remove the past paper from Sources before continuing.";
@@ -570,7 +603,7 @@ function sourceError(details: DetailsState, pastId: string) {
   if (!details.selected.length) return "Choose at least one source.";
   if (details.scope.problem) return details.scope.problem;
   if (!details.title.trim()) return "Enter an exam title.";
-  return "";
+  return titleProblem(details.title);
 }
 function Review({
   details,
@@ -589,6 +622,11 @@ function Review({
 }) {
   const state = useReview(detail, details.title, carried);
   const { draft, eligibility, confirmations } = detail;
+  const titleField = useRef<HTMLInputElement>(null);
+  const [titleChecked, setTitleChecked] = useState(false);
+  const titleError = titleProblem(details.title);
+  // A blank title waits for Save, so a new plan doesn't open with an error.
+  const showTitleError = titleChecked || !!details.title.trim();
   const current =
     eligibility.isCurrentRevisionConfirmed &&
     confirmations.find((c) => c.draftRevision === draft.revision);
@@ -629,12 +667,15 @@ function Review({
         ) : state.dirty ? (
           <Button
             variant="primary"
-            onClick={() =>
+            onClick={() => {
+              setTitleChecked(true);
+              if (titleError) {
+                titleField.current?.focus();
+                return;
+              }
               start({
                 title: "Saving your plan",
                 run: async (signal) => {
-                  if (!details.title.trim() || details.title.length > 2000)
-                    throw new Error("Enter a title of up to 2,000 characters.");
                   if (
                     state.input.reviewDecisions.some(
                       (x) => x.status === "resolved" && x.note.trim().length < 3,
@@ -645,8 +686,8 @@ function Review({
                   const { id: draftId, revision } = next.draft;
                   return () => save(next, { draftId, revision, decisions: state.staleNotes });
                 },
-              })
-            }
+              });
+            }}
           >
             Save plan
           </Button>
@@ -674,7 +715,12 @@ function Review({
       }
     >
       <Materials details={details} pastId={draft.sourceDocumentId} />
-      <Details kind="Exam" details={details} />
+      <Details
+        kind="Exam"
+        details={details}
+        titleRef={titleField}
+        titleError={showTitleError ? titleError : undefined}
+      />
       <section className="grid gap-4 border-t border-ed-line pt-4">
         <h2 className="text-xl font-semibold">{ready ? "Confirmed plan" : "Sections"}</h2>
         <p className="wrap-anywhere">Based on {draft.sourceFileName}</p>
@@ -720,18 +766,20 @@ export function ExamComposer() {
   };
   function open(detail: Detail, resume = false) {
     setPast(detail.draft.sourceDocumentId);
-    details.setTitle(
-      resume || !details.title.trim() ? detail.draft.workingDraft.title : details.title,
-    );
+    // Set even a suggested title, so changing the sources later can't rename the plan.
+    details.setTitle((resume && ownTitle(detail)) || details.title);
     save(detail);
   }
   const issue = sourceError(details, pastId);
-  const past = details.sources.find((s) => s.id === pastId && canUseForStructure(s));
+  const chosen = details.sources.find((s) => s.id === pastId);
+  const past = chosen && canUseForStructure(chosen) ? chosen : undefined;
   const problem = pastId
     ? details.selected.some((s) => s.id === pastId)
       ? issue
       : !past
-        ? "Choose an available past paper."
+        ? chosen
+          ? "This past paper has no readable text. Choose another file."
+          : "Choose an available past paper."
         : ""
     : issue || plan.error;
   return (
@@ -768,6 +816,7 @@ export function ExamComposer() {
                   <Extract
                     key={pastId}
                     pastId={pastId}
+                    examTitle={details.title}
                     start={start}
                     open={open}
                     problem={problem}

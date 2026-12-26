@@ -1175,6 +1175,7 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
       mode,
       documentId: source.id,
       stagedCandidateId: result.stagedCandidateId,
+      title: "SYN202 Practice",
     });
   const { draft } = ExamBlueprintDraftDetailResponseSchema.parse(await (await save()).json());
   expect(draft.extractionMode).toBe(mode);
@@ -1292,6 +1293,7 @@ it.each(["Question 2", "2.", "2)", "2"])(
       mode,
       documentId: source.id,
       stagedCandidateId,
+      title: "SYN202 Practice",
     });
     let { draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(await created.json());
     expect(eligibility).toMatchObject({ eligible: false, resolvedBlockingCount: 0 });

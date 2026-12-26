@@ -5,6 +5,7 @@ import {
   type ExamBlueprintCandidateItem,
   type StatedMarkTotal,
 } from "@paperforge/shared";
+import { countMarks, marksNoun } from "../../lib/workspace";
 import {
   normalizeId,
   type BlueprintWorkingDraft,
@@ -482,15 +483,16 @@ function buildLinearFillPlan(params: {
   const assignedText =
     stats.assignedHundredths > 0 ? formatMarkUnits(stats.assignedHundredths) : "0";
   const remainingText = formatMarkUnits(remainingHundredths);
+  const remainingMarks = countMarks(remainingHundredths);
 
   const explanation =
     kind === "calculated"
       ? stats.assignedHundredths > 0
-        ? `Calculated: ${remainingText} marks (printed total ${printedText} − ${assignedText} assigned)`
-        : `Calculated: ${remainingText} marks (matches printed total ${printedText})`
+        ? `Calculated: ${remainingMarks} (printed total ${printedText} − ${assignedText} assigned)`
+        : `Calculated: ${remainingMarks} (matches printed total ${printedText})`
       : stats.assignedHundredths > 0
-        ? `Suggested split (not printed): ${stats.missing.length} unmarked parts sharing ${remainingText} remaining marks (printed total ${printedText} − ${assignedText} assigned)`
-        : `Suggested split (not printed): ${stats.missing.length} unmarked parts sharing ${printedText} marks (printed total ${printedText})`;
+        ? `Suggested split (not printed): ${stats.missing.length} unmarked parts sharing ${remainingText} remaining ${marksNoun(remainingHundredths)} (printed total ${printedText} − ${assignedText} assigned)`
+        : `Suggested split (not printed): ${stats.missing.length} unmarked parts sharing ${remainingMarks} (printed total ${printedText})`;
 
   return {
     ownerId,
@@ -624,9 +626,9 @@ function buildChooseSectionFillPlan(params: {
   const explanation =
     kind === "calculated"
       ? singleAllocationItemAssignedHundredths > 0
-        ? `Calculated: ${allocations[0]!.formattedMarks} marks (${perItemText} per question from printed section total ${printedText} ÷ ${basisShort} − ${formatMarkUnits(singleAllocationItemAssignedHundredths)} assigned)`
-        : `Calculated: ${allocations[0]!.formattedMarks} marks (printed section total ${printedText} ÷ ${basisQualifier})`
-      : `Suggested split (not printed): ${perItemText} marks per question (printed section total ${printedText} ÷ ${basisQualifier})`;
+        ? `Calculated: ${countMarks(allocations[0]!.marksHundredths)} (${perItemText} per question from printed section total ${printedText} ÷ ${basisShort} − ${formatMarkUnits(singleAllocationItemAssignedHundredths)} assigned)`
+        : `Calculated: ${countMarks(allocations[0]!.marksHundredths)} (printed section total ${printedText} ÷ ${basisQualifier})`
+      : `Suggested split (not printed): ${countMarks(target.perItemHundredths)} per question (printed section total ${printedText} ÷ ${basisQualifier})`;
 
   return {
     ownerId: section.id,
@@ -698,8 +700,8 @@ export function evaluateSuggestedSplitEdits(
     }
 
     if (!overflowsSafeInteger && mismatched.length > 0) {
-      const perQuestionText = formatMarkUnits(plan.chooseConstraint.perQuestionHundredths);
-      chooseRuleError = `Each optional question must total ${perQuestionText} marks (${mismatched.join(", ")}).`;
+      const perQuestionMarks = countMarks(plan.chooseConstraint.perQuestionHundredths);
+      chooseRuleError = `Each optional question must total ${perQuestionMarks} (${mismatched.join(", ")}).`;
     }
   }
 
@@ -709,7 +711,7 @@ export function evaluateSuggestedSplitEdits(
   const uniqueDisplayValues = new Set(displayValues);
   const summaryPreview =
     allValid && uniqueDisplayValues.size === 1
-      ? `${displayValues[0]!} marks each across ${entries.length} parts`
+      ? `${displayValues[0]!} ${marksNoun(entries[0]!.parsedUnits)} each across ${entries.length} parts`
       : entries
           .slice(0, 6)
           .map((entry, idx) => `${entry.alloc.label}: ${displayValues[idx]!}`)
@@ -729,10 +731,10 @@ export function evaluateSuggestedSplitEdits(
     statusMessage = chooseRuleError;
     statusTone = "warn";
   } else if (!matchesTarget) {
-    statusMessage = `Split total: ${formatMarkUnits(currentSumHundredths!)} marks (target ${formatMarkUnits(targetSumHundredths)} marks)`;
+    statusMessage = `Split total: ${countMarks(currentSumHundredths!)} (target ${countMarks(targetSumHundredths)})`;
     statusTone = "warn";
   } else {
-    statusMessage = `Split total: ${formatMarkUnits(currentSumHundredths!)} of ${formatMarkUnits(targetSumHundredths)} marks`;
+    statusMessage = `Split total: ${formatMarkUnits(currentSumHundredths!)} of ${countMarks(targetSumHundredths)}`;
     statusTone = "normal";
   }
 
