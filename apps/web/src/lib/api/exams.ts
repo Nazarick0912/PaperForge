@@ -142,6 +142,7 @@ export async function listExamBlueprintDrafts(
 export interface CreateExamBlueprintDraftOptions {
   readonly mode?: ExamBlueprintExtractionMode;
   readonly stagedCandidateId?: string;
+  readonly title?: string;
 }
 
 export async function createExamBlueprintDraft(
@@ -156,6 +157,7 @@ export async function createExamBlueprintDraft(
     ...(options?.stagedCandidateId !== undefined
       ? { stagedCandidateId: options.stagedCandidateId }
       : {}),
+    ...(options?.title !== undefined ? { title: options.title } : {}),
   });
 
   return apiRequest({

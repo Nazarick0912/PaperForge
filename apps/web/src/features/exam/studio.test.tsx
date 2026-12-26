@@ -282,7 +282,7 @@ async function resumeReview(
         ]
     ).map((issue) => ({ ...issue, severity: "blocking" })),
   });
-  const workingDraft = createWorkingDraftFromCandidate(candidate);
+  const workingDraft = createWorkingDraftFromCandidate(candidate, "Geometry practice");
   if (scenario === "stale") {
     const group = workingDraft.sections[0]!.items[0]!;
     const part = group.kind === "group" && group.children[0];
@@ -339,7 +339,7 @@ async function resumeReview(
             id,
             sourceDocumentId: past,
             sourceFileName: detail.draft.sourceFileName,
-            title: candidate.title,
+            title: workingDraft.title,
             extractionMode: detail.draft.extractionMode,
             revision: 1,
             blockingFindingCount: count,
@@ -806,6 +806,7 @@ it.each(["offline", "scan with marks table", "lost extraction", "lost exam", "fa
         );
       if (path.endsWith("/blueprint-drafts") && method === "POST") {
         if (failedDraftSave && ++draftSaves === 1) return conflict();
+        draft.workingDraft.title = (input as { title: string }).title;
         return json({ draft, eligibility, confirmations: [] });
       }
       if (path.endsWith(draftId) && method === "PUT") {
@@ -1531,6 +1532,187 @@ it.each([
   expect(body(calls("/extract")[1]!)).toEqual({ documentId: past, mode: "offline" });
 });
 
+/** Extracts a plan with every mark printed. `stored` is the title an older server saved. */
+function planServer(stored?: string) {
+  const now = "2026-01-01T00:00:00.000Z";
+  const candidate = ExamBlueprintCandidateSchema.parse({
+    id: uid(),
+    title: "SYN101 Synthetic Methods Final",
+    structuralSourceReferences: [{ documentId: past }],
+    sections: [
+      {
+        id: uid(),
+        title: "Section A",
+        answeringPolicy: { mode: "all" },
+        items: [{ id: uid(), kind: "question", marksHundredths: 500 }],
+      },
+    ],
+    extractionIssues: [],
+  });
+  const totals = { offeredMarksHundredths: 500, requiredMarksHundredths: 500 };
+  const draft = {
+    id: uid(),
+    sourceDocumentId: past,
+    sourceFileName: "SYN101 paper.pdf",
+    extractionMode: "offline",
+    revision: 1,
+    originalCandidate: candidate,
+    workingDraft: createWorkingDraftFromCandidate(candidate),
+    reviewDecisions: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  let created = false;
+  let confirmed = false;
+  const meta = () => ({
+    ...totals,
+    draftId: draft.id,
+    blueprintId,
+    draftRevision: draft.revision,
+    originalCandidateId: candidate.id,
+    sourceDocumentId: past,
+    sourceFileName: draft.sourceFileName,
+    confirmedAt: now,
+  });
+  const detail = () => ({
+    draft,
+    eligibility: {
+      ...totals,
+      eligible: !confirmed,
+      structuralValid: true,
+      marksDeterminate: true,
+      mandatoryBlockingCount: 0,
+      resolvedBlockingCount: 0,
+      outdatedBlockingCount: 0,
+      warningCount: 0,
+      reviewedWarningCount: 0,
+      isCurrentRevisionConfirmed: confirmed,
+      blockers: [],
+    },
+    confirmations: confirmed
+      ? [{ ...meta(), title: draft.workingDraft.title, sectionCount: 1, leafCount: 1 }]
+      : [],
+  });
+  handle = (path, method, input) => {
+    if (path.includes("/blueprint-extraction/capabilities"))
+      return json({
+        defaultMode: "offline",
+        aiAssistEnabled: false,
+        aiAssistAvailable: false,
+        requiresExternalDisclosure: true,
+      });
+    if (path.endsWith("/extract")) return json({ mode: "offline", candidate });
+    if (path.endsWith("/blueprint-drafts") && method === "POST") {
+      created = true;
+      draft.workingDraft.title = stored ?? (input as { title?: string }).title ?? "";
+      return json(detail());
+    }
+    if (path.endsWith("/blueprint-drafts"))
+      return json({
+        drafts: created
+          ? [
+              {
+                id: draft.id,
+                sourceDocumentId: past,
+                sourceFileName: draft.sourceFileName,
+                title: draft.workingDraft.title,
+                extractionMode: "offline",
+                revision: draft.revision,
+                blockingFindingCount: 0,
+                unresolvedBlockingCount: 0,
+                warningCount: 0,
+                confirmationCount: Number(confirmed),
+                isCurrentRevisionConfirmed: confirmed,
+                isEligibleForConfirmation: !confirmed,
+                createdAt: now,
+                updatedAt: now,
+              },
+            ]
+          : [],
+      });
+    if (path.endsWith("/confirm")) {
+      confirmed = true;
+      return json({
+        ...detail(),
+        confirmation: {
+          ...meta(),
+          blueprint: {
+            id: blueprintId,
+            title: draft.workingDraft.title,
+            structuralSourceReferences: candidate.structuralSourceReferences,
+            sections: candidate.sections,
+          },
+          originalCandidate: candidate,
+          reviewDecisionsSnapshot: [],
+        },
+      });
+    }
+    if (path.endsWith("/" + draft.id)) {
+      if (method === "PUT") {
+        draft.workingDraft = SaveExamBlueprintDraftRequestSchema.parse(input).workingDraft;
+        draft.revision++;
+      }
+      return json(detail());
+    }
+    return undefined;
+  };
+  return draft;
+}
+async function extractPlan() {
+  change("Past paper for structure (optional)", past);
+  click("Extract structure");
+  await screen.findByRole("heading", { name: "Review exam plan" });
+}
+async function resumePlan(id: string) {
+  await screen.findByLabelText("Resume a saved plan");
+  change("Resume a saved plan", id);
+  await screen.findByRole("heading", { name: "Review exam plan" });
+}
+it.each([
+  ["a new plan", undefined, "New final"],
+  ["a plan saved with the past paper's title", "SYN101 Synthetic Methods Final", "Functions test"],
+])("never brings back the past paper's title on resuming %s", async (_, stored, elsewhere) => {
+  const draft = planServer(stored);
+  const composer = open("/exams/new?source=" + source);
+  await screen.findByLabelText("Remove Functions.pdf");
+  change("Title", "New final");
+  await extractPlan();
+  expect(screen.getByLabelText("Title")).toHaveValue("New final");
+  click("Back to exam setup");
+  await resumePlan(draft.id);
+  expect(screen.getByLabelText("Title")).toHaveValue("New final");
+
+  // Another visit has only what the server kept.
+  composer.unmount();
+  await compose();
+  await resumePlan(draft.id);
+  expect(screen.getByLabelText("Title")).toHaveValue(elsewhere);
+});
+it("keeps a confirmed plan's suggested title when its sources change", async () => {
+  const draft = planServer();
+  const composer = open("/exams/new?source=" + source);
+  await screen.findByLabelText("Remove Functions.pdf");
+  await extractPlan();
+  change("Section A · Q1 marks", "6");
+  click("Save plan");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Confirm plan" })).toBeEnabled());
+  click("Confirm plan");
+  const generate = await screen.findByRole("button", { name: "Generate 1 question" });
+  await waitFor(() => expect(generate).toBeEnabled());
+
+  const removeSource = () => {
+    click("Remove Functions.pdf");
+    expect(screen.queryByLabelText("Remove Functions.pdf")).toBeNull();
+    expect(screen.getByLabelText("Title")).toHaveValue("Functions test");
+    expect(screen.getByRole("button", { name: "Generate 1 question" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Save plan" })).toBeNull();
+  };
+  removeSource();
+  composer.unmount();
+  await compose();
+  await resumePlan(draft.id);
+  removeSource();
+});
 const listSources = (readiness: () => object | undefined) => (path: string) =>
   path === "/sources"
     ? json({

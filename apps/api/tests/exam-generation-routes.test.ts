@@ -311,7 +311,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
             "content-type": "application/json",
             [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
           },
-          body: JSON.stringify({ documentId: source.id, mode: "offline" }),
+          body: JSON.stringify({ documentId: source.id, mode: "offline", title: "Logic practice" }),
         });
         expect(response.status).toBe(201);
         const { draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(
@@ -388,16 +388,22 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
     try {
       const source = paper([
         "Course: SYN101 Synthetic Methods",
-        "Exam title: Practice",
+        "Exam title: SYN101 Synthetic Methods Final",
         "SULIT",
         "Section A",
         "Answer all questions.",
         "Q1 Explain (5 marks)",
       ]);
       asTestOwner(store, () => store.repositories.sources.save(source));
-      const created = await lifecycle("", "POST", { documentId: source.id, mode: "offline" });
+      const created = await lifecycle("", "POST", {
+        documentId: source.id,
+        mode: "offline",
+        title: "New final",
+      });
       expect(created.status).toBe(201);
       const { draft } = ExamBlueprintDraftDetailResponseSchema.parse(await created.json());
+      expect(draft.originalCandidate.title).toBe("SYN101 Synthetic Methods Final");
+      expect(draft.workingDraft.title).toBe("New final");
       expect(draft.originalCandidate.presentationProfile?.headerMeta).toMatchObject({
         courseCode: "SYN101",
         courseTitle: "Synthetic Methods",
@@ -406,6 +412,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       const fresh = await generate((await confirmDraftViaHttp(app, draft.id)).blueprintId);
       expect(fresh.presentationProfile?.confidentialityLabel).toBe("SULIT");
       expect(print(fresh)).toContain("SYN202");
+      expect(print(fresh)).toContain("New final");
       expect(print(fresh)).not.toMatch(/SYN101|Synthetic Methods/);
 
       // A saved exam that already carries a course in its format keeps printing it.

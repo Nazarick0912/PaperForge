@@ -16,7 +16,7 @@ const uid = () => crypto.randomUUID();
 
 function buildFixture(candidateInput: Record<string, unknown>) {
   const candidate: ExamBlueprintCandidate = ExamBlueprintCandidateSchema.parse(candidateInput);
-  const draft = createWorkingDraftFromCandidate(candidate);
+  const draft = createWorkingDraftFromCandidate(candidate, candidate.title);
   const evaluation = evaluateWorkingDraft(draft, candidate);
   return { candidate, draft, evaluation };
 }

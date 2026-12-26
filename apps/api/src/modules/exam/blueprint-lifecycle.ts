@@ -966,6 +966,7 @@ export function createExamBlueprintLifecycleService(
     async createDraftFromSource(
       documentId: string,
       options?: ServiceCallOptions,
+      title?: string,
     ): Promise<{
       readonly draft: ExamBlueprintDraftRecord;
       readonly eligibility: ExamBlueprintConfirmationEligibility;
@@ -982,7 +983,7 @@ export function createExamBlueprintLifecycleService(
         throw new Error("Blueprint extraction returned an unexpected source reference.");
       }
 
-      const initialWorkingDraft = createWorkingDraftFromCandidate(candidate);
+      const initialWorkingDraft = createWorkingDraftFromCandidate(candidate, title);
       const persisted = dependencies.lifecycle.createDraft({
         id: candidate.id,
         sourceDocumentId: rootReference.documentId,
@@ -1000,6 +1001,7 @@ export function createExamBlueprintLifecycleService(
       readonly documentId: string;
       readonly extractionMode: ExamBlueprintExtractionMode;
       readonly candidate: ExamBlueprintCandidate;
+      readonly title?: string;
     }): PersistedExamBlueprintDraft {
       const normalizedDocId = input.documentId.toLowerCase();
       const [rootReference] = input.candidate.structuralSourceReferences;
@@ -1012,7 +1014,7 @@ export function createExamBlueprintLifecycleService(
           "Verified blueprint candidate does not match the selected source document.",
         );
       }
-      const initialWorkingDraft = createWorkingDraftFromCandidate(input.candidate);
+      const initialWorkingDraft = createWorkingDraftFromCandidate(input.candidate, input.title);
       return dependencies.lifecycle.createDraft({
         id: input.candidate.id,
         sourceDocumentId: rootReference.documentId,
@@ -1036,6 +1038,7 @@ export function createExamBlueprintLifecycleService(
       readonly documentId: string;
       readonly extractionMode: ExamBlueprintExtractionMode;
       readonly candidate: ExamBlueprintCandidate;
+      readonly title?: string;
     }): {
       readonly draft: ExamBlueprintDraftRecord;
       readonly eligibility: ExamBlueprintConfirmationEligibility;

@@ -603,10 +603,12 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           documentId: e9Doc.id,
           mode: "live-gemini",
           stagedCandidateId: extracted.stagedCandidateId,
+          title: "SYN202 Practice",
         }),
       });
       expect(saveDraftRes.status).toBe(201);
       const draftDetail = ExamBlueprintDraftDetailResponseSchema.parse(await saveDraftRes.json());
+      expect(draftDetail.draft.workingDraft.title).toBe("SYN202 Practice");
       expect(draftDetail.draft.extractionMode).toBe("live-gemini");
       expect(draftDetail.eligibility.eligible).toBe(true);
       expect(loopback.captured).toHaveLength(1); // saving staged draft NEVER re-calls Gemini

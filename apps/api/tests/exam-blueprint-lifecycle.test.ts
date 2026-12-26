@@ -213,7 +213,7 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
             },
           ],
         });
-        const workingDraft = createWorkingDraftFromCandidate(candidate);
+        const workingDraft = createWorkingDraftFromCandidate(candidate, candidate.title);
         const group = workingDraft.sections[0]!.items[0]!;
         if (group.kind !== "group") throw new Error("Expected group");
         const [a, b] = group.children;
@@ -380,7 +380,7 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
         ],
       });
       const [issue] = candidate.extractionIssues;
-      const opened = createWorkingDraftFromCandidate(candidate);
+      const opened = createWorkingDraftFromCandidate(candidate, candidate.title);
       const findingKey = computeExamBlueprintFindingKey(issue!, 0);
       const decision = (contextFingerprint: string, note = "Checked every page.") => ({
         findingKey,
@@ -514,7 +514,7 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
           { code: "TOTAL_MISMATCH", targetId: id, message: "The stated total disagrees." },
         ].map((issue) => ({ ...issue, severity: "blocking" })),
       });
-      const workingDraft = createWorkingDraftFromCandidate(candidate);
+      const workingDraft = createWorkingDraftFromCandidate(candidate, candidate.title);
       const question = workingDraft.sections[0]?.items[0];
       if (question?.kind !== "question") throw new Error("Expected a question");
       question.rawMarks = "5";
@@ -656,6 +656,9 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
       expect(created.draft.originalCandidate.id).toBe(created.draft.id);
       expect(created.draft.workingDraft.id).toBe(created.draft.id);
       expect(created.confirmations).toHaveLength(0);
+      // Without a title in the request, the plan waits for the educator to enter one.
+      expect(created.draft.workingDraft.title).toBe("");
+      expect(created.eligibility.blockers.map(({ code }) => code)).toContain("MISSING_TITLE");
 
       // Listed drafts return the created draft summary
       const listRes = await ctx.app.request("/api/v1/exams/blueprint-drafts", {

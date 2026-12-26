@@ -119,6 +119,20 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
     expect(onlyCourse.presentationProfile).not.toHaveProperty("headerMeta");
   });
 
+  it("titles the working draft for the new exam, never from the past paper", () => {
+    const candidate = { ...makeCandidate(), title: "SYN101 Synthetic Methods Final" };
+    const untitled = createWorkingDraftFromCandidate(candidate);
+    expect(ExamBlueprintWorkingDraftSchema.parse(untitled).title).toBe("");
+    expect(createWorkingDraftFromCandidate(candidate, "New final").title).toBe("New final");
+    expect(candidate.title).toBe("SYN101 Synthetic Methods Final");
+
+    const request = (title?: string) =>
+      CreateExamBlueprintDraftRequestSchema.safeParse({ documentId: DOC_ID, title }).success;
+    expect(request()).toBe(true);
+    expect(request("S".repeat(EXAM_BLUEPRINT_DRAFT_LIMITS.maxTextLength))).toBe(true);
+    expect(request("S".repeat(EXAM_BLUEPRINT_DRAFT_LIMITS.maxTextLength + 1))).toBe(false);
+  });
+
   it("allows incomplete/invalid raw mark and policy inputs while enforcing strict bounds and UUID uniqueness", () => {
     const candidate = makeCandidate();
     const draft = createWorkingDraftFromCandidate(candidate);

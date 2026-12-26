@@ -18,7 +18,8 @@ After candidate validation, all extractors infer the optional [presentation prof
 This includes tables omitted from structural evidence without changing provider input or extraction findings.
 Auxiliary paragraphs stay outside structural evidence and model requests. Without formatting cues the candidate omits the profile.
 Educators can review the inferred settings in the working draft before confirmation.
-The candidate records the past paper's course code, course title and running code, but `createWorkingDraftFromCandidate` leaves them out of the working draft. A new exam prints its own title and course unless the educator enters other header details during review. The rest of the profile carries over.
+The candidate records the past paper's exam title, course code, course title and running code, but `createWorkingDraftFromCandidate` leaves them out of the working draft. A new exam prints its own title and course unless the educator enters other header details during review. The rest of the profile carries over.
+Draft creation accepts an optional `title` for the new exam. Without one the working draft's title is blank, and the plan can't be confirmed until the educator saves a title.
 
 Generation copies the confirmed blueprint or transient plan's profile onto the assessment. Model output cannot override it, and question replacements preserve it.
 

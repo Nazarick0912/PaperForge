@@ -429,11 +429,13 @@ function PastSelection({
 }
 function Extract({
   pastId,
+  examTitle,
   start,
   open,
   problem,
 }: {
   pastId: string;
+  examTitle: string;
   start: Start;
   open: (detail: Detail) => void;
   problem: string;
@@ -483,6 +485,8 @@ function Extract({
     const detail = await createExamBlueprintDraft(pastId, signal, {
       mode: result.mode,
       stagedCandidateId: result.stagedCandidateId,
+      // The review reports a title that can't be saved.
+      title: titleProblem(examTitle) ? undefined : examTitle,
     });
     return () => {
       request.current = "";
@@ -579,6 +583,18 @@ function titleProblem(title: string) {
   if (!title.trim()) return "Enter a title.";
   if (title.length > 2000) return "Shorten the title to 2,000 characters or fewer.";
   return "";
+}
+/**
+ * The title the educator gave a saved plan. Older plans started with the past paper's title, so an
+ * untouched one counts as having none.
+ */
+function ownTitle({ draft, eligibility }: Detail) {
+  const { title } = draft.workingDraft;
+  const inherited =
+    draft.revision === 1 &&
+    !eligibility.isCurrentRevisionConfirmed &&
+    title === draft.originalCandidate.title;
+  return inherited ? "" : title.trim() && title;
 }
 function sourceError(details: DetailsState, pastId: string) {
   if (details.selected.some((s) => s.id === pastId))
@@ -750,8 +766,8 @@ export function ExamComposer() {
   };
   function open(detail: Detail, resume = false) {
     setPast(detail.draft.sourceDocumentId);
-    // A new plan keeps the new exam's title. The past paper's title belongs to the old exam.
-    if (resume) details.setTitle(detail.draft.workingDraft.title);
+    // Set even a suggested title, so changing the sources later can't rename the plan.
+    details.setTitle((resume && ownTitle(detail)) || details.title);
     save(detail);
   }
   const issue = sourceError(details, pastId);
@@ -800,6 +816,7 @@ export function ExamComposer() {
                   <Extract
                     key={pastId}
                     pastId={pastId}
+                    examTitle={details.title}
                     start={start}
                     open={open}
                     problem={problem}

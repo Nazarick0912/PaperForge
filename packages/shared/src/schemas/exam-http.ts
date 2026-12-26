@@ -600,14 +600,16 @@ function withoutPastPaperCourse(
 /**
  * Pure conversion from a server-owned `ExamBlueprintCandidate` to an initial durable
  * `ExamBlueprintWorkingDraft`, preserving every section, group, and leaf UUID v4 verbatim.
- * The candidate keeps the past paper's course details as a record of what was read.
+ * The candidate keeps the past paper's title and course details as a record of what was read. The
+ * draft's title is the new exam's own, and stays blank until the educator has one.
  */
 export function createWorkingDraftFromCandidate(
   candidate: ExamBlueprintCandidate,
+  title = "",
 ): ExamBlueprintWorkingDraft {
   return {
     id: candidate.id,
-    title: candidate.title ?? "",
+    title,
     ...(candidate.presentationProfile !== undefined
       ? { presentationProfile: withoutPastPaperCourse(candidate.presentationProfile) }
       : {}),
@@ -979,6 +981,8 @@ export const CreateExamBlueprintDraftRequestSchema = z.strictObject({
   documentId: UuidV4Schema,
   mode: ExamBlueprintExtractionModeSchema.optional(),
   stagedCandidateId: UuidV4Schema.optional(),
+  /** The new exam's title. Without one the draft starts blank, never with the past paper's title. */
+  title: BoundedDraftTextSchema.optional(),
 });
 export type CreateExamBlueprintDraftRequest = z.infer<typeof CreateExamBlueprintDraftRequestSchema>;
 
