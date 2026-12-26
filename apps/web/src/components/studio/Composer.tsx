@@ -55,6 +55,8 @@ export function useSourceDetails(kind: Doc["kind"], acceptUploads = true) {
     setIds,
     choosing,
     setChoosing,
+    /** The title once it is set. Until then `title` follows the sources. */
+    name,
     title: name ?? suggestTitle(kind, selected, workspace.docs, workspace.courses),
     courseCode: course ?? selected[0]?.courseCode ?? "",
     setTitle: (value: string) => setTitle(value),

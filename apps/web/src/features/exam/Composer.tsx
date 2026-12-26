@@ -760,15 +760,23 @@ export function ExamComposer() {
   const { state } = useLocation();
   const library = useLibrary("sources");
   const [task, start, trigger] = useGenerationTask<Task>();
+  // The title that came with the last plan. Any other title is the educator's own, and resuming a
+  // plan keeps it.
+  const [planTitle, setPlanTitle] = useEntryState("planTitle", "");
   const save = (detail: Detail, notes?: CarriedNotes) => {
     setSaved(JSON.stringify(detail));
+    setPlanTitle(detail.draft.workingDraft.title);
     if (notes) setCarried(notes.decisions.length ? JSON.stringify(notes) : "");
   };
   function open(detail: Detail, resume = false) {
+    const custom = !!details.name?.trim() && details.name !== planTitle;
+    const title = (resume && !custom && ownTitle(detail)) || details.title;
     setPast(detail.draft.sourceDocumentId);
     // Set even a suggested title, so changing the sources later can't rename the plan.
-    details.setTitle((resume && ownTitle(detail)) || details.title);
+    details.setTitle(title);
     save(detail);
+    // A suggested title can differ from the one an older plan was saved with.
+    if (!custom) setPlanTitle(title);
   }
   const issue = sourceError(details, pastId);
   const chosen = details.sources.find((s) => s.id === pastId);
