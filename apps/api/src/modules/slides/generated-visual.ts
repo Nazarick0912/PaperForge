@@ -119,6 +119,30 @@ export const visualRules = [
 
 /** Why a drafted visual was turned down. */
 export type VisualProblem = "missing" | "excerpt" | "numbers" | "relationships" | "size";
+/** Why one draft did not reach the slide. It holds codes only, never text from the source. */
+export interface VisualRejection {
+  attempt: number;
+  kind: SlideVisual["kind"] | "text";
+  /** The last three only arise when a lecturer refines a slide. */
+  problem: VisualProblem | "unchanged" | "text" | "cycle";
+}
+
+/** What became of a planned or requested visual that failed a check. Codes and positions only. */
+export interface VisualOutcome {
+  /** The position in a generated batch. Refining changes one slide at a time. */
+  slide?: number;
+  planned: SlideVisual["kind"] | "text";
+  used?: SlideVisual["kind"] | "text";
+  rejections: VisualRejection[];
+}
+
+/** One line for the server log. The studio never sees these codes. */
+export function logVisualOutcome({ slide, planned, used, rejections }: VisualOutcome) {
+  const reasons = rejections.map((r) => `${r.attempt}:${r.kind}:${r.problem}`).join(",");
+  console.info(
+    `[slides] ${slide ? `visual slide=${slide}` : "refine"} planned=${planned} used=${used ?? "none"} rejected=${reasons}`,
+  );
+}
 export type VisualSlide = Extract<Slide, { visual?: SlideVisual }>;
 type Inspected =
   | { visual: SlideVisual; problem?: undefined }
@@ -364,15 +388,23 @@ function parentsFirst({ labels = [], links = [] }: NonNullable<DraftVisual>, cit
 /**
  * Finds the best visual the drafts can support without asking the model again. Every draft is
  * tried as written first. Then the same facts are tried in a plainer form. A draft that failed a
- * source check is never reshaped, because its facts are what is in doubt.
+ * source check is never reshaped, because its facts are what is in doubt. `onReject` learns why each
+ * draft was turned down, even if a plainer form of it is used.
  */
 export function settleVisual(
   drafts: DraftVisual[],
   slide: VisualSlide,
   plan: Exclude<SlideVisualSuggestion, SlideFigure>,
-  ...rest: [Passages, SlideThemeId, undefined, VisualSources | undefined, string | undefined]
+  ...context: [
+    cited: Passages,
+    theme: SlideThemeId,
+    figure: undefined,
+    sources: VisualSources | undefined,
+    summary: string | undefined,
+    onReject?: (rejection: VisualRejection) => void,
+  ]
 ): SlideVisual | undefined {
-  const [cited, theme, , sources, summary] = rest;
+  const [cited, theme, , sources, summary, onReject] = context;
   /** Ties every value to its row and column. The shape of the chart does not matter here. */
   function pairs(chart: SlideChart, separateUnits = false): ChartCheck {
     const { categories, series } = chart;
@@ -391,22 +423,45 @@ export function settleVisual(
     return checkChart(chart, cited, evidence, approvedText(slide, plan, summary), separateUnits);
   }
   /** A table in place of a chart must not pass with values that the chart check would refuse. */
-  function tablePairs(table: SlideTable) {
+  function tablePairs(table: SlideTable): VisualProblem | undefined {
     const chart = tableChart(table);
-    return !!chart && (!chart.series.length || !pairs(chart, true).problem);
+    if (!chart) return "relationships";
+    return chart.series.length ? pairs(chart, true).problem : undefined;
   }
-  for (const draft of drafts) {
-    if (!draft) continue;
-    const kind = draftKind(draft) ?? plan.kind;
-    if (kind !== plan.kind && !alternativeKinds(plan.kind).includes(kind)) continue;
-    const inspect = (draft: DraftVisual, kind: SlideVisual["kind"]) =>
-      inspectVisual(slide, { ...plan, kind } as typeof plan, draft, ...rest);
-    const first = inspect(draft, kind);
-    if (first.visual) {
-      if (first.visual.kind !== "table" || plan.kind !== "chart" || tablePairs(first.visual))
-        return first.visual;
+  for (const [i, draft] of drafts.entries()) {
+    const reject = (problem: VisualProblem, kind: SlideVisual["kind"] = plan.kind) =>
+      onReject?.({ attempt: i + 1, kind, problem });
+    if (!draft) {
+      reject("missing");
       continue;
     }
+    const kind = draftKind(draft) ?? plan.kind;
+    if (kind !== plan.kind && !alternativeKinds(plan.kind).includes(kind)) {
+      reject("missing", kind);
+      continue;
+    }
+    const inspect = (draft: DraftVisual, kind: SlideVisual["kind"]) =>
+      inspectVisual(
+        slide,
+        { ...plan, kind } as typeof plan,
+        draft,
+        cited,
+        theme,
+        undefined,
+        sources,
+        summary,
+      );
+    const first = inspect(draft, kind);
+    if (first.visual) {
+      const problem =
+        first.visual.kind === "table" && plan.kind === "chart"
+          ? tablePairs(first.visual)
+          : undefined;
+      if (!problem) return first.visual;
+      reject(problem, kind);
+      continue;
+    }
+    reject(first.problem, kind);
     if (first.problem === "size") {
       const plainer = [first.asTable, ...(first.tooLarge ? plainerForms(first.tooLarge) : [])];
       const visual = plainer.find((form) => form && fitsSlide({ ...slide, visual: form }, theme));

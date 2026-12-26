@@ -1,5 +1,14 @@
 import type { SlideChart } from "@paperforge/shared";
+import { readMatrix, readTextMatrix, type Matrix } from "./chart-axes.js";
 import type { Passages } from "./compatible-request.js";
+import {
+  plainMath,
+  probabilitiesFor,
+  protectBars,
+  readEvent,
+  readProbabilities,
+  sameEvent,
+} from "./probability.js";
 import type { Evidence } from "./slide-evidence.js";
 import { isApproximateItem } from "./slide-precision.js";
 import { aside, knownUnit, normalize, words } from "./source-text.js";
@@ -13,6 +22,10 @@ type Reading = {
   /** The word straight after the value, which may be a spelled-out unit. */
   next?: string;
   approximate: boolean;
+  /** A limit such as "<2" or "6 or more", which states no exact value. */
+  bound?: boolean;
+  /** A probability without a percent sign, so no unit can be written beside it. */
+  pure?: boolean;
 };
 type Series = SlideChart["series"][number];
 
@@ -23,6 +36,11 @@ const numberPattern = new RegExp(
 );
 const hedge =
   /\b(?:about|around|approximately|approx\.?|roughly|nearly|almost|estimated(?: at)?)\s*$/iu;
+
+const limitBefore =
+  /(?:(?<![-=–—])[<>]=?|[≤≥≦≧±]|\\[lg]eq?|\b(?:(?:less|more|fewer|greater|higher|lower|larger|smaller) than|at (?:least|most)|up to|over|under|above|below|(?:minimum|maximum) of))\s*[≈~∼]?\s*$/iu;
+const limitAfter =
+  /^\s*(?:\+(?!\s*[\p{L}\d(])|(?:or|and) (?:more|less|fewer|above|below|over|under|higher|lower)\b|[<>≤≥≦≧±])/iu;
 
 function toNumber(text: string) {
   return Number(text.replaceAll(",", "").replace("−", "-").replace(/^\+/u, ""));
@@ -87,6 +105,10 @@ export function readings(text: string, approximate = false, inherited?: string) 
       unit: own ?? inherited,
       next: unit,
       approximate: approximate || !!mark || hedge.test(text.slice(0, match.index)),
+      bound:
+        limitBefore.test(text.slice(0, match.index)) ||
+        limitAfter.test(text.slice(match.index + match[0].length)) ||
+        (!!unit && limitAfter.test(" " + text.slice(match.index + match[0].length - unit.length))),
     };
   });
 }
@@ -100,6 +122,15 @@ function sameLabel(a: string, b: string) {
     return only ? { ...reading, unit: unitOf(text) ?? reading.unit } : undefined;
   });
   return !!x && !!y && x.value === y.value && (!x.unit || !y.unit || x.unit === y.unit);
+}
+
+/** Whether a row or heading names this category. P(beta | alpha) names its outcome beta. */
+function namesCategory(cell: string, category: string) {
+  if (sameLabel(cell, category)) return true;
+  const [own, wanted] = [readEvent(cell), readEvent(category)];
+  if (!own.wrapped || !sameEvent(own.outcome, wanted.outcome)) return false;
+  if (!wanted.given) return !wanted.wrapped || !own.given;
+  return !!own.given && sameEvent(own.given, wanted.given);
 }
 
 /** A table from the source, or lines of text laid out as one. */
@@ -135,9 +166,10 @@ export function sourceGrids(evidence: Item[]): Grid[] {
   });
 }
 
-/** Reads runs of lines whose cells are separated by bars, tabs or wide gaps. */
-export function textGrids(text: string, approximate = false): Grid[] {
-  const split = (line: string) => {
+/** Runs of lines whose cells are separated by bars, tabs or wide gaps, with the line above each. */
+function cellRuns(text: string) {
+  const split = (source: string) => {
+    const line = protectBars(source);
     const cells = line.includes("|")
       ? line
           .trim()
@@ -146,7 +178,7 @@ export function textGrids(text: string, approximate = false): Grid[] {
       : line.trim().split(/\t| {2,}/u);
     return cells.map((cell) => cell.trim());
   };
-  const grids: Grid[] = [];
+  const runs: { rows: string[][]; caption: string }[] = [];
   const lines = text.split("\n");
   let run: string[][] = [];
   lines.concat("").forEach((line, i) => {
@@ -155,16 +187,27 @@ export function textGrids(text: string, approximate = false): Grid[] {
       if (!cells.every((cell) => /^:?-+:?$/u.test(cell))) run.push(cells);
       return;
     }
-    if (run.length > 1)
-      grids.push({
-        header: run[0]!,
-        rows: run.slice(1),
-        caption: lines[i - run.length - 1] ?? "",
-        approximate,
-      });
+    if (run.length > 1) runs.push({ rows: run, caption: lines[i - run.length - 1] ?? "" });
     run = cells.length > 1 ? [cells] : [];
   });
-  return grids;
+  return runs;
+}
+
+export function textGrids(text: string, approximate = false): Grid[] {
+  return cellRuns(text).map(({ rows, caption }) => ({
+    header: rows[0]!,
+    rows: rows.slice(1),
+    caption,
+    approximate,
+  }));
+}
+
+/** Whether the first line of a text table names its columns. "<1 mg" above "3 mg" is a value too. */
+function hasHeading({ header, rows }: Grid) {
+  return !header.slice(1).some((text, i) => {
+    const [limit] = readings(text);
+    return !!limit?.bound && rows.some((row) => readings(row[i + 1]!)[0]?.unit === limit.unit);
+  });
 }
 
 /** The columns that name every one of these labels. A value that equals a label names nothing. */
@@ -181,7 +224,7 @@ function labelColumns(
 function gridReadings(grid: Grid, { categories, series }: SlideChart): Reading[][][] {
   const isSeries = (text: string, name: string) =>
     !!text && (normalize(text) === normalize(name) || withoutUnit(text) === withoutUnit(name));
-  const categoryColumns = labelColumns(grid, categories, sameLabel);
+  const categoryColumns = labelColumns(grid, categories, namesCategory);
   const seriesColumns = labelColumns(
     grid,
     series.map(({ name }) => name),
@@ -199,9 +242,9 @@ function gridReadings(grid: Grid, { categories, series }: SlideChart): Reading[]
         grid.header.flatMap((heading, column) => {
           const down =
             isSeries(heading, name) &&
-            categoryColumns.some((c) => c !== column && sameLabel(row[c]!, category));
+            categoryColumns.some((c) => c !== column && namesCategory(row[c]!, category));
           if (down) return reading(row, column);
-          const named = sameLabel(heading, category)
+          const named = namesCategory(heading, category)
             ? seriesColumns.find((c) => c !== column && isSeries(row[c]!, name))
             : undefined;
           return named === undefined ? [] : reading(row, column, row[named]);
@@ -209,6 +252,99 @@ function gridReadings(grid: Grid, { categories, series }: SlideChart): Reading[]
       ),
     ),
   );
+}
+
+/** Words that say what a matrix measures and not which row is meant. */
+const measureWord =
+  /^(?:the|a|an|each|every|edit(?:s|ing)?|distances?|costs?|operations?|changes?|steps?|words?|prefix(?:es)?|rows?|columns?|letters?)$/u;
+
+type SourceMatrix = Matrix & { caption: string; approximate: boolean };
+
+/**
+ * Reads a matrix by both of its axes. A series has to name one row or column, either by its label
+ * or by the part of a word that the axis spells out up to there.
+ */
+function matrixReadings(matrix: SourceMatrix, chart: SlideChart): Reading[][][] {
+  const { columns, columnPrefixes, rows, rowPrefixes, caption, approximate } = matrix;
+  const rowLabels = rows.map(({ label }) => label);
+  function places(labels: string[], spelled: (string | undefined)[], label: string) {
+    return labels.flatMap((own, i) =>
+      (own && namesCategory(own, label)) ||
+      (spelled[i] && normalize(spelled[i]) === normalize(label))
+        ? [i]
+        : [],
+    );
+  }
+  /** Where a series such as "Distance from plan" lies on an axis that spells plan. */
+  function seriesPlaces(
+    series: Series,
+    labels: string[],
+    spelled: (string | undefined)[],
+    other: (string | undefined)[],
+  ) {
+    const direct = labels.flatMap((own, i) =>
+      own &&
+      (normalize(own) === normalize(series.name) || withoutUnit(own) === withoutUnit(series.name))
+        ? [i]
+        : [],
+    );
+    if (direct.length) return direct;
+    const whole = spelled.flatMap((word, i) =>
+      word && normalize(word) === normalize(series.name) ? [i] : [],
+    );
+    if (whole.length) return whole;
+    const words = spelled.map((word) => (word && word.length > 1 ? word : undefined));
+    // Only the series itself can say what it plots. A title may name another row.
+    const text = series.name;
+    const onAxis = new Set(
+      [...spelled, ...other].flatMap((word) => (word ? [normalize(word)] : [])),
+    );
+    const strangers = [
+      ...text.matchAll(/\b(?:from|to|of|for|between|and|with|against)\s+([\p{L}\p{M}]+)/giu),
+    ]
+      .map(([, word]) => normalize(word!))
+      .filter((word) => !onAxis.has(word) && !measureWord.test(word));
+    if (strangers.length) return [];
+    const named = [
+      ...new Set(
+        mentions(
+          text,
+          words.flatMap((word) => word ?? []),
+        ).map(({ start, end }) => normalize(text.slice(start, end))),
+      ),
+    ];
+    // "From plan to plant" names one word on each axis, although plan also begins plant.
+    const across = other.reduce((a, b) => ((b?.length ?? 0) > (a?.length ?? 0) ? b : a), undefined);
+    const left =
+      named.length > 1 ? named.filter((word) => !across || word !== normalize(across)) : named;
+    if (left.length !== 1) return [];
+    return words.flatMap((word, i) => (word && normalize(word) === left[0] ? [i] : []));
+  }
+  const at = (row: number, column: number) => {
+    // The letters of a word are not units, although "m" could be one.
+    const headings = [
+      columnPrefixes[column] ? undefined : columns[column],
+      rowPrefixes[row] ? undefined : rowLabels[row],
+    ];
+    const unit = [...headings, caption].map(unitOf).find(Boolean);
+    const all = readings(rows[row]!.cells[column] ?? "", approximate, unit);
+    return all.length === 1 ? all : [];
+  };
+  return chart.series.map((series) => {
+    const across = seriesPlaces(series, rowLabels, rowPrefixes, columnPrefixes);
+    const down = seriesPlaces(series, columns, columnPrefixes, rowPrefixes);
+    const along = chart.categories.map((category) => {
+      const columnsAt = places(columns, columnPrefixes, category);
+      return across.flatMap((r) => columnsAt.flatMap((c) => at(r, c)));
+    });
+    const downwards = chart.categories.map((category) => {
+      const rowsAt = places(rowLabels, rowPrefixes, category);
+      return down.flatMap((c) => rowsAt.flatMap((r) => at(r, c)));
+    });
+    // One axis has to hold every category. If both do, their values must agree.
+    const complete = [along, downwards].filter((points) => points.every((all) => all.length));
+    return chart.categories.map((_, i) => complete.flatMap((points) => points[i]!));
+  });
 }
 
 function chartReadings(data: Item["data"], series: Series, category: string, only: boolean) {
@@ -407,7 +543,20 @@ function proseReadings(chart: SlideChart, texts: { text: string; approximate: bo
     categories,
   );
 
-  for (const { text, approximate } of texts) {
+  for (const { text: source, approximate } of texts) {
+    // A formula says which label owns its value. Word order would give it to the nearest one.
+    const { stated, rest: text } = readProbabilities(source);
+    series.forEach(({ name }, s) => {
+      if (refused.has(s)) return;
+      categories.forEach((category, c) => {
+        for (const { value } of probabilitiesFor(stated, category, name, {
+          axis: chart.yLabel,
+          captions: [chart.title, chart.xLabel],
+        }))
+          for (const reading of readings(value, approximate))
+            found[s]![c]!.push({ ...reading, named: true, pure: !reading.unit });
+      });
+    });
     // The line above a list or the heading of a section says what the values below it are.
     let context = "";
     let heading = undefined as { name: string; unit?: string }[] | undefined;
@@ -514,6 +663,14 @@ function proseReadings(chart: SlideChart, texts: { text: string; approximate: bo
   );
 }
 
+/** An equation as lines of text. Both spellings count, so two that disagree support nothing. */
+function equationText(equation: Item["data"]["equation"]) {
+  const lines = [equation?.displayText, equation?.latex?.source].flatMap((text) =>
+    text ? [plainMath(text).trim()] : [],
+  );
+  return [...new Set(lines)].join("\n");
+}
+
 function sameUnit(a: string, b: string) {
   return a === b || (!!unitName(a) && unitName(a) === unitName(b));
 }
@@ -525,6 +682,19 @@ function chartUnit(chart: SlideChart, series: Series) {
 /** "Dose 5 mg" names a series by its size, which is not what the axis measures. */
 function measuredUnit({ name }: Series) {
   return /\d\s*\S+$/u.test(name) ? undefined : unitOf(name);
+}
+
+/** Whether the labels write a unit beside a probability, which has none. */
+function wrongForProbability(chart: SlideChart, series: Series, reading: Reading) {
+  if (!reading.pure && (reading.unit || !/\bprobabilit/iu.test(series.name))) return false;
+  const labels = [series.name, chart.yLabel ?? ""];
+  return (
+    [...labels, chart.title ?? ""].some((text) => unitName(unitOf(text))) ||
+    // "Probability (doses)" is no better. "P(word)" and "(given alpha)" are no units.
+    labels.some((text) =>
+      /\s[([](?!(?:log|given|after|condition\p{L}*)\b)\p{L}[^)\]]*[)\]]\s*$/iu.test(text),
+    )
+  );
 }
 
 export type ChartCheck =
@@ -578,7 +748,28 @@ export function checkChart(
       : [],
   );
   const text = [...cited.map((p) => p.text), ...observed].join("\n");
-  const known = new Set(words(text));
+  const matrices: SourceMatrix[] = items.flatMap(({ data }) => {
+    const approximate = isApproximateItem(data);
+    const matrix = data.table && readMatrix(data.table);
+    return [
+      ...(matrix ? [{ ...matrix, caption: data.table!.caption ?? "", approximate }] : []),
+      ...cellRuns(data.text ?? "").flatMap(({ rows, caption }) => {
+        const own = readTextMatrix(rows);
+        return own ? [{ ...own, caption, approximate }] : [];
+      }),
+    ];
+  });
+  const formulas = readProbabilities(text).stated;
+  const known = new Set([
+    ...words(text),
+    ...words(plainMath(text)),
+    ...matrices.flatMap((m) =>
+      [...m.columnPrefixes, ...m.rowPrefixes].flatMap((w) => words(w ?? "")),
+    ),
+    // P( ) is how the source writes the word.
+    ...(formulas.length ? ["probability", "probabilities"] : []),
+    ...(formulas.some(({ given }) => given) ? ["conditional", "given"] : []),
+  ]);
   const missing = (value: string, vocabulary: Set<string>) =>
     words(value).some((word) => !vocabulary.has(word));
   if ([...chart.categories, ...chart.series.map(({ name }) => name)].some((v) => missing(v, known)))
@@ -601,8 +792,9 @@ export function checkChart(
       return series.values.map((value, c) => {
         const candidates = all[s]![c]!;
         // Two different values for one point mean the source is talking about two things.
-        if (!candidates.length || candidates.some((r) => r.value !== value)) return;
+        if (!candidates.length || candidates.some((r) => r.value !== value || r.bound)) return;
         const fitting = candidates.filter((r) => {
+          if (wrongForProbability(chart, series, r)) return false;
           if (!r.unit) return !unit || known.has(unit.toLowerCase()) || text.includes(unit);
           if (unit && unitName(unit) && unitName(r.unit)) return sameUnit(r.unit, unit);
           return !isUnit(r.unit);
@@ -635,19 +827,24 @@ export function checkChart(
   // A heading and its list can be separate segments, so read neighbours together.
   const prose: { text: string; approximate: boolean }[] = [];
   for (const { data } of items) {
-    if (!data.text) continue;
+    const text = data.text ?? equationText(data.equation);
+    if (!text) continue;
     const approximate = isApproximateItem(data);
     const last = prose.at(-1);
-    if (last?.approximate === approximate) last.text += "\n" + data.text;
-    else prose.push({ text: data.text, approximate });
+    if (last?.approximate === approximate) last.text += "\n" + text;
+    else prose.push({ text, approximate });
   }
   const grids = [
     ...sourceGrids(items),
-    ...prose.flatMap((item) => textGrids(item.text, item.approximate)),
+    ...prose.flatMap((item) => textGrids(item.text, item.approximate)).filter(hasHeading),
   ];
   // One table, one chart or the running text has to support the whole chart.
   for (const grid of grids) {
     const result = complete(gridReadings(grid, chart));
+    if (result) return result;
+  }
+  for (const matrix of matrices) {
+    const result = complete(matrixReadings(matrix, chart));
     if (result) return result;
   }
   for (const { data } of items) {
