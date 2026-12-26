@@ -206,6 +206,52 @@ it("swaps and restyles visuals without touching the slide text", async () => {
   expect(await from(diagram, {}, "change this to a cycle")).toEqual(cycle);
 });
 
+it("keeps, fills or replaces the empty body of a slide its visual leads", async () => {
+  const led = (visual?: SlideVisual) => ({ ...slideWith(visual), body: { blocks: [] } });
+  const row = {
+    id: 1,
+    section: "Colours",
+    title: "Colour points",
+    layout: "titleAndContent",
+    refs: [1],
+  };
+  const { send } = setup(
+    { slides: [{ ...row, points: [] }] },
+    { slides: [{ ...row, points: ["Blue has 14 points"] }] },
+    { points: ["Red has 12 points"] },
+  );
+  const first = async (response: Response) => {
+    expect(response.status).toBe(200);
+    return ((await response.json()) as ContentSlide[])[0]!;
+  };
+  expect(await first(await send(led(table), undefined, "Shorten the title"))).toMatchObject({
+    title: "Colour points",
+    body: { blocks: [] },
+    visual: table,
+  });
+  expect(await first(await send(led(table), undefined, "Add one point"))).toMatchObject({
+    body: bulletsOf(["Blue has 14 points"]),
+    visual: table,
+  });
+  const text = await first(
+    await send(led(table), { selection: "visual", action: "to-text" }, "Bullet points"),
+  );
+  expect(text).not.toHaveProperty("visual");
+  expect(text.body).toEqual(bulletsOf(["Red has 12 points"]));
+});
+
+it("refuses to empty the body of a slide without a visual", async () => {
+  const row = { id: 1, section: "Colours", title: "Colours", layout: "titleAndContent", refs: [1] };
+  const { send, transport } = setup();
+  transport.mockResolvedValue(JSON.stringify({ slides: [{ ...row, points: [] }] }));
+  expect((await send(slideWith(), undefined, "Shorten it")).status).toBe(502);
+  // A slide that is already empty never reaches the provider.
+  transport.mockClear();
+  const bare = { ...slideWith(), body: { blocks: [] } };
+  expect((await send(bare, undefined, "Shorten it")).status).toBe(400);
+  expect(transport).not.toHaveBeenCalled();
+});
+
 it("adds the points of a removed visual below the existing text", async () => {
   const { send } = setup({ points: ["Red has 12 points", "Blue leads with 14 points"] });
   const slide = slideWith(table);

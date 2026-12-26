@@ -18,9 +18,17 @@ export const SHORT_LENGTH_PRESETS = [
   { slides: 12, label: "Short lecture" },
 ] as const;
 
+export type DeckLengthMode = "automatic" | "atMost" | "exact";
+
+const choices = [
+  { mode: "automatic", title: "Automatic", caption: "Follows your material" },
+  { mode: "atMost", title: "At most", caption: "Sets an upper limit" },
+  { mode: "exact", title: "Exact", caption: "Sets the slide count" },
+] as const;
+
 type DeckLengthFieldProps = {
-  automatic: boolean;
-  onAutomaticChange: (automatic: boolean) => void;
+  mode: DeckLengthMode;
+  onModeChange: (mode: DeckLengthMode) => void;
   slideCount: number;
   onSlideCountChange: (count: number) => void;
   max?: number;
@@ -41,8 +49,8 @@ function parseDraft(raw: string) {
 }
 
 export function DeckLengthField({
-  automatic,
-  onAutomaticChange,
+  mode,
+  onModeChange,
   slideCount,
   onSlideCountChange,
   max = MAX_DECK_SLIDES,
@@ -51,10 +59,7 @@ export function DeckLengthField({
   disabled = false,
 }: DeckLengthFieldProps) {
   const headingId = useId();
-  const autoTitleId = useId();
-  const autoDescId = useId();
-  const exactTitleId = useId();
-  const exactDescId = useId();
+  const choiceId = useId();
   const inputId = useId();
   const hintId = useId();
   const radioGroupRef = useRef<HTMLDivElement>(null);
@@ -86,34 +91,15 @@ export function DeckLengthField({
     max <= MAX_SLIDES_PER_REQUEST ? SHORT_LENGTH_PRESETS : LECTURE_LENGTH_PRESETS
   ).filter((preset) => preset.slides <= max);
 
-  function selectMode(nextAutomatic: boolean) {
+  function selectMode(next: DeckLengthMode) {
     setDraft(null);
-    onAutomaticChange(nextAutomatic);
+    onModeChange(next);
   }
 
   function commitCount(next: number) {
     setDraft(null);
     onSlideCountChange(clampSlideCount(next, max));
   }
-
-  const choices = [
-    {
-      key: "automatic",
-      automatic: true,
-      title: "Automatic",
-      caption: "Follows your material",
-      titleId: autoTitleId,
-      descId: autoDescId,
-    },
-    {
-      key: "exact",
-      automatic: false,
-      title: "Choose a length",
-      caption: "Exact slide count",
-      titleId: exactTitleId,
-      descId: exactDescId,
-    },
-  ] as const;
 
   return (
     <div className="mt-5 space-y-3 border-t border-ed-line pt-5">
@@ -125,7 +111,7 @@ export function DeckLengthField({
         ref={radioGroupRef}
         role="radiogroup"
         aria-labelledby={headingId}
-        className="grid grid-cols-2 gap-2.5"
+        className="grid gap-2 sm:grid-cols-3 sm:gap-2.5"
         onKeyDown={(e) => {
           if (e.altKey || e.ctrlKey || e.metaKey) return;
           const buttons = Array.from(
@@ -151,18 +137,19 @@ export function DeckLengthField({
         }}
       >
         {choices.map((choice) => {
-          const selected = automatic === choice.automatic;
+          const selected = mode === choice.mode;
+          const titleId = `${choiceId}-${choice.mode}`;
           return (
             <button
-              key={choice.key}
+              key={choice.mode}
               type="button"
               role="radio"
               aria-checked={selected}
-              aria-labelledby={choice.titleId}
-              aria-describedby={choice.descId}
+              aria-labelledby={titleId}
+              aria-describedby={`${titleId}-caption`}
               disabled={disabled}
               tabIndex={selected ? 0 : -1}
-              onClick={() => selectMode(choice.automatic)}
+              onClick={() => selectMode(choice.mode)}
               className={`flex min-h-11 items-start gap-2.5 rounded-ed-control border px-3 py-2.5 text-left transition-colors ${
                 selected
                   ? "border-ed-accent bg-ed-accent-soft text-ed-ink ring-1 ring-ed-accent/20"
@@ -177,11 +164,11 @@ export function DeckLengthField({
               >
                 {selected && <span className="size-1.5 rounded-full bg-ed-on-accent" />}
               </span>
-              <span className="min-w-0">
-                <span id={choice.titleId} className="block leading-snug font-medium">
+              <span className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3 sm:block">
+                <span id={titleId} className="block leading-snug font-medium">
                   {choice.title}
                 </span>
-                <span id={choice.descId} className="block text-xs text-ed-ink-2">
+                <span id={`${titleId}-caption`} className="block text-xs text-ed-ink-2">
                   {choice.caption}
                 </span>
               </span>
@@ -190,7 +177,7 @@ export function DeckLengthField({
         })}
       </div>
 
-      {automatic ? (
+      {mode === "automatic" ? (
         <p className="text-[13px] text-ed-ink-2">
           {automaticNote ?? "Matches your material; you can add or remove slides in the outline."}
         </p>
@@ -199,14 +186,19 @@ export function DeckLengthField({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <label htmlFor={inputId} className="block font-medium text-ed-ink">
-                Exact slide count
+                {mode === "atMost" ? "Maximum slide count" : "Exact slide count"}
               </label>
               <p
                 id={hintId}
                 aria-live="polite"
                 className={`text-[13px] ${warning ? "text-ed-warn" : "text-ed-ink-3"}`}
               >
-                {warning ?? limitNote ?? `Sets an exact number of slides. Maximum ${max} slides.`}
+                {warning ??
+                  `${
+                    mode === "atMost"
+                      ? "Matches your material and stops at this number."
+                      : "Sets an exact number of slides."
+                  } ${limitNote ?? `Maximum ${max} slides.`}`}
               </p>
             </div>
 

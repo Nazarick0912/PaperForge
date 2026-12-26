@@ -6,7 +6,12 @@ import {
   type SlideLayoutKind,
   type SlideOutlineSlide,
 } from "@paperforge/shared";
-import { richTextToSlideContent, slideContentToRichText, type SlideDoc } from "../../lib/workspace";
+import {
+  richTextToSlideBody,
+  richTextToSlideContent,
+  slideContentToRichText,
+  type SlideDoc,
+} from "../../lib/workspace";
 import { parseRichText, serialiseRichText } from "../../components/studio";
 import { rowsOf, serialize, text } from "./slideEditing";
 
@@ -34,7 +39,7 @@ export function previewSlide(slide: SlideDoc): Slide {
     return { ...rest, ...(explanation && { explanation: richTextToSlideContent(explanation) }) };
   }
   if (slide.layout === "titleAndContent")
-    return { ...slide, body: richTextToSlideContent(slide.body) };
+    return { ...slide, body: richTextToSlideBody(slide.body, !!slide.visual) };
   if (slide.layout === "twoColumn")
     return {
       ...slide,
@@ -80,7 +85,8 @@ export function outlinePreview(row: SlideOutlineSlide): Slide {
   const { summary = "", layout = "titleAndContent", visualSuggestion, ...base } = row;
   const content = (text: string) => richTextToSlideContent(literal(text));
   const visual = visualSuggestion?.kind === "figure" && { visual: visualSuggestion };
-  if (layout === "titleAndContent") return { ...base, layout, body: content(summary), ...visual };
+  if (layout === "titleAndContent")
+    return { ...base, layout, body: richTextToSlideBody(literal(summary), !!visual), ...visual };
   if (layout === "callout") return { ...base, layout, statement: summary, ...visual };
   if (layout === "twoColumn") {
     const lines = summary.split("\n");

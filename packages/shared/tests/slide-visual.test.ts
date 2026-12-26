@@ -13,6 +13,7 @@ import {
   type SlideFigure,
   type SlideMaths,
   type SlideTable,
+  type SlideVisual,
 } from "../src/index.js";
 import {
   scenarioAMinimalDeckFixture,
@@ -48,6 +49,54 @@ const diagram: SlideDiagram = {
 const maths: SlideMaths = { kind: "maths", block: { type: "blockMath", latex: "\\sqrt{x}" } };
 const slide = { ...scenarioDTitleAndContentSlideFixture, sourceReferences: [citation] };
 const row = { id: slide.id, title: slide.title, sourceReferences: [citation] };
+
+describe("Content slides led by a visual", () => {
+  const empty = { ...slide, body: { blocks: [] } };
+  const chart: SlideVisual = {
+    kind: "chart",
+    chartType: "bar",
+    categories: ["Tin", "Zinc"],
+    series: [{ name: "Lanterns", values: [4, 7] }],
+  };
+
+  it("lets a visual stand in for the text, and still needs one of them", () => {
+    for (const visual of [figure, table, diagram, maths, chart])
+      expect(SlideSchema.parse({ ...empty, visual })).toStrictEqual({ ...empty, visual });
+    expect(SlideSchema.safeParse(empty).error?.issues).toMatchObject([
+      { path: ["body", "blocks"], message: "A content slide needs body text or a visual" },
+    ]);
+    // Text that is present must still say something, with or without a visual.
+    const blank = { blocks: [{ type: "paragraph", inlines: [] }] };
+    expect(SlideSchema.safeParse({ ...empty, body: blank, visual: chart }).success).toBe(false);
+    // Other layouts keep their own text rules.
+    const columns = { ...empty, layout: "twoColumn", visual: chart };
+    expect(SlideSchema.safeParse(columns).success).toBe(false);
+  });
+
+  it.each(SlideThemeIdSchema.options)(
+    "gives the visual the space below the title in %s",
+    (theme) => {
+      for (const visual of [figure, table, diagram, chart]) {
+        const led = SlideSchema.parse({ ...empty, visual });
+        const pages = slidePresentation.layout(led, theme);
+        expect(pages).toHaveLength(1);
+        const { areas, visual: area } = pages[0]!;
+        expect(areas.map(({ role }) => role)).not.toContain("body");
+        const title = areas.find(({ role }) => role === "title")!;
+        expect(area!.y).toBeGreaterThanOrEqual(title.y + title.height);
+        expect(area!.x).toBeGreaterThanOrEqual(0);
+        expect(area!.x + area!.width).toBeLessThanOrEqual(slidePresentation.width);
+        expect(area!.y + area!.height).toBeLessThanOrEqual(slidePresentation.height - 34);
+        // Centred on the slide, and at least as large as it would be beside text.
+        expect(area!.x + area!.width / 2).toBeCloseTo(slidePresentation.width / 2, 0);
+        const beside = slidePresentation
+          .layout(SlideSchema.parse({ ...slide, visual }), theme)
+          .find((page) => page.visual)!.visual!;
+        expect(area!.width * area!.height).toBeGreaterThanOrEqual(beside.width * beside.height);
+      }
+    },
+  );
+});
 
 describe("Slide visuals", () => {
   it("preserves old deck and outline drafts without inserting defaults", () => {

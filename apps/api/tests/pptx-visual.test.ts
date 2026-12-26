@@ -1,6 +1,7 @@
 import { createCanvas } from "@napi-rs/canvas";
 import {
   diagramLayout,
+  slidePresentation,
   tableLayout,
   type Slide,
   type SlideChart,
@@ -331,6 +332,78 @@ it("exports timelines and comparisons as shapes and connectors", async () => {
   expect(comparison.match(/name="Side \d"/g)).toHaveLength(2);
   expect(comparison.match(/<p:cxnSp>/g)).toHaveLength(2);
   expect(comparison).not.toContain("<a:tailEnd");
+});
+
+/** Every positioned shape on a slide, in EMU. */
+function shapes(xml: string) {
+  return Array.from(
+    xml.matchAll(/<p:(sp|pic|graphicFrame|cxnSp|grpSp)>[\s\S]*?<\/p:\1>/gu),
+    ([shape]) => {
+      const [, x, y] = /<a:off x="(-?\d+)" y="(-?\d+)"\/>/u.exec(shape) ?? [];
+      const [, width, height] = /<a:ext cx="(-?\d+)" cy="(-?\d+)"\/>/u.exec(shape) ?? [];
+      return {
+        shape,
+        name: /<p:cNvPr id="\d+" name="([^"]*)"/u.exec(shape)?.[1],
+        placeholder: /<p:ph\b[^>]*>/u.exec(shape)?.[0],
+        text: Array.from(shape.matchAll(/<a:t>([^<]*)<\/a:t>/gu), (run) => run[1]).join(""),
+        x: Number(x),
+        y: Number(y),
+        width: Number(width),
+        height: Number(height),
+      };
+    },
+  );
+}
+
+it.each<[string, SlideVisual]>([
+  ["chart", chart],
+  ["table", { kind: "table", header: ["Metal", "Lanterns"], rows: [["Tin", "12"]] }],
+  [
+    "diagram",
+    {
+      kind: "diagram",
+      structure: "process",
+      labels: ["Gather", "Polish", "Ship"],
+      links: [
+        { from: 0, to: 1 },
+        { from: 1, to: 2 },
+      ],
+    },
+  ],
+  ["code", { kind: "code", block: { type: "codeBlock", text: "light(lantern)" } }],
+])("exports a %s without body text on one clean slide", async (_kind, visual) => {
+  const slide = { ...content(visual), body: { blocks: [] } } as Slide;
+  const zip = await open(deckOf(slide, content(visual)));
+  expect(await zip.file("ppt/slides/slide3.xml")).toBeNull();
+  const all = shapes(await read(zip, "ppt/slides/slide1.xml"));
+  const positioned = all.filter(({ width }) => Number.isFinite(width));
+
+  // No empty "Click to add text" box is left behind.
+  for (const { placeholder, text } of all) if (placeholder) expect(text).not.toBe("");
+  expect(all.map(({ shape }) => shape).join("")).not.toContain("Look at the slope");
+  expect(all.some(({ placeholder }) => placeholder?.includes('type="body"'))).toBe(false);
+
+  for (const { x, y, width, height } of positioned) {
+    expect(Math.min(x, y, width, height)).toBeGreaterThanOrEqual(0);
+    expect(x + width).toBeLessThanOrEqual(12_192_000);
+    expect(y + height).toBeLessThanOrEqual(6_858_000);
+  }
+
+  // The visual starts below the title and is centred on the slide.
+  const [title] = positioned.filter(({ text }) => text === "Visual");
+  const area = slidePresentation.layout(slide, "deep-navy")[0]!.visual!;
+  const inside = positioned.filter(
+    ({ y, height }) =>
+      y >= area.y * 12_700 - 1 && y + height <= (area.y + area.height) * 12_700 + 1,
+  );
+  expect(inside.length).toBeGreaterThan(0);
+  expect(title!.y + title!.height).toBeLessThanOrEqual(area.y * 12_700 + 1);
+  const left = Math.min(...inside.map(({ x }) => x));
+  const right = Math.max(...inside.map(({ x, width }) => x + width));
+  expect(Math.abs((left + right) / 2 - 6_096_000)).toBeLessThan(200_000);
+
+  // The slide with text beside it still has its body.
+  expect(await read(zip, "ppt/slides/slide2.xml")).toContain("Look at the slope");
 });
 
 it("exports a callout with its own layout, statement and visual", async () => {

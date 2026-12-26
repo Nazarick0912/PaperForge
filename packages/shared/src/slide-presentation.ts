@@ -613,12 +613,16 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
     const paragraphs = contentParagraphs(slide.body, body);
     const header = layoutHeader(title, subtitle, pages);
     const block: Block = { role: "body", ...BODY, paragraphs };
-    blocks.push(block);
     const layoutText = () => layoutBody([block], header, pages);
-    if (!check) layoutText();
-    else {
-      const start = { page: header.end.page, y: header.end.y + HEADER_GAP };
-      placement = layoutVisual(block, start, check, pages, layoutText);
+    const start = { page: header.end.page, y: header.end.y + HEADER_GAP };
+    if (check && !paragraphs.length) {
+      // A visual without text takes the whole space below the header.
+      endBoxAt(start, pages);
+      placement = layoutVisual(undefined, start, check, pages, () => {});
+    } else {
+      blocks.push(block);
+      if (check) placement = layoutVisual(block, start, check, pages, layoutText);
+      else layoutText();
     }
   } else if (slide.layout === "twoColumn") {
     const left = columnParagraphs(slide.leftColumn, body);

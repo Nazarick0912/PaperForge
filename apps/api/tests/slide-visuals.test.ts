@@ -345,6 +345,77 @@ it("selects only indexed figures on cited passages and never sends private ident
   expect((await write()).sections[0]!.slides[0]).not.toHaveProperty("visual");
 });
 
+it("lets a checked visual carry a slide without points, and falls back to the plan's summary", async () => {
+  const document = SourceDocumentSchema.parse({
+    id: randomUUID(),
+    format: "pdf",
+    fileName: "Lanterns.pdf",
+    status: "ready",
+    warnings: [],
+    segments: [{ id: randomUUID(), text: "Tin has 12 lanterns. Zinc has 14 lanterns." }],
+  });
+  const sourceReferences = [{ documentId: document.id, segmentId: document.segments[0]!.id }];
+  const instructionalSources = resolveInstructionalContext(sourceReferences, {
+    get: () => ({ document, originalFileKey: null }),
+  });
+  const write = (visual: object | undefined, planned = true) => {
+    const generate = vi.fn(async () => ({
+      text: JSON.stringify({ slides: [{ id: 1, notes: "Compare them.", refs: [1], visual }] }),
+    }));
+    return createSlideGeneration(
+      createCompatibleSlideGeneration({
+        provider: "openai-compatible",
+        modelId: "test",
+        generate,
+      }),
+    ).generateSlideDeck({
+      outline: {
+        id: randomUUID(),
+        title: "Lanterns",
+        sourceReferences,
+        sections: [
+          {
+            id: randomUUID(),
+            title: "Counts",
+            sourceReferences,
+            slides: [
+              {
+                id: randomUUID(),
+                layout: "titleAndContent",
+                title: "Lanterns by metal",
+                summary: "Compare tin and zinc",
+                sourceReferences,
+                ...(planned && {
+                  visualSuggestion: { kind: "table", description: "Lanterns by metal" },
+                }),
+              },
+            ],
+          },
+        ],
+      },
+      theme: "academic-clean",
+      instructionalSources,
+    });
+  };
+  const table = (zinc: string) => ({
+    header: ["Metal", "Lanterns"],
+    rows: [
+      ["Tin", "12"],
+      ["Zinc", zinc],
+    ],
+  });
+  const led = (await write(table("14"))).sections[0]!.slides[0]!;
+  expect(led).toMatchObject({ body: { blocks: [] }, visual: { kind: "table", ...table("14") } });
+
+  // 99 is not in the source, so the table is dropped and the slide still says something.
+  for (const visual of [table("99"), undefined]) {
+    const [slide] = (await write(visual)).sections[0]!.slides;
+    expect(slide).not.toHaveProperty("visual");
+    expect(JSON.stringify(slide)).toContain("Compare tin and zinc");
+  }
+  await expect(write(undefined, false)).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+});
+
 it("keeps exact code, checks numbers, terms and formulae, and retries only within the body budget", async () => {
   const code = "loop {\n  draw()\n}";
   const text = code + "\nRed has 12 points. Blue has 14 points. Sum x+y. Start then finish.";

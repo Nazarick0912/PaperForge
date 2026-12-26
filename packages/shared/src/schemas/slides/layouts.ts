@@ -1,6 +1,6 @@
 import { visualArea } from "../../slide-visual-area.js";
 import { z } from "zod";
-import { SlideContentSchema } from "./content.js";
+import { SlideContentBlockSchema, SlideContentSchema } from "./content.js";
 import { SlideBaseSchema, validateSlideFields, nonWhitespaceString } from "./internal.js";
 import { hasVisualEvidence, SlideVisualSchema, type SlideVisual } from "./visual.js";
 
@@ -67,10 +67,15 @@ const citationIssue = {
 
 export const TitleAndContentSlideSchema = SlideBaseSchema.extend({
   layout: z.literal("titleAndContent"),
-  body: SlideContentSchema,
+  // Only a visual can stand in for the text. The refinement below checks that.
+  body: z.strictObject({ blocks: z.array(SlideContentBlockSchema) }),
   visual: SlideVisualSchema.optional(),
 })
   .superRefine(validateSlideFields)
+  .refine(({ body, visual }) => visual || body.blocks.length, {
+    path: ["body", "blocks"],
+    message: "A content slide needs body text or a visual",
+  })
   .refine(visualFits, boxIssue)
   .refine(visualIsCited, citationIssue);
 

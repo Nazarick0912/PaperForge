@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { slidePresentation } from "@paperforge/shared";
+import { slidePresentation, SlideSchema } from "@paperforge/shared";
 import type { SlideDoc } from "../../lib/workspace";
 import { handleHoles } from "./BoxFrame";
 import { Canvas } from "./Canvas";
@@ -115,6 +115,35 @@ it("keeps empty hints out of saved content and the read-only view", () => {
     expect(screen.getByLabelText(label)).toHaveAttribute("data-placeholder", label);
     expect(JSON.stringify(read())).not.toContain(label);
   }
+});
+
+it("lets a visual lead a content slide, with a hint where text can go", () => {
+  const read = open({
+    ...content,
+    body: "",
+    visual: {
+      kind: "chart",
+      chartType: "bar",
+      categories: ["Tin", "Zinc"],
+      series: [{ name: "Lanterns", values: [4, 7] }],
+    },
+  });
+  const box = (name: string) => {
+    const { left, top, width } = screen.getByLabelText(name).style;
+    return [left, top, width].map(parseFloat) as [number, number, number];
+  };
+  expect(SlideSchema.parse(read())).toMatchObject({ body: { blocks: [] } });
+  expect(screen.getByLabelText("Slide body")).toHaveAttribute("data-placeholder");
+  const [visual] = slidePresentation.layout(read(), "deep-navy").map((page) => page.visual!);
+  // Both hints share the row between the title and the chart without touching.
+  const [subtitle, body] = [box("Subtitle"), box("Slide body")];
+  expect(body[1]).toBe(subtitle[1]);
+  expect(subtitle[0] + subtitle[2]).toBeLessThanOrEqual(body[0] + 0.01);
+  expect(body[1]).toBeLessThan((visual!.y / slidePresentation.height) * 100);
+
+  type(focus("Slide body"), "Lanterns glow");
+  expect(JSON.stringify(read())).toContain("Lanterns glow");
+  expect(screen.getByLabelText("Slide body")).toHaveFocus();
 });
 
 it("keeps optional hints clear of the title and body without moving them on focus", () => {

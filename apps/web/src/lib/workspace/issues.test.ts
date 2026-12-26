@@ -1,6 +1,6 @@
 import { newExamProfile } from "@paperforge/shared";
 import { expect, it } from "vitest";
-import { contentToRichText, toCanonical } from "./codecs";
+import { contentToRichText, toCanonical, toDoc } from "./codecs";
 import {
   newExam,
   newGroup,
@@ -190,6 +190,34 @@ it("validates each column, objectives and notes, and rejects maths on slides", (
   fails(doc, "add");
   doc.sections = [];
   fails(doc, "add");
+});
+
+it("lets a visual stand in for a slide's text, but never drops text it can't save", () => {
+  const doc = newDeck("Lanterns");
+  const section = newSlideSection("Counts");
+  const slide = newSlide("titleAndContent");
+  slide.title = "Lanterns by metal";
+  section.slides = [slide];
+  doc.sections = [section];
+  const visual = { kind: "table" as const, header: ["Metal", "Lanterns"], rows: [["Tin", "12"]] };
+
+  for (const body of ["", " ", "\n", "- "]) {
+    slide.body = body;
+    delete slide.visual;
+    expect(fails(doc, "body")).toHaveLength(1);
+    slide.visual = visual;
+    const saved = toCanonical(doc);
+    expect(saved).toMatchObject({
+      ok: true,
+      value: { sections: [{ slides: [{ body: { blocks: [] }, visual }] }] },
+    });
+    if (!saved.ok || !("sections" in saved.value)) throw Error();
+    expect(toDoc(saved.value)).toMatchObject({ sections: [{ slides: [{ body: "", visual }] }] });
+  }
+  slide.body = "$x$";
+  fails(doc, "body");
+  slide.body = "Tin leads.";
+  expect(toCanonical(doc)).toMatchObject({ ok: true });
 });
 
 it("keeps draft saved content separate from a pending rewrite", () => {

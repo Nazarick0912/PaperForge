@@ -339,7 +339,7 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   fill("Topic focus", "Graphs");
   fill("Learning objectives", "Describe paths\nCompare graphs");
   click("Warm Editorial");
-  fireEvent.click(screen.getByRole("radio", { name: "Choose a length" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
   click("Draft 8 slides");
   await screen.findByText("Edit outline");
   expect(request("generate-outline")).toMatchObject({
@@ -1445,7 +1445,7 @@ async function draftLong(plan: SlideOutline, key = id()) {
 }
 const progress = () => within(screen.getByRole("dialog", { name: "Creating slides" }));
 
-it("shows Automatic and Choose a length together, supports presets and exact counts, and sends the right payload", async () => {
+it("shows Automatic and Exact together, supports presets and exact counts, and sends the right payload", async () => {
   const key = id();
   const path = "/slides/new?source=" + documentId;
   const page = open(path, key);
@@ -1453,7 +1453,7 @@ it("shows Automatic and Choose a length together, supports presets and exact cou
 
   const group = () => screen.getByRole("radiogroup", { name: "Deck length" });
   const automatic = () => within(group()).getByRole("radio", { name: "Automatic" });
-  const exact = () => within(group()).getByRole("radio", { name: "Choose a length" });
+  const exact = () => within(group()).getByRole("radio", { name: "Exact" });
 
   expect(automatic()).toBeVisible();
   expect(exact()).toBeVisible();
@@ -1499,12 +1499,42 @@ it("shows Automatic and Choose a length together, supports presets and exact cou
   expect(await screen.findByText("Edit outline")).toBeVisible();
 });
 
+it("sends a slide limit instead of an exact count and restores it with the draft", async () => {
+  const key = id();
+  const path = "/slides/new?source=" + documentId;
+  const page = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  fireEvent.click(screen.getByRole("radio", { name: "At most" }));
+  fireEvent.click(screen.getByRole("button", { name: /15 slides/ }));
+  // A limit is not a count, so the preview does not promise 15 slides.
+  expect(screen.queryByText("15 slides")).toBeNull();
+  page.unmount();
+
+  open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  expect(screen.getByRole("radio", { name: "At most" })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("spinbutton", { name: "Maximum slide count" })).toHaveValue(15);
+  click("Draft up to 15 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline")).toMatchObject({ maxSlideCount: 15 });
+  expect(request("generate-outline")).not.toHaveProperty("targetSlideCount");
+
+  // Changing from a limit to an exact count needs a new outline and sends only that.
+  click("Back to deck settings");
+  fetcher.mockClear();
+  fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
+  click("Draft 15 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline")).toMatchObject({ targetSlideCount: 15 });
+  expect(request("generate-outline")).not.toHaveProperty("maxSlideCount");
+});
+
 it("restores saved exact lengths for both current and legacy drafts", async () => {
   const key = id();
   const path = "/slides/new?source=" + documentId;
   const page = open(path, key);
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
-  fireEvent.click(screen.getByRole("radio", { name: "Choose a length" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
   fireEvent.click(screen.getByRole("button", { name: /25 slides.*1-hour lecture/ }));
   expect(button("Draft 25 slides")).toBeEnabled();
   page.unmount();
@@ -1512,23 +1542,17 @@ it("restores saved exact lengths for both current and legacy drafts", async () =
   // Current draft restores automaticLength=false and requestedCount=25.
   const restored = open(path, key);
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
-  expect(screen.getByRole("radio", { name: "Choose a length" })).toHaveAttribute(
-    "aria-checked",
-    "true",
-  );
+  expect(screen.getByRole("radio", { name: "Exact" })).toHaveAttribute("aria-checked", "true");
   expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(25);
   expect(button("Draft 25 slides")).toBeEnabled();
   restored.unmount();
 
-  // Legacy draft without automaticLength still restores Choose a length with saved count.
+  // Legacy draft without automaticLength still restores Exact with saved count.
   for (const name of Object.keys(sessionStorage))
     if (/:automaticLength$/.test(name)) sessionStorage.removeItem(name);
   open(path, key);
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
-  expect(screen.getByRole("radio", { name: "Choose a length" })).toHaveAttribute(
-    "aria-checked",
-    "true",
-  );
+  expect(screen.getByRole("radio", { name: "Exact" })).toHaveAttribute("aria-checked", "true");
   expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(25);
   expect(button("Draft 25 slides")).toBeEnabled();
 });
@@ -1547,7 +1571,7 @@ it("enforces the 12-slide limit for funded Gemini while preserving saved drafts 
   // Save a 40-slide draft under a non-funded provider.
   const initial = open(path, key);
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
-  fireEvent.click(screen.getByRole("radio", { name: "Choose a length" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
   fireEvent.click(screen.getByRole("button", { name: /40 slides.*2-hour lecture/ }));
   expect(button("Draft 40 slides")).toBeEnabled();
   initial.unmount();
@@ -1586,7 +1610,7 @@ it("enforces the 12-slide limit for funded Gemini while preserving saved drafts 
   // Switching to Automatic unblocks drafting while keeping saved 40 intact.
   fireEvent.click(screen.getByRole("radio", { name: "Automatic" }));
   expect(button("Draft outline")).toBeEnabled();
-  fireEvent.click(screen.getByRole("radio", { name: "Choose a length" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
   expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(40);
   expect(button("Draft 40 slides")).toBeDisabled();
   fundedView.unmount();
@@ -1629,7 +1653,7 @@ it.each([
     await screen.findByRole("button", { name: "Remove Networks.pdf" });
     await waitFor(() => expect(calls("slides/generation/options")).toHaveLength(1));
 
-    fireEvent.click(screen.getByRole("radio", { name: "Choose a length" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
     expect(screen.getByText("Sets an exact number of slides. Maximum 100 slides.")).toBeVisible();
     for (const count of [10, 15, 25, 40, 60]) {
       expect(screen.getByRole("button", { name: new RegExp(`^${count} slides`) })).toBeVisible();
@@ -1646,7 +1670,7 @@ it("opens a draft that was planned with a number before the automatic length exi
   const path = "/slides/new?source=" + documentId;
   const page = open(path, key);
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
-  fireEvent.click(screen.getByRole("radio", { name: "Choose a length" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
   click("Draft 8 slides");
   await screen.findByText("Edit outline");
   page.unmount();

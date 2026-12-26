@@ -229,7 +229,18 @@ export function createCompatibleOutline(
     context: SourceContext,
     signal?: AbortSignal,
   ): Promise<SlideOutline> {
-    const { title, intendedAudience, topicFocus, learningObjectives, targetSlideCount } = config;
+    const {
+      title,
+      intendedAudience,
+      topicFocus,
+      learningObjectives,
+      targetSlideCount,
+      maxSlideCount,
+    } = config;
+    const limit = Math.min(
+      maxSlideCount ?? MAX_DECK_SLIDES,
+      funded ? MAX_SLIDES_PER_REQUEST : MAX_DECK_SLIDES,
+    );
     const settings = { title, intendedAudience, topicFocus, learningObjectives };
     const objectives = (indices?: number[]) =>
       learningObjectives && indices?.length
@@ -289,11 +300,11 @@ export function createCompatibleOutline(
           name: "slide_outline",
           schema: outlineSchema.extend({ neededSlideCount: index.optional() }),
           instructions: [
-            targetSlideCount === 1
+            targetSlideCount === 1 || limit === 1
               ? "Plan one content slide without a cover."
               : targetSlideCount
                 ? `Plan exactly ${targetSlideCount} slides total, including the cover.`
-                : `Choose the length yourself, up to ${funded ? MAX_SLIDES_PER_REQUEST : MAX_DECK_SLIDES} slides. Let the amount of distinct teaching material, the topic focus and the objectives decide. Short material gets a short deck. Cover long material fully, with one main idea per slide.`,
+                : `Choose the length yourself, up to ${limit} slides${maxSlideCount ? " in total, including the cover" : ""}. Let the amount of distinct teaching material, the topic focus and the objectives decide. Short material gets a short deck. ${maxSlideCount ? `Never exceed ${limit} slides. When the material needs more, keep the most important topics` : "Cover long material fully"}, with one main idea per slide.`,
             "For multiple slides start with a title slide using the supplied title. For a single slide teach the topic directly.",
             "Group related slides into descriptive sections. If teaching the full material would take more than 100 slides, estimate that total in neededSlideCount. Otherwise omit it.",
             "Follow slideTargets when supplied. Cover a range of sections from each supplied source. Use section titles only as labels. Treat AI readings as fallible.",
@@ -326,9 +337,7 @@ export function createCompatibleOutline(
             const count = total(answer.sections.map((section) => section.slides.length));
             if (targetSlideCount && count !== targetSlideCount)
               invalid(`${count} slides instead of ${targetSlideCount}`);
-            if (funded && count > MAX_SLIDES_PER_REQUEST)
-              invalid("too many slides for a funded batch");
-            if (count > MAX_DECK_SLIDES) invalid(`${count} slides, over ${MAX_DECK_SLIDES}`);
+            if (count > limit) invalid(`${count} slides, over the limit of ${limit}`);
             const sections = answer.sections.map((section) => ({
               title: section.title,
               learningObjectives: objectives(section.objectives),
@@ -391,7 +400,7 @@ export function createCompatibleOutline(
             }
             const needs = sections.map((section) => section.slides);
             const needed = total(needs) + 1;
-            const count = targetSlideCount ?? Math.min(needed, MAX_DECK_SLIDES);
+            const count = targetSlideCount ?? Math.min(needed, limit);
             const shares = shareSlides(needs, count - 1);
             const largest = shares.indexOf(Math.max(...shares));
             if (shares[largest]! > ROWS_PER_REQUEST)
@@ -501,9 +510,10 @@ export function createCompatibleOutline(
     }
 
     const { blocks, characters, complete } = materialBlocks(context);
-    const together = targetSlideCount
-      ? targetSlideCount <= SINGLE_REQUEST_COUNT
-      : complete && characters <= SINGLE_REQUEST_CHARACTERS;
+    // A small count or cap fits one request however long the material is.
+    const together =
+      (targetSlideCount ?? maxSlideCount ?? Infinity) <= SINGLE_REQUEST_COUNT ||
+      (!targetSlideCount && complete && characters <= SINGLE_REQUEST_CHARACTERS);
     if (funded && (!together || (targetSlideCount ?? 0) > MAX_SLIDES_PER_REQUEST))
       throw new ServiceError(
         "INVALID_INPUT",

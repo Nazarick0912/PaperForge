@@ -79,7 +79,8 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
     async generateSlideOutline({ config, instructionalSources }) {
       const passages = interleavePassages(evidencePassages(instructionalSources));
       const count =
-        config.targetSlideCount ?? Math.min(MAX_DECK_SLIDES, Math.max(3, passages.length));
+        config.targetSlideCount ??
+        Math.min(config.maxSlideCount ?? MAX_DECK_SLIDES, Math.max(3, passages.length));
       const objectives = config.learningObjectives ?? [];
       const sectionCount = Math.min(count, Math.max(1, objectives.length));
       const sections: SlideOutlineSection[] = [];
@@ -240,7 +241,7 @@ export function createSlideGeneration(
         );
       const count = slideCount(outline.data);
       if (
-        count > MAX_DECK_SLIDES ||
+        count > (config.data.maxSlideCount ?? MAX_DECK_SLIDES) ||
         (config.data.targetSlideCount !== undefined && count !== config.data.targetSlideCount)
       ) {
         throw new ServiceError(

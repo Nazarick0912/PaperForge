@@ -16,7 +16,7 @@ import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transp
 import { ServiceError } from "../../services/errors.js";
 import type { SourceContext } from "../../services/source-context.js";
 import { randomUUID } from "node:crypto";
-import { MAX_SLIDES_PER_REQUEST, type Slide } from "@paperforge/shared";
+import { MAX_SLIDES_PER_REQUEST, slideVisual, type Slide } from "@paperforge/shared";
 import { z } from "zod";
 import {
   completeSelection,
@@ -128,7 +128,7 @@ function slideGeneration(
           schema: bodiesSchema,
           instructions: [
             `Write exactly ${slides.length} slide bodies in the given order with the supplied numeric IDs. Follow each title, summary and layout. Use and cite only that slide's allowedRefs, 1 to 4 of them in refs.`,
-            "For title or sectionDivider give one short subtitle in points. For titleAndContent give 2 to 5 brief, concrete teaching points. For twoColumn omit points and give exactly two columns, left then right, each with a short heading naming what it covers and 1 to 3 parallel points. Otherwise omit columns.",
+            "For title or sectionDivider give one short subtitle in points. For titleAndContent give 2 to 5 brief, concrete teaching points. Omit its points only when its visual alone shows everything in the summary. For twoColumn omit points and give exactly two columns, left then right, each with a short heading naming what it covers and 1 to 3 parallel points. Otherwise omit columns.",
             "For callout put the one definition, theorem, rule or key finding in statement, keeping the source's conditions and terms, and give 0 to 3 short points that explain it. Otherwise omit statement.",
             ...(wantsVisual ? visualRules : [TEXT_ONLY]),
             "Aim for under 14 words per point. Explain mechanisms, conditions and consequences. In notes give the lecturer a short explanation or supported example beyond the visible text. Do not write citations in notes. Use plain text without markup or bullet symbols.",
@@ -336,9 +336,15 @@ function slideGeneration(
                 ...(explanation.length && { explanation: bullets(explanation) }),
               });
             }
+            if (layout === "titleAndContent") {
+              const slide = { ...base, layout, body: bullets(points) };
+              const shown = withVisual(slide);
+              if (points.length || slideVisual(shown)) return shown;
+              // The visual was missing or failed its checks, so the approved summary is the text.
+              const summary = plan.visualSuggestion && plan.summary?.trim();
+              return { ...slide, body: bullets([summary || invalid("an empty slide")]) };
+            }
             if (!points.length) invalid("an empty slide");
-            if (layout === "titleAndContent")
-              return withVisual({ ...base, layout, body: bullets(points) });
             if (points.length !== 1) invalid("more than one subtitle");
             return { ...base, layout, subtitle: points[0] };
           });

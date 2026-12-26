@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -124,6 +125,34 @@ describe("Slide deck persistence routes", () => {
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+  });
+
+  it("saves, reloads and exports a visual without body text, but not an empty slide", async () => {
+    const { deck } = createServiceFixtures().slides;
+    const [section] = deck.sections;
+    const led = {
+      id: randomUUID(),
+      layout: "titleAndContent" as const,
+      title: "Lanterns by metal",
+      sourceReferences: [],
+      body: { blocks: [] },
+    };
+    const visual = { kind: "table", header: ["Metal", "Lanterns"], rows: [["Tin", "12"]] };
+    const url = `/api/v1/slides/${deck.id}`;
+    const save = (slide: object) =>
+      appWithDecks().request(url, {
+        method: "PUT",
+        headers: jsonHeaders,
+        body: JSON.stringify({ ...deck, sections: [{ ...section, slides: [slide] }] }),
+      });
+    expect((await save({ ...led, visual })).status).toBe(200);
+    expect((await save(led)).status).toBe(400);
+    const saved = await appWithDecks().request(url, { headers: localHost });
+    expect(SlideDeckSchema.parse(await saved.json()).sections[0]!.slides).toStrictEqual([
+      { ...led, visual },
+    ]);
+    const exported = await appWithDecks().request(`${url}/export.pptx`, { headers: localHost });
+    expect(exported.status).toBe(200);
   });
 
   it("saves, updates, and reloads the same deck from a new SQLite connection", async () => {
