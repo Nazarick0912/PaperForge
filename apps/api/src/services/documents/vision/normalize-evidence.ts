@@ -518,24 +518,31 @@ function tableLines(texts: readonly string[]): AlignableNativeLine[] {
   return texts.map((text, id) => ({ id, text }));
 }
 
+// Source understanding drops a segment of bare punctuation, such as closing braces, and can take a
+// lone number for a page number. Neither may be left as a piece of its own.
+const STANDS_ALONE = /\p{L}|\p{N}[^\p{N}]+\p{N}/u;
+
+interface EchoSource {
+  readonly lines: readonly AlignableNativeLine[];
+  /** Table rows with two or more populated cells. */
+  readonly wholeRows: ReadonlySet<number>;
+}
+
 /**
  * Cuts a multi-line entry around lines that also appear, in the same order, in a table or in the
  * printed text. Nothing is removed here: the one-to-one matching that follows decides which piece
  * is an echo. One shared line can be a coincidence, so an entry is only cut around two or more.
  */
-function splitAtEchoedLines(
-  entries: readonly string[],
-  sources: readonly (readonly AlignableNativeLine[])[],
-): string[] {
+function splitAtEchoedLines(entries: readonly string[], sources: readonly EchoSource[]): string[] {
   const parts = entries.flatMap((entry, index) =>
     entry
       .split(/\r?\n/)
-      .map((raw) => ({ index, raw, text: normalizeForComparison(raw) }))
+      .map((raw, line) => ({ index, line, text: normalizeForComparison(raw) }))
       .filter(({ text }) => text),
   );
   if (parts.length === entries.length) return [...entries];
   const cuts = new Set<number>();
-  for (const source of sources) {
+  for (const { lines: source, wholeRows } of sources) {
     const blocks = alignLines(
       source,
       parts.map(({ text }) => text),
@@ -555,31 +562,29 @@ function splitAtEchoedLines(
     for (const run of pieces.flatMap(contiguousRuns)) {
       const end = run.readingStart + run.readingLen;
       const { index } = parts[run.readingStart]!;
-      if (
-        run.readingLen < 2 ||
-        parts[end - 1]!.index !== index ||
-        !isSubstantive(
-          parts
-            .slice(run.readingStart, end)
-            .map(({ text }) => text)
-            .join(" "),
-        )
-      )
+      if (run.readingLen < 2 || parts[end - 1]!.index !== index) continue;
+      const echoed = source.slice(run.nativeStart, run.nativeStart + run.nativeLen);
+      // A whole row followed by its continuation is distinctive however short it is.
+      const hasRowWithNeighbour = echoed.length >= 2 && echoed.some(({ id }) => wholeRows.has(id));
+      if (!hasRowWithNeighbour && !isSubstantive(echoed.map(({ text }) => text).join(" ")))
         continue;
       if (parts[run.readingStart - 1]?.index === index) cuts.add(run.readingStart);
       if (parts[end]?.index === index) cuts.add(end);
     }
   }
-  const cutEntries = new Set([...cuts].map((at) => parts[at]!.index));
+  const cutLines = new Map<number, number[]>();
+  for (const at of [...cuts].sort((a, b) => a - b)) {
+    const { index, line } = parts[at]!;
+    cutLines.set(index, [...(cutLines.get(index) ?? []), line]);
+  }
   return entries.flatMap((entry, index) => {
-    if (!cutEntries.has(index)) return [entry];
-    const pieces: string[][] = [];
-    parts.forEach((part, at) => {
-      if (part.index !== index) return;
-      if (!pieces.length || cuts.has(at)) pieces.push([]);
-      pieces.at(-1)!.push(part.raw);
-    });
-    return pieces.map((lines) => lines.join("\n"));
+    const starts = cutLines.get(index);
+    if (!starts) return [entry];
+    const lines = entry.split(/\r?\n/);
+    const pieces = [0, ...starts].map((start, i) =>
+      lines.slice(start, starts[i]).join("\n").trimEnd(),
+    );
+    return pieces.every((piece) => STANDS_ALONE.test(piece)) ? pieces : [entry];
   });
 }
 
@@ -658,28 +663,24 @@ function hasPunctuationTolerantOrderInversion(
 /**
  * Rechecks the doubt about the PDF's own text order after a page was read visually. The order of
  * two printed lines is settled when one reading holds both, because `applyReadingOrder` has already
- * ruled out a reading that disagrees. Every other pair must still pass the native layout check.
+ * ruled out a reading that disagrees. Every pair the native layout check doubts must be settled.
+ * `printed` holds all native lines of the page, so dropping some cannot hide the original doubt.
  */
 function readingSettlesOrder(
-  segments: readonly SourceSegment[],
-  evidence: readonly SourceSegmentEvidence[],
-  indices: readonly number[],
+  printed: readonly AlignableNativeLine[],
+  isKeptBody: (line: AlignableNativeLine) => boolean,
   readings: readonly VisualReading[],
-  body: ReadonlySet<string>,
 ): boolean {
-  const lines: AlignableNativeLine[] = [];
-  for (const id of indices) {
-    const { origin, kind, provenance } = evidence[id]!;
-    const segment = segments[id]!;
-    if (origin !== "native" || kind !== "text" || provenance.kind !== "pdf") continue;
-    if (!body.has(segment.id)) continue;
-    const text = normalizeIgnoringPunctuation(segment.text);
-    lines.push({ id, text, bounds: provenance.bounds });
-  }
+  const lines = printed.filter(isKeptBody);
+  const kept = new Set(lines);
   const readBy = new Map<AlignableNativeLine, Set<VisualReading>>();
   for (const reading of readings) {
     const covered = lines.filter((line) => overlaps(line.bounds, reading.bounds));
-    for (const block of alignLines(covered, reading.lines.map(normalizeIgnoringPunctuation))) {
+    const blocks = alignLines(
+      covered.map((line) => ({ ...line, text: normalizeIgnoringPunctuation(line.text) })),
+      reading.lines.map(normalizeIgnoringPunctuation),
+    );
+    for (const block of blocks) {
       for (const line of covered.slice(block.nativeStart, block.nativeStart + block.nativeLen))
         readBy.set(line, (readBy.get(line) ?? new Set()).add(reading));
     }
@@ -690,7 +691,14 @@ function readingSettlesOrder(
     lines.every((line, i) => {
       const previous = lines[i - 1];
       return !previous || (line.bounds && previous.bounds) || isSettled(previous, line);
-    }) && !detectMaterialReadingOrderUncertainty(lines, isSettled).uncertain
+    }) &&
+    // Page numbers, repeated margins and dropped lines have no place in the text to get wrong.
+    !detectMaterialReadingOrderUncertainty(
+      printed,
+      (a, b) => !kept.has(a) || !kept.has(b) || isSettled(a, b),
+    ).uncertain &&
+    // Leaving them out can put two body lines next to each other that need checking too.
+    !detectMaterialReadingOrderUncertainty(lines, isSettled).uncertain
   );
 }
 
@@ -2565,9 +2573,12 @@ export function normalizeHybridDocument(
             overlaps(line.bounds, location.bounds),
           )
         : [];
+    const wholeRows = new Set(
+      structuredRows.flatMap((cells, index) => (cells.length >= 2 ? [index] : [])),
+    );
     const readingLines = splitAtEchoedLines(recoveredEntries, [
-      structuredRowLines,
-      overlappingNative,
+      { lines: structuredRowLines, wholeRows },
+      { lines: overlappingNative, wholeRows: new Set() },
     ]);
     const readingSuppressedIndices = new Set<number>();
     const group = location.kind === "pdf" ? location.pageNumber : entry.asset!.id;
@@ -2586,22 +2597,26 @@ export function normalizeHybridDocument(
       for (let k = 0; k < length; k += 1) readingSuppressedIndices.add(start + k);
     };
 
+    // Text whose one echo is already spent on structured evidence.
+    const spentTexts: string[] = [];
     normalizedLines.forEach((text, index) => {
       if (occurrences.get(text) !== 1) return;
-      if (authoritativeText.has(text) || structuredEchoSet.has(text)) suppressLines(index, 1);
+      if (!authoritativeText.has(text) && !structuredEchoSet.has(text)) return;
+      suppressLines(index, 1);
+      spentTexts.push(text, "");
     });
 
     const unsuppressedLines = () =>
       normalizedLines.map((text, index) => (readingSuppressedIndices.has(index) ? "" : text));
     const suppressTableEchoes = (
       lines: readonly AlignableNativeLine[],
-      isWholeRow: (index: number) => boolean,
+      whole: ReadonlySet<number>,
     ) => {
       const echoed = new Set<number>();
       for (const run of contiguousRuns(alignLines(lines, unsuppressedLines()))) {
         const matched = lines.slice(run.nativeStart, run.nativeStart + run.nativeLen);
         if (
-          !matched.some(({ id }) => isWholeRow(id)) &&
+          !matched.some(({ id }) => whole.has(id)) &&
           !isSubstantive(matched.map(({ text }) => text).join(" "))
         )
           continue;
@@ -2610,20 +2625,31 @@ export function normalizeHybridDocument(
       }
       return echoed;
     };
-    const echoedRows = suppressTableEchoes(
-      structuredRowLines,
-      (index) => structuredRows[index]!.length >= 2,
-    );
+    const echoedRows = suppressTableEchoes(structuredRowLines, wholeRows);
     // A table read column by column matches no whole row, but its long cells still match alone.
-    suppressTableEchoes(
-      tableLines(
-        structuredRows.flatMap((cells, index) => (echoedRows.has(index) ? [] : [...cells, ""])),
-      ),
-      () => false,
+    const cellLines = tableLines(
+      structuredRows.flatMap((cells, index) => (echoedRows.has(index) ? [] : [...cells, ""])),
+    );
+    const echoedCells = suppressTableEchoes(cellLines, new Set());
+    spentTexts.push(
+      ...structuredRows.flatMap((cells, index) => (echoedRows.has(index) ? [...cells, ""] : [])),
+      ...cellLines.flatMap(({ id, text }) => (echoedCells.has(id) ? [text, ""] : [])),
     );
 
     if (overlappingNative.length > 0 && normalizedLines.length > 0) {
-      const blocks = alignLines(overlappingNative, unsuppressedLines());
+      // Printed lines of an echoed row stand for the copy that was just removed. They must not
+      // remove another one, so match them by cell first and leave them out below.
+      const spentNative = new Set(
+        alignLines(overlappingNative, spentTexts).flatMap((block) =>
+          Array.from({ length: block.nativeLen }, (_, k) => block.nativeStart + k),
+        ),
+      );
+      const blocks = alignLines(
+        overlappingNative.map((line, index) =>
+          spentNative.has(index) ? { ...line, text: "" } : line,
+        ),
+        unsuppressedLines(),
+      );
       // Source understanding later hides any reading line that equals a native line (ignoring
       // case). Such a leftover line already accounts for its native copy, so a split or joined
       // reading of the same copy is a second occurrence and must stay.
@@ -3087,6 +3113,16 @@ export function normalizeHybridDocument(
     ),
     ...pendingUnresolved.map((item) => resolveWarningIndex(item.warningRef)),
   ]);
+  const printedLines = (page: number) =>
+    nativeIngestion.segmentEvidence.flatMap(({ kind, provenance }, id): AlignableNativeLine[] =>
+      kind === "text" && provenance.kind === "pdf" && provenance.pageNumber === page
+        ? [{ id, text: nativeDocument.segments[id]!.text, bounds: provenance.bounds }]
+        : [],
+    );
+  const isKeptBody = ({ id }: AlignableNativeLine) => {
+    const segmentId = nativeDocument.segments[id]!.id;
+    return body.has(segmentId) && !omittedSegments.has(normalizeUuid(segmentId));
+  };
   // Retired warning -> the warning that replaces it, if any.
   const retiredWarnings = new Map<number, number | undefined>();
   const settledNotes = new Map<number, Set<string>>();
@@ -3115,8 +3151,7 @@ export function normalizeHybridDocument(
     } else if (
       onPage.length > 0 &&
       pageReadings.length > 0 &&
-      (order === "repaired" ||
-        readingSettlesOrder(finalSegments, finalSegmentEvidence, indices, pageReadings, body))
+      (order === "repaired" || readingSettlesOrder(printedLines(group), isKeptBody, pageReadings))
     ) {
       for (const index of onPage) {
         // A warning that explains a recorded loss is about more than the order of the page.

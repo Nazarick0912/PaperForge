@@ -1740,7 +1740,109 @@ it("cuts echoed lines out of a longer block and keeps the rest", () => {
   // One shared line does not show that the block is a copy.
   const oneShared = readPage([code[0]!], { newlyRecoveredText: [code.join("\n")] }, "digital");
   expect(recoveredTexts(oneShared.document)).toEqual([code.join("\n")]);
+
+  // Blank lines and indentation inside the part that stays are part of the code.
+  const spaced = [...code.slice(0, 2), "", "  rest();", "", "", "  ring();", "}"];
+  const withGaps = readPage(
+    code.slice(0, 2),
+    { newlyRecoveredText: [spaced.join("\n")] },
+    "digital",
+  );
+  expect(recoveredTexts(withGaps.document)).toEqual([spaced.slice(3).join("\n")]);
 });
+
+it.each([
+  ["closing braces", ["while (gate.open) {", "  if (tide.high) {", "    ringBell();", "}", "}"]],
+  ["an opening brace", ["{", "  if (tide.high) {", "    ringBell();", "  }", "}", "closeGate();"]],
+  ["a lone number", ["Bell times", "  if (tide.high) {", "    ringBell();", "1"]],
+])("keeps a block whole when cutting it would strand %s", (_, block) => {
+  const { document, text } = readPage(
+    ["if (tide.high) {", "ringBell();"],
+    { newlyRecoveredText: [block.join("\n")] },
+    "digital",
+  );
+  expect(recoveredTexts(document)).toEqual([block.join("\n")]);
+  const count = (value: string, mark: string) => value.split(mark).length - 1;
+  expect(count(text, "}")).toBe(count(block.join("\n"), "}"));
+});
+
+it("cuts a short table row and its continuation out of a longer block", () => {
+  const cell = (displayText: string) => ({
+    displayText,
+    status: displayText ? ("present" as const) : ("blank" as const),
+  });
+  const read = (rows: string[][], block: string[]) =>
+    recoveredTexts(
+      readPage([], {
+        tables: [{ caption: null, headers: [], rows: rows.map((row) => row.map(cell)) }],
+        newlyRecoveredText: [block.join("\n")],
+      }).document,
+    );
+  const row = ["First", "Open"];
+  const continuation = ["", "\u2022 Stir"];
+  expect(
+    read([row, continuation], ["Heading", "First Open", "\u2022 Stir", "End of steps"]),
+  ).toEqual(["Heading", "End of steps"]);
+
+  // Two short one-cell rows could be marks or choices, and a stray brace must not be stranded.
+  for (const [rows, block] of [
+    [
+      [["Yes", ""], continuation],
+      ["Heading", "Yes", "\u2022 Stir", "End of steps"],
+    ],
+    [
+      [row, continuation],
+      ["Heading {", "First Open", "\u2022 Stir", "}"],
+    ],
+  ] as const) {
+    expect(
+      read(
+        rows.map((cells) => [...cells]),
+        [...block],
+      ),
+    ).toEqual([block.join("\n")]);
+  }
+});
+
+it.each([
+  [
+    "wrapped lines",
+    ["\u2022 Count the lanterns", "on the rack"],
+    continuationLines,
+    continuationLines[2]!,
+  ],
+  [
+    "a label beside the wrapped lines",
+    ["Closing", "\u2022 Lock the north gate", "after sunset"],
+    [...continuationLines.slice(0, 5), "Closing " + continuationLines[6]],
+    continuationLines[6]!,
+  ],
+])(
+  "does not let the printed copy of a table row, as %s, remove a second copy",
+  (_, native, tableReading, copy) => {
+    const boxes = native.map((text, i) =>
+      text === "Closing" ? box(0.1, 0.2, 0.3) : box(0.4, 0.8, 0.3 + 0.03 * i),
+    );
+    const read = (extra: string[], printed = native, printedBoxes = boxes) =>
+      recoveredTexts(
+        readPage(
+          printed,
+          {
+            tables: [continuationTable],
+            newlyRecoveredText: [...tableReading, "Reminder", ...extra],
+          },
+          "digital",
+          [],
+          printedBoxes,
+        ).document,
+      );
+    expect(read([copy])).toEqual(["Reminder", copy]);
+    expect(read([copy, copy])).toEqual(["Reminder", copy, copy]);
+    // When the page prints both copies, each printed copy accounts for one.
+    const lower = boxes.map((b) => ({ ...b, y0: b.y0 + 0.3, y1: b.y1 + 0.3 }));
+    expect(read([copy], [...native, ...native], [...boxes, ...lower])).toEqual(["Reminder"]);
+  },
+);
 
 const leftColumn = ["Tide gauge", "Read it at dawn.", "Write the height down.", "Call the pilot."];
 const rightColumn = ["Lamp room", "Trim the wick.", "Polish the lens.", "Wind the clock."];
@@ -1755,18 +1857,13 @@ async function readColumnPages(
     | undefined
   )[],
   textLayer: "digital" | "scan" = "digital",
+  operations = [leftColumn, rightColumn].flatMap((lines, column) =>
+    lines.map((line, row) => pdfTextOp(line, column ? 330 : 40, 700 - row * 28, 12)),
+  ),
 ) {
   const { document: nativeDocument } = await extractNativePdfDocument({
     fileName: "harbour-notes.pdf",
-    content: buildSyntheticPdf(
-      pages.map(() => ({
-        width: 600,
-        height: 800,
-        operations: [leftColumn, rightColumn].flatMap((lines, column) =>
-          lines.map((line, row) => pdfTextOp(line, column ? 330 : 40, 700 - row * 28, 12)),
-        ),
-      })),
-    ),
+    content: buildSyntheticPdf(pages.map(() => ({ width: 600, height: 800, operations }))),
   });
   const { warnings, ingestion } = nativeDocument;
   expect(warnings.map((w) => w.code)).toEqual(pages.map(() => "LAYOUT_UNCERTAIN"));
@@ -1917,6 +2014,23 @@ it("shows at most one order warning on a page whose order is still in doubt", as
     message: orderCheck,
     location: { unit: "page", numbers: [2] },
   });
+});
+
+it("keeps the native order warning until every parallel row in doubt is read", async () => {
+  const rows = [0, 1, 2].map((row) => [leftColumn[row]!, rightColumn[row]!]);
+  const read = (count: number) => ({
+    reading: { newlyRecoveredText: rows.slice(0, count).flat() },
+  });
+  const { orderWarnings, doubtfulPages } = await readColumnPages(
+    [read(1), read(2), read(3)],
+    "digital",
+    rows.flatMap((cells, row) =>
+      cells.map((text, column) => pdfTextOp(text, column ? 330 : 40, 700 - row * 28, 12)),
+    ),
+  );
+  const rowWarning = expect.stringContaining("3 horizontally separated parallel text rows");
+  expect(orderWarnings).toEqual([[rowWarning], [rowWarning], []]);
+  expect(doubtfulPages).toEqual([1, 2]);
 });
 
 it("clears the native order warning when a marked scan drops its text layer", async () => {

@@ -107,7 +107,10 @@ function marksEndingTheirLine(blocks: readonly LocatedBlock[]): ReadonlySet<Loca
   return marks;
 }
 
-/** `isSettled` skips pairs whose order is already confirmed by other evidence. */
+/**
+ * `isSettled` reports pairs whose order other evidence confirms. It never weakens the doubt itself:
+ * a doubtful page stays uncertain until every doubtful pair on it is settled.
+ */
 export function detectMaterialReadingOrderUncertainty<Block extends TextBlock>(
   blocks: readonly Block[],
   isSettled: (a: Block, b: Block) => boolean = () => false,
@@ -144,8 +147,10 @@ export function detectMaterialReadingOrderUncertainty<Block extends TextBlock>(
   const lineEndMarks = marksEndingTheirLine(located);
   const columnar = located.filter((block) => !lineEndMarks.has(block));
   let multiColumnPairLines = 0;
+  let hasUnsettledPair = false;
   for (let i = 0; i < columnar.length; i += 1) {
     const a = columnar[i]!;
+    let isParallel = false;
     for (let j = i + 1; j < columnar.length; j += 1) {
       const b = columnar[j]!;
       const yOverlap = Math.min(a.bounds.y1, b.bounds.y1) - Math.max(a.bounds.y0, b.bounds.y0);
@@ -153,14 +158,16 @@ export function detectMaterialReadingOrderUncertainty<Block extends TextBlock>(
         continue;
       }
       const horizGap = Math.max(b.bounds.x0 - a.bounds.x1, a.bounds.x0 - b.bounds.x1);
-      if (horizGap >= 0.08 && !isSettled(a, b)) {
-        multiColumnPairLines += 1;
-        break;
+      if (horizGap >= 0.08) {
+        isParallel = true;
+        hasUnsettledPair ||= !isSettled(a, b);
+        if (hasUnsettledPair) break;
       }
     }
+    if (isParallel) multiColumnPairLines += 1;
   }
 
-  if (multiColumnPairLines >= 3) {
+  if (multiColumnPairLines >= 3 && hasUnsettledPair) {
     return {
       uncertain: true,
       reason: `Detected ${multiColumnPairLines} horizontally separated parallel text rows; multi-column or tabular reading order may be uncertain.`,
