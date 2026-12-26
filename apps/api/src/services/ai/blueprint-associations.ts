@@ -23,6 +23,11 @@ export interface SourceSubpartRecord {
    * (e.g., `(a) [8 marks]` preceding `(i)`/`(ii)` under `(a)`), keyed by `${segId}::${units}`.
    */
   readonly totalOccurrences: Map<string, number>;
+  /**
+   * Every allocation printed on the Level-2 label itself, with the same key. Unlike
+   * `totalOccurrences`, these count even when the Level-3 parts were not read natively.
+   */
+  readonly allocations: Map<string, number>;
 }
 
 export interface SourceQuestionRecord {
@@ -36,6 +41,8 @@ export interface SourceQuestionRecord {
   readonly descendantSegmentIds: Set<string>;
   /** Segments where top-level printed totals or parent allocations appeared. */
   readonly totalSegmentIds: Set<string>;
+  /** Marks printed on the question itself, ahead of any part, keyed by `${segId}::${units}`. */
+  readonly directTotals: Set<string>;
   /** All native segments belonging to this question span (labels, descendants, totals, prose). */
   readonly memberSegmentIds: Set<string>;
   hasObservedChildren: boolean;
@@ -245,6 +252,7 @@ export function buildSourceStructureIndex(
         memberSegmentIds: new Set(),
         hasObservedLevel3Children: false,
         totalOccurrences: new Map(),
+        allocations: new Map(),
       };
       qRec.level2Children.set(label, subRec);
     }
@@ -460,6 +468,7 @@ export function buildSourceStructureIndex(
             labelSignalTexts: new Set(),
             descendantSegmentIds: new Set(),
             totalSegmentIds: new Set(),
+            directTotals: new Set(),
             memberSegmentIds: new Set(),
             hasObservedChildren: false,
             hasObservedSubgroups: false,
@@ -530,12 +539,18 @@ export function buildSourceStructureIndex(
                 const units = parseMarkUnits(allocationValue(event.text));
                 if (units !== null) {
                   pendingLevel2Allocations.push({ segId, units });
+                  incrementCount(
+                    ensureLevel2Subpart(qRec, activeLevel2Label).allocations,
+                    `${segId}::${units}`,
+                  );
                 }
               }
             }
           } else {
             recordMemberSegment(currentSection, currentQuestion, segId, false);
             qRec?.totalSegmentIds.add(segId);
+            const units = parseMarkUnits(allocationValue(event.text));
+            if (units !== null) qRec?.directTotals.add(`${segId}::${units}`);
           }
         }
       } else if (event.kind === "total") {
@@ -625,6 +640,11 @@ export interface ProviderConvertedSectionMeta {
 
 export interface VerifiedAssociationResult {
   readonly verifiedGroupLabels: Map<string, number>;
+  /**
+   * Totals printed on a native question whose parts were read only from supplemental evidence.
+   * Native observations show that question without parts, so they cannot restate these totals.
+   */
+  readonly verifiedGroupTotals: Map<string, StatedMarkTotal[]>;
   readonly issues: ExamBlueprintExtractionIssue[];
   /** Filtered stated totals per entity ID after removing unverified transfers or duplicates. */
   readonly acceptedStatedTotalsById: Map<string, StatedMarkTotal[]>;
@@ -800,6 +820,8 @@ function droppedQuestions(
  * - PF062A-05: Independently observed top-level/section/paper totals are reserved before
  *   evaluating provider claims; subgroup totals require independently observed unreserved
  *   subgroup total occurrences (`subgroupTotalOccurrences`) and may never reuse a parent total.
+ * - Supplemental aliases never establish ownership. They also never cancel it: a question whose own
+ *   label is native keeps its printed total when some of its parts cite AI-read text or a table.
  * - PF062A-06: Every provider-proposed group whose association cannot be reliably verified
  *   receives a targeted blocking `UNREADABLE_STRUCTURE` issue even when no printed total exists.
  */
@@ -809,6 +831,7 @@ export function verifyProviderGroupAssociations(
   sections: readonly ProviderConvertedSectionMeta[],
 ): VerifiedAssociationResult {
   const verifiedGroupLabels = new Map<string, number>();
+  const verifiedGroupTotals = new Map<string, StatedMarkTotal[]>();
   const issues: ExamBlueprintExtractionIssue[] = [];
   const acceptedStatedTotalsById = new Map<string, StatedMarkTotal[]>();
   const acceptedStatedTotalLinksById = new Map<string, ProviderStatedTotalLink[]>();
@@ -998,7 +1021,10 @@ export function verifyProviderGroupAssociations(
       // --- Top-level GROUP association verification (PF062A-04 & PF062A-06) ---
       let groupVerified = false;
       let verifiedSourceQ: SourceQuestionRecord | undefined;
-      const hasSupplementalInGroup = allItemAliases.some((alias) => alias.isSupplemental);
+      const nativeItemAliases = allItemAliases.filter((alias) => !alias.isSupplemental);
+      const nativeDescendants = item.descendantAliases.filter((alias) => !alias.isSupplemental);
+      const hasSupplementalInGroup = nativeItemAliases.length < allItemAliases.length;
+      const hasSupplementalParts = nativeDescendants.length < item.descendantAliases.length;
       let groupIssueReported = flaggedCrossSection;
 
       if (
@@ -1007,10 +1033,9 @@ export function verifyProviderGroupAssociations(
         claimedNumbers.get(parsedNum) === 1 &&
         sourceQ !== undefined &&
         sourceQ.occurrences === 1 &&
-        sourceQ.hasObservedChildren &&
+        (sourceQ.hasObservedChildren || hasSupplementalParts) &&
         item.labelAlias !== null &&
-        !item.labelAlias.isSupplemental &&
-        !hasSupplementalInGroup
+        !item.labelAlias.isSupplemental
       ) {
         const labelSegId = item.labelAlias.segmentId.toLowerCase();
         const labelMatchesSegment = sourceQ.labelSegmentIds.has(labelSegId);
@@ -1022,9 +1047,8 @@ export function verifyProviderGroupAssociations(
             : !sharedLabelSegment;
 
         const allAliasesInQuestionSpan =
-          allItemAliases.length > 0 &&
-          allItemAliases.every((alias) => {
-            if (alias.isSupplemental) return false;
+          nativeItemAliases.length > 0 &&
+          nativeItemAliases.every((alias) => {
             const segId = alias.segmentId.toLowerCase();
             return (
               sourceQ.memberSegmentIds.has(segId) &&
@@ -1036,9 +1060,12 @@ export function verifyProviderGroupAssociations(
         const singleQuestionSection = sourceSection!.questions.size === 1;
         const descendantsOwned =
           item.descendantAliases.length > 0 &&
-          item.descendantAliases.every((alias) => {
-            if (alias.isSupplemental) return false;
+          nativeDescendants.every((alias) => {
             const segId = alias.segmentId.toLowerCase();
+            // No native part was seen, so the span check above and a single owner have to do.
+            if (!sourceQ.hasObservedChildren) {
+              return sourceIndex.segmentQuestions.get(segId)?.size === 1;
+            }
             if (singleQuestionSection) {
               return sourceQ.descendantSegmentIds.has(segId);
             }
@@ -1071,7 +1098,7 @@ export function verifyProviderGroupAssociations(
             conflictingAlias,
           );
           groupIssueReported = true;
-        } else if (!descendantsOwned) {
+        } else if (!descendantsOwned && !hasSupplementalInGroup) {
           const ambiguousDescendant = item.descendantAliases[0] ?? item.labelAlias;
           blockIssue(
             item.id,
@@ -1084,7 +1111,8 @@ export function verifyProviderGroupAssociations(
         sectionOwned &&
         parsedNum !== undefined &&
         sourceQ !== undefined &&
-        !sourceQ.hasObservedChildren
+        !sourceQ.hasObservedChildren &&
+        !hasSupplementalParts
       ) {
         blockIssue(
           item.id,
@@ -1125,9 +1153,18 @@ export function verifyProviderGroupAssociations(
       for (const totalLink of item.statedTotals) {
         const segId = totalLink.alias.segmentId.toLowerCase();
         const totalOccurrenceKey = `${segId}::${totalLink.statedTotal.marksHundredths}::${totalLink.statedTotal.basis}`;
-        if (groupVerified && verifiedSourceQ) {
+        const printedOnQuestion = verifiedSourceQ?.directTotals.has(
+          `${segId}::${totalLink.statedTotal.marksHundredths}`,
+        );
+        // A total read from the image is judged with the rest of the supplemental evidence.
+        if (
+          groupVerified &&
+          verifiedSourceQ &&
+          !(totalLink.alias.isSupplemental && hasSupplementalInGroup)
+        ) {
           if (
             totalLink.alias.isSupplemental ||
+            (!verifiedSourceQ.hasObservedChildren && !printedOnQuestion) ||
             !verifiedSourceQ.memberSegmentIds.has(segId) ||
             aliasBelongsExclusivelyToOtherQuestion(sourceIndex, totalLink.alias, secKey, parsedNum!)
           ) {
@@ -1175,6 +1212,12 @@ export function verifyProviderGroupAssociations(
       if (acceptedGroupTotals.length > 0) {
         acceptedStatedTotalsById.set(item.id, acceptedGroupTotals);
         acceptedStatedTotalLinksById.set(item.id, acceptedGroupTotalLinks);
+        const nativeTotals = acceptedGroupTotalLinks.filter(({ alias }) => !alias.isSupplemental);
+        if (verifiedSourceQ && !verifiedSourceQ.hasObservedChildren && nativeTotals.length)
+          verifiedGroupTotals.set(
+            item.id,
+            nativeTotals.map(({ statedTotal }) => statedTotal),
+          );
       }
 
       // --- Level-2 SUBGROUP structural and printed-total ownership verification (PF062A-05 & PF062A-06) ---
@@ -1185,12 +1228,37 @@ export function verifyProviderGroupAssociations(
           claimedSubLabels.set(parsedSub, (claimedSubLabels.get(parsedSub) ?? 0) + 1);
         }
       }
+      const claimedSubtotals = new Map<string, number>();
       const remainingSubpartTotalsByLabel = new Map<string, Map<string, number>>();
       if (verifiedSourceQ) {
         for (const [label, subRec] of verifiedSourceQ.level2Children) {
           remainingSubpartTotalsByLabel.set(label, new Map(subRec.totalOccurrences));
         }
       }
+      // A native part keeps the total printed on its own label when its subparts cite
+      // supplemental evidence. Each printed allocation can be claimed once.
+      const claimPrintedSubtotal = (
+        subGroup: ProviderConvertedSubGroupMeta,
+        { alias, statedTotal }: ProviderStatedTotalLink,
+      ): boolean => {
+        const subLabel = parseLevel2SubpartLabel(subGroup.printedLabel);
+        if (subLabel === undefined || claimedSubLabels.get(subLabel) !== 1) return false;
+        const sourceSub = verifiedSourceQ?.level2Children.get(subLabel);
+        if (
+          sourceSub?.occurrences !== 1 ||
+          !subGroup.evidenceAliases.some(
+            ({ isSupplemental, segmentId }) =>
+              !isSupplemental && sourceSub.labelSegmentIds.has(segmentId.toLowerCase()),
+          )
+        )
+          return false;
+        const key = `${alias.segmentId.toLowerCase()}::${statedTotal.marksHundredths}`;
+        const used = `${subLabel}::${key}`;
+        const claimed = claimedSubtotals.get(used) ?? 0;
+        if (claimed >= (sourceSub.allocations.get(key) ?? 0)) return false;
+        claimedSubtotals.set(used, claimed + 1);
+        return true;
+      };
 
       for (const subGroup of item.subGroups) {
         const subAliasesAll: AliasResolutionLike[] = [
@@ -1334,6 +1402,9 @@ export function verifyProviderGroupAssociations(
             claimedGroupTotals.set(totalOccurrenceKey, subGroup.id);
             acceptedSubTotals.push(totalLink.statedTotal);
             acceptedSubTotalLinks.push(totalLink);
+          } else if (subHasSupplemental && claimPrintedSubtotal(subGroup, totalLink)) {
+            acceptedSubTotals.push(totalLink.statedTotal);
+            acceptedSubTotalLinks.push(totalLink);
           } else {
             blockIssue(
               subGroup.id,
@@ -1355,6 +1426,7 @@ export function verifyProviderGroupAssociations(
 
   return {
     verifiedGroupLabels,
+    verifiedGroupTotals,
     issues,
     acceptedStatedTotalsById,
     acceptedStatedTotalLinksById,

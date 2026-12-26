@@ -302,16 +302,20 @@ function draftMarks(
         : undefined;
     return computeExamBlueprintFindingContextFingerprint(workingDraft, issue.targetId, context);
   }
-  // Bind legacy target-only notes to the marks in the stored revision before comparing edits.
+  // Bind legacy notes to the stored revision before comparing edits. Mark notes once covered only
+  // their target, and paper-wide notes once covered the title too.
   const decisions = reviews.map((decision) => {
     const issue = originalCandidate.extractionIssues[decision.findingIndex];
-    if (
-      issue?.resolution !== "enter-mark" ||
-      decision.contextFingerprint !==
-        computeExamBlueprintFindingContextFingerprint(workingDraft, issue.targetId)
-    )
-      return decision;
-    return { ...decision, contextFingerprint: fingerprint(issue) };
+    if (!issue) return decision;
+    const legacy = computeExamBlueprintFindingContextFingerprint(
+      workingDraft,
+      issue.targetId,
+      undefined,
+      issue.resolution !== "enter-mark",
+    );
+    return decision.contextFingerprint === legacy
+      ? { ...decision, contextFingerprint: fingerprint(issue) }
+      : decision;
   });
   return { leafMarks, choiceCounts, marksSummary, markReviews, fingerprint, decisions };
 }
@@ -776,6 +780,16 @@ function validateAndNormalizeReviewDecisions(
     const prior = priorByKey.get(input.findingKey);
 
     let contextFingerprint = input.contextFingerprint;
+    // A page opened before stored notes were rebound still sends the fingerprint it was given.
+    if (
+      prior &&
+      previous.reviewDecisions.some(
+        (stored) =>
+          stored.findingKey === input.findingKey &&
+          stored.contextFingerprint === contextFingerprint,
+      )
+    )
+      contextFingerprint = prior.contextFingerprint;
     if (
       finding.issue.resolution === "enter-mark" &&
       contextFingerprint !== currentFingerprint &&
@@ -799,7 +813,7 @@ function validateAndNormalizeReviewDecisions(
     const matchesPrior = prior !== undefined && contextFingerprint === prior.contextFingerprint;
     if (!matchesCurrent && !matchesPrior) {
       throw new ExamBlueprintValidationError(
-        `Review decision context fingerprint for finding "${finding.issue.code}" does not match the current draft or previous review.`,
+        `The plan changed after you wrote a review note. Check this finding again, then save: ${finding.issue.message}`,
       );
     }
 
@@ -840,6 +854,9 @@ function buildReviewDecisionsSnapshot(
       findingMessage: issue.message,
       ...(issue.targetId !== undefined ? { targetId: issue.targetId } : {}),
       ...(issue.sourceReference !== undefined ? { sourceReference: issue.sourceReference } : {}),
+      ...(issue.additionalSourceReferences !== undefined
+        ? { additionalSourceReferences: issue.additionalSourceReferences }
+        : {}),
       ...(issue.evidenceText !== undefined ? { evidenceText: issue.evidenceText } : {}),
       status: decision.status,
       note: decision.note,

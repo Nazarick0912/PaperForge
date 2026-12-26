@@ -327,6 +327,7 @@ export function enforceObservations(
   report: (issue: Issue) => void,
   groupLabels?: ReadonlyMap<string, number>,
   strictTopLevelGroups = false,
+  verifiedGroupTotals?: ReadonlyMap<string, readonly StatedMarkTotal[]>,
 ) {
   observations.issues.forEach(report);
   enforceConstraints(candidate, observations, report);
@@ -366,6 +367,11 @@ export function enforceObservations(
     values.push(value);
     expected.set(owner, values);
   }
+  for (const { items } of candidate.sections)
+    for (const item of items) {
+      const printed = verifiedGroupTotals?.get(item.id);
+      if (item.kind === "group" && printed && !expected.has(item)) expected.set(item, [...printed]);
+    }
   // Paper and section statements come from the source. Flag competing adapter
   // statements, including transfers to an owner that has no such printed total.
   if (observations.totals.length) {
@@ -390,7 +396,12 @@ export function enforceObservations(
       if (
         owner.statedTotals?.some(
           (t) =>
-            !values?.some((v) => v.basis === t.basis && v.marksHundredths === t.marksHundredths),
+            // The source often leaves the basis open. The marks still have to agree.
+            !values?.some(
+              (v) =>
+                (v.basis === t.basis || v.basis === "unknown") &&
+                v.marksHundredths === t.marksHundredths,
+            ),
         )
       ) {
         report({

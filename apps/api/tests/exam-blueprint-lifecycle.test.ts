@@ -347,6 +347,125 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
       }
     },
   );
+  it("saves a new title with an unsaved paper-wide note, and rejects a note about an older structure", async () => {
+    const ctx = setupLifecycleApp();
+    try {
+      const source = saveSource(ctx.local, examples[0]!.source);
+      const id = randomUUID();
+      const passage = (segment: number) => ({
+        documentId: source.id,
+        segmentId: source.segments[segment]!.id,
+      });
+      const candidate = ExamBlueprintCandidateSchema.parse({
+        id,
+        title: "Geometry",
+        structuralSourceReferences: [{ documentId: source.id }],
+        sections: [
+          {
+            id: randomUUID(),
+            title: "Section A",
+            answeringPolicy: { mode: "all" },
+            items: [{ id: randomUUID(), kind: "question", marksHundredths: 500 }],
+          },
+        ],
+        extractionIssues: [
+          {
+            code: "UNREADABLE_STRUCTURE",
+            severity: "blocking",
+            targetId: id,
+            message: "Check the scanned pages.",
+            sourceReference: passage(0),
+            additionalSourceReferences: [passage(1), passage(2)],
+          },
+        ],
+      });
+      const [issue] = candidate.extractionIssues;
+      const opened = createWorkingDraftFromCandidate(candidate);
+      const findingKey = computeExamBlueprintFindingKey(issue!, 0);
+      const decision = (contextFingerprint: string, note = "Checked every page.") => ({
+        findingKey,
+        contextFingerprint,
+        note,
+        status: "resolved" as const,
+      });
+      const fingerprint = (draft: typeof opened) =>
+        computeExamBlueprintFindingContextFingerprint(draft, id);
+      // Notes saved before this release also covered the title.
+      const legacy = computeExamBlueprintFindingContextFingerprint(opened, id, undefined, true);
+      const now = "2026-01-01T00:00:00.000Z";
+      testAuth(ctx.local.repositories).asOwner(() =>
+        ctx.local.repositories.examBlueprintLifecycle.createDraft({
+          id,
+          sourceDocumentId: source.id,
+          extractionMode: "offline",
+          originalCandidate: candidate,
+          workingDraft: opened,
+          reviewDecisions: [
+            { ...decision(legacy, "Older note."), findingIndex: 0, decidedAt: now },
+          ],
+          nowIso: now,
+        }),
+      );
+      const url = "/api/v1/exams/blueprint-drafts/" + id;
+      const put = (
+        expectedRevision: number,
+        workingDraft: typeof opened,
+        reviewDecisions: ReturnType<typeof decision>[],
+      ) =>
+        ctx.app.request(url, {
+          method: "PUT",
+          headers: ctx.lifecycleHeaders,
+          body: JSON.stringify({ expectedRevision, workingDraft, reviewDecisions }),
+        });
+      const read = async (response: Response) => {
+        expect(response.status).toBe(200);
+        return ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+      };
+
+      const current = await read(await ctx.app.request(url, { headers: ctx.readHeaders }));
+      expect(current.eligibility.eligible).toBe(true);
+
+      const renamed = { ...opened, title: "Solid geometry" };
+      const kept = await read(await put(1, renamed, [decision(legacy, "Older note.")]));
+      expect(kept.eligibility).toMatchObject({ eligible: true, outdatedBlockingCount: 0 });
+      const saved = await read(
+        await put(2, { ...renamed, title: "Plane geometry" }, [decision(fingerprint(opened))]),
+      );
+      expect(saved.eligibility).toMatchObject({ eligible: true, outdatedBlockingCount: 0 });
+      expect(saved.draft.workingDraft.title).toBe("Plane geometry");
+
+      const changed = structuredClone(renamed);
+      const [question] = changed.sections[0]!.items;
+      if (question?.kind !== "question") throw new Error("Expected a question");
+      question.rawMarks = "6";
+      const elsewhere = { ...structuredClone(changed) };
+      elsewhere.sections[0]!.title = "Section Z";
+      const refused = await put(3, changed, [decision(fingerprint(elsewhere))]);
+      expect(refused.status).toBe(400);
+      const { message } = ApiErrorResponseSchema.parse(await refused.json()).error;
+      expect(message).toBe(
+        "The plan changed after you wrote a review note. Check this finding again, then save: Check the scanned pages.",
+      );
+      // A changed structure still reopens the saved note.
+      const reopened = await read(await put(3, changed, [decision(fingerprint(opened))]));
+      expect(reopened.eligibility).toMatchObject({ eligible: false, outdatedBlockingCount: 1 });
+
+      const reviewed = await read(await put(4, changed, [decision(fingerprint(changed))]));
+      const confirmed = await ctx.app.request(url + "/confirm", {
+        method: "POST",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({ expectedRevision: reviewed.draft.revision }),
+      });
+      expect(confirmed.status).toBe(201);
+      const { confirmation } = ConfirmExamBlueprintResponseSchema.parse(await confirmed.json());
+      expect(confirmation.reviewDecisionsSnapshot[0]).toMatchObject({
+        sourceReference: passage(0),
+        additionalSourceReferences: [passage(1), passage(2)],
+      });
+    } finally {
+      ctx.cleanup();
+    }
+  });
   it("requires notes for unclassified missing marks, doubtful marks, rule conflicts and totals, then reopens the saved reviews unchanged", async () => {
     const ctx = setupLifecycleApp();
     try {

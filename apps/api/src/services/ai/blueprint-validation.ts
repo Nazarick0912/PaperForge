@@ -14,6 +14,7 @@ import { ServiceError } from "../errors.js";
 import { enforceObservations, observeStructuralEvidence } from "./blueprint-observations.js";
 import { checkGenerationOutputSize } from "./operation.js";
 import {
+  omissionIssues,
   supplementalEntryMatchesExcerpt,
   type StructuralEntry,
   type StructuralEvidence,
@@ -42,6 +43,7 @@ export interface VerifiedTotalAnchor extends VerifiedSourceAnchor {
 
 export interface BlueprintValidationTrustContext {
   readonly groupLabels?: ReadonlyMap<string, number>;
+  readonly groupTotals?: ReadonlyMap<string, readonly StatedMarkTotal[]>;
   readonly strictTopLevelGroups?: boolean;
   readonly sectionsMutated?: boolean;
   readonly rootStatedTotalsMutated?: boolean;
@@ -85,6 +87,54 @@ export function collectCandidateEntitiesById(
     }
   }
   return entities;
+}
+
+/**
+ * Raises one review finding per target that relied on AI-read text or a complex table. The first
+ * quoted passage leads and the finding carries a reference to every other passage it covers.
+ */
+export function supplementalReviewIssues(
+  documentId: string,
+  dependencies: readonly MandatorySupplementalDependency[],
+  resolveTarget: (targetId: string) => { targetId: string; intact: boolean } = (targetId) => ({
+    targetId,
+    intact: true,
+  }),
+): Issue[] {
+  const groups = new Map<
+    string,
+    { targetId: string; intact: boolean; segments: Map<string, MandatorySupplementalDependency> }
+  >();
+  for (const dependency of dependencies) {
+    const { targetId, intact } = resolveTarget(dependency.targetId);
+    const key = `${targetId.toLowerCase()}::${intact}`;
+    const group = groups.get(key) ?? { targetId, intact, segments: new Map() };
+    const segment = dependency.segmentId.toLowerCase();
+    const known = group.segments.get(segment);
+    if (!known || (known.evidenceText === undefined && dependency.evidenceText !== undefined))
+      group.segments.set(segment, dependency);
+    groups.set(key, group);
+  }
+  return Array.from(groups.values(), ({ targetId, intact, segments }) => {
+    const passages = [...segments.values()];
+    const lead = passages.find(({ evidenceText }) => evidenceText !== undefined) ?? passages[0]!;
+    const others = passages.filter((passage) => passage !== lead);
+    return {
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      targetId,
+      message: intact
+        ? "Verify structure derived from AI-recovered or complex table evidence."
+        : "Verify structure derived from AI-recovered or complex table evidence after post-extraction structural modification.",
+      sourceReference: { documentId, segmentId: lead.segmentId },
+      ...(others.length
+        ? {
+            additionalSourceReferences: others.map(({ segmentId }) => ({ documentId, segmentId })),
+          }
+        : {}),
+      ...(lead.evidenceText !== undefined ? { evidenceText: lead.evidenceText } : {}),
+    };
+  });
 }
 
 function invalid(): never {
@@ -262,6 +312,11 @@ export function validateBlueprintCandidate(
   for (const issue of candidate.extractionIssues) {
     const ref = issue.sourceReference;
     if (ref && ref.documentId.toLowerCase() !== documentId) return invalid();
+    for (const { documentId: otherId, segmentId } of issue.additionalSourceReferences ?? []) {
+      const other = segmentId?.toLowerCase();
+      if (otherId.toLowerCase() !== documentId || !other) return invalid();
+      if (!admitted.has(other) && !supplemental?.has(other)) return invalid();
+    }
     const segKey = ref?.segmentId?.toLowerCase();
     const entry = segKey ? admitted.get(segKey) : undefined;
     const suppEntry = !entry && segKey ? supplemental?.get(segKey) : undefined;
@@ -278,7 +333,14 @@ export function validateBlueprintCandidate(
     }
   }
   // Adapters cannot remove source limitations or omit arithmetic checks.
-  const issueKey = ({ code, message, targetId, sourceReference, evidenceText }: Issue) =>
+  const issueKey = ({
+    code,
+    message,
+    targetId,
+    sourceReference,
+    additionalSourceReferences,
+    evidenceText,
+  }: Issue) =>
     JSON.stringify([
       code,
       message,
@@ -292,6 +354,7 @@ export function validateBlueprintCandidate(
           }
         : undefined,
       evidenceText,
+      additionalSourceReferences?.map(({ segmentId }) => segmentId?.toLowerCase()),
     ]);
   const seen = new Map(candidate.extractionIssues.map((issue) => [issueKey(issue), issue]));
   function report(issue: Issue) {
@@ -506,12 +569,22 @@ export function validateBlueprintCandidate(
     }
   }
 
+  // Evidence admitted into the reading was not left out, so report only what remains excluded.
+  const excluded = new Set(omissionIssues(evidence.documentId, evidence.omissions).map(issueKey));
+  const unread = omissionIssues(
+    evidence.documentId,
+    evidence.omissions.filter(({ segmentId }) => !supplemental?.has(segmentId.toLowerCase())),
+  );
   enforceObservations(
     candidate,
-    observations,
+    {
+      ...observations,
+      issues: [...observations.issues.filter((issue) => !excluded.has(issueKey(issue))), ...unread],
+    },
     report,
     trust.groupLabels,
     trust.strictTopLevelGroups ?? false,
+    trust.groupTotals,
   );
 
   // Independently restore mandatory conversion-time blocking findings (association, subgroup
@@ -568,25 +641,19 @@ export function validateBlueprintCandidate(
     trust.mandatorySupplementalDependencies &&
     trust.mandatorySupplementalDependencies.length > 0
   ) {
-    for (const dep of trust.mandatorySupplementalDependencies) {
-      const targetKey = dep.targetId.toLowerCase();
-      const currentEntity = currentEntities.get(targetKey);
-      const expectedSnapshot = verifiedSnapshots?.get(targetKey);
-      const entityIntact =
-        currentEntity !== undefined &&
-        (expectedSnapshot === undefined || isDeepStrictEqual(expectedSnapshot, currentEntity));
-      const targetId = entityIntact ? dep.targetId : candidate.id;
-      report({
-        code: "UNREADABLE_STRUCTURE",
-        severity: "blocking",
-        targetId,
-        message: entityIntact
-          ? "Verify structure derived from AI-recovered or complex table evidence."
-          : "Verify structure derived from AI-recovered or complex table evidence after post-extraction structural modification.",
-        sourceReference: { documentId: evidence.documentId, segmentId: dep.segmentId },
-        ...(dep.evidenceText !== undefined ? { evidenceText: dep.evidenceText } : {}),
-      });
-    }
+    supplementalReviewIssues(
+      evidence.documentId,
+      trust.mandatorySupplementalDependencies,
+      (targetId) => {
+        const targetKey = targetId.toLowerCase();
+        const currentEntity = currentEntities.get(targetKey);
+        const expectedSnapshot = verifiedSnapshots?.get(targetKey);
+        const intact =
+          currentEntity !== undefined &&
+          (expectedSnapshot === undefined || isDeepStrictEqual(expectedSnapshot, currentEntity));
+        return { targetId: intact ? targetId : candidate.id, intact };
+      },
+    ).forEach(report);
   }
   reconcile(candidate, report);
   const doubts = new Set(

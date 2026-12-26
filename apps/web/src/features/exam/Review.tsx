@@ -179,6 +179,28 @@ function savedChanges(raw: string) {
   }
 }
 
+/**
+ * Notes left out of a save because the plan changed after they were written. They reopen with the
+ * saved revision, so the lecturer can check them again instead of losing them.
+ */
+export interface CarriedNotes {
+  readonly draftId: string;
+  readonly revision: number;
+  readonly decisions: readonly LocalReviewDecision[];
+}
+
+export function readCarriedNotes(raw: string): CarriedNotes | undefined {
+  try {
+    const value = raw ? JSON.parse(raw) : undefined;
+    const decisions = SaveExamBlueprintDraftRequestSchema.shape.reviewDecisions.safeParse(
+      value?.decisions,
+    ).data;
+    return decisions && { draftId: value.draftId, revision: value.revision, decisions };
+  } catch {
+    return undefined;
+  }
+}
+
 function sectionName(title: string, index: number) {
   return title.trim() || `Section ${index + 1}`;
 }
@@ -315,8 +337,12 @@ function collectLeafAncestors(draft: BlueprintWorkingDraft) {
   return { leafAncestors, leafOrder };
 }
 
-export function useReview(detail: Detail, title: string) {
+export function useReview(detail: Detail, title: string, carriedNotes?: CarriedNotes) {
   const { draft: record } = detail;
+  const carried =
+    carriedNotes?.draftId === record.id && carriedNotes.revision === record.revision
+      ? carriedNotes.decisions
+      : [];
   const scopeId = useId();
   const [raw, setRaw] = useEntryState("review-" + record.id + "-" + record.revision, "");
   const edits = raw ? savedChanges(raw) : undefined;
@@ -327,16 +353,33 @@ export function useReview(detail: Detail, title: string) {
   const evaluation = evaluateWorkingDraft(draft, record.originalCandidate);
   const decisions: Map<string, LocalReviewDecision> = edits
     ? new Map(edits.reviewDecisions.map((d) => [d.findingKey, d]))
-    : toLocalReviewDecisionsMap(record.reviewDecisions);
+    : new Map([
+        ...toLocalReviewDecisionsMap(record.reviewDecisions),
+        ...carried.map((d) => [d.findingKey, d] as const),
+      ]);
   const dirty = !!raw || title !== record.workingDraft.title;
-  const [notice, setNotice] = useState("");
+  // Only the first render after a save should move focus to a note that needs another check.
+  const recheck = raw ? undefined : carried[0]?.findingKey;
+  const [notice, setNotice] = useState(
+    recheck
+      ? "Your plan is saved. It changed after you wrote some of the review notes, so check those notes again."
+      : "",
+  );
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [openOptionalFields, setOpenOptionalFields] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [pendingFocus, setPendingFocus] = useState<
     { id: string; fallbackId?: string; seq: number } | undefined
-  >(undefined);
+  >(
+    recheck
+      ? {
+          id: `${scopeId}-finding-input-${recheck}`,
+          fallbackId: `${scopeId}-finding-${recheck}`,
+          seq: 1,
+        }
+      : undefined,
+  );
   const [lastJump, setLastJump] = useState<JumpCursor | null>(null);
   const [appliedMarkSources, setAppliedMarkSources] = useState<
     ReadonlyMap<string, { readonly kind: MarkFillKind; readonly value: string }>
@@ -373,11 +416,11 @@ export function useReview(detail: Detail, title: string) {
     );
   }
 
-  const saveInput = input(draft);
+  const workingDraft = serializeWorkingDraftForSave(draft);
   const findings = record.originalCandidate.extractionIssues.map((issue, i) => {
     const findingKey = computeExamBlueprintFindingKey(issue, i);
     const currentFingerprint = computeExamBlueprintFindingContextFingerprint(
-      saveInput.workingDraft,
+      workingDraft,
       issue.targetId,
       issue.resolution === "enter-mark" && issue.targetId
         ? evaluation.markReviews.get(normalizeId(issue.targetId))?.totalContext
@@ -392,6 +435,19 @@ export function useReview(detail: Detail, title: string) {
     );
     return { issue, findingKey, currentFingerprint, decision, review };
   });
+
+  // A note describes the plan it was written for. One that no longer matches, and was never saved,
+  // must not be sent as a review of the current plan.
+  const savedNotes = toLocalReviewDecisionsMap(record.reviewDecisions);
+  const staleNotes = findings.flatMap(({ findingKey, currentFingerprint, decision }) =>
+    decision &&
+    decision.contextFingerprint !== currentFingerprint &&
+    decision.contextFingerprint !== savedNotes.get(findingKey)?.contextFingerprint
+      ? [decision]
+      : [],
+  );
+  const currentNotes = new Map(decisions);
+  for (const { findingKey } of staleNotes) currentNotes.delete(findingKey);
 
   const markInputId = (nodeId: string) => `${scopeId}-mark-${normalizeId(nodeId)}`;
   const optionalFieldId = (key: string) => `${scopeId}-opt-${key}`;
@@ -613,7 +669,8 @@ export function useReview(detail: Detail, title: string) {
     dirty,
     change,
     notice,
-    input: saveInput,
+    input: input(draft, currentNotes),
+    staleNotes,
     detail,
     findings,
     scopeId,
@@ -1571,6 +1628,11 @@ export function Findings({ state }: { state: ReviewState }) {
                 );
               })}
             {issue.evidenceText && <blockquote>“{issue.evidenceText}”</blockquote>}
+            {!!issue.additionalSourceReferences?.length && (
+              <p className="text-ed-ink-2">
+                Covers {issue.additionalSourceReferences.length + 1} passages of the past paper.
+              </p>
+            )}
             {(!markEntry || decision) && (
               <TextField
                 id={findingInputId(findingKey)}

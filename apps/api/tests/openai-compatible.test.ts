@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  ApiErrorResponseSchema,
   ASSESSMENT_INTENT_VALUE,
   AssessmentSchema,
   EXAM_GENERATION_INTENT_VALUE,
@@ -887,7 +888,8 @@ const pastPaperAnswer = (change?: (answer: PastPaperAnswer) => void) => {
   change?.(answer);
   return JSON.stringify(answer);
 };
-const unreadable = "Couldn't read this paper's structure. Try again or set up sections manually.";
+const unreadable =
+  "Couldn't read this paper's structure. Try again, try offline extraction or set up sections manually.";
 function extractPastPaper({ local, send }: ReturnType<typeof setup>, source = pastPaper.source) {
   asTestOwner(local, () => local.repositories.sources.save(source));
   return send("exams/blueprint-candidates/extract", EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE, {
@@ -897,6 +899,17 @@ function extractPastPaper({ local, send }: ReturnType<typeof setup>, source = pa
     externalProviderAcknowledged: true,
   });
 }
+
+it("explains that a paper is too long to read in one request and sends nothing", async () => {
+  await using harness = setup();
+  const lines = Array<string>(2_300).fill("界".repeat(10));
+  const response = await extractPastPaper(harness, paper(lines));
+  expect(response.status).toBe(422);
+  expect(ApiErrorResponseSchema.parse(await response.json()).error.message).toBe(
+    "This paper is too long for the AI service to read in one go. Try offline extraction, use a shorter copy or set up sections manually.",
+  );
+  expect(calls).toHaveLength(0);
+});
 
 it("reads 'Answer all four (4) questions' as a compulsory section in one call", async () => {
   await using harness = setup();

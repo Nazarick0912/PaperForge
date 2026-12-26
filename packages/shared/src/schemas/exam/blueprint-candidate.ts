@@ -54,6 +54,8 @@ export const ExamBlueprintExtractionIssueSchema = z.strictObject({
   resolution: z.literal("enter-mark").optional(),
   targetId: UuidV4Schema.optional(),
   sourceReference: SourceReferenceSchema.optional(),
+  /** The other places a grouped finding covers, after `sourceReference`. */
+  additionalSourceReferences: SourceReferenceListSchema.optional(),
   evidenceText: nonWhitespaceString(
     "Extraction issue evidence text must contain non-whitespace text",
   ).optional(),
