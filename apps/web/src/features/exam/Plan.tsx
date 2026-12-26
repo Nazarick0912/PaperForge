@@ -1,6 +1,6 @@
 import { useEntryState, Button, IconButton, Select, TextField } from "../../components/studio";
 import { count as describeCount } from "../../components/studio/documents";
-import { formatMarks } from "../../lib/workspace";
+import { countMarks, formatMarks, marksNoun } from "../../lib/workspace";
 import {
   letters,
   parseMarkUnits,
@@ -17,7 +17,7 @@ import {
 } from "./blueprint-draft";
 import { balanceDifficulty, splitMarks } from "./balance";
 
-export function Levels({
+function Levels({
   name,
   level,
   difficulty,
@@ -329,7 +329,11 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
               </IconButton>
             </div>
             {r.extra > 0 && (
-              <p className="text-sm">The first {r.extra} receive an extra 0.01 mark each.</p>
+              <p className="text-sm">
+                {r.extra === 1
+                  ? "The first question receives an extra 0.01 mark."
+                  : `The first ${r.extra} receive an extra 0.01 mark each.`}
+              </p>
             )}
             <div className="grid grid-cols-2 gap-2">
               <Levels
@@ -401,7 +405,8 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
           Add section
         </Button>
         <span aria-live="polite">
-          {describeCount(count, "question")} · {formatMarks(total)} of {target || 0} marks
+          {describeCount(count, "question")} · {formatMarks(total)} of {target || 0}{" "}
+          {marksNoun(parseMarkUnits(target))}
         </span>
       </div>
       {total !== parseMarkUnits(target) && (
@@ -413,7 +418,7 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
           )}
           {total > 0 && (
             <Button compact onClick={() => setTarget(formatMarks(total))}>
-              Use {formatMarks(total)} marks
+              Use {countMarks(total)}
             </Button>
           )}
         </div>
@@ -428,9 +433,10 @@ export function PlanPreview({ rows, total }: ReturnType<typeof usePlan>) {
         <div key={i} className="my-4 border-t pt-2">
           <div className="flex justify-between gap-2 font-bold">
             <span>{r.title}</span>
-            <span className="shrink-0">{formatMarks(subtotal(r))} marks</span>
+            <span className="shrink-0">{countMarks(subtotal(r))}</span>
           </div>
-          {r.count} × {r.each} marks {r.choose !== null && " · Answer " + r.choose}
+          {r.count} × {r.each} {marksNoun(parseMarkUnits(r.each))}{" "}
+          {r.choose !== null && " · Answer " + r.choose}
           {partsOf(r).length > 0 && (
             <div className="text-ed-ink-2">
               {partsOf(r)
@@ -440,7 +446,7 @@ export function PlanPreview({ rows, total }: ReturnType<typeof usePlan>) {
           )}
         </div>
       ))}
-      <p className="border-t pt-3 text-center">{formatMarks(total)} marks</p>
+      <p className="border-t pt-3 text-center">{countMarks(total)}</p>
     </>
   );
 }

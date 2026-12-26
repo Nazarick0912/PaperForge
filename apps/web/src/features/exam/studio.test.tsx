@@ -461,9 +461,10 @@ it.each(["delete", "split"] as const)(
   "allows a note after a %s replaces the original part",
   async (scenario) => {
     await resumeReview("missing");
-    if (scenario === "delete")
-      fireEvent.click(screen.getByRole("button", { name: /Remove .*Q1\(a\)$/ }));
-    else click("Split into parts");
+    if (scenario === "delete") {
+      fireEvent.click(screen.getByRole("button", { name: /Q1\(a\) actions$/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
+    } else click("Split into parts");
     fireEvent.change(screen.getByLabelText(/How did you resolve/), {
       target: { value: "Revised structure" },
     });
@@ -501,6 +502,28 @@ it("saves a new title together with unsaved notes on the whole paper", async () 
       ),
     }),
   ]);
+});
+it.each([
+  ["a blank", "   ", "Enter a title."],
+  ["an over-length", "S".repeat(2001), "Shorten the title to 2,000 characters or fewer."],
+])("reports %s title at the field instead of starting a save", async (_, value, message) => {
+  await resumeReview("needs-notes");
+  const title = screen.getByLabelText("Title");
+  expect(title).toHaveAttribute("aria-invalid", "false");
+  change("Title", value);
+  screen.getByRole("button", { name: "Save plan" }).focus();
+  click("Save plan");
+  expect(title).toHaveFocus();
+  expect(title).toHaveAttribute("aria-invalid", "true");
+  expect(title).toHaveAccessibleDescription(message);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes()).toHaveLength(0);
+
+  change("Title", "S".repeat(2000));
+  expect(title).toHaveAttribute("aria-invalid", "false");
+  expect(screen.queryByText(message)).toBeNull();
+  click("Save plan");
+  await waitFor(() => expect(writes()).toHaveLength(1));
 });
 it("leaves notes about an older structure out of the save and asks for another check", async () => {
   await resumeReview("needs-notes");
@@ -1508,6 +1531,51 @@ it.each([
   expect(body(calls("/extract")[1]!)).toEqual({ documentId: past, mode: "offline" });
 });
 
+const listSources = (readiness: () => object | undefined) => (path: string) =>
+  path === "/sources"
+    ? json({
+        sources: [source, past].map((id) => ({
+          id,
+          format: "pdf",
+          status: "ready",
+          fileName: id === past ? "SYN101 scan.pdf" : "Functions.pdf",
+          segmentCount: 1,
+          warningCount: 0,
+          retainedVisualCount: 0,
+          unresolvedVisualCount: 0,
+          ...(id === past && { readiness: readiness(), generationEligible: !readiness() }),
+        })),
+      })
+    : undefined;
+const unreadable = {
+  state: "unusable",
+  reasons: [{ code: "unread-pages", severity: "gap", message: "Synthetic page 1 is an image." }],
+};
+it("marks an unreadable scan and won't offer it as a past paper", async () => {
+  handle = listSources(() => unreadable);
+  await compose();
+  const select = screen.getByLabelText("Past paper for structure (optional)");
+  expect(
+    within(select).getByRole("option", { name: "SYN101 scan.pdf (no readable text)" }),
+  ).toBeDisabled();
+  expect(select).toHaveAccessibleDescription(/can't provide a structure\. Upload the scan again/);
+});
+it("blocks extraction when the chosen past paper turns out to be unreadable", async () => {
+  const scan: { readiness?: object } = {};
+  handle = listSources(() => scan.readiness);
+  await compose();
+  change("Past paper for structure (optional)", past);
+  expect(screen.getByRole("button", { name: "Extract structure" })).toBeEnabled();
+  scan.readiness = unreadable;
+  await act(async () => reload());
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Extract structure" })).toBeDisabled(),
+  );
+  expect(
+    screen.getByText("This past paper has no readable text. Choose another file."),
+  ).toBeVisible();
+  expect(calls("/extract")).toHaveLength(0);
+});
 it("does not offer offline extraction again after it fails", async () => {
   let live = false;
   handle = (path) => {

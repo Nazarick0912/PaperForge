@@ -1956,6 +1956,45 @@ it("offers Resume or Start again for answers and results and reveals feedback on
   expect(screen.getByRole("button", { name: "Check answer" })).toBeDisabled();
 });
 
+it("starts a fresh attempt at question 1 and resumes one in progress where it stopped", async () => {
+  mount("/quizzes/" + id + "?q=" + model.id);
+  await screen.findByRole("heading", { name: "Transport quiz" });
+  const editing = () => screen.getByRole("button", { current: "step" });
+  expect(editing()).toHaveTextContent("Explain route planning.");
+
+  click("Try quiz");
+  expect(await screen.findByText("Which route is shorter?")).toBeVisible();
+  click("Back to editor");
+  expect(editing()).toHaveTextContent("Explain route planning.");
+
+  click("Try quiz");
+  fireEvent.click(await screen.findByRole("radio", { name: /Route A/ }));
+  click("Check answer");
+  click("Next question");
+  input("Your answer", "Oslo");
+  click("Back to editor");
+  click("Try quiz");
+  click("Resume");
+  expect(screen.getByLabelText("Your answer")).toHaveValue("Oslo");
+
+  click("Back to editor");
+  click("Try quiz");
+  click("Start again");
+  expect(screen.getByRole("radio", { name: /Route A/ })).not.toBeChecked();
+});
+
+it("has nothing to resume after an answer is typed and cleared", async () => {
+  draft.questions = [exact, mcq];
+  await editor();
+  click("Try quiz");
+  input("Your answer", "Oslo");
+  input("Your answer", "");
+  click("Back to editor");
+  click("Try quiz");
+  expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+  expect(screen.getByLabelText("Your answer")).toHaveValue("");
+});
+
 it.each(["composer", "editor"])("selects a new course from the %s", async (mode) => {
   const fallback = fetcher.getMockImplementation()!;
   const time = new Date().toISOString();

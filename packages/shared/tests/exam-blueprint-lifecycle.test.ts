@@ -92,6 +92,33 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
     expect(draft.sections[1]?.rawRequiredCount).toBe("1");
   });
 
+  it("leaves the past paper's course out of the working draft and keeps the rest of its format", () => {
+    const base = makeCandidate();
+    const withHeader = (headerMeta: object) =>
+      ExamBlueprintCandidateSchema.parse({
+        ...base,
+        presentationProfile: { confidentialityLabel: "SULIT", headerMeta },
+      });
+    const course = {
+      courseCode: "SYN101",
+      courseTitle: "Synthetic Methods",
+      runningCode: "SYN101/A",
+    };
+    const candidate = withHeader({ ...course, institution: "Example University" });
+    const before = structuredClone(candidate);
+    const draft = createWorkingDraftFromCandidate(candidate);
+    expect(ExamBlueprintWorkingDraftSchema.parse(draft)).toEqual(draft);
+    expect(draft.presentationProfile).toEqual({
+      ...candidate.presentationProfile,
+      headerMeta: { institution: "Example University" },
+    });
+    expect(candidate).toEqual(before);
+
+    const onlyCourse = createWorkingDraftFromCandidate(withHeader(course));
+    expect(onlyCourse.presentationProfile).toMatchObject({ confidentialityLabel: "SULIT" });
+    expect(onlyCourse.presentationProfile).not.toHaveProperty("headerMeta");
+  });
+
   it("allows incomplete/invalid raw mark and policy inputs while enforcing strict bounds and UUID uniqueness", () => {
     const candidate = makeCandidate();
     const draft = createWorkingDraftFromCandidate(candidate);

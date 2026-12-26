@@ -198,6 +198,7 @@ function Editor({ id }: { id: string }) {
   const [visible, setVisible] = useState<{ key: string; id: string }>();
   const explicitScroll = useRef<number | undefined>(undefined);
   const directSelection = useRef<string>(null);
+  const editing = useRef<string>(undefined);
   const restore = useEntryScroll("quiz-editor");
   const ready = !!doc;
   useLayoutEffect(() => {
@@ -290,10 +291,15 @@ function Editor({ id }: { id: string }) {
     const next = new URLSearchParams(params);
     if (student) {
       e.suspendShortcuts();
+      // A fresh attempt starts at question 1, wherever the editor was.
+      editing.current = active;
       next.set("view", "student");
-      if (active) next.set("q", active);
+      next.delete("q");
       next.delete("field");
-    } else next.delete("view");
+    } else {
+      next.delete("view");
+      if (!selected && editing.current) next.set("q", editing.current);
+    }
     set(next, { replace: true, state });
   }
   if (preview && !starter && result?.ok)

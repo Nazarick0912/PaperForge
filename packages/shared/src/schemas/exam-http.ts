@@ -2,13 +2,17 @@ import { z } from "zod";
 import {
   CognitiveLevelSchema,
   DifficultyLevelSchema,
+  MARK_UNITS_PER_MARK,
   MarkUnitsSchema,
   SourceReferenceListSchema,
   formatMarkUnits,
   parseMarkUnits,
 } from "./assessment.js";
 import { ExamAssessmentSchema } from "./exam/assessment.js";
-import { AssessmentPresentationProfileSchema } from "./presentation-profile.js";
+import {
+  AssessmentPresentationProfileSchema,
+  type AssessmentPresentationProfile,
+} from "./presentation-profile.js";
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionIssueCodeSchema,
@@ -578,8 +582,25 @@ function candidateSectionToDraft(
 }
 
 /**
+ * Keeps a past paper's print format without the course it was set for. The code and title belong
+ * to that paper, so a new exam prints its own course unless the educator enters another one.
+ */
+function withoutPastPaperCourse(
+  profile: AssessmentPresentationProfile,
+): AssessmentPresentationProfile {
+  const next = AssessmentPresentationProfileSchema.parse(profile);
+  if (!next.headerMeta) return next;
+  delete next.headerMeta.courseCode;
+  delete next.headerMeta.courseTitle;
+  delete next.headerMeta.runningCode;
+  if (!Object.keys(next.headerMeta).length) delete next.headerMeta;
+  return next;
+}
+
+/**
  * Pure conversion from a server-owned `ExamBlueprintCandidate` to an initial durable
  * `ExamBlueprintWorkingDraft`, preserving every section, group, and leaf UUID v4 verbatim.
+ * The candidate keeps the past paper's course details as a record of what was read.
  */
 export function createWorkingDraftFromCandidate(
   candidate: ExamBlueprintCandidate,
@@ -588,11 +609,7 @@ export function createWorkingDraftFromCandidate(
     id: candidate.id,
     title: candidate.title ?? "",
     ...(candidate.presentationProfile !== undefined
-      ? {
-          presentationProfile: AssessmentPresentationProfileSchema.parse(
-            candidate.presentationProfile,
-          ),
-        }
+      ? { presentationProfile: withoutPastPaperCourse(candidate.presentationProfile) }
       : {}),
     ...(candidate.targetDifficulty !== undefined
       ? { targetDifficulty: candidate.targetDifficulty }
@@ -636,6 +653,10 @@ export interface StatedTotalCheck {
   readonly detail: string;
 }
 
+function countMarks(units: number) {
+  return formatMarkUnits(units) + (units === MARK_UNITS_PER_MARK ? " mark" : " marks");
+}
+
 function buildStatedTotalChecks(
   statedTotals: readonly StatedMarkTotal[],
   offered: ExamBlueprintCandidateMarkValue,
@@ -666,14 +687,14 @@ function buildStatedTotalChecks(
           total,
           status: "pending",
           conflictingDuplicateBasis,
-          detail: `The paper states ${printedText} marks. Complete the plan to check this total.`,
+          detail: `The paper states ${countMarks(printed)}. Complete the plan to check this total.`,
         };
       }
       if (printed === offeredExact || printed === requiredExact) {
         const detail =
           printed === offeredExact && printed === requiredExact
-            ? `The paper states ${printedText} marks, which matches this plan.`
-            : `The paper states ${printedText} marks, which matches the ${printed === offeredExact ? "offered" : "required"} total. Check which total the paper means.`;
+            ? `The paper states ${countMarks(printed)}, which matches this plan.`
+            : `The paper states ${countMarks(printed)}, which matches the ${printed === offeredExact ? "offered" : "required"} total. Check which total the paper means.`;
         return {
           total,
           status: "matches-unverified-basis",
@@ -685,7 +706,7 @@ function buildStatedTotalChecks(
         total,
         status: "disagrees",
         conflictingDuplicateBasis,
-        detail: `The paper states ${printedText} marks. This plan offers ${formatMarkUnits(offeredExact)} marks and requires ${formatMarkUnits(requiredExact)} marks.`,
+        detail: `The paper states ${countMarks(printed)}. This plan offers ${countMarks(offeredExact)} and requires ${countMarks(requiredExact)}.`,
       };
     }
 

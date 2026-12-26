@@ -11,7 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ChevronDown, CircleAlert, CircleCheck, LoaderCircle, Plus, Upload, X } from "lucide-react";
+import { CircleAlert, CircleCheck, LoaderCircle, Plus, Upload, X } from "lucide-react";
 import {
   SourceDocumentFormatSchema,
   type IngestionJob,
@@ -233,7 +233,6 @@ function UploadQueue({
   );
   const [capabilitiesAttempt, setCapabilitiesAttempt] = useState(0);
   const [consent, setConsent] = useState(true);
-  const [readingOptions, setReadingOptions] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -843,36 +842,18 @@ function UploadQueue({
           {!busy && !blocked && (queue.length > 0 || !finished) && (
             <>
               {hybridAvailable && (
-                <div className="grid w-full gap-2 pb-1 text-[13px] text-ed-ink-2">
-                  <p className="flex flex-wrap items-baseline gap-x-2">
-                    <span>{disclosure}</span>
-                    <button
-                      type="button"
-                      className="inline-flex min-h-8 items-center gap-1 font-medium text-ed-accent underline-offset-2 hover:underline"
-                      aria-expanded={readingOptions}
-                      aria-controls={readingId}
-                      onClick={() => setReadingOptions(!readingOptions)}
-                    >
-                      Reading options{" "}
-                      <ChevronDown
-                        aria-hidden
-                        size={14}
-                        className={readingOptions ? "rotate-180" : ""}
-                      />
-                    </button>
+                <div className="w-full pb-1 text-[13px] text-ed-ink-2">
+                  <Checkbox
+                    checked={consent}
+                    onChange={(event) => setConsent(event.target.checked)}
+                    aria-describedby={readingId}
+                    className="font-medium text-ed-ink"
+                    label="Read figures and scanned pages"
+                  />
+                  <p id={readingId} className="pl-6">
+                    {consent ? "Slower. " : "Faster, but figures and scanned pages are not read. "}
+                    {disclosure}
                   </p>
-                  <div
-                    id={readingId}
-                    hidden={!readingOptions}
-                    className="border-l-2 border-ed-line pl-3"
-                  >
-                    <Checkbox
-                      checked={consent}
-                      onChange={(event) => setConsent(event.target.checked)}
-                      className="font-medium text-ed-ink"
-                      label="Read figures and scanned pages"
-                    />
-                  </div>
                 </div>
               )}
               {capabilities === "error" && (

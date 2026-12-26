@@ -44,6 +44,39 @@ describe("splitMarkUnits", () => {
 });
 
 describe("computeMarkFillPlans", () => {
+  it.each([
+    [300, "Calculated: 1 mark (printed total 3 − 2 assigned)"],
+    [400, "Calculated: 2 marks (printed total 4 − 2 assigned)"],
+    [250, "Calculated: 0.5 marks (printed total 2.5 − 2 assigned)"],
+  ])("counts a calculated mark in words for a printed total of %i hundredths", (total, text) => {
+    const { candidate, draft, evaluation } = buildFixture({
+      id: uid(),
+      title: "Synthetic Singular Mark Paper",
+      structuralSourceReferences: [{ documentId: uid() }],
+      sections: [
+        {
+          id: uid(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: uid(),
+              kind: "group",
+              statedTotals: [{ basis: "required", marksHundredths: total }],
+              children: [
+                { id: uid(), kind: "question", marksHundredths: 200 },
+                { id: uid(), kind: "question" },
+              ],
+            },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+    const plans = computeMarkFillPlans(draft, candidate, evaluation);
+    expect([...plans.plansByOwnerId.values()].map((plan) => plan.explanation)).toEqual([text]);
+  });
+
   it("calculates an exact single missing mark inside a question group with printed total", () => {
     const groupId = uid();
     const missingLeafId = uid();

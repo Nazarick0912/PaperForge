@@ -24,6 +24,8 @@ function restore(doc: QuizDoc, key: string, initial?: string | null) {
     if (
       typeof entry?.value === "string" &&
       typeof entry.checked === "boolean" &&
+      // An answer typed and then cleared is not an attempt to resume.
+      (entry.value || entry.checked) &&
       saved?.versions?.[q.id] === JSON.stringify(q)
     )
       attempts[q.id] = entry;

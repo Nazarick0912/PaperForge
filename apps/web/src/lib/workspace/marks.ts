@@ -30,3 +30,7 @@ export const paperMarks = (doc: ExamDoc) => totalUnits(doc) / MARK_UNITS_PER_MAR
 export const quizMarks = (doc: QuizDoc) => totalUnits(doc) / MARK_UNITS_PER_MARK;
 export const formatMarks = (units: number | "") =>
   Number.isSafeInteger(units) && units && units > 0 ? formatMarkUnits(units) : "0";
+export const marksNoun = (units: number | "" | null) =>
+  units === MARK_UNITS_PER_MARK ? "mark" : "marks";
+/** Marks with their unit, such as "1 mark" or "2.5 marks". */
+export const countMarks = (units: number | "") => formatMarks(units) + " " + marksNoun(units);

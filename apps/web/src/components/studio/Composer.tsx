@@ -9,6 +9,7 @@ import {
   useRef,
   useId,
   type ReactNode,
+  type Ref,
 } from "react";
 import { ChevronLeft, Library, Plus, X } from "lucide-react";
 import { useSearchParams, useLocation, useNavigate } from "react-router";
@@ -130,18 +131,24 @@ export function Details({
   details,
   children,
   disabled,
+  titleError,
+  titleRef,
 }: {
   kind: string;
   details: ReturnType<typeof useSourceDetails>;
   children?: ReactNode;
   disabled?: boolean;
+  titleError?: string;
+  titleRef?: Ref<HTMLInputElement>;
 }) {
   return (
     <section className="space-y-4 border-t border-ed-line pt-5">
       <h2 className="text-xl font-semibold">{kind} details</h2>
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_130px]">
         <TextField
+          ref={titleRef}
           label="Title"
+          error={titleError}
           className="text-ellipsis"
           title={details.title}
           placeholder={"Untitled " + kind.toLowerCase()}
