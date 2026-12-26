@@ -56,6 +56,7 @@ export interface IngestionRouteDependencies {
 
 const UNCONFIRMED_PLANS_HEADER = "X-PaperForge-Unconfirmed-Plans";
 const MAX_NAMED_ITEMS = 3;
+const BUSY_RETRY_SECONDS = "5";
 
 function nameSome(names: readonly string[]): string {
   const rest = names.length - MAX_NAMED_ITEMS;
@@ -195,7 +196,13 @@ export function createIngestionRoutes(
         : jobs.admit(metadata.data === undefined ? undefined : { metadata: metadata.data });
 
     if (admission.kind === "busy") {
-      return createErrorResponse(c, 409, "HTTP_ERROR", "Another document ingestion is active.");
+      return createErrorResponse(
+        c,
+        409,
+        "INGESTION_BUSY",
+        "PaperForge is reading another document. Try again in a few seconds.",
+        { "Retry-After": BUSY_RETRY_SECONDS },
+      );
     }
     if (admission.kind === "hybrid-unauthorized") {
       return createErrorResponse(c, 403, "HTTP_ERROR", admission.message);

@@ -1873,6 +1873,163 @@ it("stops retrying when the upload provider unmounts", async () => {
   }
 });
 
+const waitingText = "Waiting for another upload to finish…";
+/** Refuses uploads as busy until `free` is called. */
+function busyServer(retryAfter?: string) {
+  const { sent, states } = queueUploads();
+  const accept = upload;
+  const attempts: string[] = [];
+  let busy = true;
+  upload = (url, init) => {
+    attempts.push(((init?.body as FormData).get("file") as File).name);
+    if (!busy) return accept(url, init);
+    return Response.json(
+      { error: { code: "INGESTION_BUSY", message: "PaperForge is reading another document." } },
+      { status: 409, headers: retryAfter ? { "Retry-After": retryAfter } : {} },
+    );
+  };
+  return { sent, states, attempts, free: () => (busy = false) };
+}
+
+it("keeps a batch queued while the server is busy, then uploads every file in order", async () => {
+  const { sent, states, attempts, free } = busyServer("5");
+  states["one.pdf"] = { status: "completed", sourceId };
+  states["two.pdf"] = states["three.pdf"] = { status: "completed", sourceId: lastSource };
+  try {
+    await startUpload("one.pdf", "two.pdf", "three.pdf");
+    expect(row("one").getByText(waitingText)).toBeVisible();
+    expect(row("two").getByText("Waiting")).toBeVisible();
+    expect(row("three").getByText("Waiting")).toBeVisible();
+    expect(screen.getByText("Document 1 of 3")).toBeVisible();
+    expect(warnsOnReload()).toBe(true);
+    await advance(4999);
+    expect(attempts).toEqual(["one.pdf"]);
+    await advance(1);
+    expect(attempts).toEqual(["one.pdf", "one.pdf"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Upload failed")).toBeNull();
+
+    click("Continue in background");
+    expect(screen.getByRole("button", { name: waitingText })).toBeVisible();
+    free();
+    await advance(5000);
+    await advance(2000);
+    expect(screen.getByText("3 documents added. 1 needs a check.")).toBeVisible();
+    expect(sent).toEqual(["one.pdf", "two.pdf", "three.pdf"]);
+    expect(attempts).toHaveLength(5);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("backs off up to 15 seconds when a busy server names no delay", async () => {
+  const { attempts } = busyServer();
+  try {
+    await startUpload("one.pdf");
+    let expected = 1;
+    for (const delay of [1000, 2000, 4000, 8000, 15_000, 15_000]) {
+      await advance(delay - 1);
+      expect(attempts).toHaveLength(expected);
+      await advance(1);
+      expect(attempts).toHaveLength(++expected);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("cancels at once while waiting for a busy server and can upload again", async () => {
+  const { sent, states, attempts, free } = busyServer("5");
+  states["one.pdf"] = states["two.pdf"] = { status: "completed", sourceId: lastSource };
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    click("Cancel uploads");
+    await advance(0);
+    expect(screen.queryByText(waitingText)).toBeNull();
+    expect(row("one").getByText("Waiting")).toBeVisible();
+    expect(warnsOnReload()).toBe(false);
+    await advance(60_000);
+    expect(attempts).toEqual(["one.pdf"]);
+    expect(cancelRequests()).toEqual([]);
+    free();
+    click("Upload");
+    await advance(2000);
+    expect(screen.getByText("2 documents added.")).toBeVisible();
+    expect(sent).toEqual(["one.pdf", "two.pdf"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("removes the file that is waiting for a busy server and moves on to the next", async () => {
+  const { attempts } = busyServer("5");
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    removeButton("two")!.focus();
+    await advance(5000);
+    removeButton("one")!.focus();
+    await advance(5000);
+    expect(removeButton("one")).toHaveFocus();
+    expect(attempts).toEqual(["one.pdf", "one.pdf", "one.pdf"]);
+    click("Remove one");
+    await advance(0);
+    expect(attempts.at(-1)).toBe("two.pdf");
+    expect(row("two").getByText(waitingText)).toBeVisible();
+    click("Remove two");
+    await advance(0);
+    expect(screen.getByRole("button", { name: /Drop files here/ })).toBeVisible();
+    await advance(60_000);
+    expect(attempts).toHaveLength(4);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["unmount", "account switch"])("stops waiting for a busy server on %s", async (change) => {
+  const { attempts } = busyServer("5");
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    if (change === "unmount") cleanup();
+    else {
+      account = crypto.randomUUID();
+      await advance(5000);
+      expect(screen.getByRole("dialog", { name: "Upload stopped" })).toBeVisible();
+      expect(screen.getByRole("alert")).toHaveTextContent("2 files not uploaded");
+    }
+    await advance(60_000);
+    expect(attempts).toEqual(["one.pdf"]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("still reports a lasting failure after a busy reply and continues the queue", async () => {
+  const { states, free } = busyServer("5");
+  states["two.pdf"] = { status: "completed", sourceId: lastSource };
+  try {
+    await startUpload("one.pdf", "two.pdf");
+    free();
+    const accept = upload;
+    upload = (url, init) => {
+      const { name } = (init?.body as FormData).get("file") as File;
+      if (name === "two.pdf") return accept(url, init);
+      return Response.json(
+        { error: { code: "HTTP_ERROR", message: "This request conflicts." } },
+        { status: 409 },
+      );
+    };
+    await advance(5000);
+    await advance(1000);
+    expect(row("one").getByText("Upload failed")).toBeVisible();
+    expect(row("one").getByRole("alert")).toHaveTextContent("This request conflicts.");
+    expect(row("two").getByText("Ready")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retry uploads" })).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 const lostJob = () => new Response(null, { status: 404 });
 const interrupted = /may have restarted.*may already be saved, so check your library/;
 

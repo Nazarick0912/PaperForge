@@ -184,6 +184,7 @@ describe("ApiErrorCodeSchema and ApiErrorResponseSchema", () => {
     "NOT_FOUND",
     "INTERNAL_ERROR",
     "RATE_LIMITED",
+    "INGESTION_BUSY",
     "HTTP_ERROR",
   ] as const)("accepts supported error code %s", (code) => {
     expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);

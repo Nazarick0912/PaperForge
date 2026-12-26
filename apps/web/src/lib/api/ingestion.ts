@@ -10,6 +10,7 @@ import {
   type ExtractionMode,
 } from "@paperforge/shared";
 import { apiRequest } from "./client";
+import { isApiClientError } from "./errors";
 
 const intent = { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE };
 
@@ -49,6 +50,15 @@ export function uploadDocument(file: File, signal: AbortSignal, options: UploadD
     timeoutMs: 305_000,
     schema: AcceptedIngestionJobSchema,
   });
+}
+
+const MAX_BUSY_WAIT_SECONDS = 60;
+
+/** How long the server asked us to wait, or undefined if it did not refuse the upload as busy. */
+export function busyWaitMs(error: unknown): number | undefined {
+  if (!isApiClientError(error) || error.apiCode !== "INGESTION_BUSY") return undefined;
+  const header = error.headers?.get("Retry-After") ?? "";
+  return /^\d+$/.test(header) ? Math.min(Number(header), MAX_BUSY_WAIT_SECONDS) * 1000 : 0;
 }
 
 export function requestJob(id: string, signal: AbortSignal, cancel = false) {

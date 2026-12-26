@@ -315,7 +315,10 @@ describe("PDF ingestion over HTTP and private persistence", () => {
     await listen();
     const first = await accept();
     expect(await poll(first)).toEqual({ jobId: first, status: "extracting" });
-    expect((await post()).status).toBe(409);
+    const busy = await post();
+    expect(busy.status).toBe(409);
+    expect(busy.headers.get("retry-after")).toBe("5");
+    expect(await busy.json()).toMatchObject({ error: { code: "INGESTION_BUSY" } });
     const abort = () =>
       fetch(origin + "/api/v1/ingestion-jobs/" + first, { method: "DELETE", headers: intent });
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -470,6 +473,9 @@ describe("PDF ingestion over HTTP and private persistence", () => {
     const rejected = chunkedUpload([], false);
     expect(await rejected.response).toBe(503);
     rejected.req.destroy();
+    const unavailable = await post();
+    expect(unavailable.headers.get("retry-after")).toBeNull();
+    expect(await unavailable.json()).toMatchObject({ error: { code: "HTTP_ERROR" } });
     expect(extract).toHaveBeenCalledTimes(1);
     occupied = false;
     expect((await terminal(await accept())).status).toBe("completed");

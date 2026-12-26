@@ -14,6 +14,7 @@ import {
   IngestionCapabilitiesResponseSchema,
   IngestionJobSchema,
   SourceRetrievalSchema,
+  type AuthUser,
   type IngestionJob,
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -101,6 +102,7 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
   let apiServer: ReturnType<typeof serve> | undefined;
   let apiOrigin: string;
   let activeRuntime: ReturnType<typeof createIngestionRuntime> | undefined;
+  let signedIn: AuthUser;
 
   const diagram = makePatternedRgbImage("Im1", 160, 100, "diagram-mixed");
   const mixedPdf = buildSyntheticPdf([
@@ -207,8 +209,10 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
             local,
             ...(mode === "live" ? { testVisionEndpointBaseUrl: loopbackBaseUrl } : {}),
           });
+          const auth = testAuth(local.repositories);
+          signedIn = auth.user;
           app = createApp(env, {
-            auth: testAuth(local.repositories),
+            auth: { ...auth, authenticate: () => signedIn },
             ingestion: activeRuntime.routeDependencies,
           });
           resolve();
@@ -345,6 +349,63 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(badOrigin.status).toBe(403);
 
     expect(loopbackRequestCount).toBe(0);
+  });
+
+  it("accepts another account's text-only upload while images are read, and asks a second visual upload to retry", async () => {
+    let releaseVision!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseVision = resolve;
+    });
+    const respond = loopbackHandler;
+    loopbackHandler = (bodyJson, res) => void held.then(() => respond(bodyJson, res));
+    await startApi("live");
+    const first = signedIn;
+    const second = local.repositories.users.create({
+      email: "second@example.test",
+      role: "educator",
+      displayName: "Second",
+      passwordHash: "unusable",
+    });
+    const upload = (headers: Record<string, string> = {}) =>
+      fetch(`${apiOrigin}/api/v1/sources/upload`, {
+        method: "POST",
+        headers: { ...INTENT_HEADERS, ...headers },
+        body: makePdfForm(mixedPdf),
+      });
+    const hybrid = {
+      [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+      [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    };
+    try {
+      const visual = await upload(hybrid);
+      expect(visual.status).toBe(202);
+      const visualJob = IngestionJobSchema.parse(await visual.json());
+      await expect.poll(() => loopbackRequestCount, { timeout: ciTimeout(15_000) }).toBe(1);
+
+      signedIn = second;
+      const text = await upload();
+      expect(text.status).toBe(202);
+      await waitCompleted(IngestionJobSchema.parse(await text.json()).jobId);
+
+      const busy = await upload(hybrid);
+      expect(busy.status).toBe(409);
+      expect(busy.headers.get("retry-after")).toBe("5");
+      expect(ApiErrorResponseSchema.parse(await busy.json()).error.code).toBe("INGESTION_BUSY");
+      const url = `${apiOrigin}/api/v1/ingestion-jobs/${visualJob.jobId}`;
+      expect((await fetch(url)).status).toBe(404);
+      expect((await fetch(url, { method: "DELETE", headers: INTENT_HEADERS })).status).toBe(404);
+
+      signedIn = first;
+      expect(await (await fetch(url)).json()).toMatchObject({ status: "extracting-visuals" });
+      releaseVision();
+      await waitCompleted(visualJob.jobId);
+      signedIn = second;
+      const retried = await upload(hybrid);
+      expect(retried.status).toBe(202);
+      await waitCompleted(IngestionJobSchema.parse(await retried.json()).jobId);
+    } finally {
+      releaseVision();
+    }
   });
 
   it("serves verified source-scoped PNG assets, rejects cross-source/malformed requests, and safely handles tampered or missing private files", async () => {

@@ -69,7 +69,11 @@ interface ActiveIngestion {
 }
 
 export class IngestionJobs {
-  private active: ActiveIngestion | undefined;
+  // One job per mode, so a long visual reading never blocks text-only uploads. This also bounds
+  // the server to two buffered documents.
+  private readonly active = new Map<ExtractionMode, ActiveIngestion>();
+  private worker:
+    { job: ActiveIngestion; released: Promise<void>; release: () => void } | undefined;
   private readonly terminal = new Map<
     string,
     { owner: string | null; job: IngestionJob; finishedAt: number }
@@ -110,7 +114,7 @@ export class IngestionJobs {
   }
 
   get processing(): boolean {
-    return this.active !== undefined || this.isAnyExtractorActive();
+    return this.active.size > 0 || this.isAnyExtractorActive();
   }
 
   private isAnyExtractorActive(): boolean {
@@ -145,8 +149,9 @@ export class IngestionJobs {
     }
 
     if (this.stopping) return { kind: "unavailable" } as const;
-    if (this.active) return { kind: "busy" } as const;
-    if (this.isAnyExtractorActive()) return { kind: "unavailable" } as const;
+    if (this.active.has(mode)) return { kind: "busy" } as const;
+    // A worker still running after its job let go of it has not been confirmed as cleaned up.
+    if (!this.worker && this.isAnyExtractorActive()) return { kind: "unavailable" } as const;
 
     const controller = new AbortController();
     const jobId = randomUUID();
@@ -176,7 +181,7 @@ export class IngestionJobs {
       finish: resolve,
     };
     active.deadline.unref();
-    this.active = active;
+    this.active.set(mode, active);
 
     return {
       kind: "admitted",
@@ -199,32 +204,31 @@ export class IngestionJobs {
 
   get(jobId: string): IngestionJob | undefined {
     this.expireTerminal();
-    if (
-      this.active?.accepted &&
-      this.active.owner === currentOwnerId() &&
-      this.active.job.jobId === jobId
-    )
-      return this.active.job;
+    const active = this.findActive(jobId);
+    if (active) return active.job;
     const entry = this.terminal.get(jobId);
     return entry?.owner === currentOwnerId() ? entry.job : undefined;
   }
 
   cancel(jobId: string): IngestionJob | undefined {
-    const active = this.active;
-    if (active?.accepted && active.owner === currentOwnerId() && active.job.jobId === jobId) {
-      this.abort(active, "user");
-    }
+    const active = this.findActive(jobId);
+    if (active) this.abort(active, "user");
     return this.get(jobId);
+  }
+
+  private findActive(jobId: string): ActiveIngestion | undefined {
+    const owner = currentOwnerId();
+    return [...this.active.values()].find(
+      (active) => active.accepted && active.owner === owner && active.job.jobId === jobId,
+    );
   }
 
   async shutdown(): Promise<boolean> {
     this.stopping = true;
     this.options.digests?.shutdown();
-    const active = this.active;
-    if (active) {
-      this.abort(active, "shutdown");
-      await active.finished;
-    }
+    const jobs = [...this.active.values()];
+    for (const active of jobs) this.abort(active, "shutdown");
+    await Promise.all(jobs.map((active) => active.finished));
     return !this.isAnyExtractorActive();
   }
 
@@ -248,13 +252,40 @@ export class IngestionJobs {
     active.controller.signal.throwIfAborted();
   }
 
+  /** DEC-002 allows one native worker, so a text-only and a visual job take turns to use it. */
+  private async takeWorker(active: ActiveIngestion): Promise<void> {
+    this.checkDeadline(active);
+    const { signal } = active.controller;
+    while (this.worker) {
+      const { released } = this.worker;
+      await new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+        void released.then(resolve);
+      });
+      this.checkDeadline(active);
+    }
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.worker = { job: active, released, release };
+  }
+
+  private releaseWorker(active: ActiveIngestion): void {
+    if (this.worker?.job !== active) return;
+    const { release } = this.worker;
+    this.worker = undefined;
+    release();
+  }
+
   private finish(active: ActiveIngestion, job?: IngestionJob): void {
     clearTimeout(active.deadline);
     if (job) {
       this.terminal.set(job.jobId, { owner: active.owner, job, finishedAt: performance.now() });
       this.expireTerminal();
     }
-    if (this.active === active) this.active = undefined;
+    this.releaseWorker(active);
+    this.active.delete(active.mode);
     active.finish();
   }
 
@@ -268,7 +299,7 @@ export class IngestionJobs {
     let finalizing = false;
     let outcome: IngestionJob;
     try {
-      this.checkDeadline(active);
+      await this.takeWorker(active);
       active.job = { jobId, status: "extracting" };
       const extracted = await this.options.extractor.extract(input, {
         signal: active.controller.signal,
@@ -297,7 +328,7 @@ export class IngestionJobs {
             ? "INGESTION_TIMEOUT"
             : finalizing
               ? "PERSISTENCE_FAILED"
-              : this.extractionFailure(error);
+              : this.extractionFailure(active, error);
         outcome = { jobId, status: "failed", failure: { code, message: failureMessages[code] } };
       }
     }
@@ -317,6 +348,7 @@ export class IngestionJobs {
         throw new Error("Hybrid ingestion runtime or authorization is missing.");
       }
 
+      await this.takeWorker(active);
       const result = await runHybridPdfIngestion({
         jobId,
         input,
@@ -332,6 +364,9 @@ export class IngestionJobs {
           finalizing = true;
         },
         onStageChange: (update) => {
+          // Native extraction and rendering are over, so a text-only job can start.
+          if (update.status === "extracting-visuals" || update.status === "finalizing")
+            this.releaseWorker(active);
           if (active.controller.signal.aborted) return;
           active.job = {
             jobId,
@@ -364,7 +399,7 @@ export class IngestionJobs {
             ? "INGESTION_TIMEOUT"
             : finalizing
               ? "PERSISTENCE_FAILED"
-              : this.extractionFailure(error);
+              : this.extractionFailure(active, error);
 
         let accountingSummary: IngestionAccountingSummary | undefined;
         if (
@@ -409,7 +444,7 @@ export class IngestionJobs {
     }
   }
 
-  private extractionFailure(error: unknown): Failure["code"] {
+  private extractionFailure(active: ActiveIngestion, error: unknown): Failure["code"] {
     switch (getPdfExtractionFailureReason(error)) {
       case "EXTRACTION_DEADLINE_EXCEEDED":
         return "NATIVE_TIMEOUT";
@@ -418,7 +453,9 @@ export class IngestionJobs {
       case "WORKER_BUSY":
         return "SUPERVISION_UNAVAILABLE";
       default:
-        return this.isAnyExtractorActive() ? "SUPERVISION_UNAVAILABLE" : "EXTRACTION_FAILED";
+        return this.worker?.job === active && this.isAnyExtractorActive()
+          ? "SUPERVISION_UNAVAILABLE"
+          : "EXTRACTION_FAILED";
     }
   }
 }
