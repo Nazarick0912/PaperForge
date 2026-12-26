@@ -52,7 +52,7 @@ import {
 } from "../source-markers.js";
 import { detectMaterialReadingOrderUncertainty } from "../pdf/text-assembly.js";
 import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
-import { bodySegmentIds } from "../understanding/builder.js";
+import { bodySegmentIds, readsAsPageFurniture } from "../understanding/builder.js";
 import { excludeHandwriting, handwritingFilter } from "./handwriting.js";
 import { COMPATIBLE_PROMPT_VERSION_V2, DECORATION_ONLY } from "./prompt-v2.js";
 import { z } from "zod";
@@ -518,9 +518,21 @@ function tableLines(texts: readonly string[]): AlignableNativeLine[] {
   return texts.map((text, id) => ({ id, text }));
 }
 
-// Source understanding drops a segment of bare punctuation, such as closing braces, and can take a
-// lone number for a page number. Neither may be left as a piece of its own.
-const STANDS_ALONE = /\p{L}|\p{N}[^\p{N}]+\p{N}/u;
+/**
+ * Whether source understanding would keep every line of a cut entry. It drops a segment of bare
+ * punctuation, such as closing braces, and can take a number or fraction such as "1/2" at the edge
+ * of a segment for a page number. Only edges made by the cut matter: the outer ones were there.
+ */
+function survivesCut(pieces: readonly string[]): boolean {
+  return pieces.every((piece, i) => {
+    const lines = piece.split("\n");
+    return (
+      /[\p{L}\p{N}]/u.test(piece) &&
+      (i === 0 || !readsAsPageFurniture(lines[0]!)) &&
+      (i === pieces.length - 1 || !readsAsPageFurniture(lines.at(-1)!))
+    );
+  });
+}
 
 interface EchoSource {
   readonly lines: readonly AlignableNativeLine[];
@@ -584,7 +596,7 @@ function splitAtEchoedLines(entries: readonly string[], sources: readonly EchoSo
     const pieces = [0, ...starts].map((start, i) =>
       lines.slice(start, starts[i]).join("\n").trimEnd(),
     );
-    return pieces.every((piece) => STANDS_ALONE.test(piece)) ? pieces : [entry];
+    return survivesCut(pieces) ? pieces : [entry];
   });
 }
 

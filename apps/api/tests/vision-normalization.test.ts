@@ -1766,6 +1766,40 @@ it.each([
   expect(count(text, "}")).toBe(count(block.join("\n"), "}"));
 });
 
+it.each(["1/2", "1/4", "1", "- 1", "Page 2"])(
+  "keeps %s when a cut would leave it at the edge of a piece",
+  (value) => {
+    const cell = (displayText: string) => ({
+      displayText,
+      status: displayText ? ("present" as const) : ("blank" as const),
+    });
+    const echoed = ["First Open", "\u2022 Stir"];
+    for (const block of [
+      ["What is half of one?", value, ...echoed, "End of steps"],
+      ["What is half of one?", ...echoed, value, "End of steps"],
+      ["What is half of one?", value, "", ...echoed, "", value, "End of steps"],
+    ]) {
+      const { document, understanding } = readPage([], {
+        tables: [
+          {
+            caption: null,
+            headers: [],
+            rows: [
+              [cell("First"), cell("Open")],
+              [cell(""), cell("\u2022 Stir")],
+            ],
+          },
+        ],
+        newlyRecoveredText: [block.join("\n")],
+      });
+      const copies = (lines: string[]) => lines.filter((line) => line === value).length;
+      expect(copies(recoveredTexts(document).join("\n").split("\n"))).toBe(copies(block));
+      const passages = understanding.passages.map((p) => p.text).join("\n");
+      expect(copies(passages.split("\n"))).toBe(copies(block));
+    }
+  },
+);
+
 it("cuts a short table row and its continuation out of a longer block", () => {
   const cell = (displayText: string) => ({
     displayText,

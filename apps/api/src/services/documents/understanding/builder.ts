@@ -40,6 +40,11 @@ const byline = /^(?:prepared |written )?by\b/i;
 const scannerWatermark = /^(?:scanned (?:with|by) )?(?:camscanner|adobe scan)$/i;
 const pageNumber = /^(?:(page|slide)\s*)?([-–])?\s*(\d+)\s*([-–])?(?:\s*(?:of|\/)\s*\d+)?$/i;
 
+/** Whether a line can be left out as page furniture when it is the first or last of a segment. */
+export function readsAsPageFurniture(line: string) {
+  return pageNumber.test(line.trim()) || scannerWatermark.test(line.trim());
+}
+
 function linesByLocation(document: SourceDocument, count: number) {
   const groups = new Map<number | undefined, Line[]>();
   const repeats = new Map<string, Set<number>>();
