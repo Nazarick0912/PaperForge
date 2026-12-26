@@ -17,7 +17,7 @@ import { inlineSegments, type InlinePiece } from "@paperforge/shared";
 import { Button, TextArea } from "./Controls";
 import { Popover } from "./Overlays";
 import { overlapsCode, styleCode, updateCode } from "./editableCode";
-import { closeRow, displaysIn, isolate, separateRows } from "./displayRows";
+import { closeRow, displaysIn, isolate, separateRows, trimBreaks } from "./displayRows";
 
 const richFormat = "application/x-paperforge-richtext";
 import {
@@ -231,12 +231,15 @@ function ensureLastLine(el: HTMLElement) {
   )
     el.append(document.createElement("br"));
 }
+function select(range: Range) {
+  window.getSelection()?.removeAllRanges();
+  window.getSelection()?.addRange(range);
+}
 function caretAfter(node: Node) {
   const range = new Range();
   range.setStartAfter(node);
   range.collapse(true);
-  window.getSelection()?.removeAllRanges();
-  window.getSelection()?.addRange(range);
+  select(range);
 }
 function selection(root: HTMLElement) {
   const selected = window.getSelection();
@@ -535,16 +538,18 @@ function ProseField({
       range.setEnd(target.endContainer, target.endOffset);
     }
     range.deleteContents();
+    trimBreaks(node);
+    const start = node instanceof DocumentFragment ? node.firstChild : node;
     const end = node instanceof DocumentFragment ? node.lastChild : node;
-    if (!end) return;
+    if (!start || !end) return;
     const displayed = displaysIn(node);
+    // A row is easier to follow when typing has not split its text.
+    if (displayed.length) el.normalize();
     range.insertNode(node);
     if (end.nextSibling instanceof Text && !end.nextSibling.length) end.nextSibling.remove();
     caretAfter(end);
-    for (const formula of displayed) isolate(el, formula);
+    if (displayed.length) select(isolate(el, displayed, start, end));
     separateRows(el);
-    // Taking an equation out of bold or italic text moves it past the caret.
-    if (displayed.some((formula) => formula === end)) caretAfter(end);
     ensureLastLine(el);
     discreteEdit(el);
   }
@@ -622,8 +627,7 @@ function ProseField({
       else {
         range.setStartBefore(line);
         range.collapse(true);
-        window.getSelection()?.removeAllRanges();
-        window.getSelection()?.addRange(range);
+        select(range);
       }
     }
     return added.length > 0;
@@ -797,8 +801,7 @@ function ProseField({
             }
             range.setStartBefore(first);
             range.setEndAfter(last);
-            window.getSelection()?.removeAllRanges();
-            window.getSelection()?.addRange(range);
+            select(range);
             discreteEdit(el);
             return;
           }

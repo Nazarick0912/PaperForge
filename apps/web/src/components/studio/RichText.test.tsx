@@ -699,6 +699,90 @@ describe("display equations", () => {
     expect(change).toHaveBeenLastCalledWith("One\nTwo");
   });
 
+  function pasteAt(marked: string, pasted: string) {
+    const view = editable(marked.replace("|", ""));
+    placeCaret(view.field, parseRichText(marked)[0]!.text.indexOf("|"));
+    fireEvent.paste(view.field, {
+      clipboardData: { types: ["application/x-paperforge-richtext"], getData: () => pasted },
+    });
+    return view;
+  }
+
+  it.each([
+    ["- |One\n- Two", "$$x$$\n$$y$$", "$$x$$\n$$y$$\n- One\n- Two"],
+    ["1. |One\n1. Two", "$$x$$\n$$y$$", "$$x$$\n$$y$$\n1. One\n1. Two"],
+    ["1. |One\n2. Two", "$$x$$\n$$y$$\n$$z$$", "$$x$$\n$$y$$\n$$z$$\n1. One\n2. Two"],
+    ["- |One", "$$x$$\nNew ", "$$x$$\n- New One"],
+    ["- |One", "$$x$$\n- New\n", "$$x$$\n- New\n- One"],
+    ["- |One", "$$x$$\n- New ", "$$x$$\n- New One"],
+    ["- |", "$$x$$\n$$y$$", "$$x$$\n$$y$$"],
+    ["- |One", "\n$$x$$\n", "$$x$$\n- One"],
+  ])("keeps the list item at %j when %j is pasted", (marked, pasted, expected) => {
+    const { change } = pasteAt(marked, pasted);
+    expect(change).toHaveBeenLastCalledWith(expected);
+    saves(expected);
+  });
+
+  it.each(["b", "j", "bi"])("keeps the caret after a mixed paste into \\%s text", (mark) => {
+    const { field, change } = editable("\\" + mark + "2:AB");
+    placeCaret(field, 1);
+    fireEvent.paste(field, {
+      clipboardData: {
+        types: ["application/x-paperforge-richtext"],
+        getData: () => "C\n$$x$$\nD",
+      },
+    });
+    const run = (text: string) => "\\" + mark + text.length + ":" + text;
+    expect(change).toHaveBeenLastCalledWith(run("AC") + "\n$$x$$\n" + run("DB"));
+    type(field, "!");
+    expect(change).toHaveBeenLastCalledWith(run("AC") + "\n$$x$$\n" + run("D!B"));
+    saves(change.mock.lastCall![0]);
+  });
+
+  it.each([
+    ["trailing", "\\b6:Solve ", 5, "\\b5:Solve\n" + shown],
+    ["leading", "\\j6: Solve", 1, shown + "\n\\j5:Solve"],
+    ["separate", "Solve\\bi1: ", 5, "Solve\n" + shown],
+    ["list", "- \\b4: One", 3, shown + "\n- \\b3:One"],
+  ])("drops %s formatted whitespace beside an equation", (_, value, at, expected) => {
+    const { field, change } = editable(value);
+    const { node, offset } = placeCaret(field, at);
+    openAt(field, node, offset);
+    fireEvent.click(own());
+    apply(latex);
+    expect(change).toHaveBeenLastCalledWith(expected);
+    saves(expected);
+  });
+
+  it("puts plain line breaks between equations pasted into bold text", () => {
+    const { field, change } = editable("\\b2:AB");
+    placeCaret(field, 1);
+    fireEvent.paste(field, {
+      clipboardData: {
+        types: ["application/x-paperforge-richtext"],
+        getData: () => "$$x$$\n$$y$$",
+      },
+    });
+    const expected = "\\b1:A\n$$x$$\n$$y$$\n\\b1:B";
+    expect(change).toHaveBeenLastCalledWith(expected);
+    saves(expected);
+  });
+
+  it.each([
+    ["- One|\n\n- Two", "- One\n" + shown + "\n- Two"],
+    ["- One\n\n|- Two", "- One\n" + shown + "\n- Two"],
+    ["1. One\n\n1. |Two", "1. One\n" + shown + "\n1. Two"],
+    ["1. O|ne\n\n1. Two", "1. O\n" + shown + "\nne\n1. Two"],
+    ["- One\n\n- T|wo", "- One\n\n- T\n" + shown + "\nwo"],
+    ["One\n\n|", "One\n" + shown],
+    ["\n\n|", shown],
+    ["Use `a|\nb`", "Use `a\n" + shown + "\nb`"],
+  ])("leaves no empty row beside an equation inserted at %j", (marked, expected) => {
+    const { change } = insertAt(marked);
+    expect(change).toHaveBeenLastCalledWith(expected);
+    saves(expected);
+  });
+
   it("gives a pasted equation its own row", () => {
     const { field, change } = editable("Simplify fully.");
     placeCaret(field, 8);

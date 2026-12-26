@@ -6,9 +6,22 @@ import { listPrefix } from "../../lib/workspace/rich-text";
 const displays = (root: ParentNode) =>
   root.querySelectorAll<HTMLElement>('[data-latex][data-display="true"]');
 
+const isDisplay = (node?: Node | null): node is HTMLElement =>
+  node instanceof HTMLElement && node.dataset.display === "true";
+
 export function displaysIn(node: Node) {
-  if (node instanceof HTMLElement && node.dataset.display === "true") return [node];
+  if (isDisplay(node)) return [node];
   return node instanceof DocumentFragment ? Array.from(displays(node)) : [];
+}
+
+/** Drops line breaks copied along with an equation at either end. It gets its own anyway. */
+export function trimBreaks(node: Node) {
+  const [first, last] = [node.firstChild, node.lastChild];
+  for (const [edge, chip] of [
+    [first, first?.nextSibling],
+    [last, last?.previousSibling],
+  ])
+    if (edge instanceof Text && /^\n+$/.test(edge.data) && isDisplay(chip)) edge.remove();
 }
 
 function neighbour(chip: Node, back: boolean) {
@@ -65,30 +78,139 @@ function lift(root: HTMLElement, chip: HTMLElement) {
   }
 }
 
-/** Removes the rest of a row if it is blank, so that no empty paragraph is left behind.
- * Returns the list marker it removed. */
-function clearBlank(chip: HTMLElement, back: boolean) {
-  const near = back ? chip.previousSibling : chip.nextSibling;
-  if (!(near instanceof Text)) return "";
-  const at = back ? near.data.lastIndexOf("\n") : near.data.indexOf("\n");
-  if (at < 0 && neighbour(near, back)) return "";
-  const start = back ? at + 1 : 0;
-  const text = near.data.slice(start, back || at < 0 ? undefined : at);
-  const marker = (back && listPrefix.exec(text)?.[0]) || "";
-  if (text.slice(marker.length).trim()) return "";
-  near.deleteData(start, text.length);
-  return marker;
+const endsRow = (near: Node | null) => !near || near instanceof HTMLBRElement || isDisplay(near);
+
+/** The rest of the row on one side of a node, if it is blank or only a list marker.
+ * Blank bold and italic text counts, since it cannot be saved as a paragraph either. */
+function blankRest(from: Node, back: boolean) {
+  const clear: (() => void)[] = [];
+  let marker = "";
+  for (let near = neighbour(from, back); near && !endsRow(near); near = neighbour(near, back)) {
+    const node = near;
+    if (node instanceof Text) {
+      const at = back ? node.data.lastIndexOf("\n") : node.data.indexOf("\n");
+      const start = back ? at + 1 : 0;
+      const text = node.data.slice(start, back || at < 0 ? undefined : at);
+      if (back && (at >= 0 || endsRow(neighbour(node, back))))
+        marker = listPrefix.exec(text)?.[0] ?? "";
+      if (text.slice(marker.length).trim()) return;
+      clear.push(() => node.deleteData(start, text.length));
+      if (at >= 0) break;
+    } else {
+      if (!(node instanceof HTMLElement) || node.textContent.trim()) return;
+      if (node.matches("[data-latex]") || node.querySelector("[data-latex],br")) return;
+      clear.push(() => node.remove());
+    }
+  }
+  return { marker, clear };
 }
 
-/** Gives a newly placed display equation a row of its own. */
-export function isolate(root: HTMLElement, chip: HTMLElement) {
-  lift(root, chip);
-  root.normalize();
-  clearBlank(chip, false);
-  const marker = clearBlank(chip, true);
-  // Keep the text after the caret in its list. The equation goes above that item.
-  if (marker && occupied(chip, false)) chip.after(marker);
-  separate(chip);
+/** Takes a line break beside an equation out of formatted text, where it would not end the row. */
+function takeBreak(chip: HTMLElement, back: boolean) {
+  const near = neighbour(chip, back);
+  if (!(near instanceof HTMLElement) || near.matches("[data-latex],br")) return;
+  const walker = document.createTreeWalker(near, NodeFilter.SHOW_TEXT);
+  const text = back ? walker.lastChild() : walker.firstChild();
+  if (!(text instanceof Text)) return;
+  if (back ? text.data.endsWith("\n") : text.data.startsWith("\n"))
+    text.deleteData(back ? text.length - 1 : 0, 1);
+}
+
+type Row = { nodes: Node[]; marker?: string; lineBreak?: { text: Text; at: number } };
+
+function readRows(root: HTMLElement) {
+  const rows: Row[] = [{ nodes: [] }];
+  for (const node of root.childNodes) {
+    if (!(node instanceof Text)) {
+      const row = rows.at(-1)!;
+      row.nodes.push(node);
+      if (node.textContent || (node instanceof HTMLElement && node.matches("[data-latex]")))
+        row.marker ??= "";
+      continue;
+    }
+    let at = 0;
+    for (const [index, line] of node.data.split("\n").entries()) {
+      if (index) rows.push({ nodes: [], lineBreak: { text: node, at: at - 1 } });
+      const row = rows.at(-1)!;
+      row.nodes.push(node);
+      if (line) row.marker ??= listPrefix.exec(line)?.[0] ?? "";
+      at += line.length + 1;
+    }
+  }
+  return rows;
+}
+
+/** Removes empty rows around what was placed, from `first` to `last`. An empty row can only be
+ * saved between two lists of the same kind, and splitting a list item can end that. */
+function closeGaps(root: HTMLElement, first: Node, last: Node) {
+  const rows = readRows(root);
+  const from = rows.findIndex((row) => row.nodes.includes(first)) - 2;
+  let to = rows.length - 1;
+  while (to > 0 && !rows[to]!.nodes.includes(last)) to--;
+  for (let i = Math.min(to + 2, rows.length - 1); i >= Math.max(from, 0); i--) {
+    if (rows.length === 1 || rows[i]!.marker !== undefined) continue;
+    const before = rows[i - 1]?.marker;
+    if (before && before === rows[i + 1]?.marker) continue;
+    // Remove the later of the two line breaks, so that earlier positions stay correct.
+    const next = rows[i + 1];
+    const gap = (next ?? rows[i])!.lineBreak!;
+    gap.text.deleteData(gap.at, 1);
+    if (next) next.lineBreak = rows[i]!.lineBreak;
+    rows.splice(i, 1);
+  }
+}
+
+/** Puts a list marker back at the start of the row that holds `node`. */
+function restoreMarker(node: Node, marker: string) {
+  for (let near: Node = node; ;) {
+    if (near instanceof Text) {
+      const start = near.data.lastIndexOf("\n") + 1;
+      if (start) {
+        if (!listPrefix.test(near.data.slice(start))) near.insertData(start, marker);
+        return;
+      }
+    }
+    const before = neighbour(near, true);
+    if (isDisplay(near)) near.after(marker);
+    else if (!endsRow(before)) {
+      near = before!;
+      continue;
+    } else if (!(near instanceof Text && listPrefix.test(near.data)))
+      near.parentNode!.insertBefore(document.createTextNode(marker), near);
+    return;
+  }
+}
+
+/** Gives newly placed display equations rows of their own. `first` and `last` are the ends
+ * of what was placed with them. Returns the caret position after it. */
+export function isolate(root: HTMLElement, chips: HTMLElement[], first: Node, last: Node) {
+  for (const chip of chips) lift(root, chip);
+  const caret = new Range();
+  caret.setStartAfter(last);
+  caret.collapse(true);
+  let marker = "";
+  for (const [index, chip] of chips.entries()) {
+    const before = blankRest(chip, true);
+    for (const clear of [...(before?.clear ?? []), ...(blankRest(chip, false)?.clear ?? [])])
+      clear();
+    if (!index) marker = before?.marker ?? "";
+  }
+  // Clearing a blank row can remove the end of what was placed. The equation is then the end.
+  function outermost(node: Node, fallback: HTMLElement) {
+    let at = node;
+    while (at.parentNode && at.parentNode !== root) at = at.parentNode;
+    return at.parentNode ? at : fallback;
+  }
+  const end = outermost(last, chips.at(-1)!);
+  // The marker belongs to the text after the caret. Keep that text in its list.
+  if (marker && !blankRest(end, false)) restoreMarker(end, marker);
+  for (const chip of chips) {
+    takeBreak(chip, true);
+    takeBreak(chip, false);
+  }
+  for (const chip of chips) separate(chip);
+  closeGaps(root, outermost(first, chips[0]!), end);
+  return caret;
 }
 
 /** Closes the row of an equation that is about to be removed. */
