@@ -75,6 +75,9 @@ function lift(root: HTMLElement, chip: HTMLElement) {
     wrapper.after(chip, after);
     for (const half of [wrapper, after])
       if (!half.textContent && !half.querySelector("[data-latex],br")) half.remove();
+      // Unlike bold text, inline code is plain text whose line breaks end rows. The field
+      // shows any remaining backtick pairs as code again when it loses focus.
+      else if (half.matches("code,.ed-code-mark")) half.replaceWith(...half.childNodes);
   }
 }
 
@@ -202,12 +205,15 @@ export function isolate(root: HTMLElement, chips: HTMLElement[], first: Node, la
     return at.parentNode ? at : fallback;
   }
   const end = outermost(last, chips.at(-1)!);
-  // The marker belongs to the text after the caret. Keep that text in its list.
-  if (marker && !blankRest(end, false)) restoreMarker(end, marker);
   for (const chip of chips) {
     takeBreak(chip, true);
     takeBreak(chip, false);
   }
+  // The marker belongs to the text after the caret. Keep that text in its list. It may be
+  // in the same bold or italic run as the last text placed.
+  const run = caret.cloneRange();
+  run.setEndAfter(end);
+  if (marker && (run.toString().trim() || !blankRest(end, false))) restoreMarker(end, marker);
   for (const chip of chips) separate(chip);
   closeGaps(root, outermost(first, chips[0]!), end);
   return caret;

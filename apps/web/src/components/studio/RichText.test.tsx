@@ -723,6 +723,47 @@ describe("display equations", () => {
     saves(expected);
   });
 
+  it.each(
+    ["b", "j", "bi"].flatMap((mark) => [
+      [mark, "- ", "- Two"],
+      [mark, "1. ", "2. Two"],
+    ]),
+  )("keeps a \\%s item in its %j list when text follows a pasted equation", (mark, marker, two) => {
+    const { field, change } = editable(marker + "\\" + mark + "3:One\n" + two);
+    field.focus();
+    const one = document.createTreeWalker(field.querySelector("strong,em")!, NodeFilter.SHOW_TEXT);
+    window.getSelection()!.collapse(one.nextNode(), 0);
+    fireEvent.paste(field, {
+      clipboardData: {
+        types: ["application/x-paperforge-richtext"],
+        getData: () => "$$x$$\nNew ",
+      },
+    });
+    const expected = "$$x$$\n" + marker + "\\" + mark + "7:New One\n" + two;
+    expect(change).toHaveBeenLastCalledWith(expected);
+    expect(saves(expected).slice(0, 2)).toEqual([
+      "blockMath",
+      marker === "- " ? "unorderedList" : "orderedList",
+    ]);
+  });
+
+  it("keeps a list item that starts with inline code when a pasted line ends before it", () => {
+    const { field, change } = editable("- `a b`\n- Two");
+    field.focus();
+    window.getSelection()!.collapse(field.querySelector("code .ed-code-mark")!.firstChild, 0);
+    fireEvent.paste(field, {
+      clipboardData: {
+        types: ["application/x-paperforge-richtext"],
+        getData: () => "$$x$$\nNew\n",
+      },
+    });
+    const expected = "$$x$$\nNew\n- `a b`\n- Two";
+    expect(change).toHaveBeenLastCalledWith(expected);
+    saves(expected);
+    field.blur();
+    expect(codeIn(field)).toEqual(["`a b`"]);
+  });
+
   it.each(["b", "j", "bi"])("keeps the caret after a mixed paste into \\%s text", (mark) => {
     const { field, change } = editable("\\" + mark + "2:AB");
     placeCaret(field, 1);
