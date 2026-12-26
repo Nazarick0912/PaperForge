@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { SourceDocument, SourceOverview, SourceVisualAsset } from "@paperforge/shared";
 import {
   ImageReadingLabel,
@@ -156,14 +156,22 @@ function groupContent(source: SourceDocument, overview?: SourceOverview) {
   return { groups: [...groups.values()], captions };
 }
 
+function revealHeading(heading: HTMLHeadingElement | null) {
+  if (document.activeElement?.closest("form")) return;
+  heading?.focus({ preventScroll: true });
+  heading?.scrollIntoView?.({ block: "start" });
+}
+
 export function EducatorEvidence({
   source,
   overview,
   location,
+  suppressReveal = false,
 }: {
   source: SourceDocument;
   overview?: SourceOverview;
   location: number;
+  suppressReveal?: boolean;
 }) {
   const { groups, captions } = useMemo(() => groupContent(source, overview), [source, overview]);
   const firstGroup = groups.findIndex(
@@ -173,21 +181,25 @@ export function EducatorEvidence({
   );
   const [page, setPage] = useState(Math.max(0, firstGroup));
   const heading = useRef<HTMLHeadingElement>(null);
-  const paginating = useRef(false);
+  const revealOnMount = useRef(firstGroup >= 0 && !suppressReveal);
+  const revealOnPageChange = useRef(false);
   const current = Math.min(page, groups.length - 1);
   const group = groups[current];
   const assets = useMemo(
     () => new Map(source.ingestion?.visualAssets.map((asset) => [asset.id.toLowerCase(), asset])),
     [source],
   );
-  useLayoutEffect(() => {
-    if (!paginating.current) return;
-    paginating.current = false;
-    heading.current?.focus({ preventScroll: true });
-    heading.current?.scrollIntoView?.({ block: "start" });
+  // The drawer opens and takes focus in a layout effect, so reveal the content after that.
+  useEffect(() => {
+    if (revealOnMount.current) revealHeading(heading.current);
+  }, []);
+  useEffect(() => {
+    if (!revealOnPageChange.current) return;
+    revealOnPageChange.current = false;
+    revealHeading(heading.current);
   }, [current]);
   function goToPage(next: number) {
-    paginating.current = true;
+    revealOnPageChange.current = true;
     setPage(next);
   }
   return (
