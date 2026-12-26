@@ -296,6 +296,8 @@ export function createGeminiDeckGenerator(
     batchCount: number,
     protectTitles: ReturnType<typeof providerTitles>,
     selected?: Slide[],
+    /** The most slides a capped batch may return. It only sizes the output allowance. */
+    cap?: number,
   ) {
     if (signal.aborted) throw new ServiceError("CANCELLED", "Generation cancelled.");
     const slides = selected?.map((slide, i) => slideInput(slide, evidence, i));
@@ -329,7 +331,7 @@ export function createGeminiDeckGenerator(
         responseJsonSchema,
         responseMimeType: "application/json",
         operation: selected ? "revision" : "deck",
-        slideCount: count,
+        slideCount: count ?? cap,
         batchCount,
       },
       signal,
@@ -461,6 +463,8 @@ export function createGeminiDeckGenerator(
           signal,
           batches.length,
           protectTitles,
+          undefined,
+          maxSlideCount && share,
         );
         for (const row of rows) {
           let section = sections.at(-1);

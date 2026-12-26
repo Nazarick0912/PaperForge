@@ -2028,6 +2028,40 @@ function openTable(x: number, y: number) {
   );
   open();
 }
+it("saves text typed after Enter and Backspace in the empty body of a visual-led slide", async () => {
+  const original = fetcher.getMockImplementation()!;
+  const visual = {
+    kind: "chart",
+    chartType: "bar",
+    categories: ["Tin", "Zinc"],
+    series: [{ name: "Lanterns", values: [4, 7] }],
+  };
+  fetcher.mockImplementation(async (url, init) =>
+    String(url).endsWith("slides/" + deckId) && init?.method !== "PUT"
+      ? Response.json({
+          ...deck,
+          sections: [{ ...deck.sections[0], slides: [{ ...slide, body: { blocks: [] }, visual }] }],
+        })
+      : original(url, init),
+  );
+  open();
+  const field = await screen.findByRole("textbox", { name: "Slide body" });
+  act(() => field.focus());
+  fireEvent.keyDown(field, { key: "Enter" });
+  fireEvent.keyDown(field, { key: "Backspace" });
+  fireEvent(
+    field,
+    new InputEvent("beforeinput", {
+      inputType: "insertText",
+      data: "Text",
+      cancelable: true,
+      bubbles: true,
+    }),
+  );
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({ body: body("Text"), visual });
+});
 it("grows a table for a new font and undoes the theme and rectangle together", async () => {
   openTable(360, 170);
   await screen.findByLabelText("Speaker notes");

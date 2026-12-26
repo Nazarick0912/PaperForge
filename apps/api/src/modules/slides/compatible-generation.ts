@@ -453,7 +453,11 @@ export function createGeminiSlideGeneration(
   }
   return {
     generateSlideOutline(input, options) {
-      return action(input.instructionalSources, input.config.targetSlideCount).generateSlideOutline(
+      const { targetSlideCount, maxSlideCount } = input.config;
+      // The transport sizes at most 60 slides per request. A funded outline never holds more than
+      // its single writing batch.
+      const cap = maxSlideCount && Math.min(maxSlideCount, freeTier ? 60 : MAX_SLIDES_PER_REQUEST);
+      return action(input.instructionalSources, targetSlideCount ?? cap).generateSlideOutline(
         input,
         options,
       );

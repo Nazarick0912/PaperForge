@@ -106,7 +106,7 @@ export const draftVisual = z
 export type DraftVisual = z.infer<typeof draftVisual>;
 
 export const visualRules = [
-  "Write each visual with its explanation. Explain what students should notice and why it matters in short points that also stand alone. Never point at a missing image. Omit visual unless requested.",
+  "Where a slide has points beside its visual, explain what students should notice and why it matters in short points that also stand alone. Never point at a missing image. Omit visual unless requested.",
   "For a figure cite the supplied figure evidence ID and omit visual. PaperForge adds the selected image.",
   "For other requests provide visual as an object with ONLY the fields for that kind. Use only the cited passages. Copy numbers, signs, units and precision exactly.",
   "Write ≈ before a number only if the passage lists it in approximateNumbers or already marks it with ≈ or ~. An entry such as 3 (minutes) covers only that unit or column. Copy every other number without ≈, even from an AI-read passage.",

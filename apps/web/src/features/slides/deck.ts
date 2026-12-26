@@ -54,6 +54,13 @@ export function previewSlide(slide: SlideDoc): Slide {
     };
   return slide;
 }
+/** The slide as it is being edited. Blank lines beside a visual stay on the canvas until saving
+ * drops them, so the caret can sit on them and Backspace can remove them. */
+export function draftSlide(slide: SlideDoc): Slide {
+  return slide.layout === "titleAndContent" && slide.body
+    ? { ...slide, body: richTextToSlideBody(slide.body, false) }
+    : previewSlide(slide);
+}
 export function editableSlide(slide: Slide): SlideDoc {
   if (slide.layout === "callout") {
     const { explanation, ...rest } = slide;

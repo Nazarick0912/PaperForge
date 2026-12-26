@@ -16,7 +16,7 @@ import { EditableText, scale, type TextTools } from "./EditableText";
 import { sameValue, type SlideDoc, type SlidesDoc } from "../../lib/workspace";
 import { BoxFrame, Guides, handleHoles, type Drag } from "./BoxFrame";
 import { sameBox, withBox } from "./boxes";
-import { holdsVisual, previewSlide } from "./deck";
+import { draftSlide, holdsVisual } from "./deck";
 import { inRefineArea, refineControls } from "./refineSelection";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
@@ -350,7 +350,7 @@ export function Canvas({
     };
   }, [isEditingVisual, narrow]);
 
-  const preview = previewSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
+  const preview = draftSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
   const pages = slidePresentation.layout(preview, theme, measureEquation);
   const boxes = targets(pages, values);
   const requested =
@@ -502,11 +502,9 @@ export function Canvas({
           update((current) => {
             if (current.boxes?.[role]) {
               const reset = withBox(current, role);
-              const automatic = slidePresentation.layout(
-                previewSlide(reset),
-                theme,
-                measureEquation,
-              )[index];
+              const automatic = slidePresentation.layout(draftSlide(reset), theme, measureEquation)[
+                index
+              ];
               const original = automatic && slidePresentation.pageBoxes(automatic)[role];
               if (original && sameBox(original, box)) return reset;
             }
@@ -528,6 +526,12 @@ export function Canvas({
         tools={tools}
         toolbar={toolbar}
         title={key === "title"}
+        required={
+          key === "title" ||
+          key === "statement" ||
+          key.endsWith("Column") ||
+          (key === "body" && !savedVisual)
+        }
         rich={isRich(key)}
         holes={current && handleHoles(current, box.x, box.paragraphs[0]!.y)}
         style={{

@@ -164,6 +164,7 @@ export function EditableText({
   tools,
   toolbar,
   title,
+  required,
   onChange,
   onActive,
 }: {
@@ -177,6 +178,8 @@ export function EditableText({
   tools: RefObject<TextTools | null>;
   toolbar: RefObject<HTMLDivElement | null>;
   title: boolean;
+  /** Whether the slide can't be saved without this text. */
+  required: boolean;
   onChange: (value: string, at: number) => void;
   onActive: (active: boolean) => void;
 }) {
@@ -357,7 +360,7 @@ export function EditableText({
       role="textbox"
       aria-multiline="true"
       aria-label={label}
-      aria-required={title || rich}
+      aria-required={required}
       contentEditable
       suppressContentEditableWarning
       spellCheck

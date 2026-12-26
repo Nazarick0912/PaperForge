@@ -146,6 +146,66 @@ it("lets a visual lead a content slide, with a hint where text can go", () => {
   expect(screen.getByLabelText("Slide body")).toHaveFocus();
 });
 
+const chart = {
+  kind: "chart" as const,
+  chartType: "bar" as const,
+  categories: ["Tin", "Zinc"],
+  series: [{ name: "Lanterns", values: [4, 7] }],
+};
+
+it("keeps a blank line beside a visual on the canvas so Backspace removes it", () => {
+  const read = open({ ...content, body: "", visual: chart });
+  const el = focus("Slide body");
+  fireEvent.keyDown(el, { key: "Enter" });
+  expect(el.children).toHaveLength(2);
+  // Blank lines never reach the saved slide.
+  expect(SlideSchema.parse(read())).toMatchObject({ body: { blocks: [] } });
+  fireEvent.keyDown(el, { key: "Backspace" });
+  expect(screen.getByLabelText("Slide body").children).toHaveLength(1);
+  type(screen.getByLabelText("Slide body"), "Text");
+  expect(SlideSchema.parse(read())).toMatchObject({
+    body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Text" }] }] },
+  });
+  expect(screen.getByLabelText("Slide body")).toHaveFocus();
+});
+
+it.each([
+  ["a content slide", content, ["Slide title", "Slide body"], ["Subtitle"]],
+  [
+    "a content slide with a visual",
+    { ...content, visual: chart },
+    ["Slide title"],
+    ["Subtitle", "Slide body"],
+  ],
+  [
+    "a content slide with only a visual",
+    { ...content, body: "", visual: chart },
+    ["Slide title"],
+    ["Subtitle", "Slide body"],
+  ],
+  [
+    "a comparison",
+    columns,
+    ["Slide title", "Left column", "Right column"],
+    ["Subtitle", "Left heading", "Right heading"],
+  ],
+  [
+    "a callout",
+    { ...base, layout: "callout", statement: "Seeds travel" },
+    ["Slide title", "Callout statement"],
+    ["Subtitle", "Explanation"],
+  ],
+] as [string, SlideDoc, string[], string[]][])(
+  "marks only the text %s can't be saved without as required",
+  (_, slide, required, optional) => {
+    open(slide);
+    for (const name of required)
+      expect(screen.getByLabelText(name)).toHaveAttribute("aria-required", "true");
+    for (const name of optional)
+      expect(screen.getByLabelText(name)).toHaveAttribute("aria-required", "false");
+  },
+);
+
 it("keeps optional hints clear of the title and body without moving them on focus", () => {
   open(content);
   const subtitle = screen.getByLabelText("Subtitle");
