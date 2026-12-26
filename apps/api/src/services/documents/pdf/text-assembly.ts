@@ -67,7 +67,8 @@ function normalizeTextForSegment(raw: string): string {
 const PRINTED_MARK =
   /^(?:[[(]\s*(?:total\s*:?\s*)?\d+(?:\.\d+)?(?:\s*\/\s*\d+)?\s*(?:marks?|markah|m)?\s*[\])]|(?:total\s*:?\s*)?\d+(?:\.\d+)?\s*(?:marks?|markah))$/i;
 
-type LocatedBlock = NativePdfTextBlock & { readonly bounds: SourceNormalizedBoundingBox };
+type TextBlock = Pick<NativePdfTextBlock, "text" | "bounds">;
+type LocatedBlock = TextBlock & { readonly bounds: SourceNormalizedBoundingBox };
 
 function sharedHeight(a: LocatedBlock, b: LocatedBlock): number {
   return Math.min(a.bounds.y1, b.bounds.y1) - Math.max(a.bounds.y0, b.bounds.y0);
@@ -106,11 +107,20 @@ function marksEndingTheirLine(blocks: readonly LocatedBlock[]): ReadonlySet<Loca
   return marks;
 }
 
-function detectMaterialReadingOrderUncertainty(blocks: readonly NativePdfTextBlock[]): {
+/**
+ * `isSettled` reports pairs whose order other evidence confirms. It never weakens the doubt itself:
+ * a doubtful page stays uncertain until every doubtful pair on it is settled.
+ */
+export function detectMaterialReadingOrderUncertainty<Block extends TextBlock>(
+  blocks: readonly Block[],
+  isSettled: (a: Block, b: Block) => boolean = () => false,
+): {
   readonly uncertain: boolean;
   readonly reason?: string;
 } {
-  const located = blocks.filter((block): block is LocatedBlock => block.bounds !== undefined);
+  const located = blocks.filter(
+    (block): block is Block & LocatedBlock => block.bounds !== undefined,
+  );
   if (located.length < 2) {
     return { uncertain: false };
   }
@@ -121,7 +131,7 @@ function detectMaterialReadingOrderUncertainty(blocks: readonly NativePdfTextBlo
     const curr = located[i]!;
     // Significant upward vertical jump (> 8% of displayed page height) in PDF.js item order
     // indicates multi-column flow, floating sidebars, or non-monotonic PDF stream order.
-    if (curr.bounds.y0 < prev.bounds.y0 - 0.08) {
+    if (curr.bounds.y0 < prev.bounds.y0 - 0.08 && !isSettled(prev, curr)) {
       backwardVerticalJumps += 1;
     }
   }
@@ -137,8 +147,10 @@ function detectMaterialReadingOrderUncertainty(blocks: readonly NativePdfTextBlo
   const lineEndMarks = marksEndingTheirLine(located);
   const columnar = located.filter((block) => !lineEndMarks.has(block));
   let multiColumnPairLines = 0;
+  let hasUnsettledPair = false;
   for (let i = 0; i < columnar.length; i += 1) {
     const a = columnar[i]!;
+    let isParallel = false;
     for (let j = i + 1; j < columnar.length; j += 1) {
       const b = columnar[j]!;
       const yOverlap = Math.min(a.bounds.y1, b.bounds.y1) - Math.max(a.bounds.y0, b.bounds.y0);
@@ -147,13 +159,15 @@ function detectMaterialReadingOrderUncertainty(blocks: readonly NativePdfTextBlo
       }
       const horizGap = Math.max(b.bounds.x0 - a.bounds.x1, a.bounds.x0 - b.bounds.x1);
       if (horizGap >= 0.08) {
-        multiColumnPairLines += 1;
-        break;
+        isParallel = true;
+        hasUnsettledPair ||= !isSettled(a, b);
+        if (hasUnsettledPair) break;
       }
     }
+    if (isParallel) multiColumnPairLines += 1;
   }
 
-  if (multiColumnPairLines >= 3) {
+  if (multiColumnPairLines >= 3 && hasUnsettledPair) {
     return {
       uncertain: true,
       reason: `Detected ${multiColumnPairLines} horizontally separated parallel text rows; multi-column or tabular reading order may be uncertain.`,

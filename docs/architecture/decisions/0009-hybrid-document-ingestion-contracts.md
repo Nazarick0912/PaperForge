@@ -78,6 +78,14 @@ Snapshots saved before this change load unchanged. They keep any handwriting tha
 
 The added wire field is one flat list of strings. The provider schema still omits `maxItems` (`PF-04.4-C-R3`), and local validation still enforces the limits.
 
+## Amendment: Echoes and order warnings (26 December 2026)
+
+Issue #117 changes how new PDF uploads are normalized. The contract, the ingestion version and saved snapshots stay the same.
+
+- A recovered table and the plain text from the same image can hold the same lines. Each table row accounts for one of those lines, and further copies stay. Native segments are never removed or edited for this, so their IDs and citations stay valid.
+- A page has at most one reading-order warning. Visual reading clears the native warning only when it confirms the order of the lines in doubt. See [normalization rules](../../development/pdf-ingestion.md#orchestration-and-evidence-normalization).
+- Removing a warning shifts the later ones. Every `warningIndex` in `extractionLosses` and `unresolvedVisuals` is remapped before validation. A warning that a loss or an unresolved visual refers to is not removed unless another order warning on that page takes its place.
+
 ## Explicit Exclusions & Remaining Phase 04 Responsibilities
 
 `PF-04.2` implements contracts, projection utilities, `SourceContext` selection, and persistence comparison only. The following belong to the approved subsequent Phase 04 sequence (`PF-04.3`–`PF-04.7`) and Phase 05:
