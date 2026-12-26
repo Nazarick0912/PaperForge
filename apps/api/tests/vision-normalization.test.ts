@@ -1609,6 +1609,328 @@ it("keeps ambiguous short or repeated print and tells the lecturer to check it",
   expect(understanding.readiness.reasons[0]!.message).not.toContain("left out");
 });
 
+const continuationTable = {
+  caption: null,
+  headers: ["Stage", "What the keeper does"],
+  rows: [
+    ["Opening", "\u2022 Unlock the north gate before sunrise"],
+    ["", "\u2022 Count the lanterns on the rack"],
+    ["", "\u2022 Log the tide height in the blue book"],
+    ["", "\u2022 Ring once"],
+    ["Closing", "\u2022 Lock the north gate after sunset"],
+  ].map((row) =>
+    row.map((displayText) => ({
+      displayText,
+      status: displayText ? ("present" as const) : ("blank" as const),
+    })),
+  ),
+};
+const continuationLines = continuationTable.rows.flatMap((row) =>
+  row.flatMap(({ displayText }) => (displayText ? [displayText] : [])),
+);
+const recoveredTexts = (document: SourceDocument) =>
+  document.ingestion!.segmentEvidence.flatMap((e) =>
+    e.origin === "ai" && e.kind === "text" ? [e.recoveredText] : [],
+  );
+
+it.each([
+  ["line by line", [...continuationTable.headers, ...continuationLines]],
+  ["as one block", [[...continuationTable.headers, ...continuationLines].join("\n")]],
+  [
+    "column by column",
+    [
+      "Stage",
+      "What the keeper does",
+      "Opening \u2022 Unlock the north gate before sunrise",
+      ...continuationLines.slice(2),
+    ],
+  ],
+])("does not repeat table continuation rows read %s below the table", (_, echoed) => {
+  const { document, text } = readPage([], {
+    tables: [continuationTable],
+    newlyRecoveredText: ["Harbour duties", ...echoed, "Signed by the harbour office."],
+  });
+  expect(recoveredTexts(document)).toEqual(["Harbour duties", "Signed by the harbour office."]);
+  for (const line of continuationLines) expect(text.split(line)).toHaveLength(2);
+});
+
+it("keeps every printed copy of a continuation row beyond the one in the table", () => {
+  const repeated = continuationLines[2]!;
+  for (const [reading, expected] of [
+    [
+      ["Notes", repeated, ...continuationLines, "End"],
+      ["Notes", repeated, "End"],
+    ],
+    [
+      [...continuationLines, "Reminder", repeated, repeated],
+      ["Reminder", repeated, repeated],
+    ],
+  ]) {
+    const { document } = readPage([], {
+      tables: [continuationTable],
+      newlyRecoveredText: reading!,
+    });
+    expect(recoveredTexts(document)).toEqual(expected);
+  }
+});
+
+it("keeps native lines, IDs and citations when a table and a reading repeat them", () => {
+  const { doc, document, result } = readPage(
+    ["Harbour duties", ...continuationLines],
+    { tables: [continuationTable], newlyRecoveredText: ["Harbour duties", ...continuationLines] },
+    "digital",
+  );
+  const native = document.segments.filter((s) => doc.segments.some((n) => n.id === s.id));
+  expect(native).toEqual(doc.segments);
+  expect(result.suppressedDuplicateTextCount).toBe(continuationLines.length);
+  expect(document.ingestion!.segmentEvidence.map((e) => e.segmentId)).toEqual(
+    document.segments.map((s) => s.id),
+  );
+});
+
+it("does not take a lone mark or choice for the echo of a one-cell row", () => {
+  const cell = (displayText: string) => ({
+    displayText,
+    status: displayText ? ("present" as const) : ("blank" as const),
+  });
+  const lines = ["Is the gate open?", "Yes", "[5 marks]"];
+  const { document } = readPage([], {
+    tables: [
+      {
+        caption: null,
+        headers: ["Answer", "Weight"],
+        rows: [
+          [cell("Yes"), cell("")],
+          [cell(""), cell("[5 marks]")],
+        ],
+      },
+    ],
+    newlyRecoveredText: lines,
+  });
+  expect(recoveredTexts(document)).toEqual(lines);
+});
+
+it("cuts echoed lines out of a longer block and keeps the rest", () => {
+  const code = ["while (gate.open) {", "  lanterns = lanterns + 1;", "}", "print(lanterns);"];
+  const partlyPrinted = readPage(
+    [code[0]!, code[1]!],
+    { newlyRecoveredText: [code.join("\n")] },
+    "digital",
+  );
+  expect(recoveredTexts(partlyPrinted.document)).toEqual([code.slice(2).join("\n")]);
+  expect(partlyPrinted.text.split("\n")).toEqual([code[0], code[1]!.trim(), ...code.slice(2)]);
+  expect(partlyPrinted.understanding.readiness).toEqual({ state: "ready", reasons: [] });
+
+  // The second printed copy of the same lines is only in the image, so it stays whole.
+  const printedTwice = readPage(
+    [code[0]!, code[1]!],
+    {
+      newlyRecoveredText: [code.slice(0, 2).join("\n"), code.slice(0, 2).join("\n")],
+    },
+    "digital",
+  );
+  expect(recoveredTexts(printedTwice.document)).toEqual([code.slice(0, 2).join("\n")]);
+
+  const besideTable = readPage([], {
+    tables: [continuationTable],
+    newlyRecoveredText: [["Harbour duties", ...continuationLines, "Ask the office."].join("\n")],
+  });
+  expect(recoveredTexts(besideTable.document)).toEqual(["Harbour duties", "Ask the office."]);
+
+  // One shared line does not show that the block is a copy.
+  const oneShared = readPage([code[0]!], { newlyRecoveredText: [code.join("\n")] }, "digital");
+  expect(recoveredTexts(oneShared.document)).toEqual([code.join("\n")]);
+});
+
+const leftColumn = ["Tide gauge", "Read it at dawn.", "Write the height down.", "Call the pilot."];
+const rightColumn = ["Lamp room", "Trim the wick.", "Polish the lens.", "Wind the clock."];
+
+/** Reads pages whose text is drawn one column after the other. `undefined` leaves a page unread. */
+async function readColumnPages(
+  pages: readonly (
+    | {
+        reading: Partial<VisualExtractionPayloadV2>;
+        bounds?: SourceNormalizedBoundingBox;
+      }
+    | undefined
+  )[],
+  textLayer: "digital" | "scan" = "digital",
+) {
+  const { document: nativeDocument } = await extractNativePdfDocument({
+    fileName: "harbour-notes.pdf",
+    content: buildSyntheticPdf(
+      pages.map(() => ({
+        width: 600,
+        height: 800,
+        operations: [leftColumn, rightColumn].flatMap((lines, column) =>
+          lines.map((line, row) => pdfTextOp(line, column ? 330 : 40, 700 - row * 28, 12)),
+        ),
+      })),
+    ),
+  });
+  const { warnings, ingestion } = nativeDocument;
+  expect(warnings.map((w) => w.code)).toEqual(pages.map(() => "LAYOUT_UNCERTAIN"));
+  expect(ingestion!.unresolvedVisuals).toEqual([]);
+  const jobId = randomUUID();
+  const targetResults = pages.flatMap((page, index): HybridVisualTargetResult[] => {
+    const pageNumber = index + 1;
+    const locator = { kind: "pdf-page" as const, pageNumber };
+    // Every page also loses the position of its last line, so later indices must be remapped.
+    const last = ingestion!.segmentEvidence
+      .filter((e) => e.provenance.kind === "pdf" && e.provenance.pageNumber === pageNumber)
+      .at(-1)!;
+    last.extractionLosses = [
+      {
+        reason: "provenance-loss",
+        explanation: "Position lost on page " + pageNumber,
+        warningIndex: warnings.length,
+      },
+    ];
+    warnings.push({
+      code: "PROVENANCE_UNAVAILABLE",
+      message: "Position lost on page " + pageNumber,
+      locator,
+    });
+    const provenance = page?.bounds
+      ? makeRegionProvenance(pageNumber, "p" + pageNumber + "-crop", page.bounds)
+      : makePageProvenance(pageNumber);
+    const asset = makeVisualAsset(provenance);
+    ingestion!.visualAssets.push(asset);
+    const unresolvedVisualId = randomUUID();
+    ingestion!.unresolvedVisuals.push({
+      id: unresolvedVisualId,
+      reasonCode: "VISUAL_PROCESSING_DISABLED",
+      explanation: "Drawing on page " + pageNumber,
+      provenance,
+      visualAssetIds: [asset.id],
+      warningIndex: warnings.length,
+    });
+    warnings.push({
+      code: "OMITTED_VISUAL_CONTENT",
+      message: "Drawing on page " + pageNumber,
+      locator,
+    });
+    if (!page) return [];
+    const target: VerifiedVisualTargetDescriptor = {
+      jobId,
+      prospectiveSourceId: nativeDocument.id,
+      unresolvedVisualId,
+      regionId: page.bounds ? "p" + pageNumber + "-crop" : "p" + pageNumber + "-page",
+      visualAsset: asset,
+      expectedProvenance: provenance,
+    };
+    return [
+      {
+        kind: "observation",
+        target,
+        provenance: makeVisionProvenance(target),
+        observation: makeBaseObservation(target.regionId, page.reading),
+      },
+    ];
+  });
+  const { document } = normalizeHybridPdfDocument({
+    nativeDocument,
+    pdfPages: pages.map((_, index) => ({ pageNumber: index + 1, textLayer })),
+    jobId,
+    targetResults,
+  });
+  // Every reference must still name the warning it named before.
+  expect(SourceDocumentSchema.safeParse(document).success).toBe(true);
+  for (const { extractionLosses } of document.ingestion!.segmentEvidence)
+    for (const loss of extractionLosses ?? [])
+      expect(document.warnings[loss.warningIndex]!.message).toBe(loss.explanation);
+  for (const visual of document.ingestion!.unresolvedVisuals)
+    expect(document.warnings[visual.warningIndex]!.message).toContain(visual.explanation);
+  const orderWarnings = pages.map((_, index) =>
+    document.warnings
+      .filter(
+        (w) =>
+          w.code === "LAYOUT_UNCERTAIN" &&
+          w.locator?.kind === "pdf-page" &&
+          w.locator.pageNumber === index + 1,
+      )
+      .map((w) => w.message),
+  );
+  const doubtfulPages = pages.flatMap((_, index) =>
+    document.ingestion!.segmentEvidence.some(
+      (e) => e.uncertainty && e.provenance.kind === "pdf" && e.provenance.pageNumber === index + 1,
+    )
+      ? [index + 1]
+      : [],
+  );
+  return { nativeDocument, document, orderWarnings, doubtfulPages };
+}
+
+const orderCheck = "Some text may be out of order. Check the reading order.";
+const streamWarning = expect.stringContaining("non-monotonic vertical jump");
+
+it("clears the native order warning of every page whose order the reading confirms", async () => {
+  const inOrder = { reading: { newlyRecoveredText: [...leftColumn, ...rightColumn] } };
+  const { document, nativeDocument, orderWarnings, doubtfulPages } = await readColumnPages([
+    inOrder,
+    // A paragraph read whole keeps its place.
+    {
+      reading: {
+        newlyRecoveredText: [leftColumn[0]!, leftColumn.slice(1).join(" "), ...rightColumn],
+      },
+    },
+    inOrder,
+  ]);
+  expect(orderWarnings).toEqual([[], [], []]);
+  expect(doubtfulPages).toEqual([]);
+  const ids = new Set(nativeDocument.segments.map((s) => s.id));
+  expect(document.segments.filter((s) => ids.has(s.id))).toEqual(nativeDocument.segments);
+});
+
+it("does not match table rows against text read from another page", async () => {
+  const { document } = await readColumnPages([
+    { reading: { tables: [continuationTable] } },
+    { reading: { newlyRecoveredText: continuationLines } },
+  ]);
+  expect(recoveredTexts(document)).toEqual(continuationLines);
+});
+
+it("shows at most one order warning on a page whose order is still in doubt", async () => {
+  const { orderWarnings, doubtfulPages, document } = await readColumnPages([
+    { reading: { newlyRecoveredText: [...leftColumn, ...rightColumn] } },
+    // The reader saw the columns the other way round.
+    { reading: { newlyRecoveredText: [...rightColumn, ...leftColumn] } },
+    // The reader only saw a label, or only one column, so the native doubt stands.
+    { reading: { newlyRecoveredText: ["Compass rose"] } },
+    {
+      reading: { newlyRecoveredText: rightColumn },
+      bounds: { x0: 0.5, y0: 0.05, x1: 0.95, y1: 0.4 },
+    },
+    undefined,
+  ]);
+  expect(orderWarnings).toEqual([
+    [],
+    [orderCheck],
+    [streamWarning],
+    [streamWarning],
+    [streamWarning],
+  ]);
+  expect(doubtfulPages).toEqual([2, 3, 4, 5]);
+  expect(buildSourceUnderstanding(document).readiness.reasons).toContainEqual({
+    code: "order",
+    severity: "gap",
+    message: orderCheck,
+    location: { unit: "page", numbers: [2] },
+  });
+});
+
+it("clears the native order warning when a marked scan drops its text layer", async () => {
+  const { orderWarnings, document } = await readColumnPages(
+    [
+      { reading: { newlyRecoveredText: ["Printed prompt"], handwrittenText: ["Pupil answer"] } },
+      { reading: { handwrittenText: ["Pupil answer"] } },
+    ],
+    "scan",
+  );
+  expect(orderWarnings).toEqual([[], []]);
+  expect(document.segments).toHaveLength(1);
+});
+
 describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
   it("preserves exact table display strings, one-based anchors, header/data roles, and resolves clean tables to ready", () => {
     const { doc, jobId, nativeSegmentId, unresolvedId, asset, target } = buildNativeMixedDoc();

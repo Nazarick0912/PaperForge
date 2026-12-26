@@ -50,6 +50,7 @@ import {
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
 } from "../source-markers.js";
+import { detectMaterialReadingOrderUncertainty } from "../pdf/text-assembly.js";
 import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
 import { bodySegmentIds } from "../understanding/builder.js";
 import { excludeHandwriting, handwritingFilter } from "./handwriting.js";
@@ -482,6 +483,106 @@ function alignLines(
   return chosen.sort((a, b) => a.readingStart - b.readingStart || a.nativeStart - b.nativeStart);
 }
 
+// Shorter text, such as a mark or a choice, needs a whole row beside it to count as an echo.
+const MIN_ECHO_LENGTH = 20;
+
+function isSubstantive(text: string): boolean {
+  return text.length >= MIN_ECHO_LENGTH && /\p{L}/u.test(text);
+}
+
+/** Groups blocks that follow each other without a gap in both sequences. */
+function contiguousRuns(blocks: readonly AlignedBlock[]): AlignedBlock[] {
+  const runs: AlignedBlock[] = [];
+  for (const block of blocks) {
+    const run = runs.at(-1);
+    if (
+      run &&
+      block.nativeStart === run.nativeStart + run.nativeLen &&
+      block.readingStart === run.readingStart + run.readingLen
+    ) {
+      runs[runs.length - 1] = {
+        ...run,
+        nativeLen: run.nativeLen + block.nativeLen,
+        readingLen: run.readingLen + block.readingLen,
+        words: run.words + block.words,
+      };
+    } else {
+      runs.push(block);
+    }
+  }
+  return runs;
+}
+
+/** Table text in reading order. Blank entries keep separate tables and rows apart. */
+function tableLines(texts: readonly string[]): AlignableNativeLine[] {
+  return texts.map((text, id) => ({ id, text }));
+}
+
+/**
+ * Cuts a multi-line entry around lines that also appear, in the same order, in a table or in the
+ * printed text. Nothing is removed here: the one-to-one matching that follows decides which piece
+ * is an echo. One shared line can be a coincidence, so an entry is only cut around two or more.
+ */
+function splitAtEchoedLines(
+  entries: readonly string[],
+  sources: readonly (readonly AlignableNativeLine[])[],
+): string[] {
+  const parts = entries.flatMap((entry, index) =>
+    entry
+      .split(/\r?\n/)
+      .map((raw) => ({ index, raw, text: normalizeForComparison(raw) }))
+      .filter(({ text }) => text),
+  );
+  if (parts.length === entries.length) return [...entries];
+  const cuts = new Set<number>();
+  for (const source of sources) {
+    const blocks = alignLines(
+      source,
+      parts.map(({ text }) => text),
+    );
+    // Runs stop at the edge of an entry and where printed lines leave their column.
+    const pieces: AlignedBlock[][] = [];
+    for (const block of blocks) {
+      const previous = pieces.at(-1)?.at(-1);
+      if (
+        previous &&
+        parts[previous.readingStart]!.index === parts[block.readingStart]!.index &&
+        continues(source[block.nativeStart - 1]?.bounds, source[block.nativeStart]!.bounds)
+      )
+        pieces.at(-1)!.push(block);
+      else pieces.push([block]);
+    }
+    for (const run of pieces.flatMap(contiguousRuns)) {
+      const end = run.readingStart + run.readingLen;
+      const { index } = parts[run.readingStart]!;
+      if (
+        run.readingLen < 2 ||
+        parts[end - 1]!.index !== index ||
+        !isSubstantive(
+          parts
+            .slice(run.readingStart, end)
+            .map(({ text }) => text)
+            .join(" "),
+        )
+      )
+        continue;
+      if (parts[run.readingStart - 1]?.index === index) cuts.add(run.readingStart);
+      if (parts[end]?.index === index) cuts.add(end);
+    }
+  }
+  const cutEntries = new Set([...cuts].map((at) => parts[at]!.index));
+  return entries.flatMap((entry, index) => {
+    if (!cutEntries.has(index)) return [entry];
+    const pieces: string[][] = [];
+    parts.forEach((part, at) => {
+      if (part.index !== index) return;
+      if (!pieces.length || cuts.has(at)) pieces.push([]);
+      pieces.at(-1)!.push(part.raw);
+    });
+    return pieces.map((lines) => lines.join("\n"));
+  });
+}
+
 interface VisualReading {
   assetId: string;
   bounds?: SourceNormalizedBoundingBox;
@@ -554,6 +655,45 @@ function hasPunctuationTolerantOrderInversion(
   return false;
 }
 
+/**
+ * Rechecks the doubt about the PDF's own text order after a page was read visually. The order of
+ * two printed lines is settled when one reading holds both, because `applyReadingOrder` has already
+ * ruled out a reading that disagrees. Every other pair must still pass the native layout check.
+ */
+function readingSettlesOrder(
+  segments: readonly SourceSegment[],
+  evidence: readonly SourceSegmentEvidence[],
+  indices: readonly number[],
+  readings: readonly VisualReading[],
+  body: ReadonlySet<string>,
+): boolean {
+  const lines: AlignableNativeLine[] = [];
+  for (const id of indices) {
+    const { origin, kind, provenance } = evidence[id]!;
+    const segment = segments[id]!;
+    if (origin !== "native" || kind !== "text" || provenance.kind !== "pdf") continue;
+    if (!body.has(segment.id)) continue;
+    const text = normalizeIgnoringPunctuation(segment.text);
+    lines.push({ id, text, bounds: provenance.bounds });
+  }
+  const readBy = new Map<AlignableNativeLine, Set<VisualReading>>();
+  for (const reading of readings) {
+    const covered = lines.filter((line) => overlaps(line.bounds, reading.bounds));
+    for (const block of alignLines(covered, reading.lines.map(normalizeIgnoringPunctuation))) {
+      for (const line of covered.slice(block.nativeStart, block.nativeStart + block.nativeLen))
+        readBy.set(line, (readBy.get(line) ?? new Set()).add(reading));
+    }
+  }
+  const isSettled = (a: AlignableNativeLine, b: AlignableNativeLine) =>
+    [...(readBy.get(a) ?? [])].some((reading) => readBy.get(b)?.has(reading));
+  return (
+    lines.every((line, i) => {
+      const previous = lines[i - 1];
+      return !previous || (line.bounds && previous.bounds) || isSettled(previous, line);
+    }) && !detectMaterialReadingOrderUncertainty(lines, isSettled).uncertain
+  );
+}
+
 // Native order is authoritative unless the whole page corroborates a column repair.
 // AI-only equations still need placing where the reader saw their text.
 function applyReadingOrder(
@@ -562,13 +702,13 @@ function applyReadingOrder(
   indices: number[],
   readings: readonly VisualReading[],
   body: ReadonlySet<string>,
-) {
+): "kept" | "repaired" | "uncertain" {
   const native = indices.filter((i) => evidence[i]!.origin === "native");
   const repair = interleaved(
     native.map((i) => segments[i]!),
     native.map((i) => evidence[i]!),
   );
-  if (!readings.length) return !repair;
+  if (!readings.length) return repair ? "uncertain" : "kept";
   const positions = new Map<
     string,
     { rank: number; reading: VisualReading; suppressed: boolean; ai: boolean }[]
@@ -758,7 +898,8 @@ function applyReadingOrder(
     segments[indices[i]!] = segment;
     evidence[indices[i]!] = item;
   });
-  return !uncertain && (!repair || safe);
+  if (uncertain || (repair && !safe)) return "uncertain";
+  return safe ? "repaired" : "kept";
 }
 
 function boxesMatchWithinEpsilon(
@@ -894,13 +1035,14 @@ interface NormalizedTableResult {
   readonly missingCoords: readonly string[];
   readonly limitations: readonly string[];
   readonly structuredEchoStrings: readonly string[];
-  readonly structuredEchoRowTexts: readonly string[];
+  /** Populated cells of each row, including rows that only continue the one above. */
+  readonly structuredEchoRows: readonly (readonly string[])[];
 }
 
 function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableResult {
   const limitations: string[] = [];
   const structuredEchoStrings: string[] = [];
-  const structuredEchoRowTexts: string[] = [];
+  const structuredEchoRows: string[][] = [];
 
   const hasHeaders = rawTable.headers.length > 0;
   const maxRowWidth = rawTable.rows.reduce((max, row) => Math.max(max, row.length), 0);
@@ -917,7 +1059,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
         "Provider returned an empty table without columns or rows; omitted from canonical table evidence.",
       ],
       structuredEchoStrings,
-      structuredEchoRowTexts,
+      structuredEchoRows,
     };
   }
 
@@ -935,7 +1077,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
         `Table dimensions (${rowCount}x${columnCount}) exceed canonical SourceTable contract limits (${MAX_SOURCE_TABLE_ROWS} rows, ${MAX_SOURCE_TABLE_COLUMNS} columns, ${MAX_SOURCE_TABLE_GRID_SLOTS} grid slots).`,
       ],
       structuredEchoStrings,
-      structuredEchoRowTexts,
+      structuredEchoRows,
     };
   }
 
@@ -983,8 +1125,8 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
         });
       }
     }
-    if (headerTokens.length >= 2) {
-      structuredEchoRowTexts.push(headerTokens.join(" "));
+    if (headerTokens.length > 0) {
+      structuredEchoRows.push(headerTokens);
     }
   }
 
@@ -1075,8 +1217,8 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       }
     }
 
-    if (rowTextTokens.length >= 2) {
-      structuredEchoRowTexts.push(rowTextTokens.join(" "));
+    if (rowTextTokens.length > 0) {
+      structuredEchoRows.push(rowTextTokens);
     }
   }
 
@@ -1102,7 +1244,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       missingCoords,
       limitations,
       structuredEchoStrings: [],
-      structuredEchoRowTexts: [],
+      structuredEchoRows: [],
     };
   }
 
@@ -1131,7 +1273,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       missingCoords,
       limitations,
       structuredEchoStrings: [],
-      structuredEchoRowTexts: [],
+      structuredEchoRows: [],
     };
   }
 
@@ -1143,7 +1285,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
     missingCoords,
     limitations,
     structuredEchoStrings,
-    structuredEchoRowTexts,
+    structuredEchoRows,
   };
 }
 
@@ -2110,17 +2252,9 @@ export function normalizeHybridDocument(
       });
     }
     // Blank entries carry no text. Drop them once so every later step shares the same indices.
-    const readingLines = observation.newlyRecoveredText.filter((line) => line.trim().length > 0);
-    const readingSuppressedIndices = new Set<number>();
-    const group = location.kind === "pdf" ? location.pageNumber : entry.asset!.id;
-    const groupReadings = readings.get(group) ?? [];
-    groupReadings.push({
-      assetId: entry.asset!.id,
-      bounds: location.kind === "pdf" ? location.bounds : undefined,
-      lines: readingLines,
-      suppressedIndices: readingSuppressedIndices,
-    });
-    readings.set(group, groupReadings);
+    const recoveredEntries = observation.newlyRecoveredText.filter(
+      (line) => line.trim().length > 0,
+    );
     const interpretation =
       observation.optionalInterpretation !== null &&
       observation.optionalInterpretation.trim().length > 0
@@ -2149,8 +2283,7 @@ export function normalizeHybridDocument(
             (item) => item.origin === "native" && sameOfficeOccurrence(item.provenance, location),
           );
     const structuredEchoSet = new Set<string>();
-    // Each table row accounts for one echo, whether it was read whole or cell by cell.
-    const structuredRowBudget = new Map<string, number>();
+    const structuredEchoTables: (readonly (readonly string[])[])[] = [];
     let targetHasUnreadable = providerUnreadable.length > 0;
     let targetHasMissing = false;
     let targetHasUnsupportedOrInvalid = false;
@@ -2206,9 +2339,9 @@ export function normalizeHybridDocument(
       for (const echo of normalizedTable.structuredEchoStrings) {
         structuredEchoSet.add(echo);
       }
-      for (const rowText of normalizedTable.structuredEchoRowTexts) {
-        structuredRowBudget.set(rowText, (structuredRowBudget.get(rowText) ?? 0) + 1);
-      }
+      // A table withheld in favour of native evidence below must not hide recovered text.
+      if (!authoritativeEvidence.some((item) => item.kind === "table"))
+        structuredEchoTables.push(normalizedTable.structuredEchoRows);
 
       const tableLosses: PendingExtractionLoss[] = [];
       if (normalizedTable.hasUnreadableCells) {
@@ -2411,8 +2544,10 @@ export function normalizeHybridDocument(
 
     // Equal single lines can be distinct marks or choices (OBS-P044-014). Suppress:
     // 1. Single echoes already represented by structured or same-occurrence Office evidence.
-    // 2. Contiguous cell runs (>= 2 AI lines) echoing a validated structured table row one-to-one,
-    //    unless that row already accounted for a whole-row echo.
+    // 2. Lines echoing a validated structured table from this same image. Each row accounts for one
+    //    echo, whether it was read whole, cell by cell or joined with the next row, so an extra
+    //    printed copy stays. A row with one populated cell, such as a continuation row, only counts
+    //    next to other echoed rows or when its text is long enough not to be a mark or a choice.
     // 3. Multi-line / split-boundary runs (wrapped native paragraphs or cell-split native table
     //    rows) matching surviving overlapping native PDF lines in the same column one-to-one.
     const authoritativeText = new Set(
@@ -2422,6 +2557,28 @@ export function normalizeHybridDocument(
           normalizeForComparison(nativeTextById.get(normalizeUuid(item.segmentId)) ?? ""),
         ),
     );
+    const structuredRows = structuredEchoTables.flatMap((rows) => [...rows, []]);
+    const structuredRowLines = tableLines(structuredRows.map((cells) => cells.join(" ")));
+    const overlappingNative =
+      location.kind === "pdf"
+        ? (survivingNativePdfTextByPage.get(location.pageNumber) ?? []).filter((line) =>
+            overlaps(line.bounds, location.bounds),
+          )
+        : [];
+    const readingLines = splitAtEchoedLines(recoveredEntries, [
+      structuredRowLines,
+      overlappingNative,
+    ]);
+    const readingSuppressedIndices = new Set<number>();
+    const group = location.kind === "pdf" ? location.pageNumber : entry.asset!.id;
+    const groupReadings = readings.get(group) ?? [];
+    groupReadings.push({
+      assetId: entry.asset!.id,
+      bounds: location.kind === "pdf" ? location.bounds : undefined,
+      lines: readingLines,
+      suppressedIndices: readingSuppressedIndices,
+    });
+    readings.set(group, groupReadings);
     const normalizedLines = readingLines.map(normalizeForComparison);
     const occurrences = new Map<string, number>();
     for (const text of normalizedLines) occurrences.set(text, (occurrences.get(text) ?? 0) + 1);
@@ -2431,38 +2588,42 @@ export function normalizeHybridDocument(
 
     normalizedLines.forEach((text, index) => {
       if (occurrences.get(text) !== 1) return;
-      if (!authoritativeText.has(text) && !structuredEchoSet.has(text)) {
-        const rows = structuredRowBudget.get(text) ?? 0;
-        if (rows === 0) return;
-        structuredRowBudget.set(text, rows - 1);
-      }
-      suppressLines(index, 1);
+      if (authoritativeText.has(text) || structuredEchoSet.has(text)) suppressLines(index, 1);
     });
 
-    for (const [rowText, rows] of structuredRowBudget) {
-      let left = rows;
-      for (let start = 0; start < normalizedLines.length && left > 0; start += 1) {
-        const run = matchingRun(
-          (offset) => (offset === 0 ? rowText : undefined),
-          (offset) =>
-            readingSuppressedIndices.has(start + offset)
-              ? undefined
-              : normalizedLines[start + offset],
-        );
-        if (!run || run[1] < 2) continue;
-        suppressLines(start, run[1]);
-        left -= 1;
+    const unsuppressedLines = () =>
+      normalizedLines.map((text, index) => (readingSuppressedIndices.has(index) ? "" : text));
+    const suppressTableEchoes = (
+      lines: readonly AlignableNativeLine[],
+      isWholeRow: (index: number) => boolean,
+    ) => {
+      const echoed = new Set<number>();
+      for (const run of contiguousRuns(alignLines(lines, unsuppressedLines()))) {
+        const matched = lines.slice(run.nativeStart, run.nativeStart + run.nativeLen);
+        if (
+          !matched.some(({ id }) => isWholeRow(id)) &&
+          !isSubstantive(matched.map(({ text }) => text).join(" "))
+        )
+          continue;
+        for (const { id } of matched) echoed.add(id);
+        suppressLines(run.readingStart, run.readingLen);
       }
-    }
+      return echoed;
+    };
+    const echoedRows = suppressTableEchoes(
+      structuredRowLines,
+      (index) => structuredRows[index]!.length >= 2,
+    );
+    // A table read column by column matches no whole row, but its long cells still match alone.
+    suppressTableEchoes(
+      tableLines(
+        structuredRows.flatMap((cells, index) => (echoedRows.has(index) ? [] : [...cells, ""])),
+      ),
+      () => false,
+    );
 
-    if (location.kind === "pdf" && normalizedLines.length > 0) {
-      const overlappingNative = (
-        survivingNativePdfTextByPage.get(location.pageNumber) ?? []
-      ).filter((line) => overlaps(line.bounds, location.bounds));
-      const blocks = alignLines(
-        overlappingNative,
-        normalizedLines.map((text, index) => (readingSuppressedIndices.has(index) ? "" : text)),
-      );
+    if (overlappingNative.length > 0 && normalizedLines.length > 0) {
+      const blocks = alignLines(overlappingNative, unsuppressedLines());
       // Source understanding later hides any reading line that equals a native line (ignoring
       // case). Such a leftover line already accounts for its native copy, so a split or joined
       // reading of the same copy is a second occurrence and must stay.
@@ -2913,30 +3074,114 @@ export function normalizeHybridDocument(
     nativeDocument.format === "pdf" && readings.size
       ? bodySegmentIds(nativeDocument)
       : new Set<string>();
+  const orderWarningsByPage = new Map<number, number[]>();
+  finalWarnings.forEach(({ code, locator }, index) => {
+    if (code !== "LAYOUT_UNCERTAIN" || locator?.kind !== "pdf-page") return;
+    const onPage = orderWarningsByPage.get(locator.pageNumber) ?? [];
+    onPage.push(index);
+    orderWarningsByPage.set(locator.pageNumber, onPage);
+  });
+  const referencedWarnings = new Set([
+    ...finalSegmentEvidence.flatMap((item) =>
+      (item.extractionLosses ?? []).map((loss) => loss.warningIndex),
+    ),
+    ...pendingUnresolved.map((item) => resolveWarningIndex(item.warningRef)),
+  ]);
+  // Retired warning -> the warning that replaces it, if any.
+  const retiredWarnings = new Map<number, number | undefined>();
+  const settledNotes = new Map<number, Set<string>>();
   for (const [group, indices] of indicesByGroup) {
-    if (
-      !applyReadingOrder(
-        finalSegments,
-        finalSegmentEvidence,
-        indices,
-        readings.get(group) ?? [],
-        body,
-      ) &&
-      typeof group === "number"
-    )
-      finalWarnings.push({
+    const pageReadings = readings.get(group) ?? [];
+    const order = applyReadingOrder(
+      finalSegments,
+      finalSegmentEvidence,
+      indices,
+      pageReadings,
+      body,
+    );
+    if (typeof group !== "number") continue;
+    const onPage = orderWarningsByPage.get(group) ?? [];
+    if (order === "uncertain") {
+      const warning: ExtractionWarning = {
         code: "LAYOUT_UNCERTAIN",
         message: READING_ORDER,
         locator: { kind: "pdf-page", pageNumber: group },
-      });
+      };
+      // One warning per page. It takes the place of the native one so its references stay valid.
+      const [kept, ...rest] = onPage;
+      if (kept === undefined) finalWarnings.push(warning);
+      else finalWarnings[kept] = warning;
+      for (const index of rest) retiredWarnings.set(index, kept);
+    } else if (
+      onPage.length > 0 &&
+      pageReadings.length > 0 &&
+      (order === "repaired" ||
+        readingSettlesOrder(finalSegments, finalSegmentEvidence, indices, pageReadings, body))
+    ) {
+      for (const index of onPage) {
+        // A warning that explains a recorded loss is about more than the order of the page.
+        if (referencedWarnings.has(index)) continue;
+        retiredWarnings.set(index, undefined);
+        const notes = settledNotes.get(group) ?? new Set<string>();
+        notes.add(finalWarnings[index]!.message);
+        settledNotes.set(group, notes);
+      }
+    }
   }
+  // A page read as handwriting alone keeps no text, so it has no order left to doubt.
+  for (const [page, onPage] of orderWarningsByPage) {
+    if (!readings.has(page) || indicesByGroup.has(page)) continue;
+    for (const index of onPage)
+      if (!referencedWarnings.has(index)) retiredWarnings.set(index, undefined);
+  }
+
+  const reconciledWarnings: ExtractionWarning[] = [];
+  const reconciledIndices = new Map<number, number>();
+  finalWarnings.forEach((warning, index) => {
+    if (retiredWarnings.has(index)) return;
+    reconciledIndices.set(index, reconciledWarnings.length);
+    reconciledWarnings.push(warning);
+  });
+  const reconcileWarningIndex = (index: number): number => {
+    const reconciled = reconciledIndices.get(retiredWarnings.get(index) ?? index);
+    if (reconciled === undefined) {
+      throw new VisualNormalizationError(
+        "CANONICAL_DOCUMENT_INVALID",
+        `Failed to remap warningIndex ${String(index)} after reconciling page order warnings.`,
+      );
+    }
+    return reconciled;
+  };
+  finalSegmentEvidence.forEach((item, index) => {
+    const { extractionLosses, uncertainty, ...rest } = item;
+    const settled =
+      item.origin === "native" && item.provenance.kind === "pdf"
+        ? settledNotes.get(item.provenance.pageNumber)
+        : undefined;
+    const notes = uncertainty?.notes?.filter((note) => !settled?.has(note));
+    const settledUncertainty = uncertainty?.notes?.length && !notes?.length;
+    finalSegmentEvidence[index] = {
+      ...rest,
+      ...(uncertainty && !settledUncertainty
+        ? { uncertainty: { ...uncertainty, ...(notes ? { notes } : {}) } }
+        : {}),
+      ...(extractionLosses
+        ? {
+            extractionLosses: extractionLosses.map((loss) => ({
+              ...loss,
+              warningIndex: reconcileWarningIndex(loss.warningIndex),
+            })),
+          }
+        : {}),
+    } as SourceSegmentEvidence;
+  });
   const emittedAiSegmentIds = finalSegmentEvidence
     .filter((item) => item.origin === "ai")
     .map((item) => item.segmentId);
 
   const finalUnresolvedVisuals: UnresolvedSourceVisual[] = pendingUnresolved.map((item) => ({
     ...item.unresolved,
-    warningIndex: resolveWarningIndex(item.warningRef),
+    warningIndex: reconcileWarningIndex(resolveWarningIndex(item.warningRef)),
   }));
 
   const hasAnyExtractionLoss = finalSegmentEvidence.some(
@@ -2945,8 +3190,8 @@ export function normalizeHybridDocument(
 
   let finalStatus: ExtractionStatus;
   if (finalSegments.length === 0) {
-    if (!finalWarnings.some((w) => w.code === "NO_USABLE_TEXT")) {
-      finalWarnings.push({
+    if (!reconciledWarnings.some((w) => w.code === "NO_USABLE_TEXT")) {
+      reconciledWarnings.push({
         code: "NO_USABLE_TEXT",
         message:
           finalUnresolvedVisuals.length > 0
@@ -2956,7 +3201,7 @@ export function normalizeHybridDocument(
     }
     finalStatus = "unusable";
   } else if (
-    finalWarnings.length > 0 ||
+    reconciledWarnings.length > 0 ||
     finalUnresolvedVisuals.length > 0 ||
     hasAnyExtractionLoss
   ) {
@@ -2971,7 +3216,7 @@ export function normalizeHybridDocument(
     format: nativeDocument.format,
     status: finalStatus,
     segments: finalSegments,
-    warnings: finalWarnings,
+    warnings: reconciledWarnings,
     ingestion: {
       version: SOURCE_INGESTION_SCHEMA_VERSION,
       segmentEvidence: finalSegmentEvidence,
