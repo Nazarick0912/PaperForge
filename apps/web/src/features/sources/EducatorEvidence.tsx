@@ -156,14 +156,22 @@ function groupContent(source: SourceDocument, overview?: SourceOverview) {
   return { groups: [...groups.values()], captions };
 }
 
+function revealHeading(heading: HTMLHeadingElement | null) {
+  if (document.activeElement?.closest("form")) return;
+  heading?.focus({ preventScroll: true });
+  heading?.scrollIntoView?.({ block: "start" });
+}
+
 export function EducatorEvidence({
   source,
   overview,
   location,
+  suppressReveal = false,
 }: {
   source: SourceDocument;
   overview?: SourceOverview;
   location: number;
+  suppressReveal?: boolean;
 }) {
   const { groups, captions } = useMemo(() => groupContent(source, overview), [source, overview]);
   const firstGroup = groups.findIndex(
@@ -173,7 +181,8 @@ export function EducatorEvidence({
   );
   const [page, setPage] = useState(Math.max(0, firstGroup));
   const heading = useRef<HTMLHeadingElement>(null);
-  const reveal = useRef(firstGroup >= 0);
+  const revealOnMount = useRef(firstGroup >= 0 && !suppressReveal);
+  const revealOnPageChange = useRef(false);
   const current = Math.min(page, groups.length - 1);
   const group = groups[current];
   const assets = useMemo(
@@ -182,15 +191,15 @@ export function EducatorEvidence({
   );
   // The drawer opens and takes focus in a layout effect, so reveal the content after that.
   useEffect(() => {
-    if (!reveal.current) return;
-    reveal.current = false;
-    // Details can arrive while the source is being edited. Leave that form in view and focused.
-    if (document.activeElement?.closest("form")) return;
-    heading.current?.focus({ preventScroll: true });
-    heading.current?.scrollIntoView?.({ block: "start" });
+    if (revealOnMount.current) revealHeading(heading.current);
+  }, []);
+  useEffect(() => {
+    if (!revealOnPageChange.current) return;
+    revealOnPageChange.current = false;
+    revealHeading(heading.current);
   }, [current]);
   function goToPage(next: number) {
-    reveal.current = true;
+    revealOnPageChange.current = true;
     setPage(next);
   }
   return (

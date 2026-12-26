@@ -407,6 +407,7 @@ export function SourceDetails({
                 source={detail.source}
                 overview={detail.overview}
                 location={page}
+                suppressReveal={mode !== null}
               />
             )}
           </>

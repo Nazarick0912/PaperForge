@@ -19,7 +19,15 @@ import {
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
+import { StrictMode } from "react";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useSearchParams,
+} from "react-router";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { Drawer, Steps } from "../../components/studio";
 import { reload, setWorkspaceUser } from "../../lib/workspace";
@@ -694,6 +702,28 @@ it("scrolls to a cited page after the drawer opens when its details are already 
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
 });
 
+it("keeps the cited heading focused when StrictMode reopens the drawer", () => {
+  const reveals = trackReveals();
+  function CitedDrawer() {
+    const [params] = useSearchParams();
+    return (
+      <Drawer open title="Teaching notes" onClose={() => {}}>
+        <EducatorEvidence source={document} location={Number(params.get("page"))} />
+      </Drawer>
+    );
+  }
+  render(
+    <StrictMode>
+      <MemoryRouter initialEntries={["/sources?page=6"]}>
+        <CitedDrawer />
+      </MemoryRouter>
+    </StrictMode>,
+  );
+  expect(screen.getByRole("article", { name: "Page 6" })).toBeVisible();
+  expect(reveals).toContainEqual(revealed);
+  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
+});
+
 it.each(["", "&page=", "&page=0", "&page=-2", "&page=abc", "&page=2.5", "&page=99"])(
   "stays at the top of the source when the address has no matching page (%j)",
   async (suffix) => {
@@ -732,8 +762,7 @@ it("follows the cited page while the same source stays open", async () => {
   expect(reveals).toHaveLength(2);
 });
 
-it("does not pull focus from an edit started before the cited page loads", async () => {
-  const reveals = trackReveals();
+function delaySourceDetails() {
   const respond = fetcher.getMockImplementation()!;
   let sendDetails!: () => void;
   const details = new Promise<void>((resolve) => (sendDetails = resolve));
@@ -741,6 +770,12 @@ it("does not pull focus from an edit started before the cited page loads", async
     if (input === "/api/v1/sources/" + sourceId) await details;
     return respond(input, init);
   });
+  return sendDetails;
+}
+
+it("does not pull focus from an edit started before the cited page loads", async () => {
+  const reveals = trackReveals();
+  const sendDetails = delaySourceDetails();
   open("/sources?open=" + sourceId + "&page=6");
   await screen.findByRole("dialog", { name: "Teaching notes" });
   click("Edit title and course");
@@ -748,6 +783,33 @@ it("does not pull focus from an edit started before the cited page loads", async
   sendDetails();
   expect(await screen.findByRole("article", { name: "Page 6" })).toBeVisible();
   expect(screen.getByLabelText("Title")).toHaveFocus();
+  expect(reveals).toEqual([]);
+});
+
+it("selects the delayed cited page without interrupting a delete confirmation", async () => {
+  const reveals = trackReveals();
+  const sendDetails = delaySourceDetails();
+  items = [{ ...source, courseCode: null }];
+  courses = [];
+  open("/sources?open=" + sourceId + "&page=6");
+  await screen.findByRole("dialog", { name: "Teaching notes" });
+  const deleteButton = screen.getByRole("button", { name: "Delete source" });
+  deleteButton.focus();
+  fireEvent.click(deleteButton);
+  expect(screen.getByRole("heading", { name: "Delete this source?" })).toBeVisible();
+  expect(globalThis.document.body).toHaveFocus();
+
+  sendDetails();
+  const citedPage = await screen.findByRole("article", { name: "Page 6" });
+  const heading = screen.getByRole("heading", { name: "Extracted content" });
+  expect(citedPage).toBeVisible();
+  expect(heading).not.toHaveFocus();
+  expect(reveals).toEqual([]);
+
+  click("Cancel");
+  expect(screen.queryByRole("heading", { name: "Delete this source?" })).toBeNull();
+  expect(citedPage).toBeVisible();
+  expect(heading).not.toHaveFocus();
   expect(reveals).toEqual([]);
 });
 
