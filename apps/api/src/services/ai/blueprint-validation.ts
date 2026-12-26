@@ -23,6 +23,8 @@ import {
 
 export const MAX_BLUEPRINT_CANDIDATE_BYTES = 256 * 1024;
 type Issue = ExamBlueprintExtractionIssue;
+export const UNUSED_SCAN =
+  "Some scanned text or tables are not used in this plan. Check them for missing questions, marks or instructions.";
 
 export interface MandatorySupplementalDependency {
   readonly targetId: string;
@@ -569,12 +571,30 @@ export function validateBlueprintCandidate(
     }
   }
 
-  // Evidence admitted into the reading was not left out, so report only what remains excluded.
+  // Evidence the adapter was given was not excluded. Ask about the passages it did not use, since
+  // a question on one of them would otherwise be missing without a trace.
   const excluded = new Set(omissionIssues(evidence.documentId, evidence.omissions).map(issueKey));
   const unread = omissionIssues(
     evidence.documentId,
     evidence.omissions.filter(({ segmentId }) => !supplemental?.has(segmentId.toLowerCase())),
   );
+  const used = new Set(
+    trust.mandatorySupplementalDependencies?.map(({ segmentId }) => segmentId.toLowerCase()),
+  );
+  const [unused, ...others] = evidence.omissions
+    .filter(({ segmentId }) => {
+      const key = segmentId.toLowerCase();
+      return supplemental?.has(key) && !used.has(key);
+    })
+    .map(({ segmentId }) => ({ documentId: evidence.documentId, segmentId }));
+  if (unused)
+    unread.push({
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      message: UNUSED_SCAN,
+      sourceReference: unused,
+      ...(others.length ? { additionalSourceReferences: others } : {}),
+    });
   enforceObservations(
     candidate,
     {

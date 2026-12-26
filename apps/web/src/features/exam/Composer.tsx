@@ -430,6 +430,7 @@ function Extract({
   const [pending, setPending, clearPending] = useEntryState("pendingExtraction:" + pastId, "");
   const request = useRef(pending);
   const triedAI = useRef(!!pending);
+  const lastMode = useRef<ExamBlueprintExtractionResponse["mode"]>(undefined);
   const [offline, setOffline] = useState<Task>();
   const staged = useRef<ExamBlueprintExtractionResponse | undefined>(undefined);
   const title = "Reading the past paper";
@@ -439,6 +440,7 @@ function Extract({
     progress: ProgressReporter,
   ) {
     let result = staged.current;
+    lastMode.current = mode;
     if (!result) {
       if (mode === "offline")
         result = await extractExamBlueprintCandidate(pastId, signal, { mode });
@@ -482,10 +484,15 @@ function Extract({
   };
   // The AI service answered and refused this paper, so sending it again is unlikely to help.
   const fallback: Task["fallback"] = (error) =>
-    isApiClientError(error) && error.status === 422 && !staged.current
+    isApiClientError(error) &&
+    error.status === 422 &&
+    lastMode.current &&
+    lastMode.current !== "offline" &&
+    !staged.current
       ? { label: "Try offline extraction", onSelect: () => start(offlineTask) }
       : undefined;
   async function run(signal: AbortSignal, progress: ProgressReporter): Promise<() => void> {
+    lastMode.current = undefined;
     if (staged.current) return extract(staged.current.mode, signal, progress);
     if (request.current)
       return extract(

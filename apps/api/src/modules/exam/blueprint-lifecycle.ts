@@ -1155,7 +1155,11 @@ export function createExamBlueprintLifecycleService(
 
           return {
             blueprint: evaluated.canonicalBlueprint,
-            reviewDecisionsSnapshot: buildReviewDecisionsSnapshot(draft),
+            reviewDecisionsSnapshot: buildReviewDecisionsSnapshot({
+              ...draft,
+              // Record the same upgraded notes that opening the draft returns.
+              reviewDecisions: evaluated.decisions,
+            }),
             confirmedAt: now(),
           };
         },

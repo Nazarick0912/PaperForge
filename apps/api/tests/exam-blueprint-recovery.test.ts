@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { attemptMark } from "../src/services/ai/blueprint-line-forms.js";
 import { readSignals } from "../src/services/ai/blueprint-signals.js";
-import { supplementalReviewIssues } from "../src/services/ai/blueprint-validation.js";
+import { UNUSED_SCAN, supplementalReviewIssues } from "../src/services/ai/blueprint-validation.js";
 import type { GeminiBlueprintResponsePayload } from "../src/services/ai/gemini-blueprint-response.js";
 import {
   createCompatibleBlueprintExtractor,
@@ -212,6 +212,42 @@ describe("findings from scanned pages and tables", () => {
       [1000, 1001, 1002].map(fixtureId),
     );
     expect(messages(candidate).join()).not.toMatch(/Excluded/);
+    expect(messages(candidate)).not.toContain(UNUSED_SCAN);
+  });
+
+  it("asks once about the scanned passages and tables that the plan leaves out", async () => {
+    const source = withAiText(
+      withTable(paper(["Section A", "Answer all questions.", "Q1 Explain a wall. [5 marks]"]), [
+        ["Item", "Amount", "Note"],
+        ["Q4", "5 marks", "x"],
+      ]),
+      ["Q2 Describe a roof. [5 marks]", "Q3 Describe a door. [5 marks]"],
+    );
+    const passage = (n: number) => ({ documentId: source.id, segmentId: fixtureId(n) });
+    const unused = async (...items: ReturnType<typeof topLeaf>[]) =>
+      (
+        await compatible(
+          makePayload({ sections: [sectionA([topLeaf("Q1", "5", "e3", "Q1"), ...items])] }),
+        ).extract(source)
+      ).extractionIssues.filter(({ message }) => message === UNUSED_SCAN);
+
+    expect(await unused()).toEqual([
+      {
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        message: UNUSED_SCAN,
+        sourceReference: passage(500),
+        additionalSourceReferences: [passage(1000), passage(1001)],
+      },
+    ]);
+    // The table comes first in the paper, so its alias is r1.
+    const [rest, ...more] = await unused(
+      topLeaf("Q2", "5", "r2", "Q2"),
+      topLeaf("Q3", "5", "r3", "Q3"),
+    );
+    expect(rest).toMatchObject({ severity: "blocking", sourceReference: passage(500) });
+    expect(rest).not.toHaveProperty("additionalSourceReferences");
+    expect(more).toEqual([]);
   });
 
   it("still reports the scanned text that a native-only reading leaves out", async () => {
@@ -507,6 +543,145 @@ describe("offline reading", () => {
       ...choices(6, (letter) => `${letter.toUpperCase()}.`),
     ]);
     expect(candidate.sections[0]!.items.map(tree)).toEqual(Array(6).fill(null));
+  });
+
+  it.each<[string, string[]]>([
+    [
+      "a mark after the last answer",
+      ["1. Pick the correct answer.", "a) red", "b) blue", "c) green", "d) grey [1 mark]"],
+    ],
+    [
+      "a stem that names no choice",
+      ["1. Colour of the wall", "a) red", "b) blue", "c) green", "[1 mark]"],
+    ],
+    ["two answers", ["1. The wall is red.", "a) True", "b) False [1 mark]"]],
+    [
+      "two answers under a marked question",
+      ["1. The wall is red. [1 mark]", "a) True", "b) False"],
+    ],
+    [
+      "answers worded as tasks",
+      ["1. The first step is to", "a) define the goal", "b) compare the plans [1 mark]"],
+    ],
+    [
+      "a mark beside the instruction",
+      ["1. Choose the best answer (1 mark)", "A. red", "B. blue", "C. green"],
+    ],
+    [
+      "a mark in the instruction",
+      ["1. Select the correct answer for this question (1 mark)", "a) red", "b) blue"],
+    ],
+  ])("reads one question with one mark from %s", async (_name, lines) => {
+    const candidate = await readOffline(["Section A", "Answer all questions.", ...lines]);
+    expect(candidate.sections[0]!.items.map(tree)).toEqual([100]);
+    expect(candidate.extractionIssues).toEqual([]);
+  });
+
+  it.each<[string, string[], Tree[]]>([
+    [
+      "marks for each part",
+      ["a) Explain its use. [5 marks]", "b) Compare it with a roof. [5 marks]"],
+      [500, 500],
+    ],
+    [
+      "marks for parts named by a topic",
+      ["a) Cost [5 marks]", "b) Strength [5 marks]"],
+      [500, 500],
+    ],
+    [
+      "a missing first mark",
+      ["a) Explain its use.", "b) Compare it with a roof. [5 marks]"],
+      [null, 500],
+    ],
+    [
+      "a missing last mark",
+      ["a) Explain its use. [5 marks]", "b) Compare it with a roof."],
+      [500, null],
+    ],
+  ])("still reads parts from %s", async (_name, lines, parts) => {
+    const candidate = await readOffline([
+      "Section A",
+      "Answer all questions.",
+      "1. Study the wall.",
+      ...lines,
+    ]);
+    expect(candidate.sections[0]!.items.map(tree)).toEqual([{ totals: [], parts }]);
+  });
+
+  describe("numbering that changes inside a multiple-choice section", () => {
+    const question = (number: string) => [
+      `${number} Which colour is it?`,
+      "A. red",
+      "B. blue",
+      "C. green",
+    ];
+    const read = (...numbers: string[]) =>
+      readOffline(["Section A", "Multiple choice questions", ...numbers.flatMap(question)]);
+    const unread = (candidate: ExamBlueprintCandidate) =>
+      candidate.extractionIssues
+        .filter(({ message }) => /^Review a numbered line/.test(message))
+        .map(({ evidenceText }) => evidenceText);
+
+    it.each([
+      [["1.", "2.", "3.", "4.", "5.", "6)"]],
+      [["1.", "2.", "3.", "4.", "5)", "6)", "7)"]],
+      [["1.", "2.", "3)", "4.", "5.", "6."]],
+      [["1)", "2.", "3.", "4.", "5.", "6."]],
+    ])("reads every question of %j", async (numbers) => {
+      const candidate = await read(...numbers);
+      expect(candidate.sections[0]!.items.map(tree)).toEqual(numbers.map(() => null));
+      expect(unread(candidate)).toEqual([]);
+    });
+
+    it.each([
+      [["1.", "2.", "3.", "4.", "5.", "8)"], ["8)"]],
+      [
+        ["1.", "2.", "3.", "4.", "5.", "1)", "2)"],
+        ["1)", "2)"],
+      ],
+    ])("reports the numbers of %j that do not follow on", async (numbers, reported) => {
+      const candidate = await read(...numbers);
+      expect(candidate.sections[0]!.items).toHaveLength(5);
+      expect(unread(candidate)).toEqual(reported);
+    });
+
+    it("does not report a list that belongs to a question", async () => {
+      const candidate = await readOffline([
+        "Section A",
+        "Multiple choice questions",
+        ...["1.", "2.", "3."].flatMap(question),
+        "4. Which order is right?",
+        "1) boil",
+        "2) pour",
+        "A. 1, 2",
+        "B. 2, 1",
+        "C. neither",
+        ...question("5."),
+      ]);
+      expect(candidate.sections[0]!.items).toHaveLength(5);
+      expect(unread(candidate)).toEqual([]);
+    });
+  });
+
+  it("applies an announcement in a heading to the questions under that heading", async () => {
+    const candidate = await readOffline([
+      "Section A: Multiple Choice Questions",
+      ...[1, 2, 3, 4, 5].map((n) => `${n}. Which colour is it? A. red B. blue C. green`),
+    ]);
+    expect(candidate.sections[0]!.items.map(tree)).toEqual(Array(5).fill(null));
+  });
+
+  it("keeps a section total beside an instruction that prints the marks of each question", async () => {
+    const candidate = await readOffline([
+      "Section A (2 marks)",
+      "Choose the best answer (1 mark)",
+      "1. Which colour is it? [1 mark]",
+      "2. Which shape is it? [1 mark]",
+    ]);
+    expect(candidate.sections[0]!.statedTotals).toEqual([
+      { marksHundredths: 200, basis: "unknown" },
+    ]);
+    expect(candidate.sections[0]!.items.map(tree)).toEqual([100, 100]);
   });
 
   it("cites the printed wording of a rewritten label", () => {

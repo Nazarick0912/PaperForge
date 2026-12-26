@@ -218,8 +218,13 @@ function* scan(
   const visible = text.replace(/"[^"]*"|“[^”]*”|‘[^’]*’|'[^']*'|\x60[^\x60]*\x60/g, (m) =>
     "~".repeat(m.length),
   );
-  if (form?.multipleChoice)
-    yield { kind: "multipleChoice", text, segmentId, count: form.multipleChoice.count };
+  // An announcement in a heading belongs to the section that the heading opens.
+  let announcement: ScannedSignal | undefined = form?.multipleChoice && {
+    kind: "multipleChoice",
+    text,
+    segmentId,
+    count: form.multipleChoice.count,
+  };
   let lastBoundary = 0;
   let hasLabel = false;
   let headed = false;
@@ -272,8 +277,12 @@ function* scan(
         /^(?:choose|select)\s+(?:the|one)\s+(?:single\s+)?(?:correct|best|right|most\s+\w+)\b/i.test(
           token,
         )
-      )
+      ) {
+        // Resume at the marks printed after it, as in "Choose the best answer (1 mark)".
+        const mark = token.search(allocation);
+        if (mark > 0) scanner.lastIndex = match.index + mark;
         continue;
+      }
       // Consume references in the instruction as a unit, including unsupported qualifiers.
       // A stem verb may instead introduce examples or algorithms. Resume scanning its marks.
       const rule = isSimpleRule(token);
@@ -318,6 +327,8 @@ function* scan(
         /^\s*[:—–-]\s*(?!answer\b|attempt\b|choose\b|select\b|q(?:uestion)?\s*\d)([a-z][^()[\].:]{0,80}?)(?=\s+(?:answer|attempt|choose|select|q(?:uestion)?\s*\d)\b|[.:([]|$)/i,
       );
       yield { ...event, kind: "section", text: token + (name ? " — " + name[1]!.trim() : "") };
+      if (announcement) yield announcement;
+      announcement = undefined;
       headed = true;
     } else if (group.allocation) {
       if (/\b(?:award|awards|worth a maximum of)$/i.test(prefix)) continue;
@@ -340,7 +351,9 @@ function* scan(
         kind: "allocation",
         rate:
           /^\s*(?:each|per|for\s+(?:each|every))\b/i.test(suffix) ||
-          /[x×*]$|\b(?:each|every|all|both|carry)\b/i.test(separator),
+          /[x×*]$|\b(?:each|every|all|both|carry)\b|\b(?:choose|select)\s+(?:the|one)\b/i.test(
+            separator,
+          ),
         prose: !headed && !atBoundary,
         attempt: printed?.has(token),
       };
@@ -375,6 +388,7 @@ function* scan(
     }
     lastBoundary = scanner.lastIndex;
   }
+  if (announcement) yield announcement;
   if (fraction) yield fraction;
 }
 
@@ -522,8 +536,8 @@ function readHeadingTotals(events: ScannedSignal[]) {
       if (next.kind === "allocation") marks.push(next);
       else if (!["policy", "multipleChoice", "total", "unsupported"].includes(next.kind)) break;
     }
-    const [mark] = marks.filter(({ rate }) => !rate);
-    if (marks.length !== 1 || !mark || mark.prose) continue;
+    const [mark, another] = marks.filter(({ rate }) => !rate);
+    if (!mark || another || mark.prose) continue;
     const value = allocationValue(mark.text);
     if (totals.get(key) === value) repeats.add(mark);
     else {
@@ -568,6 +582,67 @@ const MAX_RUN_STARTS = 100;
 const numberStyle = (text: string) => text.replace(/\d+/, "1");
 
 /**
+ * Adds the questions whose number is printed in another style, such as "6)" after "5.". The number
+ * has to fill a hole in the run or follow its end. A list that starts again at 1 stays out.
+ */
+function joinOtherStyles(run: ScannedSignal[], numbers: ScannedSignal[], limit: number) {
+  const known = new Set(run);
+  const joined: ScannedSignal[] = [];
+  const added: ScannedSignal[] = [];
+  let listed = 0;
+  for (const line of numbers) {
+    if (known.has(line)) {
+      joined.push(line);
+      listed = 0;
+      continue;
+    }
+    const number = printedNumber(line);
+    const prior = joined.at(-1);
+    if (number === listed + 1) listed = number;
+    else {
+      listed = 0;
+      const next = run[joined.length - added.length];
+      if (
+        prior &&
+        number === printedNumber(prior) + 1 &&
+        number <= limit &&
+        (!next || number < printedNumber(next))
+      ) {
+        joined.push(line);
+        added.push(line);
+      }
+    }
+  }
+  return { joined, added };
+}
+
+/**
+ * Returns the numbered lines between two questions that are safe to leave out: page numbers, and
+ * a list inside the question before them. Any other line may be a question, so it stays for review.
+ */
+function linesInsideQuestion(
+  lines: ScannedSignal[],
+  owner: ScannedSignal | undefined,
+  next: ScannedSignal | undefined,
+  accepted: ReadonlySet<number>,
+) {
+  const pageNumbers = lines.filter(
+    (line) => line.bare && !line.choices && accepted.has(printedNumber(line)),
+  );
+  const list = lines.filter((line) => !pageNumbers.includes(line));
+  const countsFromOne = list.every((line, i) => {
+    const number = printedNumber(line);
+    return number === 1 || (i > 0 && number === printedNumber(list[i - 1]!) + 1);
+  });
+  // Answers end a question, so a list after them is not part of it.
+  if (!countsFromOne || owner?.choices) return pageNumbers;
+  if (!owner) return list.some(({ choices }) => choices) ? pageNumbers : lines;
+  // The answers or the mark of the question follow its list.
+  if (list.at(-1)?.choices || next?.kind === "allocation") return lines;
+  return [...pageNumbers, ...list.slice(1)];
+}
+
+/**
  * Finds the questions of a section that numbers them but prints no mark beside them, as
  * multiple-choice sections do. The section has to say what to expect: how many questions there
  * are, that they are multiple choice, or what they total. Otherwise only the numbers followed by
@@ -604,7 +679,6 @@ function confirmSectionRuns(events: ScannedSignal[]) {
 
     const styles = numbers.map(({ text }) => numberStyle(text));
     let run: ScannedSignal[] = [];
-    let gaps = 0;
     let strays = 0;
     let starts = 0;
     for (const [at, first] of numbers.entries()) {
@@ -613,7 +687,6 @@ function confirmSectionRuns(events: ScannedSignal[]) {
       if (++starts > MAX_RUN_STARTS) break;
       const found = [first];
       const same = numbers.filter((_, index) => index > at && styles[index] === styles[at]);
-      let missing = 0;
       let skipped = 0;
       for (const [index, next] of same.entries()) {
         const prior = found.at(-1)!;
@@ -625,16 +698,15 @@ function confirmSectionRuns(events: ScannedSignal[]) {
             same
               .slice(index + 1, index + 8)
               .some((later) => printedNumber(later) === printedNumber(next) + 1))
-        ) {
-          missing++;
+        )
           found.push(next);
-        } else {
+        else {
           skipped++;
           // A number alone on its line may be a page number or a reference to the real question.
           if (step === 0 && prior.bare && !next.bare) found[found.length - 1] = next;
         }
       }
-      if (found.length >= run.length) [run, gaps, strays] = [found, missing, skipped];
+      if (found.length >= run.length) [run, strays] = [found, skipped];
     }
     if (!run.length) continue;
 
@@ -645,6 +717,17 @@ function confirmSectionRuns(events: ScannedSignal[]) {
       return (rule?.mode === "all" ? rule.count : rule?.offered) ?? [];
     });
     const expected = announced.find(({ count }) => count)?.count ?? counts[0];
+    const { joined, added } = joinOtherStyles(
+      run,
+      numbers,
+      expected === undefined ? Infinity : printedNumber(run[0]!) + expected - 1,
+    );
+    const style = numberStyle(run[0]!.text);
+    strays -= added.filter(({ text }) => numberStyle(text) === style).length;
+    run = joined;
+    const gaps = run.filter(
+      (line, i) => i > 0 && printedNumber(line) - printedNumber(run[i - 1]!) > 1,
+    ).length;
     const span = printedNumber(run.at(-1)!) - printedNumber(run[0]!) + 1;
     const regular =
       gaps <= Math.max(1, Math.floor(run.length / 10)) && strays <= Math.floor(run.length / 5);
@@ -664,14 +747,29 @@ function confirmSectionRuns(events: ScannedSignal[]) {
     }
     previousLast = printedNumber(run.at(-1)!);
     const questions = new Set(run);
-    for (const line of numbers) {
-      if (!questions.has(line)) {
-        if (announcedRun && line.kind === "uncertainNumber") dropped.add(line);
-      } else if (line.kind === "uncertainNumber" && (announcedRun || line.choices)) {
+    const accepted = new Set(run.map(printedNumber));
+    const unsure = strays > 0 || added.some(({ choices }) => !choices);
+    let owner: ScannedSignal | undefined;
+    let between: ScannedSignal[] = [];
+    for (const line of [...numbers, undefined]) {
+      if (line && !questions.has(line)) {
+        if (line.kind === "uncertainNumber") between.push(line);
+        continue;
+      }
+      if (announcedRun && between.length) {
+        const next = scope[scope.indexOf(between.at(-1)!) + 1];
+        for (const inside of linesInsideQuestion(between, owner, next, accepted))
+          dropped.add(inside);
+      }
+      owner = line;
+      between = [];
+    }
+    for (const line of run) {
+      if (line.kind === "uncertainNumber" && (announcedRun || line.choices)) {
         line.kind = "label";
         line.inferred = true;
         // Weaker runs ask for one confirmation per section.
-        if (strays || (totalled && !line.choices)) line.trailingInferred = true;
+        if (unsure || (totalled && !line.choices)) line.trailingInferred = true;
       }
     }
   }

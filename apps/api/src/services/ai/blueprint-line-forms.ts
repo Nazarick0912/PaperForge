@@ -34,7 +34,10 @@ const dotted = /^([a-z])\.(?=\s)/i;
 const printedMark =
   /[[(]\s*\d+(?:\.\d+)?\s*(?:marks?|markah|m)?\s*[\])]|\b\d+(?:\.\d+)?\s*(?:marks?|markah)\b/i;
 const choiceStem =
-  /\b(?:which|choose|select|circle|tick|underline)\b|\?\s*$|_{2,}|\b(?:is|are|was|were|by|as|called)\s*[:.…]*$/i;
+  /\b(?:which|choose|select|pick|circle|tick|underline)\b|\?\s*$|_{2,}|\b(?:is|are|was|were|by|as|to|called)\s*[:.…]*$/i;
+// "a) Explain its use" sets work of its own. "a) red" and "a) True" do not.
+const task =
+  /^(?:analy[sz]e|apply|argue|assess|briefly|calculate|comment|compare|compute|construct|contrast|convert|define|demonstrate|derive|describe|design|determine|differentiate|discuss|distinguish|draw|estimate|evaluate|explain|express|find|give|how|identify|illustrate|implement|interpret|justify|label|list|name|outline|propose|prove|provide|show|simplify|sketch|solve|state|suggest|summari[sz]e|test|trace|verify|what|when|where|who|why|write)\s+\S/i;
 
 const status =
   /(?:correct|incorrect|partially correct|complete|finished|not (?:yet )?answered|not graded|requires grading|answer saved)/;
@@ -77,6 +80,7 @@ export function normalizePart(line: string): { text: string; printed: Map<string
 
 interface Member {
   form: LineForm;
+  text: string;
   marked: boolean;
   children: LineForm[];
 }
@@ -98,18 +102,26 @@ export function readLineForms(entries: readonly StructuralEntry[]): LineForms {
   function close() {
     if (!group || !question) return;
     const { members, style, upper } = group;
-    const loose = style !== "bracketed";
-    let marked = members.filter((member) => member.marked).length;
-    // After three or more answers, a single mark at the end belongs to the question.
-    if (marked === 1 && members.length > 2 && members.at(-1)!.marked) marked = 0;
-    const listed = members.length > 2 && members.length < 7 && marked === 0;
+    const few = members.length > 1 && members.length < 7;
+    const marked = members.filter((member) => member.marked).length;
+    // A single mark after the last line can belong to that line or to the whole question.
+    const endMark = marked === 1 && members.length > 1 && members.at(-1)!.marked;
+    const listed = few && members.length > 2 && (!marked || endMark);
     const asksForChoice = choiceStem.test(question.stem.join(" ").replace(printedMark, "").trim());
+    // Parts carry their own marks, have parts of their own, or set separate tasks. Without any of
+    // these, "a)" and "b)" read as answers, so the question keeps its printed mark.
+    const separate =
+      (marked > 0 && !endMark) ||
+      members.some(({ children }) => children.length > 1) ||
+      (!asksForChoice &&
+        !(listed && question.marked) &&
+        members.every(({ text }) => task.test(text)));
     const options =
       (inMultipleChoice && marked < 2) ||
-      (listed && (style === "dotted" || (asksForChoice && (loose || upper)))) ||
-      (loose && (upper || (listed && question.marked)));
+      (style === "bracketed" ? listed && asksForChoice && upper : upper || !separate);
     const parts = !options && (style === "bracketed" || (style === "loose" && members.length > 1));
-    if (options && listed) question.form.choices = true;
+    if (options && few && (listed || endMark || (!marked && question.marked)))
+      question.form.choices = true;
     for (const { form, children } of members) {
       if (options) form.option = true;
       else if (parts) form.part = true;
@@ -166,8 +178,11 @@ export function readLineForms(entries: readonly StructuralEntry[]): LineForms {
       const first = letters[0]?.toLowerCase();
       const marked = printedMark.test(line);
       if (!question || !first || (opens && !number)) {
-        if (group) group.members.at(-1)!.marked ||= marked;
-        else if (question) {
+        const last = group?.members.at(-1);
+        if (last) {
+          last.marked ||= marked;
+          last.text ||= line;
+        } else if (question) {
           question.stem.push(line);
           question.marked ||= marked || attemptMark(line) !== undefined;
         }
@@ -190,6 +205,7 @@ export function readLineForms(entries: readonly StructuralEntry[]): LineForms {
         group ??= { members: [], style, upper };
         group.members.push({
           form,
+          text: line.slice((opener ?? dotted.exec(line)!)[0].length).trim(),
           marked,
           // "a) i) Explain" opens the first nested part on the same line.
           children: letters.length > 1 ? [{}] : [],

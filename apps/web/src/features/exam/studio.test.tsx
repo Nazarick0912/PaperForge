@@ -1485,6 +1485,41 @@ it.each([
   expect(body(calls("/extract")[1]!)).toEqual({ documentId: past, mode: "offline" });
 });
 
+it("does not offer offline extraction again after it fails", async () => {
+  let live = false;
+  handle = (path) => {
+    if (path.includes("/blueprint-extraction/capabilities"))
+      return json({
+        defaultMode: "offline",
+        aiAssistEnabled: live,
+        aiAssistAvailable: live,
+        requiresExternalDisclosure: true,
+      });
+    if (path.endsWith("/extract"))
+      return Response.json(
+        { error: { code: "HTTP_ERROR", message: "This paper could not be read." } },
+        { status: 422 },
+      );
+    return undefined;
+  };
+  await compose();
+  change("Past paper for structure (optional)", past);
+  click("Extract structure");
+  expect(await screen.findByRole("alert")).toHaveTextContent("This paper could not be read.");
+  expect(calls("/extract").map(body)).toEqual([{ documentId: past, mode: "offline" }]);
+  expect(screen.queryByRole("button", { name: "Try offline extraction" })).toBeNull();
+
+  // When AI becomes available and refuses the paper too, offline extraction is an option again.
+  live = true;
+  click("Retry");
+  fireEvent.click(await screen.findByText("Allow and continue"));
+  fireEvent.click(await screen.findByRole("button", { name: "Try offline extraction" }));
+  await waitFor(() => expect(calls("/extract")).toHaveLength(3));
+  await screen.findByRole("alert");
+  expect(body(calls("/extract")[2]!)).toEqual({ documentId: past, mode: "offline" });
+  expect(screen.queryByRole("button", { name: "Try offline extraction" })).toBeNull();
+});
+
 it("requires explicit offline consent after a failed live lookup", async () => {
   handle = (path) => {
     if (path.includes("/blueprint-extraction/capabilities"))

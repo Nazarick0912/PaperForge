@@ -424,6 +424,20 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
 
       const current = await read(await ctx.app.request(url, { headers: ctx.readHeaders }));
       expect(current.eligibility.eligible).toBe(true);
+      // Confirming the older draft as it stands records the upgraded note that GET returned.
+      const direct = await ctx.app.request(url + "/confirm", {
+        method: "POST",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({ expectedRevision: 1 }),
+      });
+      expect(direct.status).toBe(201);
+      const [recorded] = ConfirmExamBlueprintResponseSchema.parse(await direct.json()).confirmation
+        .reviewDecisionsSnapshot;
+      expect(recorded!.contextFingerprint).toBe(fingerprint(opened));
+      expect(recorded!.contextFingerprint).toBe(
+        current.draft.reviewDecisions[0]!.contextFingerprint,
+      );
+      expect(recorded!.contextFingerprint).not.toBe(legacy);
 
       const renamed = { ...opened, title: "Solid geometry" };
       const kept = await read(await put(1, renamed, [decision(legacy, "Older note.")]));
