@@ -51,6 +51,8 @@
   /* The width of a handle, and how far it reaches into the box. */
   --hit: 24px;
   --inset: 0px;
+  /* How far a handle may reach past the slide. */
+  --room: 24px;
   container: slide-frame / size;
 }
 .slide-move {
@@ -99,33 +101,59 @@
 .slide-frame .slide-handle {
   display: grid;
   place-items: center;
-  /* From the edge of the box to the middle of the handle, then back to its dot. */
+  /* The point on the box, in shares of its size, and which way is out from there. */
+  --at-x: 0.5;
+  --at-y: 0.5;
+  --out-x: 0;
+  --out-y: 0;
+  /* The handle and its dot sit just outside that point, or further in at the edge of the slide. */
   --out: calc(var(--hit) / 2 - var(--inset));
-  --dot: calc(var(--out) - 5px);
+  --near: calc(var(--hit) / 2 - var(--room));
+  --x: clamp(
+    var(--west) * 100cqw + var(--near),
+    var(--at-x) * 100cqw + var(--out-x) * var(--out),
+    var(--east) * 100cqw - var(--near)
+  );
+  --y: clamp(
+    var(--north) * 100cqh + var(--near),
+    var(--at-y) * 100cqh + var(--out-y) * var(--out),
+    var(--south) * 100cqh - var(--near)
+  );
+  --dot-near: calc(5px - var(--room));
+  --dot-x: clamp(
+    var(--west) * 100cqw + var(--dot-near),
+    var(--at-x) * 100cqw + var(--out-x) * 5px,
+    var(--east) * 100cqw - var(--dot-near)
+  );
+  --dot-y: clamp(
+    var(--north) * 100cqh + var(--dot-near),
+    var(--at-y) * 100cqh + var(--out-y) * 5px,
+    var(--south) * 100cqh - var(--dot-near)
+  );
   width: var(--hit);
   height: var(--hit);
   position: absolute;
   pointer-events: auto;
   touch-action: none;
   transform: translate(-50%, -50%);
-  left: 50%;
-  top: 50%;
+  left: var(--x);
+  top: var(--y);
 }
-.slide-handle:is(.nw, .n, .ne) {
-  top: calc(-1 * var(--out));
-  --y: var(--dot);
+.slide-frame .slide-handle:is(.nw, .n, .ne) {
+  --at-y: 0;
+  --out-y: -1;
 }
-.slide-handle:is(.sw, .s, .se) {
-  top: calc(100% + var(--out));
-  --y: calc(-1 * var(--dot));
+.slide-frame .slide-handle:is(.sw, .s, .se) {
+  --at-y: 1;
+  --out-y: 1;
 }
-.slide-handle:is(.nw, .w, .sw) {
-  left: calc(-1 * var(--out));
-  --x: var(--dot);
+.slide-frame .slide-handle:is(.nw, .w, .sw) {
+  --at-x: 0;
+  --out-x: -1;
 }
-.slide-handle:is(.ne, .e, .se) {
-  left: calc(100% + var(--out));
-  --x: calc(-1 * var(--dot));
+.slide-frame .slide-handle:is(.ne, .e, .se) {
+  --at-x: 1;
+  --out-x: 1;
 }
 .slide-handle:is(.nw, .ne, .sw, .se) {
   z-index: 1;
@@ -154,7 +182,7 @@
 }
 .slide-handle::after {
   content: "";
-  transform: translate(var(--x, 0), var(--y, 0));
+  transform: translate(calc(var(--dot-x) - var(--x)), calc(var(--dot-y) - var(--y)));
   width: 10px;
   height: 10px;
   background: white;
@@ -178,11 +206,21 @@
 /* Keep in step with useNarrowViewport. Only the grip and handles take over a touch here,
    so a swipe anywhere else on the slide still scrolls the page. */
 @media (width < 640px) {
+  /* Handles reach eight pixels past the slide: the gutter at its sides, and this gap below it. */
+  .ed-slide-canvas {
+    padding-bottom: 8px;
+  }
   .ed-slide-canvas article:has(.slide-frame[data-selected]) {
-    overflow-clip-margin: 8px;
+    /* Twice the reach, so the rounded corners of the clip leave corner handles whole. */
+    overflow-clip-margin: 16px;
   }
   .slide-frame {
     --hit: 32px;
+    --room: 8px;
+  }
+  /* Beside the title there is no space above the text, so take less of it. */
+  .slide-frame:not([data-role="visual"]) .slide-handle:is(.n, .s) {
+    --hit: 24px;
   }
   /* The inside of a visual is one large button, so its handles can cover some of it. */
   .slide-frame[data-role="visual"] {
@@ -198,8 +236,11 @@
     outline: 2px solid var(--frame);
     outline-offset: 4px;
   }
-  .slide-frame :is(.slide-move, .edge) {
+  .slide-frame .slide-move {
     pointer-events: none;
+  }
+  .slide-frame .edge {
+    display: none;
   }
   @container slide-frame (height < 32px) {
     .slide-frame .slide-handle:is(.e, .w) {

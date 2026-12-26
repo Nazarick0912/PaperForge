@@ -216,8 +216,10 @@ it("leaves touches outside the grip and handles to the page", () => {
   expect(boxes()).toBeUndefined();
   expect(getComputedStyle(tap).touchAction).not.toBe("none");
   // The surfaces that a mouse can drag let a finger through to the slide.
-  for (const surface of document.querySelectorAll(".slide-move, .slide-frame .edge"))
+  for (const surface of document.querySelectorAll(".slide-move"))
     expect(getComputedStyle(surface).pointerEvents).toBe("none");
+  for (const edge of document.querySelectorAll(".slide-frame .edge"))
+    expect(getComputedStyle(edge).display).toBe("none");
   const handles = document.querySelectorAll(".slide-handle");
   expect(handles).toHaveLength(8);
   for (const handle of handles) {
@@ -225,6 +227,150 @@ it("leaves touches outside the grip and handles to the page", () => {
     expect([touchAction, pointerEvents]).toEqual(["none", "auto"]);
   }
   expect(screen.getByTitle("Drag to move Visual")).toHaveClass("touch-none");
+});
+
+/** Starts a touch drag that the test moves and ends itself. */
+function hold(from: Element) {
+  const moving = frame();
+  vi.spyOn(moving.closest("article")!, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, SLIDE, (SLIDE * 9) / 16),
+  );
+  moving.setPointerCapture = vi.fn();
+  const at = (x: number, y: number, pointerId = 1) => ({
+    pointerId,
+    pointerType: "touch",
+    button: 0,
+    altKey: true,
+    clientX: x,
+    clientY: y,
+  });
+  fireEvent.pointerDown(from, at(100, 100));
+  return { moving, at };
+}
+
+it("keeps a drag going while a second finger touches and leaves", () => {
+  const boxes = open(withVisual(chart));
+  fireEvent.click(button("Edit chart"));
+  const start = rect(frame());
+  const { moving, at } = hold(screen.getByTitle("Drag to move Visual"));
+  fireEvent.pointerMove(moving, at(100, 80));
+  const shown = moving.style.top;
+  expect(rect(moving).y).toBeCloseTo(start.y - 20 * point, 0);
+
+  const handle = button("Resize Visual se");
+  fireEvent.pointerDown(handle, at(300, 200, 2));
+  expect(moving.setPointerCapture).toHaveBeenCalledTimes(1);
+  fireEvent.pointerMove(handle, at(340, 240, 2));
+  fireEvent.pointerUp(handle, at(340, 240, 2));
+  fireEvent.lostPointerCapture(handle, at(340, 240, 2));
+  fireEvent.pointerCancel(handle, at(340, 240, 2));
+  expect(moving.style.top).toBe(shown);
+  expect(boxes()).toBeUndefined();
+
+  fireEvent.pointerMove(moving, at(100, 70));
+  fireEvent.pointerUp(moving, at(100, 70));
+  expect(boxes()!.visual!.y).toBeCloseTo(start.y - 30 * point, 0);
+  expect(boxes()!.visual!.width).toBeCloseTo(start.width, 1);
+});
+
+it.each(["pointerCancel", "lostPointerCapture"] as const)(
+  "drops the drag when its own finger ends in %s",
+  (type) => {
+    const boxes = open(withVisual(chart));
+    fireEvent.click(button("Edit chart"));
+    const top = frame().style.top;
+    const { moving, at } = hold(screen.getByTitle("Drag to move Visual"));
+    fireEvent.pointerMove(moving, at(100, 80));
+    expect(moving.style.top).not.toBe(top);
+    fireEvent[type](moving, at(100, 80));
+    expect(moving.style.top).toBe(top);
+    fireEvent.pointerUp(moving, at(100, 80));
+    expect(boxes()).toBeUndefined();
+  },
+);
+
+it("ignores the wobble of a finger that only touches the grip or a handle", () => {
+  const boxes = open(withVisual(chart));
+  fireEvent.click(button("Edit chart"));
+  for (const target of [screen.getByTitle("Drag to move Visual"), button("Resize Visual se")]) {
+    const top = frame().style.cssText;
+    const { moving, at } = hold(target);
+    for (const [x, y] of [
+      [101, 100],
+      [103, 103],
+      [96, 100],
+    ] as const)
+      fireEvent.pointerMove(moving, at(x, y));
+    expect(moving.style.cssText).toBe(top);
+    fireEvent.pointerUp(moving, at(96, 100));
+    expect(boxes()).toBeUndefined();
+  }
+  // Five pixels is a drag, and a small move after that still counts.
+  const { moving, at } = hold(screen.getByTitle("Drag to move Visual"));
+  const start = rect(moving);
+  fireEvent.pointerMove(moving, at(100, 95));
+  fireEvent.pointerMove(moving, at(100, 97));
+  fireEvent.pointerUp(moving, at(100, 97));
+  expect(boxes()!.visual!.y).toBeCloseTo(start.y - 3 * point, 0);
+});
+
+it("responds to the first tap after a touch resize", () => {
+  const boxes = open(withVisual(chart));
+  fireEvent.click(button("Edit chart"));
+  drag(button("Resize Visual se"), -40, -8);
+  const { y } = boxes()!.visual!;
+  const next = button("Move Visual up");
+  const at = { pointerId: 8, pointerType: "touch", button: 0 };
+  // Nothing left over from the drag stops the browser from turning this tap into a click.
+  expect(fireEvent.pointerDown(next, at)).toBe(true);
+  expect(fireEvent.pointerUp(next, at)).toBe(true);
+  expect(fireEvent.click(next)).toBe(true);
+  expect(boxes()!.visual!.y).toBe(y - 10);
+});
+
+/** Works out a handle's position in pixels. jsdom fills in the variables but has no sizes. */
+function handleCentre(handle: Element, width: number, height: number) {
+  const style = getComputedStyle(handle);
+  return ["--x", "--y"].map((name) => {
+    const js = style
+      .getPropertyValue(name)
+      .replaceAll("cqw", ` * ${width / 100}`)
+      .replaceAll("cqh", ` * ${height / 100}`)
+      .replaceAll("px", "")
+      .replaceAll("calc", "");
+    const clamp = (low: number, n: number, high: number) => Math.max(low, Math.min(n, high));
+    return (new Function("clamp", "return " + js) as (c: typeof clamp) => number)(clamp);
+  });
+}
+
+it.each([
+  ["fills the slide", { x: 0, y: 0, width: 960, height: 494 }],
+  ["sits in the top left corner", { x: 0, y: 0, width: 420, height: 300 }],
+  ["sits in the bottom right corner", { x: 540, y: 194, width: 420, height: 300 }],
+])("keeps whole handles on screen and off the toolbar when a visual %s", (_, visual) => {
+  open({ ...withVisual(chart), boxes: { visual } });
+  fireEvent.click(button("Edit chart"));
+  // The page has eight pixels beside the slide, and the canvas keeps as many below it.
+  const reach = 8;
+  const canvas = document.querySelector(".ed-slide-canvas")!;
+  expect(parseFloat(getComputedStyle(canvas).paddingBottom)).toBe(reach);
+  const article = canvas.querySelector("article")!;
+  expect(parseFloat(getComputedStyle(article).overflowClipMargin)).toBeGreaterThanOrEqual(reach);
+
+  const [left, top, width, height] = [visual.x, visual.y, visual.width, visual.height].map(
+    (n) => n / point,
+  ) as [number, number, number, number];
+  const all = Array.from(document.querySelectorAll<HTMLElement>(".slide-handle"));
+  expect(all).toHaveLength(8);
+  for (const handle of all) {
+    expect(getComputedStyle(handle).width).toBe("44px");
+    const [x, y] = handleCentre(handle, width, height) as [number, number];
+    const name = handle.dataset.handle;
+    expect(left + x - 22, name).toBeGreaterThanOrEqual(-reach - 0.01);
+    expect(left + x + 22, name).toBeLessThanOrEqual(SLIDE + reach + 0.01);
+    expect(top + y - 22, name).toBeGreaterThanOrEqual(-reach - 0.01);
+    expect(top + y + 22, name).toBeLessThanOrEqual((SLIDE * 9) / 16 + reach + 0.01);
+  }
 });
 
 it("moves and resizes a visual on a phone without dragging", () => {

@@ -1,7 +1,12 @@
 import { createPortal } from "react-dom";
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Move } from "lucide-react";
-import { useRef, useState, type PointerEvent } from "react";
-import type { SlideBoxes, SlideBoxRole, VisualRect } from "@paperforge/shared";
+import { useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import {
+  slidePresentation,
+  type SlideBoxes,
+  type SlideBoxRole,
+  type VisualRect,
+} from "@paperforge/shared";
 import { Button, IconButton } from "../../components/studio";
 import { adjustBox, type Handle } from "./boxes";
 import { scale } from "./EditableText";
@@ -93,12 +98,19 @@ export function BoxFrame({
     start.current = null;
     preview();
   }
+  /** The browser took the pointer away. Other fingers on the screen don't end the drag. */
+  function interrupt(e: PointerEvent) {
+    if (start.current?.id === e.pointerId) cancel();
+  }
   function move(e: PointerEvent) {
     const drag = start.current;
     if (!drag || e.pointerId !== drag.id) return;
-    const dx = (e.clientX - drag.x) * drag.scale,
-      dy = (e.clientY - drag.y) * drag.scale;
-    if (!drag.last && Math.abs(dx) + Math.abs(dy) < 2) return;
+    const right = e.clientX - drag.x,
+      down = e.clientY - drag.y;
+    // Screen pixels, because on a phone one pixel is more than two slide points.
+    if (!drag.last && Math.hypot(right, down) < (e.pointerType === "touch" ? 5 : 2)) return;
+    const dx = right * drag.scale,
+      dy = down * drag.scale;
     const motion = adjustBox(drag.boxes, role, drag.handle, dx, dy, e.altKey ? -1 : 5 * drag.scale);
     if (!fits(motion.box)) return;
     drag.last = motion;
@@ -122,12 +134,19 @@ export function BoxFrame({
       className="slide-frame"
       data-role={role}
       data-selected={active || undefined}
-      style={{
-        left: scale(box.x),
-        top: scale(box.y),
-        width: scale(box.width),
-        height: scale(box.height),
-      }}
+      style={
+        {
+          left: scale(box.x),
+          top: scale(box.y),
+          width: scale(box.width),
+          height: scale(box.height),
+          // The edges of the slide, measured in boxes from this one's top left corner.
+          "--west": -box.x / box.width,
+          "--east": (slidePresentation.width - box.x) / box.width,
+          "--north": -box.y / box.height,
+          "--south": (slidePresentation.height - box.y) / box.height,
+        } as CSSProperties
+      }
       onFocus={() => select(true)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) {
@@ -166,10 +185,8 @@ export function BoxFrame({
         cancel();
         if (drag.last) apply(drag.last.box, drag.boxes[role]!);
       }}
-      onLostPointerCapture={() => {
-        if (start.current) cancel();
-      }}
-      onPointerCancel={cancel}
+      onLostPointerCapture={interrupt}
+      onPointerCancel={interrupt}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           e.preventDefault();
