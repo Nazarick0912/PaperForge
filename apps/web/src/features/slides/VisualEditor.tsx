@@ -36,7 +36,7 @@ import { EquationPreview } from "../../components/studio/VisualPreview";
 import { SourceFigure } from "../../components/studio/SourceFigure";
 import { box, DiagramLines, pt } from "../../components/studio/DrawnVisual";
 import type { SlidesDoc } from "../../lib/workspace";
-import { ChartControls, ChartOverlay, MobileChartEditor } from "./ChartEditor";
+import { ChartControls, ChartOverlay, MobileChartEditor, SheetDetails } from "./ChartEditor";
 import { AnchoredPanel, Figures } from "./FigurePicker";
 import {
   addDiagramNode,
@@ -1078,7 +1078,7 @@ function Arrows({
   onChange: (next: SlideDiagram) => void;
 }) {
   return (
-    <label className="inline-flex items-center gap-1.5">
+    <label className="inline-flex min-h-11 items-center gap-1.5 sm:min-h-0">
       <input
         type="checkbox"
         checked={value.directed !== false}
@@ -1323,9 +1323,9 @@ export function VisualMobileSheet({
       role="region"
       aria-label={titles[visual.kind]}
       data-visual-panel=""
-      className="mt-2 grid gap-3 rounded-ed-control border border-ed-line bg-ed-surface p-3 text-sm shadow-sm"
+      className="mt-2 grid gap-1.5 rounded-ed-control border border-ed-line bg-ed-surface px-3 py-2 text-sm shadow-sm"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-2">
         <strong className="text-ed-ink">{titles[visual.kind]}</strong>
         <div className="flex items-center gap-1.5">
           <Button compact variant="ghost" className="text-ed-danger" onClick={onRemove}>
@@ -1461,7 +1461,7 @@ function MobileTableEditor({
 }) {
   const rows = [value.header, ...value.rows];
   return (
-    <div className="grid gap-2.5">
+    <div className="grid min-w-0 gap-1.5">
       <div className="overflow-x-auto pb-1">
         <table className="w-full border-separate border-spacing-1">
           <tbody>
@@ -1517,96 +1517,18 @@ function MobileDiagramEditor({
   const tree = structure === "hierarchy";
   const root = tree ? diagramRoot(value) : 0;
   return (
-    <div className="grid gap-2.5">
-      <Select
-        label="Structure"
-        value={structure}
-        onChange={(e) => {
-          onChange(setDiagramStructure(value, e.target.value as SlideDiagram["structure"]));
-          onFocusNode(0);
-        }}
-      >
-        <StructureOptions />
-      </Select>
-      {labels.map((label, i) => {
-        const { position, up, down } = diagramMoves(value, i);
-        return (
-          <div key={i} className="grid gap-1.5">
-            <div className="flex items-center gap-1.5">
-              <span className="w-5 text-xs text-ed-ink-3">{i + 1}</span>
-              <input
-                className="ed-input min-w-0 flex-1"
-                aria-label={`Label ${i + 1}`}
-                placeholder={tree && i === root ? "Root" : "Label"}
-                maxLength={40}
-                value={label}
-                onFocus={() => onFocusNode(i)}
-                onChange={(e) => {
-                  const nextLabel = singleLine(e.target.value, 40);
-                  onChange(
-                    { ...value, labels: labels.map((l, idx) => (idx === i ? nextLabel : l)) },
-                    `visual:diagram:${i}`,
-                  );
-                }}
-              />
-              <IconButton
-                compact
-                label={`Move label ${i + 1} up`}
-                disabled={!up}
-                onClick={() => {
-                  const { diagram, nextIndex } = reorderDiagram(value, i, position - 1);
-                  onChange(diagram);
-                  onFocusNode(nextIndex);
-                }}
-              >
-                <ArrowUp size={15} />
-              </IconButton>
-              <IconButton
-                compact
-                label={`Move label ${i + 1} down`}
-                disabled={!down}
-                onClick={() => {
-                  const { diagram, nextIndex } = reorderDiagram(value, i, position + 1);
-                  onChange(diagram);
-                  onFocusNode(nextIndex);
-                }}
-              >
-                <ArrowDown size={15} />
-              </IconButton>
-              <IconButton
-                compact
-                label={`Remove label ${i + 1}`}
-                disabled={!canRemoveNode(value)}
-                onClick={() => {
-                  const { diagram, nextIndex } = reorderDiagram(value, i);
-                  onChange(diagram);
-                  onFocusNode(nextIndex);
-                }}
-              >
-                <Trash2 size={15} />
-              </IconButton>
-            </div>
-            {tree && i !== root && (
-              <select
-                aria-label={`Parent of label ${i + 1}`}
-                className="ed-input ml-6 w-auto"
-                value={diagramParent(value, i)}
-                onChange={(e) => onChange(setDiagramParent(value, i, Number(e.target.value)))}
-              >
-                {labels.map(
-                  (l, j) =>
-                    !diagramAncestor(value, i, j) && (
-                      <option key={j} value={j}>
-                        Parent · {j + 1} {l}
-                      </option>
-                    ),
-                )}
-              </select>
-            )}
-          </div>
-        );
-      })}
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="grid min-w-0 gap-1.5">
+      <div className="grid grid-cols-[1fr_auto] items-end gap-2">
+        <Select
+          label="Structure"
+          value={structure}
+          onChange={(e) => {
+            onChange(setDiagramStructure(value, e.target.value as SlideDiagram["structure"]));
+            onFocusNode(0);
+          }}
+        >
+          <StructureOptions />
+        </Select>
         <Button
           compact
           variant="secondary"
@@ -1620,31 +1542,114 @@ function MobileDiagramEditor({
           <Plus size={14} />
           Add label
         </Button>
-        <Arrows value={value} onChange={onChange} />
       </div>
-      <strong className="text-ed-ink">Links</strong>
-      {value.links.map((_, i) => (
-        <div key={i} className="grid gap-1">
-          <span className="truncate text-xs text-ed-ink-3">{linkName(value, i)}</span>
-          <div className="flex items-center gap-1.5">
+      {labels.map((label, i) => {
+        const { position, up, down } = diagramMoves(value, i);
+        return (
+          <div key={i} className="flex items-center gap-1.5">
+            <span className="w-4 text-xs text-ed-ink-3">{i + 1}</span>
+            <input
+              className="ed-input min-w-0 flex-1"
+              aria-label={`Label ${i + 1}`}
+              placeholder={tree && i === root ? "Root" : "Label"}
+              maxLength={40}
+              value={label}
+              onFocus={() => onFocusNode(i)}
+              onChange={(e) => {
+                const nextLabel = singleLine(e.target.value, 40);
+                onChange(
+                  { ...value, labels: labels.map((l, idx) => (idx === i ? nextLabel : l)) },
+                  `visual:diagram:${i}`,
+                );
+              }}
+            />
+            <IconButton
+              compact
+              label={`Move label ${i + 1} up`}
+              disabled={!up}
+              onClick={() => {
+                const { diagram, nextIndex } = reorderDiagram(value, i, position - 1);
+                onChange(diagram);
+                onFocusNode(nextIndex);
+              }}
+            >
+              <ArrowUp size={15} />
+            </IconButton>
+            <IconButton
+              compact
+              label={`Move label ${i + 1} down`}
+              disabled={!down}
+              onClick={() => {
+                const { diagram, nextIndex } = reorderDiagram(value, i, position + 1);
+                onChange(diagram);
+                onFocusNode(nextIndex);
+              }}
+            >
+              <ArrowDown size={15} />
+            </IconButton>
+            <IconButton
+              compact
+              label={`Remove label ${i + 1}`}
+              disabled={!canRemoveNode(value)}
+              onClick={() => {
+                const { diagram, nextIndex } = reorderDiagram(value, i);
+                onChange(diagram);
+                onFocusNode(nextIndex);
+              }}
+            >
+              <Trash2 size={15} />
+            </IconButton>
+          </div>
+        );
+      })}
+      {/* Links are the point of a network. The other structures draw their own. */}
+      <SheetDetails
+        label={tree ? "Parents, links and arrows" : "Links and arrows"}
+        open={structure === "network"}
+      >
+        {value.links.map(({ to }, i) => (
+          <div key={i} className="flex items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-xs text-ed-ink-3">
+              {tree ? `${to + 1} ${labels[to]}` : linkName(value, i)}
+            </span>
+            {tree && (
+              <select
+                aria-label={`Parent of label ${to + 1}`}
+                className="ed-input min-w-0 flex-[2]"
+                value={diagramParent(value, to)}
+                onChange={(e) => onChange(setDiagramParent(value, to, Number(e.target.value)))}
+              >
+                {labels.map(
+                  (l, j) =>
+                    !diagramAncestor(value, to, j) && (
+                      <option key={j} value={j}>
+                        Parent · {j + 1} {l}
+                      </option>
+                    ),
+                )}
+              </select>
+            )}
             <LinkLabelInput
               value={value}
               index={i}
-              className="min-w-0 flex-1"
+              className="min-w-0 flex-[2]"
               onChange={onChange}
             />
             {structure === "network" && <RemoveLink value={value} index={i} onChange={onChange} />}
           </div>
+        ))}
+        <div className="flex items-center gap-2">
+          {structure === "network" && (
+            <AddLink
+              value={value}
+              node={Math.min(activeNode, labels.length - 1)}
+              className="min-w-0 flex-1"
+              onAdd={onChange}
+            />
+          )}
+          <Arrows value={value} onChange={onChange} />
         </div>
-      ))}
-      {structure === "network" && (
-        <AddLink
-          value={value}
-          node={Math.min(activeNode, labels.length - 1)}
-          className="w-full"
-          onAdd={onChange}
-        />
-      )}
+      </SheetDetails>
     </div>
   );
 }

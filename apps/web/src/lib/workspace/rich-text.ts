@@ -292,6 +292,23 @@ export function richTextToSlideContent(text: string, base?: SlideContent): Slide
   return content as SlideContent;
 }
 
+/** The body of a content slide. A visual can stand in for the text, so only then may it be empty. */
+export function richTextToSlideBody(
+  text: string,
+  hasVisual: boolean,
+  base?: SlideContent,
+): SlideContent {
+  const content = richTextToSlideContent(text, base);
+  // An equation also gives no blocks. Keep that body invalid so its text is never dropped.
+  if (text && !content.blocks.length) return { blocks: [{ type: "paragraph", inlines: [] }] };
+  const written = content.blocks.some((block) =>
+    (block.type === "paragraph" ? [block] : block.items).some(({ inlines }) =>
+      inlines.some((run) => run.text.trim()),
+    ),
+  );
+  return hasVisual && !written ? { blocks: [] } : content;
+}
+
 export function blankToRichText(sentence: QuizFillInBlankPrompt): string {
   return renderInlines(sentence.before, true) + "____" + renderInlines(sentence.after, true);
 }

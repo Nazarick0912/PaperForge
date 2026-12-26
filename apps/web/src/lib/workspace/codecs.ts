@@ -12,6 +12,7 @@ import { outstanding } from "./issues";
 import {
   contentToRichText,
   richTextToContent,
+  richTextToSlideBody,
   richTextToSlideContent,
   blankToRichText,
   richTextToBlank,
@@ -22,6 +23,7 @@ export {
   contentToRichText,
   richTextToContent,
   slideContentToRichText,
+  richTextToSlideBody,
   richTextToSlideContent,
 } from "./rich-text";
 export type Canonical = ExamAssessment | QuizAssessment | SlideDeck;
@@ -94,10 +96,16 @@ function candidate(doc: Doc, base?: Canonical) {
           source?.blankSentence as QuizFillInBlankPrompt | undefined,
         );
       } else if (typeof child === "string" && richFields.has(key)) {
-        result[key] =
-          doc.kind === "slides"
-            ? richTextToSlideContent(child, source?.[key] as SlideContent | undefined)
-            : richTextToContent(child, source?.[key] as PortableContent | undefined);
+        const previous = source?.[key];
+        if (doc.kind !== "slides")
+          result[key] = richTextToContent(child, previous as PortableContent | undefined);
+        else if (key === "body")
+          result[key] = richTextToSlideBody(
+            child,
+            !!value.visual,
+            previous as SlideContent | undefined,
+          );
+        else result[key] = richTextToSlideContent(child, previous as SlideContent | undefined);
       } else result[key] = convert(child, source?.[key]);
     }
     return result;

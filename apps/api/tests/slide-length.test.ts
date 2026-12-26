@@ -13,10 +13,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
-import { createCompatibleSlideGeneration } from "../src/modules/slides/compatible-generation.js";
+import {
+  createCompatibleSlideGeneration,
+  createGeminiSlideGeneration,
+} from "../src/modules/slides/compatible-generation.js";
 import { createGeminiDeckGenerator } from "../src/modules/slides/gemini-deck.js";
 import { shareSlides } from "../src/modules/slides/compatible-outline.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
+import {
+  slideOutputTokens,
+  type GeminiSlideTransport,
+} from "../src/services/ai/gemini-slide-transport.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
 import type {
   StructuredModelClient,
@@ -189,6 +196,66 @@ it.each([25, 60, 100])("plans exactly %i slides after a part is miscounted", asy
   const repairs = calls.filter((call) => call.previousAnswer);
   expect(repairs).toHaveLength(1);
   expect(repairs[0]!.rules).toMatch(/\d+ slides instead of \d+/);
+});
+
+const upTo = (document: SourceDocument, maxSlideCount: number) => {
+  const { config, instructionalSources } = request(document);
+  return { config: { ...config, maxSlideCount }, instructionalSources };
+};
+
+it("lets a short source stay below the slide limit", async () => {
+  const { service, calls } = setup(0, () => ({
+    sections: [{ title: "Basics", slides: rows(5, true) }],
+  }));
+  expect(plans(await service.generateSlideOutline(upTo(lecture(1, 5), 20)))).toHaveLength(5);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.rules).toContain("Never exceed 20 slides");
+});
+
+it.each([30, 60])("plans a long source in parts within a limit of %i slides", async (limit) => {
+  const { service, calls } = setup(16);
+  const outline = await service.generateSlideOutline(upTo(lecture(12), limit));
+  expect(calls.some((call) => call.name === "slide_plan")).toBe(true);
+  expect(plans(outline)).toHaveLength(limit);
+
+  // The same source needs fewer slides than this limit, so it is not padded.
+  const roomy = setup(3);
+  const shorter = await roomy.service.generateSlideOutline(upTo(lecture(12), limit + 40));
+  expect(plans(shorter)).toHaveLength(31);
+});
+
+it("sends an outline over the limit back, and fails if it never fits", async () => {
+  let slides = 9;
+  const { service, calls } = setup(0, () => ({
+    sections: [{ title: "Basics", slides: rows(slides--, true) }],
+  }));
+  expect(plans(await service.generateSlideOutline(upTo(lecture(12), 8)))).toHaveLength(8);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.rules).toContain("9 slides, over the limit of 8");
+
+  slides = 30;
+  await expect(service.generateSlideOutline(upTo(lecture(12), 8))).rejects.toMatchObject({
+    code: "INVALID_OUTPUT",
+  });
+});
+
+it("holds the mock and any other generator to the limit", async () => {
+  const mock = createSlideGeneration();
+  expect(plans(await mock.generateSlideOutline(upTo(lecture(3), 4)))).toHaveLength(4);
+  expect(plans(await mock.generateSlideOutline(upTo(lecture(1, 5), 1)))).toHaveLength(1);
+
+  const long = await mock.generateSlideOutline(request(lecture(3), 6));
+  const careless = createSlideGeneration({ ...mock, generateSlideOutline: async () => long });
+  const document = lecture(1);
+  await expect(careless.generateSlideOutline(upTo(document, 5))).rejects.toMatchObject({
+    code: "INVALID_OUTPUT",
+  });
+  await expect(
+    mock.generateSlideOutline({
+      ...upTo(document, 5),
+      config: { ...upTo(document, 5).config, targetSlideCount: 5 },
+    }),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
 });
 
 it("gives up after three answers with the wrong number of slides", async () => {
@@ -469,6 +536,60 @@ it("refuses a request over the slide limits and tells the writer about the other
   expect(calls[0]).toMatchObject({ otherSlides: ["Covered elsewhere"] });
 });
 
+/** The output tokens Gemini reserves for each request of one outline and one directly written deck. */
+async function reserved(
+  length: { targetSlideCount?: number; maxSlideCount?: number },
+  freeTier = false,
+) {
+  const document = lecture(1, 5);
+  const sources = { get: () => ({ document, originalFileKey: null }) };
+  const transport = vi.fn<GeminiSlideTransport>(async ({ contents }) =>
+    JSON.stringify(
+      "batch" in JSON.parse(contents)
+        ? {
+            slides: [
+              {
+                id: 1,
+                section: "Course",
+                title: "One idea",
+                layout: "titleAndContent",
+                points: ["One takeaway."],
+                refs: [1],
+              },
+            ],
+          }
+        : { sections: [{ title: "Basics", slides: rows(1, false) }] },
+    ),
+  );
+  const { config, instructionalSources } = request(document);
+  const sized = { ...config, ...length };
+  await createSlideGeneration(
+    createGeminiSlideGeneration(transport, sources, freeTier),
+  ).generateSlideOutline({ config: sized, instructionalSources });
+  await createGeminiDeckGenerator(transport, sources).generate(
+    sized,
+    true,
+    new AbortController().signal,
+  );
+  expect(transport).toHaveBeenCalledTimes(2);
+  return transport.mock.calls.map(([task]) => slideOutputTokens(task, 65_536));
+}
+
+it("reserves Gemini output for the slide limit instead of the full automatic allowance", async () => {
+  const automatic = 24_576;
+  const one = await reserved({ targetSlideCount: 1 });
+  expect(one).toEqual([1408, 1408]);
+  expect(await reserved({ maxSlideCount: 1 })).toEqual(one);
+  expect(await reserved({ maxSlideCount: 1 }, true)).toEqual(one);
+  expect(await reserved({})).toEqual([automatic, automatic]);
+  // A funded outline stops at one writing batch, so a higher limit reserves no more than that.
+  const batch = 1024 + 384 * MAX_SLIDES_PER_REQUEST;
+  expect((await reserved({ maxSlideCount: 40 }))[0]).toBe(batch);
+  // One request is sized for at most 60 slides, so the highest limit is still accepted.
+  for (const tokens of await reserved({ maxSlideCount: MAX_DECK_SLIDES }, true))
+    expect(tokens).toBeLessThan(automatic);
+});
+
 it("keeps a Gemini deck written from several batches within 100 slides", async () => {
   const document = lecture(8);
   for (const segment of document.segments) segment.text += " More detail.".repeat(70);
@@ -504,6 +625,13 @@ it("keeps a Gemini deck written from several batches within 100 slides", async (
   );
   expect(plans(full)).toHaveLength(100);
   expect(generate).toHaveBeenCalledTimes(4);
+  const capped = await generator.generate(
+    { ...config, title: "Capped", maxSlideCount: 15 },
+    true,
+    signal,
+  );
+  expect(plans(capped)).toHaveLength(15);
+  expect(generate).toHaveBeenCalledTimes(6);
   extra = 1;
   await expect(
     generator.generate({ ...config, title: "Other" }, true, signal),

@@ -13,6 +13,7 @@ import {
   parseRichText,
   richTextToBlank,
   richTextToContent,
+  richTextToSlideBody,
   richTextToSlideContent,
 } from "./rich-text";
 import { isStarterText, type StarterField } from "./factories";
@@ -258,7 +259,10 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
           else if (!SlideContentSchema.safeParse(richTextToSlideContent(value)).success)
             report(field, "needs text in " + name + " and each list item");
         }
-        if (slide.layout === "titleAndContent") body("body", slide.body, "the slide body");
+        if (slide.layout === "titleAndContent") {
+          const visualOnly = slide.visual && !richTextToSlideBody(slide.body, true).blocks.length;
+          if (!visualOnly) body("body", slide.body, "the slide body");
+        }
         if (slide.layout === "callout") {
           if (!slide.statement.trim()) report("statement", "needs a callout statement");
           if (slide.explanation !== undefined)

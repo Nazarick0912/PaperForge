@@ -132,6 +132,9 @@ export function SlidesComposer() {
     "automaticLength",
     requested === 8 && !settings.includes('"targetSlideCount":'),
   );
+  const [atMost, setAtMost] = useEntryState("atMostLength", false);
+  const length = automatic ? "automatic" : atMost ? "atMost" : "exact";
+  const lengthLabel = (length === "atMost" ? "up to " : "") + count(requested, "slide");
   const [editing, setEditing] = useEntryState("editing", false);
   const [current, select] = useEntryState("selected", "");
   const [written, setWritten] = useEntryState("writtenSlides", "");
@@ -149,7 +152,8 @@ export function SlidesComposer() {
   const config: SlideGenerationConfig = {
     title: title.trim(),
     sourceReferences: details.scope.references,
-    targetSlideCount: automatic ? undefined : requested,
+    targetSlideCount: length === "exact" ? requested : undefined,
+    maxSlideCount: length === "atMost" ? requested : undefined,
     intendedAudience: audience,
     topicFocus: topic.trim() || undefined,
     learningObjectives: goals.length ? goals : undefined,
@@ -176,7 +180,9 @@ export function SlidesComposer() {
     0,
     rows.findIndex((r) => r.slide.id === current),
   );
-  const shown = deck ? positions(deck.sections).length : rows.length || (automatic ? 0 : requested);
+  const shown = deck
+    ? positions(deck.sections).length
+    : rows.length || (length === "exact" ? requested : 0);
   const slide =
     deck?.sections[0]?.slides[0] ??
     outlinePreview(
@@ -277,7 +283,7 @@ export function SlidesComposer() {
                     ? "Review outline"
                     : automatic
                       ? "Draft outline"
-                      : "Draft " + count(requested, "slide")}
+                      : "Draft " + lengthLabel}
               </Button>
               {!active && (
                 <Button
@@ -361,14 +367,17 @@ export function SlidesComposer() {
             <SourceField details={details} />
             <Details kind="Slide deck" details={details} disabled={!!step}>
               <DeckLengthField
-                automatic={automatic}
-                onAutomaticChange={setAutomatic}
+                mode={length}
+                onModeChange={(next) => {
+                  setAutomatic(next === "automatic");
+                  setAtMost(next === "atMost");
+                }}
                 slideCount={requested}
                 onSlideCountChange={setCount}
                 max={maxSlides}
                 limitNote={
                   funded
-                    ? `Sets an exact number of slides. Funded generation supports up to ${MAX_SLIDES_PER_REQUEST} slides.`
+                    ? `Funded generation supports up to ${MAX_SLIDES_PER_REQUEST} slides.`
                     : undefined
                 }
                 automaticNote={
@@ -416,7 +425,7 @@ export function SlidesComposer() {
           steps={[
             {
               id: "outline",
-              label: "Planning " + (automatic ? "the slides" : count(requested, "slide")),
+              label: "Planning " + (automatic ? "the slides" : lengthLabel),
               state: "active",
             },
           ]}

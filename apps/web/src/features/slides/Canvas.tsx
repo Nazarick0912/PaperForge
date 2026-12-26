@@ -16,7 +16,7 @@ import { EditableText, scale, type TextTools } from "./EditableText";
 import { sameValue, type SlideDoc, type SlidesDoc } from "../../lib/workspace";
 import { BoxFrame, Guides, handleHoles, type Drag } from "./BoxFrame";
 import { sameBox, withBox } from "./boxes";
-import { holdsVisual, previewSlide } from "./deck";
+import { draftSlide, holdsVisual } from "./deck";
 import { inRefineArea, refineControls } from "./refineSelection";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
@@ -99,8 +99,12 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
     const boundary =
       pages[index]!.rules[0]?.y ??
       page.get("body")?.paragraphs[0]?.y ??
+      pages[index]!.visual?.y ??
       slidePresentation.height - 36;
-    const subtitle = values.subtitle === "" && page.has("title") && !boxes[index + 1]?.has("title");
+    const titleEnds = page.has("title") && !boxes[index + 1]?.has("title");
+    const subtitle = values.subtitle === "" && titleEnds;
+    // A visual without text leaves no body area, so the hint sits under the title.
+    const body = values.body !== undefined && titleEnds && !boxes.some((p) => p.has("body"));
     // The hint sits between the callout panel and whatever comes next.
     const statement = page.get("statement");
     if (values.explanation === "" && statement && !boxes[index + 1]?.has("statement")) {
@@ -117,11 +121,11 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
         page.has(`${side}Column`) &&
         !boxes.slice(0, index).some((p) => p.has(`${side}Column`)),
     );
-    if (!subtitle && !headings.length) continue;
+    if (!subtitle && !body && !headings.length) continue;
     const gap = boundary - bottom;
     const both = subtitle && headings.length > 0;
     // On dense pages keep the hints side by side instead of shrinking two rows.
-    const shared = both && gap < 46 ? page.get("title") : undefined;
+    const shared = (both && gap < 46) || (subtitle && body) ? page.get("title") : undefined;
     const space = both && !shared ? gap / 2 : gap;
     const lineHeight = Math.max(16, Math.min(26, space * 0.8));
     const inset = Math.max(0, Math.min(10, (space - lineHeight) / 2));
@@ -134,6 +138,12 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
         Math.min(494 - lineHeight, bottom + inset),
         lineHeight,
       );
+    }
+    if (body) {
+      const title = page.get("title")!;
+      const third = shared ? title.width / 3 : 0;
+      const box = { ...title, x: title.x + third, width: title.width - third };
+      add(page, "body", box, Math.min(494 - lineHeight, bottom + inset), lineHeight);
     }
     for (const side of headings) {
       const column = page.get(`${side}Column`)!;
@@ -340,7 +350,7 @@ export function Canvas({
     };
   }, [isEditingVisual, narrow]);
 
-  const preview = previewSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
+  const preview = draftSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
   const pages = slidePresentation.layout(preview, theme, measureEquation);
   const boxes = targets(pages, values);
   const requested =
@@ -492,11 +502,9 @@ export function Canvas({
           update((current) => {
             if (current.boxes?.[role]) {
               const reset = withBox(current, role);
-              const automatic = slidePresentation.layout(
-                previewSlide(reset),
-                theme,
-                measureEquation,
-              )[index];
+              const automatic = slidePresentation.layout(draftSlide(reset), theme, measureEquation)[
+                index
+              ];
               const original = automatic && slidePresentation.pageBoxes(automatic)[role];
               if (original && sameBox(original, box)) return reset;
             }
@@ -518,6 +526,12 @@ export function Canvas({
         tools={tools}
         toolbar={toolbar}
         title={key === "title"}
+        required={
+          key === "title" ||
+          key === "statement" ||
+          key.endsWith("Column") ||
+          (key === "body" && !savedVisual)
+        }
         rich={isRich(key)}
         holes={current && handleHoles(current, box.x, box.paragraphs[0]!.y)}
         style={{

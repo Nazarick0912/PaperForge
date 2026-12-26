@@ -179,6 +179,27 @@ it("uses an extracted synthetic DOCX to draft, confirm, cite, and explicitly sav
   expect(notesXml).toContain("Source: Synthetic cache lesson.docx, paragraph 1");
 });
 
+it("drafts within a slide limit and rejects a limit beside an exact count", async () => {
+  const { config, send } = setup(undefined, false, undefined, "mock");
+  const url = "/api/v1/slides/generate-outline";
+  const { targetSlideCount, ...rest } = config;
+  for (const [maxSlideCount, expected] of [
+    [2, 2],
+    [100, 3],
+  ]) {
+    const response = await send(url, { ...rest, maxSlideCount });
+    expect(response.status).toBe(200);
+    const { sections } = SlideOutlineSchema.parse(await response.json());
+    expect(sections.flatMap((section) => section.slides)).toHaveLength(expected!);
+  }
+  for (const lengths of [
+    { targetSlideCount, maxSlideCount: 2 },
+    { maxSlideCount: 0 },
+    { maxSlideCount: 101 },
+  ])
+    expect((await send(url, { ...rest, ...lengths })).status).toBe(400);
+});
+
 it("refines cited text from a synthetic PPTX without sending private speaker notes", async () => {
   const bytes = buildSimplePptx({ includeSpeakerNotes: true });
   const source = extractNativePptxDocument({ fileName: "Synthetic deck.pptx", content: bytes });

@@ -1,10 +1,15 @@
 import { useState } from "react";
 import { createEvent, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { DeckLengthField, LECTURE_LENGTH_PRESETS, SHORT_LENGTH_PRESETS } from "./DeckLengthField";
+import {
+  DeckLengthField,
+  LECTURE_LENGTH_PRESETS,
+  SHORT_LENGTH_PRESETS,
+  type DeckLengthMode,
+} from "./DeckLengthField";
 
 function Harness({
-  initialAutomatic = true,
+  initialMode = "automatic",
   initialCount = 8,
   max,
   limitNote,
@@ -12,7 +17,7 @@ function Harness({
   disabled = false,
   onCountChange,
 }: {
-  initialAutomatic?: boolean;
+  initialMode?: DeckLengthMode;
   initialCount?: number;
   max?: number;
   limitNote?: string;
@@ -20,13 +25,13 @@ function Harness({
   disabled?: boolean;
   onCountChange?: (count: number) => void;
 }) {
-  const [automatic, setAutomatic] = useState(initialAutomatic);
+  const [mode, setMode] = useState(initialMode);
   const [slideCount, setSlideCount] = useState(initialCount);
   return (
     <div>
       <DeckLengthField
-        automatic={automatic}
-        onAutomaticChange={setAutomatic}
+        mode={mode}
+        onModeChange={setMode}
         slideCount={slideCount}
         onSlideCountChange={(next) => {
           onCountChange?.(next);
@@ -37,27 +42,45 @@ function Harness({
         automaticNote={automaticNote}
         disabled={disabled}
       />
-      <output data-testid="state">{automatic ? "auto" : String(slideCount)}</output>
+      <output data-testid="state">{mode === "automatic" ? "auto" : `${mode} ${slideCount}`}</output>
     </div>
   );
 }
 
-it("renders both options side by side, switches with arrow keys, and ignores modified shortcuts", () => {
+it("offers three lengths, switches with arrow keys, and ignores modified shortcuts", () => {
   render(<Harness />);
-  const automatic = screen.getByRole("radio", { name: "Automatic" });
-  const exact = screen.getByRole("radio", { name: "Choose a length" });
+  const group = screen.getByRole("radiogroup", { name: "Deck length" });
+  const [automatic, atMost, exact] = screen.getAllByRole("radio") as [
+    HTMLElement,
+    HTMLElement,
+    HTMLElement,
+  ];
+  expect(automatic).toHaveAccessibleName("Automatic");
+  expect(atMost).toHaveAccessibleName("At most");
+  expect(atMost).toHaveAccessibleDescription("Sets an upper limit");
+  expect(exact).toHaveAccessibleName("Exact");
+  // One column on phones, so three choices never overflow 390px.
+  expect(group).toHaveClass("grid", "sm:grid-cols-3");
+  expect(group).not.toHaveClass("grid-cols-2");
+  for (const choice of [automatic, atMost, exact]) expect(choice).toHaveClass("min-h-11");
 
   expect(automatic).toHaveAttribute("aria-checked", "true");
   expect(automatic).toHaveAttribute("tabindex", "0");
+  expect(atMost).toHaveAttribute("tabindex", "-1");
   expect(exact).toHaveAttribute("aria-checked", "false");
   expect(exact).toHaveAttribute("tabindex", "-1");
   expect(screen.queryByText(/up to 100/i)).toBeNull();
 
   automatic.focus();
   fireEvent.keyDown(automatic, { key: "ArrowRight" });
+  expect(atMost).toHaveFocus();
+  expect(atMost).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByTestId("state")).toHaveTextContent("atMost 8");
+
+  fireEvent.keyDown(atMost, { key: "ArrowRight" });
   expect(exact).toHaveFocus();
   expect(exact).toHaveAttribute("aria-checked", "true");
-  expect(screen.getByTestId("state")).toHaveTextContent("8");
+  expect(screen.getByTestId("state")).toHaveTextContent("exact 8");
 
   // Browser navigation shortcuts like Alt+Left must not be hijacked.
   const altLeft = createEvent.keyDown(exact, { key: "ArrowLeft", altKey: true });
@@ -78,13 +101,44 @@ it("renders both options side by side, switches with arrow keys, and ignores mod
   expect(exact).toHaveAttribute("aria-checked", "true");
 
   fireEvent.keyDown(exact, { key: "ArrowLeft" });
+  expect(atMost).toHaveFocus();
+  fireEvent.keyDown(atMost, { key: "Home" });
   expect(automatic).toHaveFocus();
   expect(automatic).toHaveAttribute("aria-checked", "true");
   expect(screen.getByTestId("state")).toHaveTextContent("auto");
 });
 
+it("sets an upper limit with the same bounds and presets as an exact length", () => {
+  const { rerender } = render(<Harness initialMode="atMost" />);
+  const input = screen.getByRole("spinbutton", { name: "Maximum slide count" });
+  expect(screen.queryByRole("spinbutton", { name: "Exact slide count" })).toBeNull();
+  expect(
+    screen.getByText("Matches your material and stops at this number. Maximum 100 slides."),
+  ).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: /25 slides/ }));
+  expect(screen.getByTestId("state")).toHaveTextContent("atMost 25");
+  fireEvent.change(input, { target: { value: "145" } });
+  expect(screen.getByText("Maximum is 100 slides. This will use 100.")).toBeVisible();
+  fireEvent.blur(input);
+  expect(input).toHaveValue(100);
+
+  // Switching the kind of length keeps the number.
+  fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
+  expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(100);
+  fireEvent.click(screen.getByRole("radio", { name: "At most" }));
+
+  rerender(<Harness max={12} limitNote="Funded generation supports up to 12 slides." />);
+  fireEvent.click(screen.getByRole("button", { name: /^12 slides/ }));
+  expect(
+    screen.getByText(
+      "Matches your material and stops at this number. Funded generation supports up to 12 slides.",
+    ),
+  ).toBeVisible();
+});
+
 it("lets users choose lecture presets, type multi-digit numbers, and respect 1â€“100 bounds", () => {
-  render(<Harness initialAutomatic={false} initialCount={8} />);
+  render(<Harness initialMode="exact" initialCount={8} />);
 
   for (const preset of LECTURE_LENGTH_PRESETS) {
     const chip = screen.getByRole("button", { name: new RegExp(`^${preset.slides} slides`) });
@@ -135,9 +189,10 @@ it("lets users choose lecture presets, type multi-digit numbers, and respect 1â€
 });
 
 it("disables all length controls when disabled is true", () => {
-  render(<Harness initialAutomatic={false} initialCount={25} disabled />);
+  render(<Harness initialMode="exact" initialCount={25} disabled />);
   expect(screen.getByRole("radio", { name: "Automatic" })).toBeDisabled();
-  expect(screen.getByRole("radio", { name: "Choose a length" })).toBeDisabled();
+  expect(screen.getByRole("radio", { name: "At most" })).toBeDisabled();
+  expect(screen.getByRole("radio", { name: "Exact" })).toBeDisabled();
   expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Decrease slide count" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Increase slide count" })).toBeDisabled();
@@ -145,7 +200,7 @@ it("disables all length controls when disabled is true", () => {
 });
 
 it("marks non-integer drafts invalid with a whole-number hint until blur or Enter rounds them", () => {
-  render(<Harness initialAutomatic={false} initialCount={8} />);
+  render(<Harness initialMode="exact" initialCount={8} />);
   const input = screen.getByRole("spinbutton", { name: "Exact slide count" });
 
   fireEvent.change(input, { target: { value: "4.6" } });
@@ -169,10 +224,10 @@ it("marks non-integer drafts invalid with a whole-number hint until blur or Ente
 
 it("respects a 12-slide funded cap, filters presets, and preserves saved values above max until edited", () => {
   const onCountChange = vi.fn();
-  const limitNote = "Sets an exact number of slides. Funded generation supports up to 12 slides.";
+  const limitNote = "Funded generation supports up to 12 slides.";
   const { rerender } = render(
     <Harness
-      initialAutomatic={false}
+      initialMode="exact"
       initialCount={40}
       max={12}
       limitNote={limitNote}
@@ -211,7 +266,7 @@ it("respects a 12-slide funded cap, filters presets, and preserves saved values 
 
   // Switching back to max=100 restores normal state with 40 intact.
   rerender(
-    <Harness initialAutomatic={false} initialCount={40} max={100} onCountChange={onCountChange} />,
+    <Harness initialMode="exact" initialCount={40} max={100} onCountChange={onCountChange} />,
   );
   expect(input).toHaveValue(40);
   expect(input).toHaveAttribute("aria-invalid", "false");
@@ -223,7 +278,7 @@ it("respects a 12-slide funded cap, filters presets, and preserves saved values 
   // Back under max=12, clicking Decrease clamps to 12 and reveals the funded limit note.
   rerender(
     <Harness
-      initialAutomatic={false}
+      initialMode="exact"
       initialCount={40}
       max={12}
       limitNote={limitNote}
@@ -234,5 +289,5 @@ it("respects a 12-slide funded cap, filters presets, and preserves saved values 
   expect(onCountChange).toHaveBeenCalledWith(12);
   expect(input).toHaveValue(12);
   expect(input).toHaveAttribute("aria-invalid", "false");
-  expect(screen.getByText(limitNote)).toBeVisible();
+  expect(screen.getByText(`Sets an exact number of slides. ${limitNote}`)).toBeVisible();
 });

@@ -59,6 +59,35 @@ describe("SlideGenerationConfigSchema", () => {
     }
   });
 
+  it("accepts a slide limit from 1 to 100 and never adds one", () => {
+    const config = minimalSlideGenerationConfigFixture;
+    expect(SlideGenerationConfigSchema.parse(config)).not.toHaveProperty("maxSlideCount");
+    for (const maxSlideCount of [1, 24, 100])
+      expect(SlideGenerationConfigSchema.parse({ ...config, maxSlideCount })).toStrictEqual({
+        ...config,
+        maxSlideCount,
+      });
+    for (const maxSlideCount of [0, -3, 1.5, 101, "12", null])
+      expect(SlideGenerationConfigSchema.safeParse({ ...config, maxSlideCount }).success).toBe(
+        false,
+      );
+  });
+
+  it("rejects an exact count together with a limit", () => {
+    const config = { ...minimalSlideGenerationConfigFixture, targetSlideCount: 8 };
+    const both = SlideGenerationConfigSchema.safeParse({ ...config, maxSlideCount: 8 });
+    expect(both.error?.issues).toMatchObject([
+      {
+        path: ["maxSlideCount"],
+        message: "Choose either an exact slide count or a maximum, not both",
+      },
+    ]);
+    // An unset field is not a choice.
+    expect(
+      SlideGenerationConfigSchema.safeParse({ ...config, maxSlideCount: undefined }).success,
+    ).toBe(true);
+  });
+
   it("rejects empty/duplicate sourceReferences, invalid counts/themes/objectives, and excluded operational/provider fields", () => {
     // Empty & duplicate sourceReferences
     const emptySrc = SlideGenerationConfigSchema.safeParse({

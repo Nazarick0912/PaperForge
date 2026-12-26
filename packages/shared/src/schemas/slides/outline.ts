@@ -26,9 +26,22 @@ export const SlideGenerationConfigSchema = z
       .int("Target slide count must be a positive safe integer")
       .positive("Target slide count must be a positive safe integer")
       .optional(),
+    /** The most slides the outline may have. The material decides the count up to it. */
+    maxSlideCount: z
+      .int("Maximum slide count must be a positive safe integer")
+      .positive("Maximum slide count must be a positive safe integer")
+      .max(MAX_DECK_SLIDES, `Maximum slide count must be at most ${MAX_DECK_SLIDES}`)
+      .optional(),
     preferredTheme: SlideThemeIdSchema.optional(),
   })
   .superRefine((config, ctx) => {
+    if (config.targetSlideCount !== undefined && config.maxSlideCount !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["maxSlideCount"],
+        message: "Choose either an exact slide count or a maximum, not both",
+      });
+    }
     if (config.sourceReferences.length < 1) {
       ctx.addIssue({
         code: "custom",

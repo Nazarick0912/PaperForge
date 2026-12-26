@@ -1,4 +1,10 @@
-import { useState, type CSSProperties, type ComponentProps, type KeyboardEvent } from "react";
+import {
+  useState,
+  type CSSProperties,
+  type ComponentProps,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { Plus, Trash2 } from "lucide-react";
 import {
   chartLayout,
@@ -328,7 +334,7 @@ function Approximate({
   onChange: ChangeChart;
 }) {
   return (
-    <label className="inline-flex items-center gap-1.5">
+    <label className="inline-flex min-h-11 items-center gap-1.5 sm:min-h-0">
       <input
         type="checkbox"
         checked={!!value.series[row]!.approximate}
@@ -566,46 +572,68 @@ export function MobileChartEditor({
   onChange: ChangeChart;
 }) {
   const cell = clamp(activeCell, value);
+  const [title, ...axes] = axisLabels.map(([key, name, max]) => (
+    <TextField
+      key={key}
+      label={name}
+      maxLength={max}
+      value={value[key] ?? ""}
+      onChange={(e) => onChange(setChartText(value, key, e.target.value), `visual:chart:${key}`)}
+    />
+  ));
   return (
-    <div className="grid gap-2.5">
-      <Select
-        label="Chart type"
-        value={value.chartType}
-        onChange={(e) =>
-          onChange({ ...value, chartType: e.target.value as SlideChart["chartType"] })
-        }
-      >
-        <ChartTypeOptions />
-      </Select>
-      {axisLabels.map(([key, name, max]) => (
-        <TextField
-          key={key}
-          label={name}
-          maxLength={max}
-          value={value[key] ?? ""}
+    <div className="grid min-w-0 gap-1.5">
+      <div className="grid grid-cols-2 gap-2">
+        <Select
+          label="Chart type"
+          value={value.chartType}
           onChange={(e) =>
-            onChange(setChartText(value, key, e.target.value), `visual:chart:${key}`)
+            onChange({ ...value, chartType: e.target.value as SlideChart["chartType"] })
           }
-        />
-      ))}
+        >
+          <ChartTypeOptions />
+        </Select>
+        {title}
+      </div>
       <ChartGrid value={value} onFocusCell={onFocusCell} onChange={onChange} />
       <div className="flex flex-wrap items-center gap-1.5">
         <AddButtons value={value} col={cell.col} onChange={onChange} onSelectCell={onFocusCell} />
       </div>
-      {value.series.map(({ name }, s) => (
-        <div key={s} className="flex flex-wrap items-center gap-2">
-          <span className="min-w-0 flex-1 truncate">{name || `Series ${s + 1}`}</span>
-          <Approximate value={value} row={s} onChange={onChange} />
-          <IconButton
-            compact
-            label={`Remove series ${s + 1}`}
-            disabled={value.series.length <= 1}
-            onClick={() => onChange(removeChartSeries(value, s))}
-          >
-            <Trash2 size={15} />
-          </IconButton>
-        </div>
-      ))}
+      <SheetDetails label="Axis labels and series">
+        <div className="grid grid-cols-2 gap-2">{axes}</div>
+        {value.series.map(({ name }, s) => (
+          <div key={s} className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate">{name || `Series ${s + 1}`}</span>
+            <Approximate value={value} row={s} onChange={onChange} />
+            <IconButton
+              compact
+              label={`Remove series ${s + 1}`}
+              disabled={value.series.length <= 1}
+              onClick={() => onChange(removeChartSeries(value, s))}
+            >
+              <Trash2 size={15} />
+            </IconButton>
+          </div>
+        ))}
+      </SheetDetails>
     </div>
+  );
+}
+
+/** Folds away the settings of a phone edit sheet that are changed less often. */
+export function SheetDetails({
+  label,
+  open,
+  children,
+}: {
+  label: string;
+  open?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <details open={open} className="min-w-0 border-t border-ed-line">
+      <summary className="min-h-11 cursor-pointer py-3 font-medium text-ed-ink">{label}</summary>
+      <div className="grid gap-1.5">{children}</div>
+    </details>
   );
 }

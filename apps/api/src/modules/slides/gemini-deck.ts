@@ -29,7 +29,7 @@ const rowSchema = z.strictObject({
   section: line,
   title: line,
   layout: SlideLayoutKindSchema,
-  points: z.array(line).min(1).max(8),
+  points: z.array(line).max(8),
   right: z.array(line).max(8).optional(),
   leftHeading: line.optional(),
   rightHeading: line.optional(),
@@ -83,7 +83,7 @@ const systemInstruction = [
   "Use title or sectionDivider sparingly with a short subtitle in points. Prefer titleAndContent with 2–5 brief bullets. Use twoColumn for comparisons with left points, a nonempty right list, and a short leftHeading and rightHeading naming what each column covers. Use callout sparingly for one definition, theorem or key finding, with the source's own terms in statement and 1–3 points that explain it. Omit unused fields. No markup or bullet symbols.",
   TEXT_ONLY,
   "For new slides number id from 1. When slideCount is specified return exactly that many slides for this batch. Otherwise cover each major topic with its own slides, up to maxSlides for this batch. Do not repeat cover slides across batches. Include substantive content in every batch.",
-  "For revisions return exactly the supplied slide IDs, using only each slide's allowed refs. Change only what the educator requested. Copy unaffected titles, headings, points and layouts exactly. Add examples only when directly supported by that slide's own evidence.",
+  "For revisions return exactly the supplied slide IDs, using only each slide's allowed refs. Change only what the educator requested. Copy unaffected titles, headings, points and layouts exactly. Add examples only when directly supported by that slide's own evidence. A slide with empty points shows a visual instead, so keep them empty unless the educator asks for text.",
   "Preserve numerical strings exactly, including signs, trailing zeros, percentages and units. Keep table headings, cell spans, series, categories and axis labels attached to their observations. Never derive measurements from ticks or coordinates, fill empty or unreadable cells, or infer missing relationships.",
   "Partial extraction may omit information. Respect limitations, losses and uncertainty when choosing claims. Omit unsupported claims.",
   "Write ≈ before every number taken from an item with allNumbersApproximate, an approximate chart value, a figure approximateValue, an equation with isApproximate or a number the source marks with ≈ or ~. Describe their basis and never present them as confirmed. Copy all other numbers, including table cells, without ≈. A limitation, loss or uncertainty note alone does not make a number approximate.",
@@ -129,6 +129,7 @@ export function bullets(points: string[], previous?: SlideContent): SlideContent
       return previous;
     }
   }
+  if (!points.length) return { blocks: [] };
   return {
     blocks: [
       {
@@ -295,6 +296,8 @@ export function createGeminiDeckGenerator(
     batchCount: number,
     protectTitles: ReturnType<typeof providerTitles>,
     selected?: Slide[],
+    /** The most slides a capped batch may return. It only sizes the output allowance. */
+    cap?: number,
   ) {
     if (signal.aborted) throw new ServiceError("CANCELLED", "Generation cancelled.");
     const slides = selected?.map((slide, i) => slideInput(slide, evidence, i));
@@ -328,7 +331,7 @@ export function createGeminiDeckGenerator(
         responseJsonSchema,
         responseMimeType: "application/json",
         operation: selected ? "revision" : "deck",
-        slideCount: count,
+        slideCount: count ?? cap,
         batchCount,
       },
       signal,
@@ -357,6 +360,9 @@ export function createGeminiDeckGenerator(
         )
       )
         invalid("an unsupported citation");
+      const kept = selected?.[row.id - 1];
+      if (!row.points.length && !(row.layout === "titleAndContent" && kept && slideVisual(kept)))
+        invalid("an empty slide");
       if ((row.layout === "twoColumn") !== Boolean(row.right?.length))
         invalid("inconsistent columns");
       const previous = slides?.[row.id - 1];
@@ -398,6 +404,7 @@ export function createGeminiDeckGenerator(
       const {
         sourceReferences,
         targetSlideCount,
+        maxSlideCount,
         title,
         topicFocus,
         intendedAudience,
@@ -429,19 +436,20 @@ export function createGeminiDeckGenerator(
         const first = batches[0]!;
         batches.push(first.splice(Math.ceil(first.length / 2)));
       }
-      const most = Math.min(MAX_DECK_SLIDES, 60 * batches.length);
-      if (targetSlideCount && (targetSlideCount < batches.length || targetSlideCount > most))
+      const allowed = Math.min(MAX_DECK_SLIDES, 60 * batches.length);
+      const most = Math.min(maxSlideCount ?? allowed, allowed);
+      const total = targetSlideCount ?? most;
+      if (total < batches.length || total > allowed)
         throw new ServiceError(
           "INVALID_INPUT",
           "Choose between " +
             batches.length +
             " and " +
-            most +
+            allowed +
             " slides for this source, or leave the count blank.",
         );
       const sections: SlideSection[] = [];
       for (const [index, evidence] of batches.entries()) {
-        const total = targetSlideCount ?? most;
         const share = Math.floor(total / batches.length) + Number(index < total % batches.length);
         const rows = await request(
           evidence,
@@ -455,6 +463,8 @@ export function createGeminiDeckGenerator(
           signal,
           batches.length,
           protectTitles,
+          undefined,
+          maxSlideCount && share,
         );
         for (const row of rows) {
           let section = sections.at(-1);

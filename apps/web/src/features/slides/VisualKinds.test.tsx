@@ -1,7 +1,12 @@
 import { useState } from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { slidePresentation, SlideSchema, type SlideVisual } from "@paperforge/shared";
+import {
+  slidePresentation,
+  SlideSchema,
+  type SlideDiagram,
+  type SlideVisual,
+} from "@paperforge/shared";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import type { SlideDoc } from "../../lib/workspace";
 import { Canvas } from "./Canvas";
@@ -142,6 +147,29 @@ describe("charts", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Name every category.");
   });
 
+  it("puts the chart's data first in the phone sheet and folds the rest away", () => {
+    phone();
+    open(withVisual(chart));
+    click("Edit chart");
+    const sheet = screen.getByRole("region", { name: "Edit chart" });
+    const details = sheet.querySelector("details")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(details.querySelector("summary")).toHaveTextContent("Axis labels and series");
+    // The type and title share a row, and only a few rows come before the values.
+    const row = field("Chart type").closest(".grid-cols-2");
+    expect(row).toContainElement(field("Chart title"));
+    for (const name of ["Chart type", "Chart title", "Series 1 name", "Series 1, category 1"])
+      expect(details).not.toContainElement(field(name));
+    for (const name of ["Add category", "Add series", "Remove category 1", "Done"])
+      expect(details).not.toContainElement(within(sheet).getByRole("button", { name }));
+    for (const name of ["X-axis label", "Y-axis label"])
+      expect(details).toContainElement(field(name));
+    expect(within(details).getAllByLabelText("Approximate")).toHaveLength(2);
+    // The frame around the chart and its handles stay outside the sheet.
+    expect(document.querySelectorAll('article [data-role="visual"] .slide-handle')).toHaveLength(8);
+    expect(sheet.querySelector(".slide-handle")).toBeNull();
+  });
+
   it.each([[[-10, 20]], [[-10, -20]], [[-0.5, 40]], [[20, 0]]])(
     "keeps the value fields of %j clear of the category fields",
     (values) => {
@@ -224,6 +252,44 @@ describe("diagram links", () => {
         { from: 0, to: 2 },
       ],
     });
+  });
+
+  it("keeps labels first in the phone sheet and opens the links only for a network", () => {
+    phone();
+    const tree = {
+      kind: "diagram",
+      structure: "hierarchy",
+      labels: ["Camp", "North", "South", "East"],
+      links: [0, 0, 1].map((from, i) => ({ from, to: i + 1 })),
+    } satisfies SlideVisual;
+    const visual = open(withVisual(tree));
+    click("Edit diagram");
+    const sheet = screen.getByRole("region", { name: "Edit diagram" });
+    const details = () => sheet.querySelector("details")!;
+    expect(details()).not.toHaveAttribute("open");
+    expect(details().querySelector("summary")).toHaveTextContent("Parents, links and arrows");
+    expect(field("Structure").closest(".grid")!.parentElement).toContainElement(
+      within(sheet).getByRole("button", { name: "Add label" }),
+    );
+    for (const name of ["Structure", "Label 1", "Label 4"])
+      expect(details()).not.toContainElement(field(name));
+    for (const name of ["Parent of label 4", "Label of link 3", "Arrows"])
+      expect(details()).toContainElement(field(name));
+    expect(screen.queryByLabelText("Parent of label 1")).toBeNull();
+
+    fireEvent.change(field("Parent of label 4"), { target: { value: "2" } });
+    fill("Label of link 3", "2 km");
+    expect((visual() as SlideDiagram).links).toEqual([
+      { from: 0, to: 1 },
+      { from: 0, to: 2 },
+      { from: 2, to: 3, label: "2 km" },
+    ]);
+
+    fireEvent.change(field("Structure"), { target: { value: "network" } });
+    expect(details()).toHaveAttribute("open");
+    expect(details().querySelector("summary")).toHaveTextContent("Links and arrows");
+    fireEvent.change(field("Structure"), { target: { value: "process" } });
+    expect(details()).not.toHaveAttribute("open");
   });
 
   it.each(["process", "hierarchy", "cycle", "network", "timeline", "comparison"])(
