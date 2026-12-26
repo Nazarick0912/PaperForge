@@ -111,6 +111,21 @@ function finishNotesMaster(xml: string) {
     .replaceAll('<a:schemeClr val="tx1"/>', '<a:srgbClr val="000000"/>');
 }
 
+/**
+ * PptxGenJS declares one slide master per slide but writes only the first (gitbrent/PptxGenJS#1444).
+ * Drops the overrides that name a missing part. Part names ignore case.
+ */
+function finishContentTypes(xml: string, parts: ReadonlySet<string>) {
+  return xml.replace(
+    /<Override\b(?:[^<>"']|"[^"]*"|'[^']*')*(?:\/>|>\s*<\/Override\s*>)/g,
+    (override) => {
+      const name = /\sPartName\s*=\s*(["'])(.*?)\1/s.exec(override)?.[2];
+      if (name === undefined) return override;
+      return parts.has(name.trim().replace(/^\//, "").toLowerCase()) ? override : "";
+    },
+  );
+}
+
 /** Completes the parts of a PptxGenJS 4.0.1 file that its options cannot express. */
 export async function finishPackage(
   file: ArrayBuffer,
@@ -133,5 +148,8 @@ export async function finishPackage(
   await edit(/^ppt\/slideMasters\/slideMaster\d+\.xml$/, linkFooters);
   await edit(/^ppt\/theme\/theme\d+\.xml$/, (xml) => finishTheme(xml, colors));
   await edit(/^ppt\/notesMasters\/notesMaster\d+\.xml$/, finishNotesMaster);
+  // A pattern lookup returns files only, so a folder entry never counts as a part.
+  const parts = new Set(archive.file(/./).map(({ name }) => name.toLowerCase()));
+  await edit(/^\[Content_Types\]\.xml$/, (xml) => finishContentTypes(xml, parts));
   return archive.generateAsync({ type: "arraybuffer" });
 }

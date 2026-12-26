@@ -241,13 +241,14 @@ it("asks for alternatives once and keeps the slide's text when none is supported
 });
 
 it.each([
-  ["academic-clean", "0583046aabf0499f26db4f2f4258d66b009d7eaaa1b4947fa7450d16f5bd39c7"],
-  ["slate-minimal", "88d983d29eaef13a88522f05adfe9cf432db9925bc261ce5e5d4aeef09b710af"],
-  ["warm-editorial", "c0be219dd05842a3a5f70d9abf3d21b7e12f8187a65df483b1f076fa3e66cbcf"],
-  ["deep-navy", "9aaf9d231276eb3d1a0ccfc7f8096fc1898dacb6ae61906240bcd93fb1e1906a"],
+  ["academic-clean", "74a9eb259e3321509486b1940e45101343207501285471c9460aadc272beeded"],
+  ["slate-minimal", "745ec08b90f2a8b4f377b9c433ffc01c4d590a03f9e91398307f68011b301aa4"],
+  ["warm-editorial", "cdb02d14f23da069b506caa96e49b368491f699868c6e66058760deefc38e6df"],
+  ["deep-navy", "a4c8c835dc16167df09809a3a70668e1a5bfa8558277151cea2bbfc340b5adad"],
 ] as const)("opens and exports a saved %s deck exactly as before", async (theme, digest) => {
   const deck = savedDeck(theme);
   expect(SlideDeckSchema.parse(deck)).toEqual(deck);
-  // Recorded on commit 908de9b. Update it only for a deliberate change to existing slides.
+  // Recorded on commit 908de9b, then again for #131, which only removed content types of missing
+  // slide masters. Update it only for a deliberate change to existing slides.
   expect(await exportDigest(deck)).toBe(digest);
 });
