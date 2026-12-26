@@ -61,7 +61,7 @@ const source = /^\s*source:/iu;
 const located = /\b(?:pages?|slides?|p\.|pp\.)\s*\d+/iu;
 /** What a chart or a table does, and what can be seen in it. */
 const moves =
-  "falls?|fell|drops?|dropped|declines?|decreases?|shrinks?|rises?|rose|climbs?|increases?|grows?|grew|peaks?|jumps?|levels? off|flattens?|doubles?|halves|shows?|displays?|compares?|plots?|lists?|reach(?:es)?|starts?|ends?";
+  "falls?|fell|drops?|dropped|declines?|decreases?|shrinks?|rises?|rose|climbs?|increases?|grows?|grew|(?:goes|go|went) (?:up|down)|peaks?|jumps?|levels? off|flattens?|doubles?|halves|shows?|displays?|compares?|plots?|lists?|reach(?:es)?|starts?|ends?";
 const seen =
   "bars?|curves?|lines?|ax[ei]s|rows?|columns?|cells?|arrows?|nodes?|boxes|values?|numbers?|decimals?|digits|drops?|falls?|rises?|peaks?|gaps?|jumps?|slopes?|trends?|patterns?|shapes?|heights?|colou?rs?";
 const adverb = "(?:\\p{L}+ly|also|then|even|only|still|never|always|now)";
@@ -114,15 +114,23 @@ const extreme =
 const colour = "red|orange|yellow|green|blue|purple|grey|gray|black|dark(?:er)?|light(?:er)?";
 const modifiers = `(?:(?:${ordinal}|${extreme}|${colour}|two|three|four|and|or|to|the),? )*`;
 
+/** Rows, lines and bars that are not on the slide, such as rows of students or lines of a handout. */
+const elsewhere = new RegExp(
+  [
+    "\\b(?:rais\\p{L}+|sets?|setting) the bar\\b",
+    "\\bthe bottom line\\b",
+    `\\b(?:ask|invite|tell|get|want|call on) (?:(?:everyone|anyone|students|people|someone) in )?(?:both |all |each |every )?${modifiers}(?:rows?|columns?) to\\b`,
+    `\\b${modifiers}(?:[\\p{L}-]+ )?(?:rows?|columns?|lines?|values?|numbers?|boxes|box) (?:of|in|on|from) (?:the|this|that|your|their|our|an?|each|every) (?:[\\p{L}-]+ )?(?:hand-?outs?|worksheets?|sheets?|readings?|(?:text|work|note)?books?|notes|papers?|poems?|texts?|articles?|proofs?|programs?|scripts?|rooms?|class(?:room)?|hall|theatre|seats|students|labs?|exercises?|chapters?|paragraphs?|passages?|exams?|quiz|(?:white|black)?board|homework|assignments?|problems?|questions?|solutions?|definitions?)\\b`,
+  ].join("|"),
+  "giu",
+);
+
 /** Whether a sentence points at a part of a visual, such as "the first and second bars". */
 function pointsAt(sentence: string, part: string, context: string) {
   // "The bar chart" is the whole visual.
   const name = `(?:${part})\\b(?![ -](?:charts?|graphs?|plots?)\\b)`;
   const known = (name: string) => new RegExp(word(name), "iu").test(context);
-  const literally = sentence.replace(
-    /\b(?:rais\p{L}+|sets?|setting) the bar\b|\bthe bottom line\b/giu,
-    "",
-  );
+  const literally = sentence.replace(elsewhere, "");
   return [
     `\\b${determiner} ${modifiers}(?:[\\p{L}-]+ )?(${name})`,
     `(?:${direct}|\\b(?:follow|compare|notice|count|find|start (?:at|with))\\b) (?:both |all )?${modifiers}(?:[\\p{L}-]+ )?(${name})`,
@@ -253,6 +261,7 @@ export function visualNumbers(visual: {
 interface Described {
   kind?: string;
   chartType?: string;
+  yLabel?: string;
   categories?: string[];
   series?: { name: string; values: number[] }[];
   header?: string[];
@@ -262,42 +271,83 @@ interface Described {
 interface Fact {
   place: string;
   measure: string;
-  value: number;
+  /** Every way to write the value. 2% is also 0.02. */
+  amounts: number[];
+}
+
+const percentSign = /%|\bper ?cent/iu;
+const amountsOf = (value: number, percent: boolean) =>
+  percent ? [Number((value / 100).toPrecision(12)), value] : [value];
+
+/** The numbers in a text, each with every way to write it. */
+function numbersIn(text: string) {
+  return readings(text).map((reading) => {
+    const percent = /^\s*(?:%|per ?cent\b)/iu.test(text.slice(reading.end));
+    return { ...reading, percent, amounts: amountsOf(reading.value, percent) };
+  });
 }
 
 /** Every value of a chart or table with its category or row, place by place. */
 function facts(visual: Described | undefined): Fact[] {
-  const { categories = [], series, header, rows } = visual ?? {};
+  const { categories = [], series, header, rows, yLabel = "" } = visual ?? {};
   if (series)
     return categories.flatMap((place, c) =>
       series.flatMap(({ name, values }) =>
-        values[c] === undefined ? [] : [{ place, measure: name, value: values[c] }],
+        values[c] === undefined
+          ? []
+          : [
+              {
+                place,
+                measure: name,
+                amounts: amountsOf(values[c], percentSign.test(`${name} ${yLabel}`)),
+              },
+            ],
       ),
     );
   return (rows ?? []).flatMap((row) =>
-    row.slice(1).flatMap((cell, i) =>
-      readings(cell)
+    row.slice(1).flatMap((cell, i) => {
+      const measure = header?.[i + 1] ?? "";
+      return numbersIn(cell)
         .slice(0, 1)
-        .map(({ value }) => ({ place: row[0]!, measure: header?.[i + 1] ?? "", value })),
-    ),
+        .map(({ value, percent }) => ({
+          place: row[0]!,
+          measure,
+          amounts: amountsOf(value, percent || percentSign.test(measure)),
+        }));
+    }),
   );
 }
 
-const sameFacts = (a: Fact[], b: Fact[]) =>
+const overlap = (a: number[], b: number[]) => a.some((value) => b.includes(value));
+
+/** One series can carry its unit in a table and not in a chart, as in "Share (%)". */
+function sameMeasure(a: string, b: string) {
+  const [x, y] = [normalize(a), normalize(b)];
+  return !x || !y || x === y || x.startsWith(`${y} (`) || y.startsWith(`${x} (`);
+}
+
+/** Whether both visuals give the same values to the same places in the same order. */
+const sameValues = (a: Fact[], b: Fact[]) =>
   a.length === b.length &&
   a.every(
-    ({ place, value }, i) => value === b[i]!.value && normalize(place) === normalize(b[i]!.place),
+    ({ place, amounts }, i) =>
+      overlap(amounts, b[i]!.amounts) && normalize(place) === normalize(b[i]!.place),
   );
 
-/** Which place a statement gives each of its values to, or nothing if it does not say. */
-function pairings(text: string, known: Fact[]): Fact[] | undefined {
+const measuresOf = (all: Fact[]) =>
+  [...new Set(all.map(({ measure }) => measure))].filter((label) => label.trim());
+
+/**
+ * Which place and series a statement gives each of its values to, or nothing if it does not say.
+ * `single` means that neither visual has a second series, so the series need not be named.
+ */
+function pairings(text: string, known: Fact[], single: boolean): Fact[] | undefined {
   const places = [...new Set(known.map(({ place }) => place))].filter((label) => label.trim());
-  const measures = [...new Set(known.map(({ measure }) => measure))].filter((label) =>
-    label.trim(),
-  );
+  const measures = measuresOf(known);
   const placed = mentions(text, places);
-  const taken = [...placed, ...mentions(text, measures)];
-  const values = readings(text).filter(
+  const measured = mentions(text, measures);
+  const taken = [...placed, ...measured];
+  const values = numbersIn(text).filter(
     (r) => !taken.some((m) => r.start < m.end && m.start < r.end),
   );
   const named = (found: { index: number }[], labels: string[]) => {
@@ -309,28 +359,48 @@ function pairings(text: string, known: Fact[]): Fact[] | undefined {
         : undefined;
   };
   const at = named(placed, places);
-  const of = measures.length > 1 ? named(mentions(text, measures), measures) : values.map(() => "");
+  const of = named(measured, measures) ?? (single ? values.map(() => "") : undefined);
   if (!at || !of) return;
-  return values.map(({ value }, i) => ({ place: at[i]!, measure: of[i]!, value }));
+  return values.map(({ amounts }, i) => ({ place: at[i]!, measure: of[i]!, amounts }));
 }
 
-const cue = new RegExp(
-  `\\b(?:${ordinal}|${extreme}|peak)\\b(?:,? [\\p{L}-]+){0,3} (?:bars?|data points?|values?|numbers?|rows?|columns?|cells?|lines?|curves?|slopes?|boxes|box|nodes?|arrows?)\\b|\\bthe (?:${ordinal}|${extreme}) (?:is|was|has|one)\\b`,
-  "iu",
-);
+/** A place in one of these kinds of visual, such as "the second bar" or "the top row". */
+function cueFor(kinds: Kind[], chartType: string | undefined) {
+  const own = kinds.flatMap((kind) => {
+    if (kind === "table") return ["rows?|columns?|cells?|values?|numbers?"];
+    if (kind === "diagram") return ["boxes|box|nodes?|arrows?"];
+    if (kind !== "chart") return [];
+    const lines = chartType === "bar" ? [] : [typeParts.line];
+    return ["bars?|data points?|values?|numbers?", ...lines];
+  });
+  return own.length
+    ? new RegExp(
+        `\\b(?:${ordinal}|${extreme}|peak)\\b,? (?:of )?${modifiers}(?:[\\p{L}-]+ )?(?:${own.join("|")})\\b`,
+        "iu",
+      )
+    : undefined;
+}
+/** "The first is 0.02" is a place too, but only beside a value or a comparison. */
+const bareCue = new RegExp(`\\bthe (?:${ordinal}|${extreme}) (?:one )?(?:is|was|has)\\b`, "iu");
 const comparison = new RegExp(
   `\\b(?:${extreme}|most|least|more|less|fewer|than|exceeds?|outranks?|(?:tall|short|high|low|larg|small|bigg|long|great|steep|rar|likeli|weak|strong)er|twice|half|double[sd]?|triple[sd]?|times|equal(?:s|ly)?|same)\\b`,
   "iu",
 );
-const falling =
-  /\b(?:falls?|fell|falling|drops?|dropp(?:ed|ing)|declin(?:es?|ed|ing)|decreas(?:es?|ed|ing)|shrinks?)\b/iu;
-const rising =
-  /\b(?:ris(?:es?|ing)|rose|climbs?|climb(?:ed|ing)|increas(?:es?|ed|ing)|grows?|grew|growing)\b/iu;
+const heads =
+  "(?:go(?:es|ing)?|went|gone|heads?|head(?:ed|ing)|trend(?:s|ed|ing)?|slop(?:es?|ed|ing)|mov(?:es?|ed|ing)|com(?:es?|ing)|came)(?: \\p{L}+ly)?";
+const falling = new RegExp(
+  `\\b(?:falls?|fell|falling|drops?|dropp(?:ed|ing)|declin(?:es?|ed|ing)|decreas(?:es?|ed|ing)|shrinks?|${heads} (?:down(?:wards?)?|lower)|downward)\\b`,
+  "iu",
+);
+const rising = new RegExp(
+  `\\b(?:ris(?:es?|ing)|rose|climbs?|climb(?:ed|ing)|increas(?:es?|ed|ing)|grows?|grew|growing|${heads} (?:up(?:wards?)?|higher)|upward)\\b`,
+  "iu",
+);
 
 /** Whether the values of every series only go this way from one place to the next. */
 function goes(all: Fact[], way: 1 | -1) {
   return [...new Set(all.map(({ measure }) => measure))].every((measure) => {
-    const values = all.filter((fact) => fact.measure === measure).map(({ value }) => value);
+    const values = all.filter((fact) => fact.measure === measure).map((fact) => fact.amounts[0]!);
     return values.every((value, i) => !i || (value - values[i - 1]!) * way >= 0);
   });
 }
@@ -362,9 +432,15 @@ export function reconcileNotes(
 ): string | undefined {
   if (!notes) return notes;
   const context = normalize(text.join("\n"));
-  const visibleReadings = readings([...text, visualText(visual)].join("\n"));
-  const visible = new Set(visibleReadings.map(({ value }) => value));
-  const gone = new Set(removed.filter((value) => !visible.has(value)));
+  const old = facts(before);
+  const now = facts(visual);
+  const visibleReadings = numbersIn([...text, visualText(visual)].join("\n"));
+  const visible = new Set([...visibleReadings, ...now].flatMap(({ amounts }) => amounts));
+  // The first amount is the plain one. "2 events" does not show 2%.
+  const isVisible = (amounts: number[]) => visible.has(amounts[0]!);
+  const gone = new Set(
+    [...removed, ...old.flatMap(({ amounts }) => amounts)].filter((value) => !visible.has(value)),
+  );
   const switched = visual?.kind !== undefined && !written.includes(visual.kind);
   const generated = rejected && (!visual || switched);
   // The writer may call a planned visual by another name. A source figure can be of any kind.
@@ -376,25 +452,35 @@ export function reconcileNotes(
   const absent = [...kinds].filter((kind) => kind !== visual?.kind);
   const shown = visual && replacements[visual.kind];
 
-  const old = facts(before);
-  const now = facts(visual);
   const labels = visual?.kind === "diagram" ? visual.labels : undefined;
+  const [oldNames, newNames] = [measuresOf(old), measuresOf(now)];
+  const lostNames = oldNames.filter((name) => !newNames.some((other) => sameMeasure(name, other)));
+  // Two series that trade names move their values, even if every list of values stays in place.
+  const traded = old.some(
+    ({ measure }, i) =>
+      !!now[i] &&
+      !sameMeasure(measure, now[i].measure) &&
+      oldNames.some((name) => sameMeasure(name, now[i]!.measure)),
+  );
   const changed =
     (!!visual && !before && !!rejected) ||
-    !sameFacts(old, now) ||
+    !sameValues(old, now) ||
+    traded ||
     (!!labels && !!before?.labels && labels.join("\n") !== before.labels.join("\n"));
   // Values that were checked before stay true, as long as the slide still shows them.
-  const trusted = now.length || rejected ? now : old.filter(({ value }) => visible.has(value));
+  const trusted = now.length || rejected ? now : old.filter(({ amounts }) => isVisible(amounts));
   const either = [...old, ...now];
-  const plotted = new Set(either.map(({ value }) => value));
-  const stated = text.flatMap((line) => pairings(line, either) ?? []);
+  const single = oldNames.length < 2 && newNames.length < 2;
+  const plotted = new Set(either.flatMap(({ amounts }) => amounts));
+  const stated = text.flatMap((line) => pairings(line, either, single) ?? []);
   const holds = (claim: Fact) =>
     [...trusted, ...stated].some(
       (fact) =>
-        fact.value === claim.value &&
+        overlap(fact.amounts, claim.amounts) &&
         fact.place === claim.place &&
-        (!claim.measure || !fact.measure || fact.measure === claim.measure),
+        sameMeasure(fact.measure, claim.measure),
     );
+  const cue = cueFor(written, before?.chartType);
   const places = [...new Set(either.map(({ place }) => place))].filter((label) => label.trim());
   const type = visual?.kind === "chart" ? typeOf(visual.chartType) : undefined;
   const retyped =
@@ -402,19 +488,28 @@ export function reconcileNotes(
 
   /** Whether a sentence describes values, places or a trend that the new visual does not have. */
   function outdated(sentence: string) {
-    if (!changed) return false;
+    // A new name for a series leaves its values and places as they were.
+    const renamedOnly = !changed && now.length > 0 && mentions(sentence, lostNames).length > 0;
+    if (!changed && !renamedOnly) return false;
     const about = mentions(sentence, places).length > 0;
-    const pointed = cue.test(sentence);
-    const values = readings(sentence).filter(
-      ({ value, text, next }) =>
+    const literally = sentence.replace(elsewhere, "");
+    const numbers = numbersIn(sentence).filter(({ amounts }) =>
+      amounts.some((value) => plotted.has(value)),
+    );
+    const pointed =
+      !!cue?.test(literally) ||
+      (bareCue.test(literally) && (numbers.length > 0 || comparison.test(literally)));
+    const values = numbers.filter(
+      ({ percent, text, next }) =>
         // "Give them 2 minutes" is not about a bar of 2.
-        plotted.has(value) && (text.includes(".") || about || pointed || !next),
+        percent || text.includes(".") || about || pointed || !next,
     );
     if (values.length) {
-      const claims = pairings(sentence, either);
+      const claims = pairings(sentence, either, single);
       if (claims ? !claims.every(holds) : about || pointed || now.length) return true;
     }
     if (pointed || (about && comparison.test(sentence))) return true;
+    if (renamedOnly) return false;
     const visualTrend =
       about ||
       dangling.some((pattern) => pattern.test(sentence)) ||
@@ -432,7 +527,7 @@ export function reconcileNotes(
     const kind = readAloud.map((pattern) => pattern.exec(sentence)?.[1]).find(Boolean);
     if (!kind) return true;
     const decimal = visibleReadings.some((r) => r.text.includes("."));
-    const percent = visibleReadings.some((r) => r.unit === "%");
+    const percent = visibleReadings.some((r) => r.percent) || now.some((f) => f.amounts.length > 1);
     if (/^decimal/iu.test(kind)) return decimal;
     if (/^percent/iu.test(kind)) return percent;
     if (/^prob/iu.test(kind)) return decimal || percent;
@@ -488,10 +583,11 @@ export function reconcileNotes(
     }
     if (!visual && shownHere.test(sentence)) return;
     if (!readable(sentence) || outdated(sentence)) return;
-    const stale = readings(sentence).some(
-      ({ value, text, next }) =>
-        (gone.has(value) && (text.includes(".") || !next)) ||
-        (generated && text.includes(".") && !visible.has(value)),
+    const stale = numbersIn(sentence).some(
+      ({ amounts, percent, text, next }) =>
+        !isVisible(amounts) &&
+        ((amounts.some((value) => gone.has(value)) && (percent || text.includes(".") || !next)) ||
+          (generated && text.includes("."))),
     );
     return stale ? undefined : sentence;
   }

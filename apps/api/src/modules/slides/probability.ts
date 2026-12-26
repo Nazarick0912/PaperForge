@@ -82,7 +82,17 @@ const remark =
 const bound = /\b(?:bound|limit|least|most|minimum|maximum)\b/iu;
 /** A product that goes on after a wide gap or on the next line. */
 const goesOn =
-  /^\s*(?:[×·÷^/]|\([^()\n]*[-−+*×·/^][^()\n]*\))|^[ \t]+(?:[-−–*+]\s*[\p{L}\d(]|\((?!\s*(?:approx|about|estimat|round|see)))/iu;
+  /^\s*(?:[×·÷^/]|\([^()\n]*[-−+*×·/^][^()\n]*\))|^[ \t]+(?:[-−–*+]\s*[\p{L}\d(]|[([{](?!\s*(?:approx|about|estimat|round|see)))/iu;
+const variable =
+  "(?:\\d[\\d.]*[ ]?)?(?:\\\\+\\p{L}+|(?:alpha|beta|gamma|delta|epsilon|theta|lambda|mu|sigma|rho|tau|phi|psi|omega|\\p{L}{1,2})(?![\\p{L}]))(?:_\\{?[\\p{L}\\p{N}]+\\}?|\\p{N}|['′])*";
+/** A lone variable after a wide gap, as in "0.01  x". A sentence such as "a rare pair" is none. */
+const factorAfter = new RegExp(
+  `^[ \\t]+(?!(?:Pr|P)[ ]?\\()${variable}(?:[ ]${variable})*[ \\t]*(?:$|[\\n.,;!?)\\]}×*·+/^(−-]|[ \\t]{2}|\\b(?:and|where|when|if|for|with)\\b)`,
+  "iu",
+);
+/** Another probability without a value of its own can only be a factor. */
+const probabilityAfter =
+  /^[ \t]+(?:Prob|Pr|P)[ ]?\([^()\n]*\)(?!\s*(?:[=≈≃:<>≤≥]|(?:is|was|equals)\b))/iu;
 
 /** The one value that ends this right-hand side. Sums, products and ranges have none. */
 function valueOf(tail: string): string | undefined {
@@ -173,7 +183,10 @@ export function readProbabilities(source: string): { stated: StatedProbability[]
     const before = text.slice(0, start);
     const statement = before.split(breaks).at(-1)!;
     const tail = text.slice(after, end);
-    const whole = leads(before, statement) && !goesOn.test(text.slice(end));
+    const following = text.slice(end);
+    const whole =
+      leads(before, statement) &&
+      ![goesOn, factorAfter, probabilityAfter].some((pattern) => pattern.test(following));
     const value = whole ? valueOf(tail) : undefined;
     const size = Number(value?.replace(/[≈,%]/gu, "").replace("−", "-"));
     const probable = !!value && size >= 0 && size <= (value.endsWith("%") ? 100 : 1);
@@ -197,9 +210,12 @@ const otherMeasure =
   /\b(?:joint|odds|entropy|surprisal|perplexity|log(?:arithm)?s?\b(?!\s*scale)|log-?likelihood)/iu;
 const labelWords = (text: string) => normalize(text).match(/[\p{L}\p{M}]+/gu) ?? [];
 
-/** Conditions that describe every formula, as in "P(word | previous word)". */
+/**
+ * Conditions that describe every formula, as in "P(word | previous word)". An article needs a noun
+ * after it, because the A in "given A" is an event.
+ */
 const anyCondition =
-  /^(?:(?:the|a|an|its|their|each|every|one|previous|prior|preceding|last|words?|tokens?|terms?|letters?|states?|events?|items?|history|histories|context|condition)\s*)+$/iu;
+  /^(?:(?:the|a|an|its|their|each|every|one|last)\s+)*(?:(?:previous|prior|preceding|words?|tokens?|terms?|letters?|states?|events?|items?|history|histories|context|condition)(?:\s+|$))+$/iu;
 const conditionPattern =
   /(?:\b(?:given|after|condition(?:al|ed) (?:up)?on)\s+|[|∣]\s*)(.+?)\s*\)?$/iu;
 
@@ -222,8 +238,14 @@ export function probabilitiesFor(
   const isOutcome = (label: string) => stated.some(({ outcome }) => has(outcome, label));
   const isEvent = (label: string) => isGiven(label) || isOutcome(label);
   const conditionOf = (text = "") => {
-    const label = conditionPattern.exec(plainMath(text).trim())?.[1];
-    return label && !anyCondition.test(label.trim()) ? [eventLabel(label)] : [];
+    const written = conditionPattern.exec(plainMath(text).trim())?.[1]?.trim();
+    if (!written) return [];
+    const label = eventLabel(written);
+    if (isEvent(label)) return [label];
+    if (anyCondition.test(written)) return [];
+    // "Given event A" names A.
+    const named = label.replace(/^(?:the\s+)?(?:word|token|term|letter|state|event)\s+/iu, "");
+    return [isGiven(named) ? named : label];
   };
 
   // A condition that no formula has matches nothing, so its chart is refused. A title is free text

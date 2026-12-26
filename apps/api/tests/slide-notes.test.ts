@@ -378,10 +378,73 @@ it("drops places and values of a rejected chart that the correction swaps", asyn
     "The tallest bar is beta.",
     "The chart falls from beta to gamma.",
     "The value 0.02 comes first.",
+    "Beta is 2%. Gamma is 1%. The chart goes down.",
+    "Beta is 2 percent. Gamma is 1 per cent.",
+    "The chart slopes downwards. It goes down.",
+    "The bars are heading lower.",
   ])
     expect(await corrected(text), text).toBe("");
-  const kept = "The chart compares two words. Beta is 0.01. Gamma is 0.02. Ask why both are small.";
-  expect(await corrected(kept)).toBe(kept);
+  for (const kept of [
+    "The chart compares two words. Beta is 0.01. Gamma is 0.02. Ask why both are small.",
+    "Beta is 1%. Gamma is 2%. The chart goes up.",
+  ])
+    expect(await corrected(kept)).toBe(kept);
+});
+
+it("drops values of two series that trade names", async () => {
+  const source = structuredSource(
+    ...[
+      "P(beta | alpha) = 0.01",
+      "P(gamma | alpha) = 0.02",
+      "P(beta | delta) = 0.03",
+      "P(gamma | delta) = 0.04",
+    ].map((displayText) => equationItem({ displayText })),
+  );
+  const drawn = (first: string, second: string) => ({
+    chartType: "bar",
+    categories: ["beta", "gamma"],
+    series: [
+      { name: first, values: [0.01, 0.02] },
+      { name: second, values: [0.03, 0.04] },
+    ],
+  });
+  const notesFor = async (text: string) => {
+    const { slide, visual, exported } = await write(
+      "chart",
+      {
+        visual: drawn("Given delta", "Given alpha"),
+        corrected: drawn("Given alpha", "Given delta"),
+        notes: `Pause for questions. ${text}`,
+      },
+      source,
+    );
+    expect(visual).toMatchObject({ series: [{ name: "Given alpha" }, { name: "Given delta" }] });
+    expect(exported).toContain(slide.speakerNotes!);
+    return slide.speakerNotes!.replace(/^Pause for questions\. ?/u, "");
+  };
+  expect(await notesFor("Beta given delta is 0.01. Gamma given alpha is 0.04.")).toBe("");
+  const kept = "Beta given alpha is 0.01. Gamma given delta is 4%.";
+  expect(await notesFor(kept)).toBe(kept);
+});
+
+it("keeps places and values when only the name of a series changes", () => {
+  const visual = (name: string) =>
+    ({
+      kind: "chart",
+      ...chart([0.01, 0.02], ["beta", "gamma"]),
+      series: [{ name, values: [0.01, 0.02] }],
+    }) as SlideVisual;
+  const renamed = (text: string) =>
+    reconcileNotes(text, {
+      written: ["chart"],
+      before: visual("Given alpha"),
+      visual: visual("Given delta"),
+      text: ["Compare the words"],
+      removed: [0.01, 0.02],
+    });
+  const kept = "The first bar is 0.01. Gamma is 0.02. The tallest bar is gamma.";
+  expect(renamed(kept)).toBe(kept);
+  expect(renamed("Beta given alpha is 0.01.")).toBeUndefined();
 });
 
 it("never rewrites links or names and keeps plurals", async () => {
@@ -471,8 +534,23 @@ it("keeps what the lecturer says beside a visual that is gone", async () => {
     "There is time for questions.",
     "Notice that independence is rare.",
     "Give them 2 minutes.",
+    "Ask the first row to answer. Read the first line of the handout. Pause for questions.",
+    "Compare the last two columns of your worksheet.",
+    "The first one to answer explains the rule.",
+    "First, repeat the numbers rule.",
   ])
     expect(await toText(`Look at the chart. ${text}`), text).toBe(text);
+  for (const text of ["Beta is 1%.", "Point to the first bar.", "The second value is small."])
+    expect(await toText(`${own} ${text}`), text).toBe(own);
+  // The same words can be about people or paper when a table goes.
+  const people = "Ask the first row to answer. Read the top row of the handout.";
+  expect(dropped(`${people} Compare the top and bottom rows.`, "", "table")).toBe(people);
+  // A line on a line chart is still a part of it.
+  const line = { kind: "chart", ...chart(right), chartType: "line" } as SlideVisual;
+  const cues = "Read the first line of the handout. The first line is steep.";
+  expect(
+    reconcileNotes(cues, { written: ["chart"], before: line, text: [""], removed: right }),
+  ).toBe("Read the first line of the handout.");
   for (const text of [
     "It falls most at delta.",
     "These bars are small.",

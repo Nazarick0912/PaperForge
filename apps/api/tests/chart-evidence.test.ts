@@ -338,6 +338,57 @@ it("refuses a condition that the formulas do not have", () => {
     expect(everywhere(chart(name), text), name).toEqual([undefined, undefined, undefined]);
 });
 
+it("takes the A in a condition for an event and not for an article", () => {
+  const text = "Each event is a word. P(theta | A) = 0.5. P(beta | B) = 0.01. P(gamma | B) = 0.02.";
+  const chart = (name: string, labels = {}) => two(["beta", "gamma"], [0.01, 0.02], name, labels);
+  for (const name of ["Probability given A", "P(word | A)", "Probability given event A"])
+    expect(everywhere(chart(name), text), name).not.toContain(undefined);
+  expect(everywhere(chart("Probability", { yLabel: "Probability given A" }), text)).not.toContain(
+    undefined,
+  );
+  // The source can leave the event out, so that nothing has this condition.
+  const others = "A rank. P(beta | B) = 0.01. P(gamma | B) = 0.02.";
+  expect(everywhere(chart("Probability given A"), others)).not.toContain(undefined);
+  for (const name of [
+    "Probability given B",
+    "Probability given event B",
+    "P(word | B)",
+    "Probability given a word",
+  ])
+    expect(everywhere(chart(name), text), name).toEqual([undefined, undefined, undefined]);
+});
+
+it("does not lose a variable factor after a wide gap", () => {
+  for (const factor of [
+    "x",
+    "x y",
+    "xy",
+    "x_1",
+    "2x",
+    "x^2",
+    "x + 1",
+    "\\theta",
+    "θ",
+    "[x]",
+    "P(x)",
+  ])
+    for (const gap of ["  ", "    ", "\t"]) {
+      const text = `P(beta | alpha) = 0.01${gap}${factor}`;
+      expect(readProbabilities(text).stated, text).toEqual([]);
+      const items = [text, `P(gamma | alpha) = 0.02${gap}${factor}`];
+      const chart = two(["beta", "gamma"], [0.01, 0.02]);
+      const equations = items.map((displayText) => equationItem({ displayText }));
+      expect(stored(...equations).check(chart).problem, text).toBeTruthy();
+      expect(problem(chart, items.join("\n")), text).toBeTruthy();
+    }
+  for (const next of ["P(gamma | alpha) = 0.02", "This is rare.", "a rare pair", "x = 5"])
+    expect(readProbabilities(`P(beta | alpha) = 0.01  ${next}`).stated[0], next).toEqual({
+      outcome: "beta",
+      given: "alpha",
+      value: "0.01",
+    });
+});
+
 it("refuses a unit beside a probability", () => {
   const text = "P(beta | alpha) = 0.01. P(gamma | alpha) = 0.02. Dose in kg.";
   for (const [name, labels] of [
