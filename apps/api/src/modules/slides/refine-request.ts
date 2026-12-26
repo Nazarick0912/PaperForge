@@ -119,13 +119,15 @@ const phrase = `(?<phrase>${lead}{0,3}${option}${other}{0,3})`;
 const offeredKind = new RegExp(`(?<=^|\\s)(?:${kinds})$`, "u");
 // "A bar, line or curve chart" is one offer, so its commas must not split it into clauses.
 const listed = `\\b(?:${styles}|${kinds})\\b(?:\\s+(?:${kinds})\\b)?`;
-const list = new RegExp(`${listed}(?:,\\s*(?:an?\\s+)?${listed})+,?\\s+or\\b`, "gu");
+const listItem = new RegExp(`^(?:an? )?${listed}$`, "u");
+const listEnd = new RegExp(`^(?:an? )?${listed} or\\b`, "u");
 // What a request rules out, with every alternative: "instead of a bar or line chart".
 const excluded = new RegExp(
-  "\\b(?:instead of|rather than|not)\\s+(?:(?:an?|the|this)\\s+)?" +
+  "\\b(?:instead of|rather than|(?<!\\bdo )not)\\s+(?:(?:an?|the|this)\\s+)?" +
     `(?:${lead}{1,3}${option}${other}{0,3}|${option}${other}{1,3}|[\\p{L}-]+)`,
   "gu",
 );
+const negation = /\b(?:don['’]?t|do not|never|without|avoid)\b/u;
 const conversion = new RegExp(
   "\\b(?<how>turn|convert|change|transform|make|switch|recast|reformat|format|restyle|rework|redraw|draw|show|present|display|put|express|rewrite|replace|summari[sz]e|organi[sz]e|arrange|structure|explain|illustrate|lay|visuali[sz]e|plot|graph)\\b" +
     "(?<object>.*?)\\b(?:(?:into|to|as)\\s+(?:an?\\s+)?|(?:in|with|by|using)\\s+an?\\s+)" +
@@ -139,7 +141,7 @@ const creation = new RegExp(
   "u",
 );
 const fragment = new RegExp(
-  `^(?:(?:back\\s+)?(?:as|in|into|to)\\s+)?(?:an?\\s+)?${phrase}(?:\\s+please)?$`,
+  `^(?<prefix>(?:(?:back\\s+)?(?:as|in|into|to)\\s+)?(?:an?\\s+)?)${phrase}(?:\\s+please)?$`,
   "u",
 );
 const simplification = new RegExp(
@@ -185,30 +187,71 @@ function shared<T>(values: T[]) {
   return values.every((value) => value === values[0]) ? values[0] : undefined;
 }
 
+function splitCommaClauses(sentence: string) {
+  const parts = sentence.split(",").map((part) => part.trim());
+  const clauses: string[] = [];
+  for (let start = 0; start < parts.length;) {
+    let end = start + 1;
+    while (end < parts.length && listItem.test(parts[end]!)) end++;
+    const run = parts.slice(start, end);
+    const tail = parts[end];
+    const oxford = tail?.match(/^or\b */u);
+    if (tail && (oxford || listEnd.test(tail))) {
+      // The first item can follow a command. A style and a kind are at most two words each.
+      const suffix = run[0]!.split(" ").slice(-4);
+      if (!suffix.some((_, index) => listItem.test(suffix.slice(index).join(" "))))
+        clauses.push(run.shift()!);
+      if (run.length > (oxford ? 1 : 0)) {
+        clauses.push([...run, oxford ? tail.slice(oxford[0].length) : tail].join(" or "));
+        start = end + 1;
+        continue;
+      }
+    }
+    for (const part of run) clauses.push(part);
+    start = end;
+  }
+  return clauses;
+}
+
 function readRequest(instructions: string) {
   const clauses = instructions
     .normalize("NFKC")
     .toLowerCase()
     .replace(/\beither\s+/gu, "")
-    .replace(list, (offers) => offers.replace(/,\s*(?:or\b)?/gu, " or "))
-    .replace(excluded, " ")
-    .split(/[.,;:!?\n]+/u)
-    .map((clause) => clause.replace(/\s+/gu, " ").trim());
+    .replace(/:\s*\n\s*/gu, ": ")
+    .split(/[.;!?\n]+/u)
+    .flatMap((sentence) => {
+      let afterNegation = false;
+      return sentence
+        .replace(/\s+/gu, " ")
+        .split(":")
+        .flatMap(splitCommaClauses)
+        .map((part, index) => {
+          const clause = {
+            text: part.replace(excluded, " ").replace(/\s+/gu, " ").trim(),
+            afterNegation,
+            followsClause: index > 0,
+          };
+          afterNegation ||= negation.test(part);
+          return clause;
+        });
+    });
   for (const pattern of [conversion, creation, fragment])
-    for (const clause of clauses) {
+    for (const { text: clause, afterNegation, followsClause } of clauses) {
+      if (pattern === fragment && afterNegation) continue;
       const match = pattern.exec(clause);
       if (!match) continue;
-      const before = clause.slice(0, match.index) + (match.groups!.object ?? "");
-      if (/\b(?:don['’]?t|do not|never|without|avoid)\b/u.test(before)) continue;
+      const end = match.index + match[0].length;
+      if (negation.test(clause.slice(0, end))) continue;
       const wording = match.groups!.phrase!;
       const offers = readOffers(wording);
-      // "Avoid jargon, tables or charts" ends in a list, not in a request of its own.
-      if (pattern === fragment && offers.length > 1 && clause !== clauses[0]) continue;
+      // In "Shorten titles, charts or diagrams", the list continues the preceding command.
+      if (pattern === fragment && followsClause && !match.groups!.prefix && offers.length > 1)
+        continue;
       const { to, name } = offers.find(({ to }) => to !== "unsupported") ?? offers[0]!;
       const options = offers.filter((option) => option.to === to);
       const structure = shared(options.map(({ structure }) => structure));
       const chartType = shared(options.map(({ chartType }) => chartType));
-      const end = match.index + match[0].length;
       const verb = match.groups!.verb ?? "make";
       // "Make this a cycle" asks for a diagram. "Give a process for solving it" asks for text.
       const styleOnly =
@@ -232,7 +275,7 @@ function readRequest(instructions: string) {
         explains: /^(?:explain|summari[sz]e)$/u.test(match.groups!.how ?? ""),
       } as const;
     }
-  for (const clause of clauses) {
+  for (const { text: clause } of clauses) {
     const { object, other } = simplification.exec(clause)?.groups ?? {};
     if (object ?? other) return { simplify: true, object: (object ?? other)! } as const;
   }
