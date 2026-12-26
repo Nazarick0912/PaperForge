@@ -13,7 +13,10 @@ import { describe, expect, it } from "vitest";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 import { buildSyntheticPdf, pdfRectOp, pdfTextOp } from "./helpers/synthetic-pdf.js";
 import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
-import { handwritingFilter } from "../src/services/documents/vision/handwriting.js";
+import {
+  excludeHandwriting,
+  handwritingFilter,
+} from "../src/services/documents/vision/handwriting.js";
 import {
   COMPATIBLE_PROMPT_VERSION_V2,
   COMPATIBLE_SYSTEM_INSTRUCTION_V2,
@@ -1640,6 +1643,16 @@ describe("handwriting that shares words with print", () => {
     ["lettered choices", ["renderViewport"], ["A. renderViewport", "B. projectMatrix"]],
     ["a labelled term", ["renderViewport"], ["Answer: renderViewport"]],
     ["a phrase in a question", ["projection matrix"], ["Question 1: Define projection matrix"]],
+    ["a definition label", ["projection matrix"], ["Define: projection matrix"]],
+    ["a topic label", ["projection matrix"], ["Topic: projection matrix"]],
+    ["a note label", ["projection matrix"], ["Note: projection matrix"]],
+    ["a wrapped topic label", ["projection matrix"], ["Topic: projection", "matrix"]],
+    ["an answer label", ["It scales the scene"], ["Answer: It scales the scene"]],
+    [
+      "printed prose after a margin label",
+      ["renderViewport"],
+      ["Margin: Explain renderViewport in graphics."],
+    ],
     ["a long number", ["12345"], ["Convert 12345 to binary"]],
   ])("keeps printed lines containing %s", (_name, handwrittenText, lines) => {
     const filter = handwritingFilter(handwrittenText);
@@ -1651,11 +1664,12 @@ describe("handwriting that shares words with print", () => {
     ["an exact term", ["renderViewport"], ["renderViewport"]],
     ["case and punctuation variants", ["renderViewport()"], ["- RENDERVIEWPORT."]],
     ["a sentence", ["It scales the scene."], ["it scales the scene"]],
-    ["a labelled sentence", ["It scales the scene"], ["Answer: It scales the scene"]],
+    ["a labelled sentence", ["It scales the scene"], ["Margin: It scales the scene"]],
+    ["a labelled term", ["renderViewport"], ["ANNOTATION：renderViewport"]],
     [
       "a labelled sentence that wraps",
       ["It scales the scene"],
-      ["Answer: It scales", "the", "scene"],
+      ["Margin note: It scales", "the", "scene"],
     ],
     [
       "a note wrapped at different words",
@@ -1672,6 +1686,32 @@ describe("handwriting that shares words with print", () => {
     ]);
     expect(filter.limitation).toEqual(removed);
   });
+
+  it.each(["Oxbow-meanders", "Oxbow\nmeanders"])(
+    "removes the labelled copy of %j from recovered text, cells and expressions",
+    (note) => {
+      const copy = "Margin: Oxbow meanders!";
+      const raw = makeBaseObservation("region-1", {
+        handwrittenText: [note],
+        newlyRecoveredText: ["Printed prompt", copy],
+        tables: [
+          {
+            headers: ["River"],
+            caption: null,
+            rows: [[{ status: "present", displayText: copy }]],
+          },
+        ],
+        mathematicalExpressions: [
+          { displayText: copy, latex: "x=4", isApproximated: false, uncertain: false, notes: null },
+        ],
+      });
+      const { observation, limitation } = excludeHandwriting(raw, []);
+      expect(observation.newlyRecoveredText).toEqual(["Printed prompt"]);
+      expect(observation.tables[0]!.rows).toEqual([[{ status: "blank", displayText: "" }]]);
+      expect(observation.mathematicalExpressions).toEqual([]);
+      expect(limitation).toEqual(removed);
+    },
+  );
 
   it("removes a standalone answer below print that mentions it", () => {
     const filter = handwritingFilter(["renderViewport", "projectMatrix"]);

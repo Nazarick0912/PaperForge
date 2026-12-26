@@ -8,20 +8,17 @@ function key(value: string) {
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
 
-// A one-word label such as "Margin:". Numbered questions and lettered choices are print.
-const LABEL = /^\s*\p{L}{2,}\s*[:：]/u;
+const HANDWRITING_LABEL = /^\s*(?:margin(?:\s+note)?|handwritten|handwriting|annotation)\s*[:：]/iu;
 
 // Removes lines made up of handwriting. A printed line that only mentions a note stays.
 export function handwritingFilter(handwrittenText: readonly string[]) {
-  const written = handwrittenText.flatMap((s) => s.split(/\r?\n/)).filter(key);
-  const notes = written.map(key);
+  const notes = handwrittenText
+    .flatMap((s) => s.split(/\r?\n/))
+    .map(key)
+    .filter(Boolean);
   const joined = notes.join("");
   const phrases = new Set(notes);
-  const sentences = new Set(
-    written.filter((line) => line.split(/\s+/).filter(key).length > 1).map(key),
-  );
   if (!notes.every((note) => /^\d{1,4}$/.test(note))) phrases.add(joined);
-  if (sentences.size) sentences.add(joined);
   let removed = false;
   let ambiguous = false;
 
@@ -41,8 +38,7 @@ export function handwritingFilter(handwrittenText: readonly string[]) {
         const first = lineAt[at]!;
         const last = lineAt[at + phrase.length - 1]!;
         let start = ends[first]! - keys[first]!.length;
-        // One word after a label can be a printed term. A labelled sentence is a copied note.
-        const label = sentences.has(phrase) ? LABEL.exec(lines[first]!)?.[0] : undefined;
+        const label = HANDWRITING_LABEL.exec(lines[first]!)?.[0];
         if (label && at === start + key(label).length) start = at;
         // The match may cover part of a line. Every line it touches must be handwriting.
         const handwritten = joined.includes(text.slice(start, ends[last]));
