@@ -22,6 +22,10 @@ type Reading = {
   /** The word straight after the value, which may be a spelled-out unit. */
   next?: string;
   approximate: boolean;
+  /** A limit such as "<2" or "6 or more", which states no exact value. */
+  bound?: boolean;
+  /** A probability without a percent sign, so no unit can be written beside it. */
+  pure?: boolean;
 };
 type Series = SlideChart["series"][number];
 
@@ -32,6 +36,11 @@ const numberPattern = new RegExp(
 );
 const hedge =
   /\b(?:about|around|approximately|approx\.?|roughly|nearly|almost|estimated(?: at)?)\s*$/iu;
+
+const limitBefore =
+  /(?:(?<![-=–—])[<>]=?|[≤≥≦≧±]|\\[lg]eq?|\b(?:(?:less|more|fewer|greater|higher|lower|larger|smaller) than|at (?:least|most)|up to|over|under|above|below|(?:minimum|maximum) of))\s*[≈~∼]?\s*$/iu;
+const limitAfter =
+  /^\s*(?:\+(?!\s*[\p{L}\d(])|(?:or|and) (?:more|less|fewer|above|below|over|under|higher|lower)\b|[<>≤≥≦≧±])/iu;
 
 function toNumber(text: string) {
   return Number(text.replaceAll(",", "").replace("−", "-").replace(/^\+/u, ""));
@@ -96,6 +105,10 @@ export function readings(text: string, approximate = false, inherited?: string) 
       unit: own ?? inherited,
       next: unit,
       approximate: approximate || !!mark || hedge.test(text.slice(0, match.index)),
+      bound:
+        limitBefore.test(text.slice(0, match.index)) ||
+        limitAfter.test(text.slice(match.index + match[0].length)) ||
+        (!!unit && limitAfter.test(" " + text.slice(match.index + match[0].length - unit.length))),
     };
   });
 }
@@ -189,6 +202,14 @@ export function textGrids(text: string, approximate = false): Grid[] {
   }));
 }
 
+/** Whether the first line of a text table names its columns. "<1 mg" above "3 mg" is a value too. */
+function hasHeading({ header, rows }: Grid) {
+  return !header.slice(1).some((text, i) => {
+    const [limit] = readings(text);
+    return !!limit?.bound && rows.some((row) => readings(row[i + 1]!)[0]?.unit === limit.unit);
+  });
+}
+
 /** The columns that name every one of these labels. A value that equals a label names nothing. */
 function labelColumns(
   grid: Grid,
@@ -233,6 +254,10 @@ function gridReadings(grid: Grid, { categories, series }: SlideChart): Reading[]
   );
 }
 
+/** Words that say what a matrix measures and not which row is meant. */
+const measureWord =
+  /^(?:the|a|an|each|every|edit(?:s|ing)?|distances?|costs?|operations?|changes?|steps?|words?|prefix(?:es)?|rows?|columns?|letters?)$/u;
+
 type SourceMatrix = Matrix & { caption: string; approximate: boolean };
 
 /**
@@ -242,8 +267,6 @@ type SourceMatrix = Matrix & { caption: string; approximate: boolean };
 function matrixReadings(matrix: SourceMatrix, chart: SlideChart): Reading[][][] {
   const { columns, columnPrefixes, rows, rowPrefixes, caption, approximate } = matrix;
   const rowLabels = rows.map(({ label }) => label);
-  const single = chart.series.length === 1;
-
   function places(labels: string[], spelled: (string | undefined)[], label: string) {
     return labels.flatMap((own, i) =>
       (own && namesCategory(own, label)) ||
@@ -271,7 +294,17 @@ function matrixReadings(matrix: SourceMatrix, chart: SlideChart): Reading[][][] 
     );
     if (whole.length) return whole;
     const words = spelled.map((word) => (word && word.length > 1 ? word : undefined));
-    const text = [series.name, ...(single ? [chart.yLabel, chart.title] : [])].join("\n");
+    // Only the series itself can say what it plots. A title may name another row.
+    const text = series.name;
+    const onAxis = new Set(
+      [...spelled, ...other].flatMap((word) => (word ? [normalize(word)] : [])),
+    );
+    const strangers = [
+      ...text.matchAll(/\b(?:from|to|of|for|between|and|with|against)\s+([\p{L}\p{M}]+)/giu),
+    ]
+      .map(([, word]) => normalize(word!))
+      .filter((word) => !onAxis.has(word) && !measureWord.test(word));
+    if (strangers.length) return [];
     const named = [
       ...new Set(
         mentions(
@@ -516,9 +549,12 @@ function proseReadings(chart: SlideChart, texts: { text: string; approximate: bo
     series.forEach(({ name }, s) => {
       if (refused.has(s)) return;
       categories.forEach((category, c) => {
-        for (const { value } of probabilitiesFor(stated, category, name, chart.yLabel))
+        for (const { value } of probabilitiesFor(stated, category, name, {
+          axis: chart.yLabel,
+          captions: [chart.title, chart.xLabel],
+        }))
           for (const reading of readings(value, approximate))
-            found[s]![c]!.push({ ...reading, named: true });
+            found[s]![c]!.push({ ...reading, named: true, pure: !reading.unit });
       });
     });
     // The line above a list or the heading of a section says what the values below it are.
@@ -648,6 +684,19 @@ function measuredUnit({ name }: Series) {
   return /\d\s*\S+$/u.test(name) ? undefined : unitOf(name);
 }
 
+/** Whether the labels write a unit beside a probability, which has none. */
+function wrongForProbability(chart: SlideChart, series: Series, reading: Reading) {
+  if (!reading.pure && (reading.unit || !/\bprobabilit/iu.test(series.name))) return false;
+  const labels = [series.name, chart.yLabel ?? ""];
+  return (
+    [...labels, chart.title ?? ""].some((text) => unitName(unitOf(text))) ||
+    // "Probability (doses)" is no better. "P(word)" and "(given alpha)" are no units.
+    labels.some((text) =>
+      /\s[([](?!(?:log|given|after|condition\p{L}*)\b)\p{L}[^)\]]*[)\]]\s*$/iu.test(text),
+    )
+  );
+}
+
 export type ChartCheck =
   | { problem: "numbers" | "relationships"; readings?: undefined }
   /** The source's own spelling of every value, by series and then category. */
@@ -743,8 +792,9 @@ export function checkChart(
       return series.values.map((value, c) => {
         const candidates = all[s]![c]!;
         // Two different values for one point mean the source is talking about two things.
-        if (!candidates.length || candidates.some((r) => r.value !== value)) return;
+        if (!candidates.length || candidates.some((r) => r.value !== value || r.bound)) return;
         const fitting = candidates.filter((r) => {
+          if (wrongForProbability(chart, series, r)) return false;
           if (!r.unit) return !unit || known.has(unit.toLowerCase()) || text.includes(unit);
           if (unit && unitName(unit) && unitName(r.unit)) return sameUnit(r.unit, unit);
           return !isUnit(r.unit);
@@ -786,7 +836,7 @@ export function checkChart(
   }
   const grids = [
     ...sourceGrids(items),
-    ...prose.flatMap((item) => textGrids(item.text, item.approximate)),
+    ...prose.flatMap((item) => textGrids(item.text, item.approximate)).filter(hasHeading),
   ];
   // One table, one chart or the running text has to support the whole chart.
   for (const grid of grids) {

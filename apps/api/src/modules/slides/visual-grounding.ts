@@ -154,6 +154,8 @@ function matchedLine(line: string, labels: string[], label: string, cell: string
       value[0].length +
       (suffix && !labels.includes(normalize(suffix[1]!)) ? suffix[0].length : 0);
     if (!matchesValue(text.slice(start, end), cell, header)) return false;
+    const [sign = ""] = /(?<![-=–—])(?:[<>]=?|[≤≥≦≧±])\s*$/u.exec(text.slice(0, start)) ?? [];
+    if (limitOf(sign) !== limitOf(cell)) return false;
     const distances = mentions.map((m) => ({
       name: m.name,
       distance: Math.max(0, start - m.end, m.start - end),
@@ -165,6 +167,12 @@ function matchedLine(line: string, labels: string[], label: string, cell: string
       !distances.some((d) => d.distance === nearest.distance && d.name !== label)
     );
   });
+}
+
+/** The sign that makes a value a limit. "<2" and "2" are different facts. */
+function limitOf(text: string) {
+  const [sign] = /[<>]=?|[≤≥≦≧±]/u.exec(text) ?? [];
+  return sign?.replace(/<=|≦/u, "≤").replace(/>=|≧/u, "≥");
 }
 
 function structuredRows(visual: SlideTable, table: SourceTable) {
@@ -203,7 +211,10 @@ function structuredRows(visual: SlideTable, table: SourceTable) {
           if (!cell.trim()) return value === "";
           if (!value) return false;
           if (i === 0 || !/\d/u.test(cell)) return normalize(value) === normalize(cell);
-          return matchesValue(value, cell, visual.header[i]!, headerUnit(column.name));
+          return (
+            limitOf(value) === limitOf(cell) &&
+            matchesValue(value, cell, visual.header[i]!, headerUnit(column.name))
+          );
         }),
       ),
   );

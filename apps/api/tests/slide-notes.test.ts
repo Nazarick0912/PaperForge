@@ -191,11 +191,11 @@ it("drops decimals of a rejected draft when the correction shows others", async 
     notes: "The chart falls quickly. The second bar is 0.02. The third is 0.001.",
   });
   expect(visual).toMatchObject({ series: [{ values: right }] });
-  expect(slide.speakerNotes).toBe("The chart falls quickly. The third is 0.001.");
+  expect(slide.speakerNotes).toBe("The chart falls quickly.");
 });
 
 const dropped = (text: string, slide = "", kind: SlideVisual["kind"] = "chart") =>
-  reconcileNotes(text, { written: [kind], text: [slide], removed: [12], generated: true });
+  reconcileNotes(text, { written: [kind], text: [slide], removed: [12], rejected: true });
 
 it("separates a missing visual from the subject of the lesson", () => {
   for (const [text, slide, kind] of [
@@ -233,7 +233,12 @@ it("separates a missing visual from the subject of the lesson", () => {
 async function refine(
   source: ReturnType<typeof structuredSource>,
   answer: object,
-  { action, visual, speakerNotes }: { action: string; visual?: SlideVisual; speakerNotes?: string },
+  {
+    action,
+    visual,
+    speakerNotes,
+    wish = "Change it",
+  }: { action: string; visual?: SlideVisual; speakerNotes?: string; wish?: string },
 ) {
   const slide = {
     id: randomUUID(),
@@ -252,9 +257,9 @@ async function refine(
     ...(speakerNotes && { speakerNotes }),
   };
   const selection = visual ? "visual" : "text";
-  const plan = planRefinement(slide, refineSchema.parse({ selection, action }), "Change it")!;
+  const plan = planRefinement(slide, refineSchema.parse({ selection, action }), wish)!;
   const transport = vi.fn(async () => JSON.stringify(answer));
-  return createVisualRefiner(transport, source.sources, { retries: 0 })(slide, plan, "Change it");
+  return createVisualRefiner(transport, source.sources, { retries: 0 })(slide, plan, wish);
 }
 
 it("refines text into a chart of conditional probabilities, but never a swapped one", async () => {
@@ -335,4 +340,171 @@ it("updates the lecturer's notes only where a replaced visual is gone", async ()
   );
   expect(asText).not.toHaveProperty("visual");
   expect(asText.speakerNotes).toBe("Pause here for 2.5 minutes.\nSource: invented.pdf, page 1");
+});
+
+const decimals = () =>
+  structuredSource(
+    equationItem({ displayText: "P(beta | alpha) = 0.01" }),
+    equationItem({ displayText: "P(gamma | alpha) = 0.02" }),
+  );
+
+it("drops places and values of a rejected chart that the correction swaps", async () => {
+  const corrected = async (text: string, first = [0.02, 0.01]) => {
+    const result = await write(
+      "chart",
+      {
+        visual: chart(first, ["beta", "gamma"]),
+        corrected: chart([0.01, 0.02], ["beta", "gamma"]),
+        notes: `Pause for questions. ${text}`,
+      },
+      decimals(),
+    );
+    expect(result.visual).toMatchObject({ kind: "chart", series: [{ values: [0.01, 0.02] }] });
+    // The first draft's reason is logged although its correction was used.
+    expect(result.outcomes[0]).toMatchObject({
+      used: "chart",
+      rejections: [{ attempt: 3, kind: "chart", problem: "numbers" }],
+    });
+    expect(result.exported).toContain(result.slide.speakerNotes!);
+    return result.slide.speakerNotes!.replace(/^Pause for questions\. ?/u, "");
+  };
+  for (const text of [
+    "The first bar is 0.02. The second bar is 0.01.",
+    "The first is 0.02 and the second is 0.01.",
+    "Beta is 0.02. Gamma is 0.01.",
+    "Beta and gamma are 0.02 and 0.01.",
+    "Beta has the highest probability.",
+    "Beta is twice as likely as gamma.",
+    "The tallest bar is beta.",
+    "The chart falls from beta to gamma.",
+    "The value 0.02 comes first.",
+  ])
+    expect(await corrected(text), text).toBe("");
+  const kept = "The chart compares two words. Beta is 0.01. Gamma is 0.02. Ask why both are small.";
+  expect(await corrected(kept)).toBe(kept);
+});
+
+it("never rewrites links or names and keeps plurals", async () => {
+  const visual = { kind: "chart", ...chart(right) } as SlideVisual;
+  const table = {
+    header: ["", "Probability"],
+    rows: words.map((word, i) => [word, ["0.1", "0.01", "0.001", "0.0001"][i]!]),
+  };
+  const toTable = async (speakerNotes: string) =>
+    (await refine(probabilities(), { visual: table }, { action: "to-table", visual, speakerNotes }))
+      .speakerNotes;
+  for (const [text, expected] of [
+    [
+      "The chart shows the drop, see https://example.org/chart.",
+      "The table shows the drop, see https://example.org/chart.",
+    ],
+    ["Open the chart with chart_id and chartId.", "Open the table with chart_id and chartId."],
+    ["The chart reads chart.csv from /data/chart.", "The table reads chart.csv from /data/chart."],
+    ["The chart comes from `chart` and chart().", "The table comes from `chart` and chart()."],
+    ["These charts compare the words.", "These tables compare the words."],
+    ["Charts compare the words.", "Tables compare the words."],
+    ["This graph shows the words.", "This table shows the words."],
+    [
+      "The chart on www.example.org/bar_chart is here.",
+      "The table on www.example.org/bar_chart is here.",
+    ],
+    ["Mail chart@example.org.", "Mail chart@example.org."],
+  ] as const)
+    expect(await toTable(text), text).toBe(expected);
+});
+
+it("drops cues to parts and decimals that are gone", async () => {
+  const wrong = { visual: chart(swapped), corrected: chart(swapped) };
+  for (const cue of [
+    "Point to the first and second bars.",
+    "Compare the first, second and last bars.",
+    "Follow the blue bars.",
+    "Trace both curves.",
+  ]) {
+    const { slide, visual, exported } = await write("chart", {
+      ...wrong,
+      notes: `Rare pairs need care. ${cue}`,
+    });
+    expect(visual).toBeUndefined();
+    expect(slide.speakerNotes, cue).toBe("Rare pairs need care.");
+    expect(exported).not.toContain(cue);
+  }
+  const rows = { header: ["Word", "Probability"], rows: [["alpha", "0.3"]] };
+  for (const cue of ["Compare the top and bottom rows.", "Look at the left and right columns."]) {
+    const { slide, exported } = await write("table", {
+      visual: rows,
+      notes: `Rare pairs need care. ${cue}`,
+    });
+    expect(slide.speakerNotes, cue).toBe("Rare pairs need care.");
+    expect(exported).not.toContain(cue);
+  }
+  const events = "Compare 2 events";
+  for (const cue of [
+    "Read the exact decimals aloud.",
+    "Read the exact values aloud.",
+    "Quote each probability value.",
+    "Read out the percentages.",
+  ])
+    expect(dropped(cue, events), cue).toBeUndefined();
+  expect(dropped("Read the exact decimals aloud.", "The chance is 0.5")).toBe(
+    "Read the exact decimals aloud.",
+  );
+  expect(dropped("Read the definition aloud.", events)).toBe("Read the definition aloud.");
+});
+
+it("keeps what the lecturer says beside a visual that is gone", async () => {
+  const visual = { kind: "chart", ...chart(right) } as SlideVisual;
+  const toText = async (speakerNotes: string) =>
+    (
+      await refine(
+        probabilities(),
+        { points: ["Each step is rarer"] },
+        { action: "to-text", visual, speakerNotes },
+      )
+    ).speakerNotes;
+  const own =
+    "This exercise is optional. Both teams must explain their answer. Note that independence is an assumption.";
+  expect(await toText(`Look at the chart. ${own}`)).toBe(own);
+  for (const text of [
+    "It is worth two marks.",
+    "These teams present first.",
+    "There is time for questions.",
+    "Notice that independence is rare.",
+    "Give them 2 minutes.",
+  ])
+    expect(await toText(`Look at the chart. ${text}`), text).toBe(text);
+  for (const text of [
+    "It falls most at delta.",
+    "These bars are small.",
+    "Notice how quickly it drops.",
+    "This shows the drop.",
+    "Their heights differ.",
+  ])
+    expect(await toText(`${own} Look at the chart. ${text}`), text).toBe(own);
+});
+
+it("matches the notes to a new type of chart", async () => {
+  const change = async (from: "bar" | "line", to: "bar" | "line", speakerNotes: string) => {
+    const visual = { kind: "chart", ...chart(right), chartType: from } as SlideVisual;
+    const next = await refine(
+      probabilities(),
+      { visual: { ...chart(right), chartType: to } },
+      { action: "custom", visual, speakerNotes, wish: `Make this a ${to} chart` },
+    );
+    expect(slideVisual(next)).toMatchObject({ chartType: to, series: [{ values: right }] });
+    return next.speakerNotes;
+  };
+  expect(
+    await change(
+      "bar",
+      "line",
+      "The bar chart shows the pattern. Follow the blue bars. Beta is 0.01.",
+    ),
+  ).toBe("The line chart shows the pattern. Beta is 0.01.");
+  expect(
+    await change("line", "bar", "The line chart shows the pattern. Follow the blue line. Pause."),
+  ).toBe("The bar chart shows the pattern. Pause.");
+  expect(await change("bar", "line", "The chart shows the pattern. The first value is 0.1.")).toBe(
+    "The chart shows the pattern. The first value is 0.1.",
+  );
 });

@@ -200,6 +200,7 @@ function apply(slide: VisualSlide, plan: RefinePlan, result: Refined, theme: Sli
   const notes = replaced
     ? reconcileNotes(speakerNotes, {
         written: [replaced.kind],
+        before: replaced,
         visual: result.visual,
         text: [slide.title, slide.subtitle ?? "", ...slideLines(changed)],
         removed: visualNumbers(replaced),

@@ -208,17 +208,30 @@ function slideGeneration(
         const plan = plans[position - 1]!;
         if (!plan.visualSuggestion || plan.visualSuggestion.kind === "figure") continue;
         const rejections: VisualRejection[] = [];
-        const visual = settleVisual(
-          drafts.get(position)!,
-          slide,
-          plan.visualSuggestion,
-          row.refs.map((id) => passages[id - 1]!),
-          theme,
-          undefined,
-          sources,
-          plan.summary,
-          (rejection) => rejections.push(rejection),
-        );
+        const suggestion = plan.visualSuggestion;
+        const settle = (
+          tried: Row["visual"][],
+          onReject: (rejection: VisualRejection) => void = (rejection) =>
+            rejections.push(rejection),
+        ) =>
+          settleVisual(
+            tried,
+            slide,
+            suggestion,
+            row.refs.map((id) => passages[id - 1]!),
+            theme,
+            undefined,
+            sources,
+            plan.summary,
+            onReject,
+          );
+        const attempts = drafts.get(position)!;
+        const visual = settle(attempts);
+        // Say why the first draft failed, even when a corrected one settled the matter.
+        if (!rejections.some(({ attempt }) => attempt === attempts.length))
+          settle([row.visual], ({ kind, problem }) =>
+            rejections.push({ attempt: attempts.length, kind, problem }),
+          );
         if (visual) slide.visual = visual;
         onVisualOutcome({
           slide: position,
@@ -246,10 +259,12 @@ function slideGeneration(
         const reconcile = (notes: string | undefined) =>
           reconcileNotes(notes, {
             written: [plan.visualSuggestion!.kind],
+            // The notes came with the first draft, which is tried last.
+            before: tried.at(-1),
             visual: slide.visual,
             text,
             removed: tried.flatMap((draft) => (draft ? visualNumbers(draft) : [])),
-            generated: slide.visual?.kind !== plan.visualSuggestion!.kind,
+            rejected: true,
           });
         // The approved summary and the slide's own points need no visual and add no new facts.
         slide.speakerNotes =

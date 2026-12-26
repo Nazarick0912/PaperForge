@@ -14,18 +14,19 @@ export function plainMath(text: string) {
     text
       // Only styled letters. Folding everything would turn 10² into 102.
       .replace(/[\u{1D400}-\u{1D7FF}]/gu, (letter) => letter.normalize("NFKC"))
-      .replace(/\\+(?:text|textit|textbf|mathrm|mathit|mathbf|operatorname)\s*\{([^{}]*)\}/gu, "$1")
-      .replace(/\\+(?:mid|vert)(?![a-z])/giu, "|")
+      .replace(/\\+(?:mid|[lr]?vert)(?![a-z])/gu, "|")
       .replace(/\\+(?:left|right|[()[\]])(?![a-z])/gu, "")
       .replace(/\\+Pr(?![a-z])/gu, "P")
       .replace(/\\+approx(?![a-z])/gu, "≈")
       .replace(/\\+(?:times|cdot)(?![a-z])/gu, "×")
       .replace(/\\+(?:quad|qquad)(?![a-z])|\\+[,;:!~]/gu, " ")
       .replace(/\\+([%_#])/gu, "$1")
+      // Last, so that the letters inside never run into the command before them.
+      .replace(/\\+(?:text|textit|textbf|mathrm|mathit|mathbf|operatorname)\s*\{([^{}]*)\}/gu, "$1")
   );
 }
 
-const inner = "[^()|∣\\n]{1,80}?";
+const inner = "(?:[^()|∣\\n]|\\([^()|∣\\n]{0,80}\\)){1,80}?";
 const symbol = "(?<![\\p{L}\\p{N}_\\\\^])(?:Prob|Pr|[Pp])[ ]?";
 const formula = `${symbol}\\(\\s*(?<outcome>${inner})(?:\\s*(?:[|∣]|\\bgiven\\b)\\s*(?<given>${inner}))?\\s*\\)`;
 const worded =
@@ -44,7 +45,8 @@ function eventLabel(text: string) {
     .trim()
     .replace(/^\p{L}[\p{L}\p{N}_{}]*\s*=\s*/u, "")
     .replace(/^["'“”‘’]+|["'“”‘’]+$/gu, "")
-    .trim();
+    .trim()
+    .replace(/^\(\s*([^()]*?)\s*\)$/u, "$1");
 }
 
 /** Reads a label such as "P(beta | alpha)", "beta given alpha" or just "beta". */
@@ -65,23 +67,36 @@ export function sameEvent(a: string, b: string) {
   return normalize(a) === normalize(b);
 }
 
+// A comma or full stop between two digits belongs to a number.
 const breaks =
-  /\n|;|[,.!?](?=\s|$)|[。！？]|\t| {2,}|\s(?:and|while|whereas|but|so|then|hence|thus)\s/gu;
+  /\n|;|[,.!?](?!\d)|[。！？]|\t| {2,}|\s(?:and|while|whereas|but|so|then|hence|thus)\s/gu;
 const digits = "[-+−]?\\d[\\d,]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?";
 const wholeValue = new RegExp(
   `^\\s*(?<mark>[≈~∼]|(?:about|around|approximately|roughly|nearly|almost)\\s)?\\s*(?<number>${digits})(?<percent>\\s?%)?(?<tail>.*)$`,
   "iu",
 );
 
+/** Words that may follow a value without changing it. Anything else could be another factor. */
+const remark =
+  /^(?:$|\(\s*(?:approx\w*|about|estimat\w*|round\w*|rare|see|from|for|in|as|which|i\.e|e\.g)\b[^()]*\)|(?:for|in|from|on|at|here|as)\b)/iu;
+const bound = /\b(?:bound|limit|least|most|minimum|maximum)\b/iu;
+/** A product that goes on after a wide gap or on the next line. */
+const goesOn =
+  /^\s*(?:[×·÷^/]|\([^()\n]*[-−+*×·/^][^()\n]*\))|^[ \t]+(?:[-−–*+]\s*[\p{L}\d(]|\((?!\s*(?:approx|about|estimat|round|see)))/iu;
+
 /** The one value that ends this right-hand side. Sums, products and ranges have none. */
 function valueOf(tail: string): string | undefined {
   const connector = /^\s*(?:[=≈≃:]|(?:is|was|equals|of)\b)/iu.exec(tail)?.[0];
   if (!connector) return;
   const steps = tail.slice(connector.length).split(/[=≈≃]/u);
-  // "P(a) = 0.1 P(b | a) = 0.01" could be two statements or one product.
-  if (steps.some((step) => /\d\s*(?:Prob|Pr|[Pp])\s?\(/u.test(step))) return;
+  // "P(a) = 0.1 P(b | a) = 0.01" could be two statements or one product. Only a sum or a product
+  // can carry on from a number to the next equals sign.
+  const separate = new RegExp(`^\\s*${digits}\\s*(?:[^\\s\\d×*·+/().,−-]|[/−-]\\s*\\p{L})`, "u");
+  if (steps.slice(0, -1).some((step) => separate.test(step))) return;
   const last = wholeValue.exec(steps.at(-1)!)?.groups;
-  if (!last || !/^\s*(?:$|["”'’$)\](]|(?:for|in|from|on|at|here|as)\b)/iu.test(last.tail!)) return;
+  if (!last) return;
+  const after = last.tail!.replace(/^[\s"”'’$)\]]+/u, "");
+  if (!remark.test(after) || bound.test(after)) return;
   // Two plain numbers in one chain disagree unless they are the same.
   const plain = steps.flatMap((step) => {
     const text = step.trim();
@@ -104,13 +119,49 @@ function leads(before: string, statement: string) {
   );
 }
 
+/** The end of the bracket that opens here, on the same line. */
+function closing(text: string, open: number) {
+  let depth = 0;
+  for (let i = open; i < text.length && text[i] !== "\n"; i++) {
+    if ("([{".includes(text[i]!)) depth += 1;
+    else if (")]}".includes(text[i]!) && --depth === 0) return i;
+  }
+}
+
+/** Blanks conditions in a notation that is not read here, so that word order cannot pair them. */
+function withoutConditions(text: string) {
+  let rest = text;
+  for (const { index, 0: opening } of text.matchAll(
+    /(?:(?<![\p{L}\p{N}])(?:Prob|Pr|[Pp])[ ]?)?[([{]/gu,
+  )) {
+    if (rest[index] === " " && text[index] !== " ") continue;
+    const open = index + opening.length - 1;
+    const line = text.indexOf("\n", open);
+    const lineEnd = line < 0 ? text.length : line;
+    const close = closing(text, open);
+    const inside = text.slice(open, close ?? lineEnd);
+    if (!/[|∣]|\bgiven\b/iu.test(inside)) continue;
+    // A bracket that never closes is only a broken formula if it starts like one.
+    if (close === undefined && opening.length === 1) continue;
+    if (
+      close !== undefined &&
+      !/^\s*(?:[=≈≃:<>≤≥]|(?:is|was|equals|of)\b)/iu.test(text.slice(close + 1))
+    )
+      continue;
+    breaks.lastIndex = close ?? lineEnd;
+    const end = close === undefined ? lineEnd : (breaks.exec(text)?.index ?? text.length);
+    rest = rest.slice(0, index) + " ".repeat(end - index) + rest.slice(end);
+  }
+  return rest;
+}
+
 /**
  * Reads the probabilities that a text states. In P(beta | alpha) = 0.01 the value belongs to beta
  * under the condition alpha, never to alpha. `rest` is the text without those formulas, so that
  * nothing else pairs their labels and numbers by position.
  */
 export function readProbabilities(source: string): { stated: StatedProbability[]; rest: string } {
-  const text = plainMath(source).replace(/[ \t]*([=≈≃])[ \t]*/gu, " $1 ");
+  const text = plainMath(source).replace(/[ \t]*(?<![<>])([=≈≃])(?!>)[ \t]*/gu, " $1 ");
   const stated: StatedProbability[] = [];
   let rest = text;
   for (const match of text.matchAll(statementPattern)) {
@@ -122,7 +173,8 @@ export function readProbabilities(source: string): { stated: StatedProbability[]
     const before = text.slice(0, start);
     const statement = before.split(breaks).at(-1)!;
     const tail = text.slice(after, end);
-    const value = leads(before, statement) ? valueOf(tail) : undefined;
+    const whole = leads(before, statement) && !goesOn.test(text.slice(end));
+    const value = whole ? valueOf(tail) : undefined;
     const size = Number(value?.replace(/[≈,%]/gu, "").replace("−", "-"));
     const probable = !!value && size >= 0 && size <= (value.endsWith("%") ? 100 : 1);
     const label = given ?? condition;
@@ -136,7 +188,7 @@ export function readProbabilities(source: string): { stated: StatedProbability[]
         value,
       });
   }
-  return { stated, rest };
+  return { stated, rest: withoutConditions(rest) };
 }
 
 const probability = /^(?:p|pr|prob|probab\w*|likelihoods?|chances?)$/u;
@@ -144,6 +196,12 @@ const probability = /^(?:p|pr|prob|probab\w*|likelihoods?|chances?)$/u;
 const otherMeasure =
   /\b(?:joint|odds|entropy|surprisal|perplexity|log(?:arithm)?s?\b(?!\s*scale)|log-?likelihood)/iu;
 const labelWords = (text: string) => normalize(text).match(/[\p{L}\p{M}]+/gu) ?? [];
+
+/** Conditions that describe every formula, as in "P(word | previous word)". */
+const anyCondition =
+  /^(?:(?:the|a|an|its|their|each|every|one|previous|prior|preceding|last|words?|tokens?|terms?|letters?|states?|events?|items?|history|histories|context|condition)\s*)+$/iu;
+const conditionPattern =
+  /(?:\b(?:given|after|condition(?:al|ed) (?:up)?on)\s+|[|∣]\s*)(.+?)\s*\)?$/iu;
 
 /**
  * The stated probabilities that a chart point or a table cell can show. `name` is its series or
@@ -154,7 +212,7 @@ export function probabilitiesFor(
   stated: StatedProbability[],
   category: string,
   name: string,
-  axis?: string,
+  { axis, captions = [] }: { axis?: string; captions?: (string | undefined)[] } = {},
 ) {
   if (otherMeasure.test(name) || (axis && otherMeasure.test(axis))) return [];
   const place = readEvent(category);
@@ -162,12 +220,17 @@ export function probabilitiesFor(
   const has = (event: string | undefined, label: string) => !!event && sameEvent(event, label);
   const isGiven = (label: string) => stated.some(({ given }) => has(given, label));
   const isOutcome = (label: string) => stated.some(({ outcome }) => has(outcome, label));
+  const isEvent = (label: string) => isGiven(label) || isOutcome(label);
+  const conditionOf = (text = "") => {
+    const label = conditionPattern.exec(plainMath(text).trim())?.[1];
+    return label && !anyCondition.test(label.trim()) ? [eventLabel(label)] : [];
+  };
 
-  /** The condition that a series or an axis spells out, such as "Probability given alpha". */
-  const conditions = [name, axis ?? ""].flatMap((text) => {
-    const label = /(?:\b(?:given|after)\s+|[|∣]\s*)(.+?)\s*\)?$/iu.exec(plainMath(text))?.[1];
-    return label && isGiven(eventLabel(label)) ? [eventLabel(label)] : [];
-  });
+  // A condition that no formula has matches nothing, so its chart is refused. A title is free text
+  // and only counts when it names a known event.
+  const conditions = [...conditionOf(name), ...conditionOf(axis)].concat(
+    captions.flatMap(conditionOf).filter(isEvent),
+  );
   // 0.01 is not 0.01%.
   const percent = [name, axis ?? ""].some((text) => /%|\bper ?cent/iu.test(text));
   let found = stated.filter(
@@ -175,15 +238,31 @@ export function probabilitiesFor(
       conditions.every((label) => has(given, label)) && (!percent || value.endsWith("%")),
   );
   if (place.given)
-    return found.filter((s) => sameEvent(s.outcome, place.outcome) && has(s.given, place.given!));
+    found = found.filter((s) => sameEvent(s.outcome, place.outcome) && has(s.given, place.given!));
 
-  const bare = !conditions.length && (isGiven(series.outcome) || isOutcome(series.outcome));
-  if (bare)
+  /** The outcome that the series spells out, such as "Probability of beta" or "P(beta | alpha)". */
+  const plainName = plainMath(name).trim();
+  const subject =
+    series.given || series.wrapped
+      ? series.outcome
+      : /\bof\s+(.+?)(?:\s+given\b.*)?$/iu.exec(plainName)?.[1];
+  if (subject && isEvent(subject)) {
+    found = found.filter(({ outcome }) => sameEvent(outcome, subject));
+    // Its places along the axis are the outcome itself or the conditions.
+    return found.filter(
+      ({ outcome, given }) =>
+        place.given ||
+        sameEvent(outcome, place.outcome) ||
+        (!place.wrapped && has(given, place.outcome)),
+    );
+  }
+  if (!conditions.length && isEvent(series.outcome))
     return found.filter(
       ({ outcome, given }) =>
         (sameEvent(outcome, place.outcome) && has(given, series.outcome)) ||
         (sameEvent(outcome, series.outcome) && has(given, place.outcome)),
     );
+  if (place.given) return found;
   if (!conditions.length && !labelWords(name).some((word) => probability.test(word))) return [];
   found = found.filter(({ outcome }) => sameEvent(outcome, place.outcome));
   if (place.wrapped) return found.filter(({ given }) => !given);

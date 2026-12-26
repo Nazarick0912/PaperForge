@@ -15,15 +15,24 @@ const marker = /^(?:|#|ε|ϵ|∅|λ|""|[-–—_])$/u;
 
 const isMeasurement = (text: string) => measurement.test(text);
 
+/** Any cell that starts like a value, including limits such as "<1 mg" and "at least 5". */
+function isValue(text: string) {
+  if (/^<\/?\p{L}+>$/u.test(text)) return false;
+  return (
+    /[<>≤≥≦≧±]/u.test(text) ||
+    /^[^\p{L}\p{N}]*(?:(?:about|around|approx\w*\.?|roughly|over|under|above|below|up to|at (?:least|most)|(?:less|more|fewer|greater) than)\s+)?\d/iu.test(
+      text,
+    )
+  );
+}
+
 /** Labels along one side. Only the empty prefix at its start may be blank. */
 function isAxis(labels: string[]) {
   return (
     labels.some((label) => /[\p{L}]/u.test(label)) &&
     labels.every(
       (label, i) =>
-        label !== unreadable &&
-        !isMeasurement(label) &&
-        (label !== "" || !i || labels.length === 1),
+        label !== unreadable && !isValue(label) && (label !== "" || !i || labels.length === 1),
     )
   );
 }
@@ -33,7 +42,7 @@ function axisRow(rows: string[][]): number | undefined {
   if (rows.length < 2 || rows[0]!.length < 2) return;
   const [first, last] = [rows[0]!, rows.at(-1)!];
   const values = (row: string[]) => row.slice(1);
-  if (isAxis(values(first)) && !isMeasurement(first[0]!)) {
+  if (isAxis(values(first)) && !isValue(first[0]!)) {
     const measured = rows.slice(1).some((row) => values(row).some(isMeasurement));
     return measured ? 0 : undefined;
   }
@@ -42,7 +51,7 @@ function axisRow(rows: string[][]): number | undefined {
   if (
     marker.test(last[0]!) &&
     isAxis(values(last)) &&
-    body.every((row) => !isMeasurement(row[0]!) && values(row).every((c) => !c || isMeasurement(c)))
+    body.every((row) => !isValue(row[0]!) && values(row).every((c) => !c || isMeasurement(c)))
   )
     return rows.length - 1;
 }

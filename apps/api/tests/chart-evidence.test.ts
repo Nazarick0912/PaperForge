@@ -275,3 +275,167 @@ it("takes labels only from a side that holds no values", () => {
   expect(repeated.check(plot(["a", "b"], { "#": [1, 2] })).problem).toBe("numbers");
   expect(repeated.check(plot(["ab", "aba"], { "#": [2, 3] })).problem).toBeUndefined();
 });
+
+const two = (categories: string[], values: number[], name = "Probability", labels = {}) =>
+  plot(categories, { [name]: values }, labels);
+/** Checks the same text as prose, as a paragraph read by the AI and as a stored equation. */
+function everywhere(chart: SlideChart, text: string) {
+  const series = chart.series.map((s) => ({ ...s, approximate: true as const }));
+  return [
+    problem(chart, text),
+    stored(textItem(text)).check({ ...chart, series }).problem,
+    stored(equationItem({ displayText: text })).check(chart).problem,
+  ];
+}
+
+it("binds each equation to its own value when no space follows the comma", () => {
+  for (const mark of [",", ";", ", ", "."]) {
+    const text = `P(beta|alpha)=0.01${mark}P(gamma|delta)=0.02`;
+    expect(readProbabilities(text).stated.map(({ outcome, value }) => [outcome, value])).toEqual([
+      ["beta", "0.01"],
+      ["gamma", "0.02"],
+    ]);
+    const good = everywhere(two(["beta", "gamma"], [0.01, 0.02]), text);
+    expect(good, mark).toEqual([undefined, undefined, undefined]);
+    for (const values of [
+      [0.02, 0.02],
+      [0.02, 0.01],
+      [0.01, 0.01],
+    ])
+      expect(everywhere(two(["beta", "gamma"], values), text), mark).not.toContain(undefined);
+  }
+  expect(readProbabilities("P(beta) = 1,000/10,000 = 0.1").stated[0]!.value).toBe("0.1");
+});
+
+it("never lets a condition take the value of a formula with nested brackets", () => {
+  for (const text of [
+    "P((beta) | alpha) = 0.01. P((gamma) | delta) = 0.02.",
+    "P(((beta)) | (alpha)) = 0.01. P(((gamma)) | (delta)) = 0.02.",
+    "P[beta | alpha] = 0.01. P[gamma | delta] = 0.02.",
+    "P(beta | alpha = 0.01. P(gamma | delta = 0.02.",
+  ])
+    for (const name of ["P", "Probability"])
+      expect(everywhere(two(["alpha", "delta"], [0.01, 0.02], name), text), text).not.toContain(
+        undefined,
+      );
+  const nested = "P((beta) | alpha) = 0.01. P((gamma) | delta) = 0.02.";
+  expect(everywhere(two(["beta", "gamma"], [0.01, 0.02]), nested)).toEqual([
+    undefined,
+    undefined,
+    undefined,
+  ]);
+});
+
+it("refuses a condition that the formulas do not have", () => {
+  const text = "Every word has a rank. P(beta | alpha) = 0.01. P(gamma | alpha) = 0.02.";
+  const chart = (name: string, labels = {}) => two(["beta", "gamma"], [0.01, 0.02], name, labels);
+  for (const name of ["Probability given beta", "Probability given omega", "P(word | beta)"])
+    expect(everywhere(chart(name), text), name).not.toContain(undefined);
+  expect(
+    everywhere(chart("Probability", { yLabel: "Probability given beta" }), text),
+  ).not.toContain(undefined);
+  for (const name of ["Probability", "Probability given alpha", "P(word | alpha)"])
+    expect(everywhere(chart(name), text), name).toEqual([undefined, undefined, undefined]);
+});
+
+it("refuses a unit beside a probability", () => {
+  const text = "P(beta | alpha) = 0.01. P(gamma | alpha) = 0.02. Dose in kg.";
+  for (const [name, labels] of [
+    ["Probability (kg)", {}],
+    ["Probability in kg", {}],
+    ["Probability", { yLabel: "Probability (kg)" }],
+    ["Probability", { yLabel: "Dose (kg)" }],
+    ["Probability (%)", {}],
+  ] as const)
+    expect(
+      everywhere(two(["beta", "gamma"], [0.01, 0.02], name, labels), text),
+      name + JSON.stringify(labels),
+    ).not.toContain(undefined);
+  expect(problem(two(["beta", "gamma"], [0.01, 0.02]), text)).toBeUndefined();
+});
+
+it("does not take one factor of a product for a probability", () => {
+  for (const factor of ["(1 - x)", "(1-x)", "(0.5)", "(x)", "x", "[1 - x]", "· x", "\\times x"]) {
+    const text = `P(beta | alpha) = 0.01 ${factor}. P(gamma | alpha) = 0.02 ${factor}.`;
+    expect(readProbabilities(text).stated, factor).toEqual([]);
+    expect(everywhere(two(["beta", "gamma"], [0.01, 0.02]), text), factor).not.toContain(undefined);
+  }
+  expect(readProbabilities("P(beta) = 0.01 (rare).").stated[0]!.value).toBe("0.01");
+  expect(readProbabilities("P(beta) = 0.01 (rounded).").stated[0]!.value).toBe("≈0.01");
+});
+
+it("reads the row of a matrix from the series and never from the title", () => {
+  const matrix = tableItem(distances);
+  const note = textItem("Distance from plan to plant. Also compare play.");
+  const chart = (name: string, title?: string) =>
+    plot(["p", "pl", "pla", "plan", "plant"], { [name]: [3, 2, 1, 0, 1] }, title ? { title } : {});
+  const { check } = stored(matrix, note);
+  const title = "Distance from plan to plant";
+  expect(check(chart(title)).problem).toBeUndefined();
+  expect(check(chart("Distance from plan", title)).problem).toBeUndefined();
+  for (const name of ["Distance from play", "play", "Distance from pla", "Distance"])
+    expect(check(chart(name, title)).problem, name).toBeTruthy();
+});
+
+it("takes no limit or measurement for a heading or an exact value", () => {
+  const unmarked = stored(
+    tableItem([
+      ["Sand", "<1 mg", "<2 mg"],
+      ["Clay", "3 mg", "4 mg"],
+      ["Loam", "5 mg", "6 mg"],
+    ]),
+  );
+  for (const [name, values] of [
+    ["<1 mg", [3, 5]],
+    ["<2 mg", [4, 6]],
+  ] as const)
+    expect(unmarked.check(plot(["Clay", "Loam"], { [name]: [...values] })).problem).toBeTruthy();
+  for (const [low, high] of [
+    ["<2", ">6"],
+    ["< 2", "> 6"],
+    ["<=2", ">=6"],
+    ["≤2", "≥6"],
+    ["at most 2", "at least 6"],
+  ]) {
+    const rows = [
+      ["Soil", "Yield"],
+      ["Sand", low!],
+      ["Clay", high!],
+    ];
+    const { check, table } = stored(tableItem(rows, (r) => (r ? "data" : "header")));
+    const chart = plot(["Sand", "Clay"], { Yield: [2, 6] });
+    expect(check(chart).problem, low).toBeTruthy();
+    expect(problem(chart, rows.map((row) => row.join(" | ")).join("\n")), low).toBeTruthy();
+    expect(problem(chart, `Yield: Sand ${low}, Clay ${high}.`), low).toBeTruthy();
+    expect(table({ header: rows[0]!, rows: rows.slice(1) }), low).toBe(true);
+    const prose = (cells: string[]) =>
+      relationshipsSupported(
+        {
+          kind: "table",
+          header: rows[0]!,
+          rows: [
+            ["Sand", cells[0]!],
+            ["Clay", cells[1]!],
+          ],
+        },
+        passages(`Soil samples. Yield: Sand ${low}, Clay ${high}.`),
+        [],
+        [],
+      );
+    if (/[<≤]/u.test(low!)) {
+      expect(prose(["2", "6"]), low).toBe(false);
+      expect(prose([low!, high!]), low).toBe(true);
+    }
+    if (/[<≤]/u.test(low!))
+      expect(
+        table({
+          header: rows[0]!,
+          rows: [
+            ["Sand", "2"],
+            ["Clay", "6"],
+          ],
+        }),
+        low,
+      ).toBe(false);
+  }
+});
