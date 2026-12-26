@@ -3,10 +3,6 @@
   white-space: pre;
   cursor: text;
 }
-.ed-root .slide-text:focus {
-  outline: 1px solid currentColor;
-  outline-offset: 1px;
-}
 .slide-text[data-placeholder]::before {
   position: absolute;
   opacity: 0.45;
@@ -29,154 +25,196 @@
   font-weight: bold;
 }
 
-.slide-frame {
-  display: none;
+/* Text selection takes precedence over every frame, including its neighbours. */
+.slide-text {
+  z-index: 5;
 }
-@media (min-width: 640px) {
-  /* Text selection takes precedence over every frame, including its neighbours. */
-  .slide-text {
-    z-index: 5;
+/* The hint stays whole. Only its clickable line has holes for the resize handles. */
+.slide-text[data-placeholder] {
+  pointer-events: none;
+}
+.slide-text[data-placeholder] > * {
+  pointer-events: auto;
+  clip-path: var(--handle-holes, none);
+}
+.ed-root .slide-text:focus {
+  outline: none;
+}
+.ed-slide-canvas article:has(.slide-frame[data-selected]) {
+  overflow: clip;
+  overflow-clip-margin: 24px;
+}
+.slide-frame {
+  position: absolute;
+  pointer-events: none;
+  --frame: #2563eb;
+  /* The width of a handle, and how far it reaches into the box. */
+  --hit: 24px;
+  --inset: 0px;
+  container: slide-frame / size;
+}
+.slide-move {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+  cursor: move;
+  touch-action: none;
+}
+.slide-frame[data-selected] {
+  z-index: 4;
+  outline: 1.5px solid var(--frame);
+  box-shadow:
+    0 0 0 2px white,
+    inset 0 0 0 1px white;
+}
+.slide-frame[data-selected] .slide-move {
+  pointer-events: none;
+}
+.slide-frame .edge {
+  position: absolute;
+  pointer-events: auto;
+}
+.slide-frame .edge:is(.n, .s) {
+  left: 0;
+  right: 0;
+  height: 12px;
+}
+.slide-frame .edge:is(.e, .w) {
+  top: 0;
+  bottom: 0;
+  width: 12px;
+}
+.edge.n {
+  top: -11px;
+}
+.edge.s {
+  bottom: -11px;
+}
+.edge.w {
+  left: -11px;
+}
+.edge.e {
+  right: -11px;
+}
+.slide-frame .slide-handle {
+  display: grid;
+  place-items: center;
+  /* From the edge of the box to the middle of the handle, then back to its dot. */
+  --out: calc(var(--hit) / 2 - var(--inset));
+  --dot: calc(var(--out) - 5px);
+  width: var(--hit);
+  height: var(--hit);
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+  transform: translate(-50%, -50%);
+  left: 50%;
+  top: 50%;
+}
+.slide-handle:is(.nw, .n, .ne) {
+  top: calc(-1 * var(--out));
+  --y: var(--dot);
+}
+.slide-handle:is(.sw, .s, .se) {
+  top: calc(100% + var(--out));
+  --y: calc(-1 * var(--dot));
+}
+.slide-handle:is(.nw, .w, .sw) {
+  left: calc(-1 * var(--out));
+  --x: var(--dot);
+}
+.slide-handle:is(.ne, .e, .se) {
+  left: calc(100% + var(--out));
+  --x: calc(-1 * var(--dot));
+}
+.slide-handle:is(.nw, .ne, .sw, .se) {
+  z-index: 1;
+}
+@container slide-frame (height < 24px) {
+  .slide-frame .slide-handle:is(.e, .w) {
+    display: none;
   }
-  /* The hint stays whole. Only its clickable line has holes for the resize handles. */
-  .slide-text[data-placeholder] {
-    pointer-events: none;
+}
+@container slide-frame (width < 24px) {
+  .slide-frame .slide-handle:is(.n, .s) {
+    display: none;
   }
-  .slide-text[data-placeholder] > * {
-    pointer-events: auto;
-    clip-path: var(--handle-holes, none);
-  }
-  .ed-root .slide-text:focus {
-    outline: none;
-  }
+}
+.slide-handle:is(.nw, .se) {
+  cursor: nwse-resize;
+}
+.slide-handle:is(.ne, .sw) {
+  cursor: nesw-resize;
+}
+.slide-handle:is(.n, .s) {
+  cursor: ns-resize;
+}
+.slide-handle:is(.w, .e) {
+  cursor: ew-resize;
+}
+.slide-handle::after {
+  content: "";
+  transform: translate(var(--x, 0), var(--y, 0));
+  width: 10px;
+  height: 10px;
+  background: white;
+  border: 1.5px solid var(--frame);
+  border-radius: 3px;
+}
+.slide-handle:hover::after,
+.slide-handle:focus-visible::after {
+  background: var(--frame);
+}
+.slide-frame button:focus-visible {
+  outline: 2px solid var(--frame);
+  outline-offset: 3px;
+}
+.slide-guide {
+  pointer-events: none;
+  position: absolute;
+  z-index: 6;
+  background: #db2777;
+}
+/* Keep in step with useNarrowViewport. Only the grip and handles take over a touch here,
+   so a swipe anywhere else on the slide still scrolls the page. */
+@media (width < 640px) {
   .ed-slide-canvas article:has(.slide-frame[data-selected]) {
-    overflow: clip;
-    overflow-clip-margin: 24px;
+    overflow-clip-margin: 8px;
   }
   .slide-frame {
-    display: block;
-    position: absolute;
-    pointer-events: none;
-    --frame: #2563eb;
-    container: slide-frame / size;
+    --hit: 32px;
   }
-  .slide-move {
-    position: absolute;
-    inset: 0;
-    pointer-events: auto;
-    cursor: move;
-    touch-action: none;
+  /* The inside of a visual is one large button, so its handles can cover some of it. */
+  .slide-frame[data-role="visual"] {
+    --hit: 44px;
+    --inset: 12px;
   }
   .slide-frame[data-selected] {
-    z-index: 4;
-    outline: 1.5px solid var(--frame);
-    box-shadow:
-      0 0 0 2px white,
-      inset 0 0 0 1px white;
+    z-index: 7;
+    box-shadow: none;
   }
-  .slide-frame[data-selected] .slide-move {
+  /* The gap keeps the outline off chart labels, which reach the edge of their box. */
+  .slide-frame[data-role="visual"][data-selected] {
+    outline: 2px solid var(--frame);
+    outline-offset: 4px;
+  }
+  .slide-frame :is(.slide-move, .edge) {
     pointer-events: none;
   }
-  .slide-frame .edge {
-    position: absolute;
-    pointer-events: auto;
-  }
-  .slide-frame .edge:is(.n, .s) {
-    left: 0;
-    right: 0;
-    height: 12px;
-  }
-  .slide-frame .edge:is(.e, .w) {
-    top: 0;
-    bottom: 0;
-    width: 12px;
-  }
-  .edge.n {
-    top: -11px;
-  }
-  .edge.s {
-    bottom: -11px;
-  }
-  .edge.w {
-    left: -11px;
-  }
-  .edge.e {
-    right: -11px;
-  }
-  .slide-frame .slide-handle {
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
-    position: absolute;
-    pointer-events: auto;
-    touch-action: none;
-    transform: translate(-50%, -50%);
-    left: 50%;
-    top: 50%;
-  }
-  .slide-handle:is(.nw, .n, .ne) {
-    top: -12px;
-    --y: 7px;
-  }
-  .slide-handle:is(.sw, .s, .se) {
-    top: calc(100% + 12px);
-    --y: -7px;
-  }
-  .slide-handle:is(.nw, .w, .sw) {
-    left: -12px;
-    --x: 7px;
-  }
-  .slide-handle:is(.ne, .e, .se) {
-    left: calc(100% + 12px);
-    --x: -7px;
-  }
-  .slide-handle:is(.nw, .ne, .sw, .se) {
-    z-index: 1;
-  }
-  @container slide-frame (height < 24px) {
+  @container slide-frame (height < 32px) {
     .slide-frame .slide-handle:is(.e, .w) {
       display: none;
     }
   }
-  @container slide-frame (width < 24px) {
-    .slide-frame .slide-handle:is(.n, .s) {
+  @container slide-frame (height < 68px) {
+    .slide-frame[data-role="visual"] .slide-handle:is(.e, .w) {
       display: none;
     }
   }
-  .slide-handle:is(.nw, .se) {
-    cursor: nwse-resize;
-  }
-  .slide-handle:is(.ne, .sw) {
-    cursor: nesw-resize;
-  }
-  .slide-handle:is(.n, .s) {
-    cursor: ns-resize;
-  }
-  .slide-handle:is(.w, .e) {
-    cursor: ew-resize;
-  }
-  .slide-handle::after {
-    content: "";
-    transform: translate(var(--x, 0), var(--y, 0));
-    width: 10px;
-    height: 10px;
-    background: white;
-    border: 1.5px solid var(--frame);
-    border-radius: 3px;
-  }
-  .slide-handle:hover::after,
-  .slide-handle:focus-visible::after {
-    background: var(--frame);
-  }
-  .slide-frame button:focus-visible {
-    outline: 2px solid var(--frame);
-    outline-offset: 3px;
-  }
-  .slide-guide {
-    pointer-events: none;
-    position: absolute;
-    z-index: 6;
-    background: #db2777;
+  @container slide-frame (width < 68px) {
+    .slide-frame[data-role="visual"] .slide-handle:is(.n, .s) {
+      display: none;
+    }
   }
 }
 

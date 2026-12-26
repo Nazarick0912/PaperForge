@@ -230,7 +230,8 @@ export function VisualCanvasOverlay({
           ...box(area),
           zIndex: 5,
           background: "transparent",
-          border: active ? "2px solid #2563eb" : "none",
+          // The selected frame draws the outline outside the visual, clear of its labels.
+          border: "none",
           cursor: "pointer",
         }}
         // A click from the keyboard or a screen reader has no click count.
