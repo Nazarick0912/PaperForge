@@ -107,13 +107,21 @@ function eventDates(statement: string, name: RegExp | undefined) {
 const eventVerb =
   /\b(?:\p{L}+ed|began|begins?|came|comes?|took|takes?|met|ran|went|held|had|has|became|left|rose|fell|broke|is|are|was|were|ends?|follows?|following|starts?|happens?|occurs?)\b/u;
 
-/** "And recovery began" has its own subject, unlike "and began" or "and then began". */
+/** "And recovery began" has its own subject, unlike "and began" or "and will be held". */
 function hasSubject(clause: string) {
   const verb = eventVerb.exec(clause);
   if (!verb) return false;
-  const subject = clause
-    .slice(0, verb.index)
-    .replace(/\b(?:then|also|later|soon|\p{L}+ly)\b/gu, "")
+  const opening = clause.slice(0, verb.index);
+  const baseVerb = /^(?:begin|come|take|end|follow|start|happen|occur)$/u;
+  // "Will left" and "May ended" name a subject. "Will start" shares one.
+  if (/^\s*(?:will|may)\s*$/u.test(opening) && !baseVerb.test(verb[0])) return true;
+  const subject = opening
+    .replace(/\b\p{L}+n['’]t\b|['’](?:ll|d|ve|re|s)\b/gu, "")
+    .replace(/\b(?:then|also|later|soon|now|still|instead|only|\p{L}+ly)\b/gu, "")
+    .replace(
+      /\b(?:will|would|can|could|may|might|must|shall|should|ought|to|be|been|being|have|having|do|does|did|not|never|cannot)\b/gu,
+      "",
+    )
     .trim();
   return /\p{L}/u.test(subject) && !/^(?:it|this|that|they|these|both|which)$/u.test(subject);
 }
