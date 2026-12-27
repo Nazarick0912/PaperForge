@@ -25,6 +25,7 @@ import {
   openLocalPersistence,
 } from "../src/infrastructure/database/index.js";
 import { printHtml } from "../src/modules/editor/pdf.js";
+import { createExamBlueprintLifecycleService } from "../src/modules/exam/blueprint-lifecycle.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
 import { createMockExamGeneration } from "../src/services/ai/mock-exam.js";
 import { ServiceError } from "../src/services/errors.js";
@@ -457,6 +458,48 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       store.close();
     }
   });
+  it("includes an older confirmation beyond the first page in exam detail", async () => {
+    const { store, app, draftId, workingDraft, lectureNotes1Id } = makeConfirmedSetup(root);
+    try {
+      const { blueprintId } = await confirmDraftViaHttp(app, draftId);
+      const response = await app.request(
+        generateRequest({
+          blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          mode: "mock",
+          requestId: randomUUID(),
+        }),
+      );
+      const { assessment } = GenerateExamAssessmentResponseSchema.parse(await response.json());
+      asTestOwner(store, () => {
+        const lifecycle = store.repositories.examBlueprintLifecycle;
+        const service = createExamBlueprintLifecycleService({
+          lifecycle,
+          sources: store.repositories.sources,
+          now: () => "2099-01-01T00:00:00.000Z",
+        });
+        for (let revision = 1; revision <= 100; revision++) {
+          lifecycle.updateDraft({
+            draftId,
+            expectedRevision: revision,
+            workingDraft,
+            reviewDecisions: [],
+            nowIso: "2099-01-01T00:00:00.000Z",
+          });
+          service.confirmDraft({ draftId, expectedRevision: revision + 1 });
+        }
+        expect(service.listConfirmedBlueprints().some((b) => b.blueprintId === blueprintId)).toBe(
+          false,
+        );
+      });
+      const result = await app.request("/api/v1/exams/assessments/" + assessment.id);
+      const detail = GeneratedExamAssessmentDetailResponseSchema.parse(await result.json());
+      expect(detail.confirmation).toMatchObject({ blueprintId, draftRevision: 1 });
+    } finally {
+      store.close();
+    }
+  });
+
   it("generates an offline mock ExamAssessment from a confirmed blueprint, preserves exact structure/marks/guidance, persists across SQLite reopen, and protects referenced instructional sources", async () => {
     const { store, app, pastPaperId, lectureNotes1Id, lectureNotes2Id, draftId } =
       makeConfirmedSetup(root);

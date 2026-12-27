@@ -69,6 +69,22 @@ afterEach(() => {
   setWorkspaceUser(null);
 });
 
+it.each([
+  ["Header 1", { kind: "table", header: ["Name", "Time"], rows: [["A", "1"]] }],
+  [
+    "Label 1",
+    { kind: "diagram", structure: "process", labels: ["A", "B"], links: [{ from: 0, to: 1 }] },
+  ],
+] satisfies [string, SlideVisual][])("leaves Enter to the IME in %s", (label, visual) => {
+  renderCanvas(baseSlide(visual));
+  const input = screen.getByLabelText(label);
+  act(() => input.focus());
+  expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(true);
+  expect(input).toHaveFocus();
+  expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
+  expect(input).not.toHaveFocus();
+});
+
 it("edits table cells directly on the slide, moves and removes rows/columns, and guards empty headers", () => {
   const read = renderCanvas(
     baseSlide({

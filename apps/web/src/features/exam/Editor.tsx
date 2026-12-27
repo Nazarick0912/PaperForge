@@ -129,7 +129,7 @@ function focusItem({ itemId, field }: Issue) {
       : field === "documentTitle"
         ? document.querySelector<HTMLElement>('[aria-label="Document title"]')
         : (holder ?? root)?.querySelector<HTMLElement>(
-            ":is(input,select,[contenteditable=true],button):not([inert] *, .ed-original *)",
+            ":is(input,textarea,select,[contenteditable=true],button):not([inert] *, .ed-original *)",
           );
   target?.focus({ preventScroll: true });
   (target ?? root)?.scrollIntoView?.({ block: "center" });

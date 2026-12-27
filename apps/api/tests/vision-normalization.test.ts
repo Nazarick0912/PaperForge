@@ -442,6 +442,27 @@ it("retains digital questions, terms and numbers copied by hand", () => {
   });
 });
 
+it("keeps printed numbers formed by joining short handwritten marks", () => {
+  for (const handwrittenText of [
+    ["12", "34", "5"],
+    ["12", "34", "5", "see me"],
+  ]) {
+    const cell = { status: "present" as const, displayText: "12345" };
+    const raw = makeBaseObservation("page", {
+      handwrittenText,
+      newlyRecoveredText: ["12345"],
+      tables: [{ headers: ["ID"], caption: null, rows: [[cell]] }],
+    });
+    const { observation } = excludeHandwriting(raw, []);
+    expect(observation.newlyRecoveredText).toEqual(["12345"]);
+    expect(observation.tables).toEqual(raw.tables);
+  }
+  expect(handwritingFilter(["see me after class"]).keepLines(["see me", "after class"])).toEqual([
+    false,
+    false,
+  ]);
+});
+
 it("removes only matching pieces of a table, figure and chart", () => {
   const { document, understanding } = readPage([], {
     handwrittenText: ["Oxbow meanders."],

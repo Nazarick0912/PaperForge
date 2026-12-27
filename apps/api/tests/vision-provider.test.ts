@@ -315,6 +315,11 @@ function makeGeminiSuccessBody(params: {
   };
 }
 
+it("rejects inherited names as production pricing keys", () => {
+  for (const name of ["constructor", "toString", "__proto__"])
+    expect(resolveProductionModelPricing(name)).toBeNull();
+});
+
 describe("Production prompt v2 and strict response v2 validation (PF-04.4-B2)", () => {
   it("isolates untrusted captions and nearby context in JSON-escaped data blocks and omits filenames", () => {
     const hostileCaption =

@@ -165,7 +165,7 @@ export function buildSimplePptx(
   return buildPptxArchive(files);
 }
 
-export function buildRichEducationalPptx(): Uint8Array {
+export function buildRichEducationalPptx(chartXml?: string): Uint8Array {
   // Presentation order intentionally puts slide3.xml as Slide 2 and slide2.xml as Slide 3
   const presentationXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -469,7 +469,7 @@ export function buildRichEducationalPptx(): Uint8Array {
     "ppt/notesSlides/notesSlide1.xml": notes1Xml,
     "ppt/slides/slide2.xml": slide2Xml,
     "ppt/slides/_rels/slide2.xml.rels": slide2Rels,
-    "ppt/charts/chart1.xml": chart1Xml,
+    "ppt/charts/chart1.xml": chartXml ?? chart1Xml,
     "ppt/slides/slide3.xml": slide3Xml,
     "ppt/slides/_rels/slide3.xml.rels": slide3Rels,
     "ppt/notesSlides/notesSlide3.xml": notes3Xml,

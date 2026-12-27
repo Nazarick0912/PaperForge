@@ -734,6 +734,7 @@ function ProseField({
                   part.code ? { text: part.text } : part,
                 )
               : [{ text: data.getData("text/plain").replace(/\r\n?/g, "\n") }];
+          if (!parts.some((part) => part.text.length)) return;
           const pasted = parts.map((part) =>
             multiline || part.display !== undefined
               ? part

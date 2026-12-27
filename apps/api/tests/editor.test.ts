@@ -333,6 +333,17 @@ it("inspects math in every exam content field, with section and nested question 
   );
 });
 
+it.each([
+  ["preview", 16 * 1024 * 1024],
+  ["export/pdf", 16 * 1024],
+  ["export/moodle-xml", 16 * 1024],
+] as const)("bounds the JSON body for %s before validation", async (route, limit) => {
+  const { request } = setup();
+  const path = "/" + sampleQuiz().id + "/" + route;
+  expect((await request(path, "POST", "x".repeat(limit - 2))).status).toBe(400);
+  expect((await request(path, "POST", "x".repeat(limit - 1))).status).toBe(413);
+});
+
 it("previews and saves a hidden invalid answer, blocks both PDFs, then exports after repair", async () => {
   const { request, pdf } = setup();
   const exam = sampleExam();

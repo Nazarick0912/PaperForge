@@ -368,7 +368,11 @@ export function VisualCanvasOverlay({
                               }
                               onKeyDown={(e) => {
                                 handleEscape(e);
-                                if (e.key === "Enter" && !e.shiftKey) {
+                                if (
+                                  e.key === "Enter" &&
+                                  !e.shiftKey &&
+                                  !e.nativeEvent.isComposing
+                                ) {
                                   e.preventDefault();
                                   const nextRow = i + 1 < rows.length ? i + 1 : 0;
                                   const nextCol = i + 1 < rows.length ? j : (j + 1) % row.length;
@@ -537,7 +541,7 @@ export function VisualCanvasOverlay({
                     }}
                     onKeyDown={(e) => {
                       handleEscape(e);
-                      if (e.key === "Enter" && !e.shiftKey) {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault();
                         const nextIdx = (i + 1) % visual.labels.length;
                         root.current

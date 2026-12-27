@@ -17,6 +17,24 @@ afterEach(() => {
 });
 
 describe("PF-04.5-C native PPTX fidelity, slide order, tables, speaker notes, and unsupported visuals", () => {
+  it("keeps slide text when an optional chart is malformed and enforces XML policy", () => {
+    const extract = (xml: string) =>
+      extractNativePptxDocument(
+        { fileName: "chart.pptx", content: buildRichEducationalPptx(xml) },
+        { limits: { maxXmlBytes: 32_768 } },
+      );
+    const doc = extract("<chart>");
+    expect(doc.segments.some((s) => s.text === "Sensor Unit")).toBe(true);
+    expect(doc.ingestion?.unresolvedVisuals).toContainEqual(
+      expect.objectContaining({
+        reasonCode: "UNSUPPORTED_VISUAL_STRUCTURE",
+        provenance: expect.objectContaining({ relationshipId: "rIdChart1" }),
+      }),
+    );
+    expect(() => extract("<!DOCTYPE chart><chart/>")).toThrow(/Forbidden DTD/);
+    expect(() => extract("<chart>" + "x".repeat(32_768) + "</chart>")).toThrow(/maxXmlBytes/);
+  });
+
   it("extracts a clean reordered PPTX with a blank slide as ready, honoring presentation order over filenames", () => {
     const bytes = buildSimplePptx({
       reordered: true,

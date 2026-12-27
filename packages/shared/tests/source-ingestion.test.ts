@@ -1212,6 +1212,31 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       expect(chartProjected).toContain("Observed relative ordering: Q2 > Q4 > Q1 > Q3");
     });
 
+    it("reports missing recovered text at the evidence path without throwing", () => {
+      const doc = structuredClone(enrichedReadyPdfFixture);
+      const evidence = doc.ingestion!.segmentEvidence[1]!;
+      if (evidence.kind !== "text") throw new Error("Expected AI text");
+      delete evidence.recoveredText;
+      const result = SourceDocumentSchema.safeParse(doc);
+      expect(result.success).toBe(false);
+      expect(result.error?.issues).toContainEqual(
+        expect.objectContaining({
+          path: ["ingestion", "segmentEvidence", 1, "recoveredText"],
+          message: "AI-recovered text evidence requires recoveredText",
+        }),
+      );
+    });
+
+    it("projects every observation of a large chart", () => {
+      const evidence = structuredClone(enrichedReadyPptxFixture.ingestion!.segmentEvidence[1]!);
+      if (evidence.kind !== "chart") throw new Error("Expected chart");
+      const point = evidence.chart.observedValues[0]!;
+      evidence.chart.observedValues = Array.from({ length: 140_000 }, () => point);
+      expect(
+        projectSourceSegmentText(evidence).match(/^- (?:exact|approximate) category=/gm),
+      ).toHaveLength(140_000);
+    });
+
     it("rejects conflicting canonical segment.text and stripped AI attribution", () => {
       // Stripped AI attribution on AI-recovered text segment
       const strippedAiText = structuredClone(enrichedReadyPdfFixture);

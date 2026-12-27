@@ -552,7 +552,13 @@ function parseNativePptxChart(
 ): { readonly chart: SourceChartObservation; readonly losses: readonly string[] } | undefined {
   const entry = getPackageEntry(pkg, chartPartPath);
   if (!entry) return undefined;
-  const root = parseSafeXml(entry.buffer, entry.path, maxXmlBytes).documentElement;
+  let root: XmlElement | null;
+  try {
+    root = parseSafeXml(entry.buffer, entry.path, maxXmlBytes).documentElement;
+  } catch (error) {
+    if (error instanceof OoxmlSecurityError && error.code === "XML_MALFORMED") return undefined;
+    throw error;
+  }
   if (!isOoxmlElement(root, CHART_NAMESPACE, "chartSpace")) return undefined;
   const chartRoot = chartChildren(root, "chart")[0];
   const titleEl = chartChildren(chartRoot ?? null, "title")[0];

@@ -668,7 +668,10 @@ export const SourceDocumentSchema = z
           }
         }
 
-        if (!(evidence.kind === "text" && evidence.origin === "native")) {
+        if (
+          evidence.kind !== "text" ||
+          (evidence.origin === "ai" && evidence.recoveredText !== undefined)
+        ) {
           const expectedProjection = formatValidatedSegmentEvidenceText(evidence);
           if (matchedSegment.segment.text !== expectedProjection) {
             ctx.addIssue({

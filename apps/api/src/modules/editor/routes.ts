@@ -20,6 +20,7 @@ import {
   type QuizAssessment,
 } from "@paperforge/shared";
 import { Hono, type Context } from "hono";
+import type { z } from "zod";
 import type { AppEnv } from "../../config/env.js";
 import {
   AssessmentProtectedDeleteError,
@@ -180,15 +181,21 @@ export function createAssessmentRoutes(
       throw error;
     }
   });
+  async function readCommand<T>(c: Context, schema: z.ZodType<T>, maxBytes?: number) {
+    const result = await readJsonRequest(c, schema, "Invalid assessment request.", maxBytes);
+    if (result.response?.status === 400) return { response: invalid(c) };
+    return result;
+  }
   routes.post("/:id/preview", async (c) => {
-    const result = AssessmentPreviewRequestSchema.safeParse(await c.req.json().catch(() => null));
-    if (!result.success || !matches(result.data.assessment, c.req.param("id"))) return invalid(c);
+    const result = await readCommand(c, AssessmentPreviewRequestSchema, 16 * 1024 * 1024);
+    if (result.response) return result.response;
+    if (!matches(result.data.assessment, c.req.param("id"))) return invalid(c);
     const { assessment, view, courseCode } = result.data;
     return c.json({ html: printHtml(assessment, view, undefined, undefined, courseCode) });
   });
   routes.post("/:id/export/pdf", async (c) => {
-    const result = PdfExportRequestSchema.safeParse(await c.req.json().catch(() => null));
-    if (!result.success) return invalid(c);
+    const result = await readCommand(c, PdfExportRequestSchema);
+    if (result.response) return result.response;
     const a = repository.get(c.req.param("id"));
     if (!a) return missing(c);
     const math = inspectAssessmentMath(a);
@@ -223,8 +230,8 @@ export function createAssessmentRoutes(
     return c.json(MoodlePreflightSchema.parse({ warnings: moodleExportWarnings(a) }));
   });
   routes.post("/:id/export/moodle-xml", async (c) => {
-    const result = MoodleExportRequestSchema.safeParse(await c.req.json().catch(() => null));
-    if (!result.success) return invalid(c);
+    const result = await readCommand(c, MoodleExportRequestSchema);
+    if (result.response) return result.response;
     const a = repository.get(c.req.param("id"));
     if (!a) return missing(c);
     if (a.kind !== "quiz") return invalid(c, "Moodle XML requires a quiz.");

@@ -2069,18 +2069,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             );
           }
           const { assessment, provenance } = found;
-          const confirmedRecord =
+          const confirmation =
             assessment.blueprintId !== undefined
-              ? lifecycleService.getConfirmedBlueprint(assessment.blueprintId.toLowerCase())
+              ? lifecycleService.getConfirmationSummary(assessment.blueprintId.toLowerCase())
               : undefined;
-          const confirmation = confirmedRecord
-            ? lifecycleService
-                .listConfirmedBlueprints()
-                .find(
-                  (item) =>
-                    item.blueprintId.toLowerCase() === confirmedRecord.blueprintId.toLowerCase(),
-                )
-            : undefined;
           return c.json(
             GeneratedExamAssessmentDetailResponseSchema.parse({
               assessment,

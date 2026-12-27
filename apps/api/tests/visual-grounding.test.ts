@@ -1,7 +1,12 @@
 import type { SlideChart, SlideDiagram } from "@paperforge/shared";
 import { expect, it } from "vitest";
-import { checkChart } from "../src/modules/slides/chart-grounding.js";
-import { draftVisual, settleVisual } from "../src/modules/slides/generated-visual.js";
+import { checkChart, mentions, textGrids } from "../src/modules/slides/chart-grounding.js";
+import { linksSupported } from "../src/modules/slides/diagram-grounding.js";
+import {
+  draftVisual,
+  inspectVisual,
+  settleVisual,
+} from "../src/modules/slides/generated-visual.js";
 import { relationshipsSupported } from "../src/modules/slides/visual-grounding.js";
 
 const passages = (text: string) => [
@@ -28,6 +33,340 @@ const diagram = (
   ...(directed === undefined ? {} : { directed }),
 });
 const supported = (d: SlideDiagram, t: string) => relationshipsSupported(d, passages(t), [], []);
+const inspected = (visual: SlideDiagram | SlideChart, text: string) =>
+  inspectVisual(
+    {
+      id: crypto.randomUUID(),
+      title: "Results",
+      layout: "titleAndContent",
+      body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Compare" }] }] },
+      sourceReferences: [],
+    },
+    { kind: visual.kind, description: "Compare results" },
+    visual,
+    passages(text),
+    "academic-clean",
+  );
+
+it("keeps the grid caption above the header across a separator", () => {
+  const header = "Group | Time\n";
+  for (const separator of ["", "--- | ---\n"]) {
+    const grid = header + separator + "A | 7";
+    expect(textGrids(grid)[0]?.caption).toBe("");
+    expect(textGrids("Latency in ms\n" + grid)[0]?.caption).toBe("Latency in ms");
+  }
+});
+
+it("matches and reserves a whole numeric label including its unit", () => {
+  expect(mentions("10 mss", ["10 ms"])).toEqual([]);
+  expect(mentions("10  ms.", ["10 ms", "ms"])).toEqual([{ start: 0, end: 6, index: 0 }]);
+});
+
+it("orders events on the same date by their names in the source", () => {
+  const source = "Alpha in 2024 followed by Beta in 2024.";
+  const check = (labels: string[]) =>
+    linksSupported(diagram("timeline", labels, [[0, 1]]), source, [], () => false);
+  expect(check(["2024: Alpha", "2024: Beta"])).toBe(true);
+  expect(check(["2024: Beta", "2024: Alpha"])).toBe(false);
+});
+
+it.each([
+  ["On 1 June 2024, Landing happened after Launch.", "1 June 2024", true],
+  ["On 1 June 2024, Landing, three hours after the Launch.", "1 June 2024", true],
+  ["In 2024, Landing followed Launch.", "2024", true],
+  ["In 2024, Landing follows Launch.", "2024", true],
+  ["In 2024, Landing happened following Launch.", "2024", true],
+  ["In 2024, Landing was preceded by Launch.", "2024", true],
+  ["On 1 June 2024, before the Landing, Launch happened.", "1 June 2024", true],
+  ["Landing on 1 June 2024 came after Launch on 1 June 2024.", "1 June 2024", true],
+  ["In 2024, Launch followed by Landing.", "2024", true],
+  ["In 2024, Launch before Landing.", "2024", true],
+  ["In 2024, Launch preceded Landing.", "2024", true],
+  ["In 2024, after Launch, Landing happened.", "2024", true],
+  ["On 1 June 2024, Launch, Landing.", "1 June 2024", true],
+  ["In 2024, Landing happened. In 2024, Launch occurred before Landing.", "2024", false],
+])("orders equal dates in %j", (source, date, launchFirst) => {
+  const labels = [`${date}: Launch`, `${date}: Landing`];
+  expect.soft(!!inspected(diagram("timeline", labels, [[0, 1]]), source).visual).toBe(launchFirst);
+  expect(!!inspected(diagram("timeline", [...labels].reverse(), [[0, 1]]), source).visual).toBe(
+    !launchFirst,
+  );
+});
+
+it.each<[string, string?, string?]>([
+  [
+    "On 1 June 2024, Launch took place at 09:00, and recovery began immediately after Landing at 11:00.",
+  ],
+  ["On 1 June 2024, Launch took place at 09:00 but recovery began after Landing."],
+  ["On 1 June 2024, Launch took place while recovery began following Landing."],
+  ["On 1 June 2024, Launch ended and recovery followed Landing."],
+  ["On 1 June 2024, Launch ends and recovery follows Landing."],
+  ["On 1 June 2024, Launch ended and recovery was preceded by Landing."],
+  ["On 1 June 2024, Launch ended and this recovery began after Landing."],
+  ["On 1 June 2024, Launch ended and recovery will be held after Landing."],
+  ["On 1 June 2024, Launch ended and May exams began after Landing."],
+  ["On 1 June 2024, Launch ended and Will left after Landing."],
+  ["On 1 June 2024, Launch ended and this recovery will be held after Landing."],
+  ["On 1 June 2024, Landing was delayed and began after Launch."],
+  ["On 1 June 2024, Landing was delayed and then followed Launch."],
+  ["On 1 June 2024, Landing was delayed and will be completed after Launch."],
+  ["On 1 June 2024, Landing was delayed and would be held after Launch."],
+  ["On 1 June 2024, Landing was delayed and could have been held after Launch."],
+  ["On 1 June 2024, Landing was delayed and will now be held after Launch."],
+  ["On 1 June 2024, Landing was delayed and did start after Launch."],
+  ["On 1 June 2024, Landing was delayed and will start after Launch."],
+  ["On 1 June 2024, Landing was delayed and will proceed after Launch."],
+  ["On 1 June 2024, Landing was delayed and it will be held after Launch."],
+  ["On 1 June 2024, Landing was delayed and it'll be held after Launch."],
+  ["On 1 June 2024, Landing was delayed and will be preceded by Launch."],
+  ["On 1 June 2024, Landings were delayed and have been held after Launch.", "Launch", "Landings"],
+  [
+    "The workshop has been rescheduled and will be held after lunch on 1 June 2024",
+    "lunch",
+    "workshop",
+  ],
+  ["On 1 June 2024, Landing was delayed and it began after Launch."],
+  ["On 1 June 2024, Landing was delayed, but this happened after Launch."],
+  ["On 1 June 2024, Landing was delayed and that happened after Launch."],
+  ["On 1 June 2024, Landings were delayed and they began after Launch.", "Launch", "Landings"],
+  ["On 1 June 2024, Landings were delayed and these began after Launch.", "Launch", "Landings"],
+  ["On 1 June 2024, Both landings were delayed and both began after Launch.", "Launch", "Landings"],
+  ["On 1 June 2024, Landing and recovery began after Launch."],
+  ["On 1 June 2024, Landing, which came after Launch, was delayed."],
+  ["On 1 June 2024, Landing, three hours after the Launch."],
+  ["Landing on June 1, 2024 followed Launch."],
+  [
+    "Before lunch, students registered and attended orientation on 1 June 2024.",
+    "orientation",
+    "lunch",
+  ],
+  [
+    "Before lunch, students registered and staff ran orientation on 1 June 2024.",
+    "orientation",
+    "lunch",
+  ],
+  [
+    "On 1 June 2024, Workshop met at 09:00, and recovery began after Landing at 11:00.",
+    "Workshop",
+    "Landing",
+  ],
+])(
+  "checks which event the time marker describes in %j",
+  (source, first = "Launch", second = "Landing") => {
+    const labels = [`June 1, 2024: ${first}`, `June 1, 2024: ${second}`];
+    expect.soft(supported(diagram("timeline", labels, [[0, 1]]), source)).toBe(true);
+    expect(supported(diagram("timeline", [...labels].reverse(), [[0, 1]]), source)).toBe(false);
+  },
+);
+
+it.each([
+  ["2024: Workshop", "2024: Conference", true],
+  ["2024: Conference", "2024: Workshop", false],
+])("orders the dated occurrence from %s to %s", (from, to, accepted) => {
+  const source = "2023: Conference, then 2024: Workshop, then 2024: Conference.";
+  expect(!!inspected(diagram("timeline", [from, to], [[0, 1]]), source).visual).toBe(accepted);
+});
+
+it("reads the direction of left and right arrows", () => {
+  const link = diagram("network", ["Alpha", "Beta"], [[0, 1]], true);
+  for (const [right, left] of [
+    ["→", "←"],
+    ["⇒", "⇐"],
+    ["->", "<-"],
+    ["=>", "<="],
+  ]) {
+    expect(supported(link, "Alpha " + right + " Beta")).toBe(true);
+    expect(supported(link, "Beta " + left + " Alpha")).toBe(true);
+    expect(supported(link, "Alpha " + left + " Beta")).toBe(false);
+  }
+});
+
+it.each([
+  ["→", false],
+  ["⇒", false],
+  ["⟶", false],
+  ["->", false],
+  ["=>", false],
+  ["←", true],
+  ["⇐", true],
+  ["<-", true],
+  ["<=", true],
+])("keeps each link in a numbered chain written with %s", (arrow, leftward) => {
+  for (const nodes of [
+    ["1", "2", "3"],
+    ["1", "2", "3", "4"],
+    ["Router 1", "2", "Router 3"],
+    ["Router 1", "Router 2", "Router 3"],
+  ]) {
+    const source = `The only links are ${nodes.join(` ${arrow} `)}.`;
+    const labels = leftward ? [...nodes].reverse() : nodes;
+    const adjacent = labels.slice(1).map((_, i): [number, number] => [i, i + 1]);
+    expect.soft(supported(diagram("network", labels, adjacent, true), source), source).toBe(true);
+    for (const weight of [undefined, "2"]) {
+      const shortcut = diagram("network", [labels[0]!, labels.at(-1)!], [[0, 1, weight]], true);
+      expect.soft(supported(shortcut, source), source).toBe(false);
+    }
+  }
+});
+
+it.each([
+  ["Alpha → 12 → Beta", ["Alpha", "Beta"], "12", true],
+  ["Alpha --12--> Beta", ["Alpha", "Beta"], "-12", true],
+  ["Alpha <--12--> Beta", ["Beta", "Alpha"], "-12", false],
+  ["1 --12--> 3", ["1", "3"], "-12", true],
+  ["1 <--12--> 3", ["3", "1"], "-12", false],
+])("keeps the link and weight in %j", (source, labels, weight, directed) => {
+  expect(supported(diagram("network", labels, [[0, 1]], directed), source)).toBe(true);
+  expect(supported(diagram("network", labels, [[0, 1, weight]], directed), source)).toBe(true);
+});
+
+it.each([
+  ["R1", "12", "R2", true],
+  ["S1", "2", "v3", true],
+  ["R1", "2", "Router 3", true],
+  ["Router 1", "12", "Router 2", true],
+  ["S", "10", "1", true],
+  ["1", "8", "T", true],
+  ["Source", "10", "1", true],
+  ["R1", "12", "1", true],
+  ["1", "2", "3", false],
+  ["Router 1", "2", "Router 3", false],
+  ["Router 1", "2", "3", false],
+  ["1", "12", "3", false],
+])("distinguishes a weight from a node in %s → %s → %s", (from, middle, to, direct) => {
+  const labels = [from, to];
+  for (const source of [`${from} -> ${middle} -> ${to}`, `${to} ← ${middle} ← ${from}`]) {
+    const check = (a: number, b: number, weight?: string) =>
+      supported(diagram("network", labels, [[a, b, weight]], true), source + ". Other cost: 9.");
+    expect.soft(check(0, 1), source).toBe(direct);
+    expect.soft(check(0, 1, middle), source).toBe(direct);
+    expect.soft(check(0, 1, "9"), source).toBe(false);
+    expect.soft(check(1, 0), source).toBe(false);
+    expect.soft(check(1, 0, middle), source).toBe(false);
+    if (!direct) {
+      const nodes = [from, middle, to];
+      const adjacent = (a: number, b: number) =>
+        supported(diagram("network", nodes, [[a, b]], true), source);
+      expect.soft(adjacent(0, 1), source).toBe(true);
+      expect.soft(adjacent(1, 2), source).toBe(true);
+      expect.soft(adjacent(1, 0), source).toBe(false);
+      expect.soft(adjacent(2, 1), source).toBe(false);
+    }
+  }
+});
+
+it("keeps capacities on links to and from a numbered node", () => {
+  const source = "Edge capacities are written between arrows. S → 10 → 1. 1 → 8 → T.";
+  const check = (inbound?: string, outbound?: string) => {
+    const links: Parameters<typeof diagram>[2] = [
+      [0, 1, inbound],
+      [1, 2, outbound],
+    ];
+    return supported(diagram("network", ["S", "1", "T"], links, true), source);
+  };
+  expect.soft(check()).toBe(true);
+  expect.soft(check("10", "8")).toBe(true);
+  expect(check("8", "10")).toBe(false);
+});
+
+it("checks a link weight against the unit in its own clause", () => {
+  const check = (label: string, source = "Alpha → Beta at 5 ms. An unrelated mass of 5 kg.") =>
+    linksSupported(
+      diagram("network", ["Alpha", "Beta"], [[0, 1, label]], true),
+      source,
+      [],
+      () => false,
+    );
+  expect(check("5 ms")).toBe(true);
+  expect(check("5 milliseconds")).toBe(true);
+  expect(check("5", "Alpha → Beta at 5.")).toBe(true);
+  expect(check("5 kg")).toBe(false);
+  expect(check("6 kg")).toBe(false);
+});
+
+it.each([
+  ["Alpha → Beta at 5  ms.", "5 ms", true],
+  ["Alpha → Beta at 5\u00a0ms.", "5 ms", true],
+  ["Alpha → Beta at 5  ms.", "5 kg", false],
+  ["Alpha → Beta at 5\u00a0ms.", "5 kg", false],
+  ["Alpha → Beta at 5 µs.", "5 μs", true],
+  ["Alpha → Beta at 5 μs.", "5 µs", true],
+  ["Alpha → Beta at 5 μs.", "5 ms", false],
+  ["From | To | Latency (ms)\n--- | --- | ---\nAlpha | Beta | 5", "5 ms", true],
+  ["From | To | Latency (ms)\n--- | --- | ---\nAlpha | Beta | 5", "5 kg", false],
+  ["Latency in ms\nFrom | To | Latency\n--- | --- | ---\nAlpha | Beta | 5", "5 ms", true],
+  ["Latency in ms\nFrom | To | Latency\n--- | --- | ---\nAlpha | Beta | 5", "5 kg", false],
+  ["Alpha → Beta at 5 ms.", "5 (kg)", false],
+  ["Alpha → Beta at 5 ms.", "5 [kg]", false],
+  ["Alpha → Beta at 5 ms.", "5 (ms)", true],
+  ["Alpha → Beta at 5 ms.", "5 [ms]", true],
+  ["Alpha → Beta at 5 ms.", "5 ( ms )", true],
+  ["Alpha → Beta at 5 (ms).", "5 ms", true],
+  ["Alpha → Beta at 5 [ms].", "5 kg", false],
+  ["Alpha → Beta at 5 with low jitter.", "5 ms", true],
+  ["Alpha → Beta at 5 ms.", "5 with", true],
+  ["Alpha → Beta at 5 milliseconds.", "5 ms", true],
+  ["Alpha → Beta at ms 5.", "ms 5", true],
+  ["Alpha → Beta at ms 5.", "5 kg", false],
+  ["Alpha → Beta at 5 ms.", "6 ms", false],
+])("checks the link weight in %j against %j", (source, label, accepted) => {
+  const d = diagram("network", ["Alpha", "Beta"], [[0, 1, label]], true);
+  const text = source + "\nAn unrelated sample weighed 5 kg with readings of 5 ms and 6 ms.";
+  expect(!!inspected(d, text).visual).toBe(accepted);
+});
+
+it.each([
+  ["μs", "12 µs", true],
+  ["μs", "12 kg", false],
+  ["μs", "12 [kg]", false],
+  ["µs", "12 µs", true],
+  ["µs", "12 kg", false],
+  ["µs", "12 [kg]", false],
+  ["Milliseconds", "12 ms", true],
+  ["Milliseconds", "12 kg", false],
+  ["Milliseconds", "12 [kg]", false],
+])("uses the unit-only heading %s to check %s", (heading, label, accepted) => {
+  const source = `Start | End | ${heading}\nOak | Elm | 12\nAn unrelated sample weighed 12 kg.`;
+  const d = diagram("network", ["Oak", "Elm"], [[0, 1, label]], true);
+  expect(linksSupported(d, source, [], () => false)).toBe(accepted);
+  expect(!!inspected(d, source + "\nThe worksheet abbreviates milliseconds as ms.").visual).toBe(
+    accepted,
+  );
+});
+
+it.each([
+  ["12 µs", true],
+  ["12 ms", false],
+])("uses the column's unit over the caption's when checking %s", (label, accepted) => {
+  const source =
+    "Durations in ms\nStart | End | μs\nOak | Elm | 12\nAn unrelated sample weighed 12 kg.";
+  const d = diagram("network", ["Oak", "Elm"], [[0, 1, label]], true);
+  expect(!!inspected(d, source).visual).toBe(accepted);
+});
+
+it.each([
+  ["A to B", ["A", "B"], true, "Node | A | B\nA | 0 | 12\nB | 0 | 0", "12 ms", true],
+  ["A to W", ["A", "W"], true, "Node | A | W\nA | 0 | 12\nW | 0 | 0", "12 ms", true],
+  ["A to N", ["A", "N"], true, "Node | A | N\nA | 0 | 12\nN | 0 | 0", "12 ms", true],
+  ["B to A, mirrored", ["B", "A"], false, "Node | B | A\nB | 0 | 0\nA | 12 | 0", "12 ms", true],
+  ["A to C", ["A", "C"], true, "Node | A | C\nA | 0 | 12\nC | 0 | 0", "12 km", false],
+])("uses the matrix caption for %s", (_link, labels, directed, matrix, label, accepted) => {
+  const source = `Latency in ms\n${matrix}`;
+  const d = diagram("network", labels, [[0, 1, label]], directed);
+  expect(linksSupported(d, source, [], () => false)).toBe(accepted);
+  expect(!!inspected(d, source).visual).toBe(accepted);
+});
+
+it.each([
+  ["12 ms.", true],
+  ["12 kg.", false],
+  ["12 (kg).", false],
+  ["12 [kg].", false],
+])("checks the unit before the punctuation in %s", (label, accepted) => {
+  const source = "Oak → Elm at 12 ms. A sample weighed 12 kg.";
+  const d = diagram("network", ["Oak", "Elm"], [[0, 1, label]], true);
+  expect(!!inspected(d, source).visual).toBe(accepted);
+});
 
 it("draws a network link only when the source states that relation, weight and direction", () => {
   const t =
@@ -286,6 +625,18 @@ const chart = (o: Partial<SlideChart>): SlideChart => ({
   ...o,
 });
 const problem = (c: SlideChart, t: string) => checkChart(c, passages(t), [], []).problem;
+
+it("plots response counts with a spaced slash in the caption", () => {
+  const source = "Responses (yes / no)\nSite | Yes | No\nOak | 12 | 8\nElm | 14 | 6";
+  const c = chart({
+    categories: ["Oak", "Elm"],
+    series: [
+      { name: "Yes", values: [12, 14] },
+      { name: "No", values: [8, 6] },
+    ],
+  });
+  expect(inspected(c, source).visual).toEqual(c);
+});
 
 it("plots a value only against the category, series, unit and precision the source gives it", () => {
   const t =
