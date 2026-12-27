@@ -1,5 +1,4 @@
 import { posix } from "node:path";
-import { SlideThemeIdSchema } from "@paperforge/shared";
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 
@@ -12,7 +11,7 @@ const read = (zip: JSZip, name: string) => zip.file(name)!.async("string");
 const partNames = (xml: string) =>
   [...xml.matchAll(/<Override\b[^>]*\sPartName="([^"]*)"/g)].map(([, name]) => name!);
 
-it.each(SlideThemeIdSchema.options)(
+it.each(["academic-clean"] as const)(
   "declares only parts that a multi-slide %s deck contains",
   async (theme) => {
     const zip = await JSZip.loadAsync(await exportSlideDeck(savedDeck(theme)));

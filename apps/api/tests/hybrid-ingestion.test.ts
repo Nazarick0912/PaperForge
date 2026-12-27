@@ -16,13 +16,13 @@ import {
   GeminiVisualExtractionService,
   VISION_EXPENDITURE_LIMITS,
   VisionExpenditureGuard,
-  createNativePdfDocumentExtractor,
   resolveSourceContext,
   type VisionProviderFailureDiagnostic,
   type VisualExtractionPayloadV2,
 } from "../src/services/index.js";
 import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
 import { ciTimeout } from "./helpers/ci-timeouts.js";
+import { extractStagedPdf, renderingExtractor } from "./helpers/pdf-rendering.js";
 import {
   buildSyntheticPdf,
   makeLabeledCardRgbImage,
@@ -136,6 +136,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
   let loopbackBaseUrl: string;
   let capturedRequests: CapturedGeminiRequest[];
   let loopbackHandler: LoopbackHandler;
+  const activeJobs = new Set<IngestionJobs>();
 
   const diagram1 = makePatternedRgbImage("Im1", 160, 100, "diagram-mixed");
   const diagram2 = makePatternedRgbImage("Im2", 160, 100, "diagram-mixed");
@@ -212,6 +213,8 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     };
 
     loopbackServer = http.createServer((rawReq, res) => {
+      // A previous POST's idle socket may close while the next PDF is rendering.
+      res.setHeader("Connection", "close");
       const chunks: Buffer[] = [];
       rawReq.on("data", (chunk: Buffer) => chunks.push(chunk));
       rawReq.on("end", () => {
@@ -240,12 +243,17 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
   });
 
   afterEach(async () => {
+    await Promise.all([...activeJobs].map((jobs) => jobs.shutdown()));
+    activeJobs.clear();
     await new Promise<void>((resolve, reject) => {
       loopbackServer.close((err) => (err ? reject(err) : resolve()));
+      loopbackServer.closeAllConnections();
     });
     local.close();
     rmSync(root, { recursive: true, force: true });
   });
+
+  const directRendering = { active: false, extractWithVisualAssets: extractStagedPdf };
 
   function createHarness(
     overrides: {
@@ -256,9 +264,10 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       readonly maxRequestDeadlineMs?: number;
       readonly liveEnabled?: boolean;
       readonly persistWithVisualAssets?: typeof local.persistPdfImportWithVisualAssets;
+      readonly renderInProcess?: boolean;
     } = {},
   ) {
-    const extractor = createNativePdfDocumentExtractor();
+    const extractor = renderingExtractor();
     const guard = new VisionExpenditureGuard({
       ledger: local.usageLedger,
       availableMonthlyBudgetMicroMyr:
@@ -288,7 +297,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       persist: local.persistPdfImport,
       ...(overrides.deadlineMs !== undefined ? { deadlineMs: overrides.deadlineMs } : {}),
       hybrid: {
-        extractor,
+        extractor: overrides.renderInProcess ? directRendering : extractor,
         stagingRootDir,
         visionService,
         usageLedger: local.usageLedger,
@@ -310,6 +319,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       },
     });
 
+    activeJobs.add(jobs);
     return { jobs, guard, visionService, extractor };
   }
 
@@ -318,9 +328,9 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     jobId: string,
     observedStatuses?: Set<string>,
   ): Promise<IngestionJob> {
-    const deadline = performance.now() + ciTimeout(15_000);
+    const deadline = Date.now() + ciTimeout(30_000);
     let lastStatus: IngestionJob["status"] | undefined;
-    while (performance.now() < deadline) {
+    while (Date.now() < deadline) {
       const current = jobs.get(jobId);
       if (current) {
         lastStatus = current.status;
@@ -584,7 +594,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       );
     };
 
-    const { jobs } = createHarness();
+    const { jobs } = createHarness({ renderInProcess: true });
     const ticket = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "partial-invalid-test" },
@@ -704,15 +714,8 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
   });
 
   it("cancels cleanly during in-flight visual processing, preserves post-dispatch expenditure, cleans staging, and persists no source", async () => {
-    let requestArrived!: () => void;
-    const arrivedPromise = new Promise<void>((resolve) => {
-      requestArrived = resolve;
-    });
-    loopbackHandler = (_req, res, rawReq) => {
-      requestArrived();
-      rawReq.once("close", () => {
-        if (!res.writableEnded) res.end();
-      });
+    loopbackHandler = () => {
+      // Hold the response until the client aborts the request.
     };
 
     const { jobs } = createHarness();
@@ -727,7 +730,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       content: mixedSingleVisualPdf,
     });
 
-    await arrivedPromise;
+    await expect.poll(() => capturedRequests.length, { timeout: ciTimeout(30_000) }).toBe(1);
     expect(jobs.cancel(accepted.jobId)?.status).toBe("cancelling");
 
     const terminal = await waitForTerminalJob(jobs, accepted.jobId);
@@ -769,19 +772,16 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
   });
 
   it("fails with INGESTION_TIMEOUT when overall ingestion deadline expires during vision processing", async () => {
-    loopbackHandler = (_req, res, rawReq) => {
-      const timer = setTimeout(() => {
-        if (!res.writableEnded) {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end("{}");
-        }
-      }, 5_000);
-      timer.unref();
-      rawReq.once("close", () => clearTimeout(timer));
+    // Cross the job deadline only after the real worker and SDK have dispatched.
+    const deadlineMs = 60_000;
+    const now = performance.now.bind(performance);
+    using clock = vi.spyOn(performance, "now");
+    loopbackHandler = (req, res) => {
+      clock.mockImplementation(() => now() + deadlineMs);
+      respondValidGemini(res, makeTableObservation(extractRegionIdFromPrompt(req.bodyJson)));
     };
 
-    // Give enough time for fast native extraction (~150-300ms), expire during vision call.
-    const { jobs } = createHarness({ deadlineMs: 1_500 });
+    const { jobs } = createHarness({ deadlineMs });
     const ticket = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "overall-deadline-test" },
@@ -797,6 +797,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(terminal.status).toBe("failed");
     if (terminal.status !== "failed") throw new Error("Expected failed");
     expect(terminal.failure.code).toBe("INGESTION_TIMEOUT");
+    expect(capturedRequests).toHaveLength(1);
     expect(readdirSync(stagingRootDir)).toEqual([]);
     expect(readdirSync(path.join(root, ".data", "sources"))).toEqual([]);
   });
@@ -804,6 +805,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
   it("never erases committed vision expenditure when source persistence fails after inference", async () => {
     let capturedSource: SourceDocument | undefined;
     const { jobs } = createHarness({
+      renderInProcess: true,
       persistWithVisualAssets: (extraction) => {
         capturedSource = extraction.document;
         throw new Error("Simulated SQLite write failure");
@@ -849,7 +851,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         throw new Error("Redundant post-commit association should not be called.");
       });
 
-    const { jobs } = createHarness();
+    const { jobs, extractor } = createHarness();
     const ticket = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "obs-p044-010-atomic-check" },
@@ -885,6 +887,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       throw new Error("Simulated post-commit accounting summary read failure");
     });
 
+    vi.spyOn(extractor, "extractWithVisualAssets").mockImplementation(extractStagedPdf);
     const ticket2 = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "obs-p044-010-summary-fault" },
@@ -992,7 +995,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       unresolvedVisuals: doc.ingestion?.unresolvedVisuals,
     });
 
-    const { jobs } = createHarness();
+    const { jobs, extractor } = createHarness();
 
     // Run 1: Complete measured usage metadata -> status "ready", accounting state "measured".
     loopbackHandler = (req, res) => {
@@ -1031,6 +1034,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         }),
       );
     };
+    vi.spyOn(extractor, "extractWithVisualAssets").mockImplementation(extractStagedPdf);
     const t2 = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "obs-p044-013-missing-usage" },
@@ -1545,12 +1549,12 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
           }
         },
       });
-      const extractor = createNativePdfDocumentExtractor();
+      const extractor = renderingExtractor();
       const jobs = new IngestionJobs({
         extractor,
         persist: local.persistPdfImport,
         hybrid: {
-          extractor,
+          extractor: sc === scenarios[0] ? extractor : directRendering,
           stagingRootDir,
           visionService,
           usageLedger: local.usageLedger,
@@ -1719,12 +1723,12 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         testEndpointBaseUrl: loopbackBaseUrl,
         onProviderDiagnostic: (diag) => emitted.push(diag),
       });
-      const extractor = createNativePdfDocumentExtractor();
+      const extractor = renderingExtractor();
       const jobs = new IngestionJobs({
         extractor,
         persist: local.persistPdfImport,
         hybrid: {
-          extractor,
+          extractor: mode === transientModes[0] ? extractor : directRendering,
           stagingRootDir,
           visionService,
           usageLedger: local.usageLedger,
@@ -1837,7 +1841,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       testEndpointBaseUrl: loopbackBaseUrl,
       onProviderDiagnostic: (diag) => authEmitted.push(diag),
     });
-    const authExtractor = createNativePdfDocumentExtractor();
+    const authExtractor = renderingExtractor();
     const authJobs = new IngestionJobs({
       extractor: authExtractor,
       persist: local.persistPdfImport,

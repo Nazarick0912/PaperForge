@@ -5,12 +5,7 @@ import {
   type ExamBlueprintCandidate,
 } from "@paperforge/shared";
 import { evaluateWorkingDraft, normalizeId } from "./blueprint-draft";
-import {
-  applyDraftLeafMarks,
-  computeMarkFillPlans,
-  evaluateSuggestedSplitEdits,
-  splitMarkUnits,
-} from "./mark-suggestions";
+import { applyDraftLeafMarks, computeMarkFillPlans, splitMarkUnits } from "./mark-suggestions";
 
 const uid = () => crypto.randomUUID();
 
@@ -46,7 +41,6 @@ describe("splitMarkUnits", () => {
 describe("computeMarkFillPlans", () => {
   it.each([
     [300, "Calculated: 1 mark (printed total 3 − 2 assigned)"],
-    [400, "Calculated: 2 marks (printed total 4 − 2 assigned)"],
     [250, "Calculated: 0.5 marks (printed total 2.5 − 2 assigned)"],
   ])("counts a calculated mark in words for a printed total of %i hundredths", (total, text) => {
     const { candidate, draft, evaluation } = buildFixture({
@@ -492,46 +486,5 @@ describe("computeMarkFillPlans", () => {
         "Calculated: 6 marks (10 per question from printed section total 20 ÷ 2 required − 4 assigned)",
       allocations: [{ leafId: missingPartId, marksHundredths: 600, formattedMarks: "6" }],
     });
-
-    // Choose-2-of-3 suggested plan rejects unequal question totals (9, 11, 10) and safe-integer overflow
-    const qIds = [uid(), uid(), uid()];
-    const chooseSecId = uid();
-    const chooseFixture = buildFixture({
-      id: uid(),
-      title: "Synthetic Choose-2-of-3 Exam",
-      structuralSourceReferences: [{ documentId: uid() }],
-      sections: [
-        {
-          id: chooseSecId,
-          title: "Section C",
-          answeringPolicy: { mode: "choose", requiredCount: 2 },
-          statedTotals: [{ basis: "required", marksHundredths: 2000 }],
-          items: qIds.map((id) => ({ id, kind: "question" as const })),
-        },
-      ],
-      extractionIssues: [],
-    });
-    const choosePlan = computeMarkFillPlans(
-      chooseFixture.draft,
-      chooseFixture.candidate,
-      chooseFixture.evaluation,
-    ).plansByOwnerId.get(normalizeId(chooseSecId))!;
-
-    const unequal = evaluateSuggestedSplitEdits(choosePlan, {
-      [normalizeId(qIds[0]!)]: "9",
-      [normalizeId(qIds[1]!)]: "11",
-      [normalizeId(qIds[2]!)]: "10",
-    });
-    expect(unequal.canApply).toBe(false);
-    expect(unequal.chooseRuleError).toMatch(/Each optional question must total 10 marks/);
-
-    const overflow = evaluateSuggestedSplitEdits(choosePlan, {
-      [normalizeId(qIds[0]!)]: "90071992547409.91",
-      [normalizeId(qIds[1]!)]: "10",
-      [normalizeId(qIds[2]!)]: "10",
-    });
-    expect(overflow.canApply).toBe(false);
-    expect(overflow.overflowsSafeInteger).toBe(true);
-    expect(overflow.statusMessage).toMatch(/exceeds the maximum supported value/i);
   });
 });

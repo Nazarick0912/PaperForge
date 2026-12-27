@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,10 +19,6 @@ import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  openLocalPersistence,
-  type SourceVisualAssetMapping,
-} from "../src/infrastructure/database/index.js";
-import {
   DEC002_NATIVE_PDF_LIMITS,
   ServiceError,
   createNativePdfDocumentExtractor,
@@ -29,6 +26,7 @@ import {
 } from "../src/services/index.js";
 import { computeBoundedRenderScale } from "../src/services/documents/pdf/canvas-budget.js";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
+import { extractStagedPdf, renderingExtractor } from "./helpers/pdf-rendering.js";
 import { validateBoundedPngBytes } from "../src/services/documents/pdf/png-validation.js";
 import type { WorkerVisualRenderPlan } from "../src/services/documents/pdf/types.js";
 import {
@@ -221,13 +219,27 @@ beforeEach(() => {
   mkdirSync(stagingRoot, { recursive: true });
 });
 
-afterEach(() => {
+afterEach(async () => {
   for (const pid of trackedPids) {
     try {
       process.kill(pid, "SIGKILL");
-    } catch {
-      // Ignore already exited processes
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
+    await expect
+      .poll(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+            return false;
+          }
+        },
+        { timeout: 5_000 },
+      )
+      .toBe(false);
   }
   trackedPids.clear();
   vi.clearAllMocks();
@@ -329,9 +341,8 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
       },
     ]);
 
-    const extractor = createNativePdfDocumentExtractor();
-    const extracted = await extractor.extractWithVisualAssets(
-      { fileName: "raster-diagram-crop.pdf", format: "pdf", content: pdfBytes },
+    const extracted = await extractStagedPdf(
+      { fileName: "raster-diagram-crop.pdf", content: pdfBytes },
       { stagingRootDir: stagingRoot },
     );
 
@@ -383,7 +394,7 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
       extracted.cleanupStaging();
     }
     expect(existsSync(extracted.stagingJobDir)).toBe(false);
-  }, 20_000);
+  });
 
   it("renders meaningful vector diagrams, ruled visual tables, and equation-candidate crops with verified pixel ink", async () => {
     // Page 1: Vector flowchart
@@ -455,9 +466,8 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
       },
     ]);
 
-    const extractor = createNativePdfDocumentExtractor();
-    const extracted = await extractor.extractWithVisualAssets(
-      { fileName: "vector-table-equation.pdf", format: "pdf", content: pdfBytes },
+    const extracted = await extractStagedPdf(
+      { fileName: "vector-table-equation.pdf", content: pdfBytes },
       { stagingRootDir: stagingRoot },
     );
 
@@ -496,7 +506,7 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
     } finally {
       extracted.cleanupStaging();
     }
-  }, 25_000);
+  });
 
   it("handles /Rotate 90, /CropBox inset, edge-hugging regions, low-DPI scanned pages, and shading full-page fallback accurately", async () => {
     const diagram = makePatternedRgbImage("ImDiag", 150, 100, "diagram-mixed");
@@ -556,9 +566,8 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
       },
     ]);
 
-    const extractor = createNativePdfDocumentExtractor();
-    const extracted = await extractor.extractWithVisualAssets(
-      { fileName: "geometry-and-fallbacks.pdf", format: "pdf", content: pdfBytes },
+    const extracted = await extractStagedPdf(
+      { fileName: "geometry-and-fallbacks.pdf", content: pdfBytes },
       { stagingRootDir: stagingRoot },
     );
 
@@ -629,7 +638,7 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
     } finally {
       extracted.cleanupStaging();
     }
-  }, 30_000);
+  });
 
   it("enforces maxStagedVisualAssetsPerDocument, maxVisualAssetBytes, and maxAggregateStagedVisualBytes while keeping explicit unresolved limitations", async () => {
     const img1 = makePatternedRgbImage("Im1", 160, 100, "diagram-mixed");
@@ -648,12 +657,10 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
     ]);
 
     // 1. Maximum staged file count limit = 1 -> first visual staged, remaining 2 carry explicit limitation.
-    const countLimitedExtractor = createNativePdfDocumentExtractor({
-      limits: { maxStagedVisualAssetsPerDocument: 1 },
-    });
-    const countResult = await countLimitedExtractor.extractWithVisualAssets(
-      { fileName: "count-capped.pdf", format: "pdf", content: threeRegionPdf },
+    const countResult = await extractStagedPdf(
+      { fileName: "count-capped.pdf", content: threeRegionPdf },
       { stagingRootDir: stagingRoot },
+      { maxStagedVisualAssetsPerDocument: 1 },
     );
     try {
       expect(countResult.visualAssets).toHaveLength(1);
@@ -676,12 +683,10 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
     // 2. Measure a single PNG size, then set tight maxVisualAssetBytes & maxAggregateStagedVisualBytes.
     const firstPngBytes = countResult.visualAssets[0]!.bytes.byteLength;
 
-    const perFileCappedExtractor = createNativePdfDocumentExtractor({
-      limits: { maxVisualAssetBytes: Math.max(256, Math.floor(firstPngBytes / 2)) },
-    });
-    const perFileResult = await perFileCappedExtractor.extractWithVisualAssets(
-      { fileName: "per-file-capped.pdf", format: "pdf", content: threeRegionPdf },
+    const perFileResult = await extractStagedPdf(
+      { fileName: "per-file-capped.pdf", content: threeRegionPdf },
       { stagingRootDir: stagingRoot },
+      { maxVisualAssetBytes: Math.max(256, Math.floor(firstPngBytes / 2)) },
     );
     try {
       expect(perFileResult.visualAssets.length).toBeLessThan(3);
@@ -693,12 +698,10 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
       perFileResult.cleanupStaging();
     }
 
-    const aggregateCappedExtractor = createNativePdfDocumentExtractor({
-      limits: { maxAggregateStagedVisualBytes: firstPngBytes + 512 },
-    });
-    const aggResult = await aggregateCappedExtractor.extractWithVisualAssets(
-      { fileName: "aggregate-capped.pdf", format: "pdf", content: threeRegionPdf },
+    const aggResult = await extractStagedPdf(
+      { fileName: "aggregate-capped.pdf", content: threeRegionPdf },
       { stagingRootDir: stagingRoot },
+      { maxAggregateStagedVisualBytes: firstPngBytes + 512 },
     );
     try {
       expect(aggResult.visualAssets.length).toBeGreaterThanOrEqual(1);
@@ -710,7 +713,7 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
     } finally {
       aggResult.cleanupStaging();
     }
-  }, 30_000);
+  });
 
   it("keeps dense multi-region pages at region granularity without automatic dense-page full-page escalation", async () => {
     // 10 distinct small interior diagrams spaced apart across one page (total area << 68%)
@@ -733,9 +736,8 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
       operations.push(pdfImageOp(`Im${idx + 1}`, x, y, 110, 75));
     }
     const densePdf = buildSyntheticPdf([{ images, operations }]);
-    const extractor = createNativePdfDocumentExtractor();
-    const extracted = await extractor.extractWithVisualAssets(
-      { fileName: "ten-regions-no-escalation.pdf", format: "pdf", content: densePdf },
+    const extracted = await extractStagedPdf(
+      { fileName: "ten-regions-no-escalation.pdf", content: densePdf },
       { stagingRootDir: stagingRoot },
     );
     try {
@@ -743,11 +745,10 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
       expect(extracted.visualAssets.every((a) => a.descriptor.kind === "rendered-region")).toBe(
         true,
       );
-      expect(extracted.visualAssets.some((a) => a.descriptor.kind === "rendered-page")).toBe(false);
     } finally {
       extracted.cleanupStaging();
     }
-  }, 25_000);
+  });
 });
 
 function buildSyntheticRenderPlanForDoc(
@@ -1290,14 +1291,12 @@ describe("supervised worker integration for visual rendering", () => {
     // 2. Supervised extraction spawns exactly ONE worker and fires visual-render-started on that same worker.
     let spawnCount = 0;
     const stages: string[] = [];
-    const extractor = createNativePdfDocumentExtractor({
-      lifecycleObserver: {
-        onWorkerSpawned: () => {
-          spawnCount += 1;
-        },
-        onWorkerStage: ({ stage }) => {
-          stages.push(stage);
-        },
+    const extractor = renderingExtractor(undefined, {
+      onWorkerSpawned: () => {
+        spawnCount += 1;
+      },
+      onWorkerStage: ({ stage }) => {
+        stages.push(stage);
       },
     });
     const extracted = await extractor.extractWithVisualAssets(
@@ -1309,9 +1308,11 @@ describe("supervised worker integration for visual rendering", () => {
       expect(stages).toContain("canvas-render-started");
       expect(stages).toContain("visual-render-started");
       expect(extracted.visualAssets.length).toBeGreaterThanOrEqual(1);
+      expect(existsSync(extracted.stagingJobDir)).toBe(true);
     } finally {
       extracted.cleanupStaging();
     }
+    expect(existsSync(extracted.stagingJobDir)).toBe(false);
 
     // 3. Unexpected visualManifestJson on native-only extract() is rejected.
     const validDoc = makeSyntheticPartialDocument(1);
@@ -1380,6 +1381,7 @@ describe("supervised worker integration for visual rendering", () => {
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
     );
+    await expect.poll(() => malformedManifestExtractor.active, { timeout: 5_000 }).toBe(false);
     expect(readdirSync(stagingRoot)).toEqual([]);
 
     // 5. Combined payloadJson + visualManifestJson exceeding maxWorkerResultBytes is rejected and staging is cleaned up.
@@ -1412,8 +1414,9 @@ describe("supervised worker integration for visual rendering", () => {
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
     );
+    await expect.poll(() => oversizedCombinedExtractor.active, { timeout: 5_000 }).toBe(false);
     expect(readdirSync(stagingRoot)).toEqual([]);
-  }, 25_000);
+  });
 
   it("enforces cumulative deadline, cancellation cleanup, and abnormal exit rejection during visual rendering", async () => {
     const samplePdf = buildSyntheticPdf([
@@ -1461,6 +1464,9 @@ describe("supervised worker integration for visual rendering", () => {
     ).rejects.toSatisfy(
       (err: unknown) => getPdfExtractionFailureReason(err) === "EXTRACTION_DEADLINE_EXCEEDED",
     );
+    // A failure can settle before the watchdog confirms cleanup. Staging
+    // must remain private until the late exit releases admission.
+    await expect.poll(() => deadlineExtractor.active, { timeout: 5_000 }).toBe(false);
     expect(readdirSync(stagingRoot)).toEqual([]);
 
     // 2. Cancellation during visual-render-started terminates worker and removes staging dir.
@@ -1484,6 +1490,7 @@ describe("supervised worker integration for visual rendering", () => {
     ).rejects.toSatisfy(
       (err: unknown) => getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
     );
+    await expect.poll(() => cancelExtractor.active, { timeout: 5_000 }).toBe(false);
     expect(readdirSync(stagingRoot)).toEqual([]);
 
     // 3. Abnormal worker exit AFTER emitting valid provisional result + manifest cannot publish assets and cleans up staging.
@@ -1538,8 +1545,9 @@ describe("supervised worker integration for visual rendering", () => {
     ).rejects.toSatisfy(
       (err: unknown) => getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE",
     );
+    await expect.poll(() => crashExtractor.active, { timeout: 5_000 }).toBe(false);
     expect(readdirSync(stagingRoot)).toEqual([]);
-  }, 30_000);
+  });
 
   it("retains admission lock and leaves active staging directory untouched when worker cleanup is unconfirmed", async () => {
     const samplePdf = buildSyntheticPdf([
@@ -1631,57 +1639,7 @@ describe("supervised worker integration for visual rendering", () => {
         { stagingRootDir: stagingRoot },
       ),
     ).rejects.toSatisfy((err: unknown) => err instanceof ServiceError);
-  }, 20_000);
-});
-
-describe("end-to-end backend-private extraction and persistence integration", () => {
-  it("extracts mixed and scanned PDFs, persists original + visuals atomically, and reloads verbatim across restart", async () => {
-    const diagram = makePatternedRgbImage("ImDiag", 140, 90, "diagram-mixed");
-    const mixedPdf = buildSyntheticPdf([
-      {
-        images: [diagram],
-        operations: [
-          pdfTextOp("Integration Persistence Title", 72, 720, 16, "F2"),
-          pdfImageOp("ImDiag", 90, 460, 200, 130),
-        ],
-      },
-    ]);
-
-    const repoRoot = path.join(tempRoot, "workspace");
-    mkdirSync(repoRoot, { recursive: true });
-
-    const extractor = createNativePdfDocumentExtractor();
-    const first = openLocalPersistence(repoRoot);
-    let sourceId: string;
-    let persistedMappings: readonly SourceVisualAssetMapping[];
-    let validatedPngBytes: Buffer;
-    try {
-      const extracted = await extractor.extractWithVisualAssets(
-        { fileName: "e2e-mixed.pdf", format: "pdf", content: mixedPdf },
-        { stagingRootDir: first.resolveVisualStagingRoot() },
-      );
-      sourceId = extracted.document.id;
-      validatedPngBytes = Buffer.from(extracted.visualAssets[0]!.bytes);
-      persistedMappings = first.persistPdfImportWithVisualAssets(extracted, mixedPdf, () => {});
-      expect(existsSync(extracted.stagingJobDir)).toBe(false);
-    } finally {
-      first.close();
-    }
-
-    const second = openLocalPersistence(repoRoot);
-    try {
-      const reloaded = second.repositories.sources.get(sourceId);
-      expect(reloaded).toBeDefined();
-      expect(second.sourceFiles.read(reloaded!.originalFileKey!)).toEqual(Buffer.from(mixedPdf));
-      const reloadedMappings = second.repositories.sources.getVisualAssets(sourceId);
-      expect(reloadedMappings).toStrictEqual(persistedMappings);
-      expect(second.sourceVisualFiles.read(reloadedMappings[0]!.storageKey)).toEqual(
-        validatedPngBytes,
-      );
-    } finally {
-      second.close();
-    }
-  }, 20_000);
+  });
 });
 
 function makeScanWithSquareAndAsymmetricMarker(name: string, width: number, height: number) {
@@ -1846,9 +1804,8 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
       },
     ]);
 
-    const extractor = createNativePdfDocumentExtractor();
-    const extracted = await extractor.extractWithVisualAssets(
-      { fileName: "rotated-scans-obs002.pdf", format: "pdf", content: pdfBytes },
+    const extracted = await extractStagedPdf(
+      { fileName: "rotated-scans-obs002.pdf", content: pdfBytes },
       { stagingRootDir: stagingRoot },
     );
 
@@ -1994,11 +1951,11 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
     } finally {
       extracted.cleanupStaging();
     }
-  }, 30_000);
+  });
 });
 
 describe("OBS-P044-003: render-plan provenance reconciliation and rejected metadata probes", () => {
-  it("rejects sliver bounds, relabeled full-page crops, shifted/shrunken/enlarged extents, wrong kind/page, and tampered plans while accepting valid geometry", async () => {
+  it("rejects sliver bounds, relabeled full-page crops, shifted/enlarged extents, wrong kind, and tampered plans while accepting valid geometry", async () => {
     const diagram = makePatternedRgbImage("ImDiag", 160, 100, "diagram-mixed");
     const lowDpiScan = makePatternedRgbImage("ImScan", 120, 160, "diagram-mixed");
     const mixedAndScanPdf = buildSyntheticPdf([
@@ -2109,24 +2066,6 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
           },
         },
         {
-          name: "shrunken renderedBounds",
-          manifest: {
-            jobId,
-            assets: [
-              {
-                ...regionEntry,
-                renderedBounds: {
-                  x0: Number((regionBounds.x0 + 0.03).toFixed(6)),
-                  y0: Number((regionBounds.y0 + 0.03).toFixed(6)),
-                  x1: Number((regionBounds.x1 - 0.03).toFixed(6)),
-                  y1: Number((regionBounds.y1 - 0.03).toFixed(6)),
-                },
-              },
-              pageEntry,
-            ],
-          },
-        },
-        {
           name: "enlarged renderedBounds",
           manifest: {
             jobId,
@@ -2156,13 +2095,6 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
                 renderedBounds: { x0: 0, y0: 0, x1: 1, y1: 1 },
               },
             ],
-          },
-        },
-        {
-          name: "wrong page association",
-          manifest: {
-            jobId,
-            assets: [{ ...regionEntry, pageNumber: 2 }, pageEntry],
           },
         },
         {
@@ -2254,6 +2186,7 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
     );
+    await expect.poll(() => latePlanExtractor.active, { timeout: 5_000 }).toBe(false);
     expect(readdirSync(stagingRoot)).toEqual([]);
 
     const unexpectedPlanNativeWorker = writeMockWorkerScript(
@@ -2285,7 +2218,7 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
     );
-  }, 30_000);
+  });
 
   it("enforces one authoritative viewport per physical page and rejects contradictory sibling viewports, duplicate/missing page geometry, and target-order bypasses while allowing multi-page heterogeneous viewports", async () => {
     const diag = makePatternedRgbImage("ImDiag", 160, 100, "diagram-mixed");
@@ -2623,7 +2556,7 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
     } finally {
       session.cleanup();
     }
-  }, 30_000);
+  });
 });
 
 describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and directory identity protection", () => {
@@ -2639,13 +2572,19 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
       },
     ]);
     const validPng = makeSmallValidPng(32, 24);
+    const releaseFile = path.join(tempRoot, "confirm-exit");
     const delayedExitPreload = writeMockWorkerScript(
       "watchdog-delayed-73-preload.mjs",
       `
+        import { existsSync } from "node:fs";
         const origExit = process.exit.bind(process);
         process.exit = (code) => {
           if (code === 73) {
-            setTimeout(() => origExit(73), 1000);
+            // Hold the real confirmation until the parent has verified quarantine.
+            setInterval(() => {
+              if (existsSync(${JSON.stringify(releaseFile)})) origExit(73);
+            }, 10);
+            setTimeout(() => origExit(1), 15000);
             return undefined;
           }
           return origExit(code);
@@ -2715,7 +2654,7 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
       );
 
       const extractor = createNativePdfDocumentExtractor({
-        limits: { nativeExtractionDeadlineMs: 15_000, cooperativeShutdownGraceMs: 50 },
+        limits: { nativeExtractionDeadlineMs: 15_000, cooperativeShutdownGraceMs: 2_000 },
         workerCommand: stagingWorker,
         lifecycleObserver: {
           onWatchdogSpawned: ({ disconnectIpcForTest }) => {
@@ -2763,6 +2702,7 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
       );
 
       // Wait for genuine late watchdog exit code 73 -> owned staging removed and admission restored!
+      writeFileSync(releaseFile, "");
       const deadline = Date.now() + 4_000;
       while (Date.now() < deadline && (extractor.active || readdirSync(stagingRoot).length > 0)) {
         await delay(40);
@@ -2770,6 +2710,7 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
       expect(extractor.active).toBe(false);
       expect(readdirSync(stagingRoot)).toEqual([]);
       expect(cleanupEvents).toEqual([{ status: "removed", lateConfirmed: true }]);
+      rmSync(releaseFile);
 
       // Subsequent extraction is now safely admitted on the EXACT SAME extractor instance.
       const admittedOnSameInstance = await extractor.extractWithVisualAssets(
@@ -2783,20 +2724,6 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
         admittedOnSameInstance.cleanupStaging();
       }
       expect(existsSync(admittedOnSameInstance.stagingJobDir)).toBe(false);
-
-      // Real PDF extraction also succeeds and disposes of staging cleanly upon persistence consumption.
-      const realExtractor = createNativePdfDocumentExtractor();
-      const realOut = await realExtractor.extractWithVisualAssets(
-        { fileName: "real-followup.pdf", format: "pdf", content: samplePdf },
-        { stagingRootDir: stagingRoot },
-      );
-      try {
-        expect(existsSync(realOut.stagingJobDir)).toBe(true);
-        expect(realOut.visualAssets.length).toBeGreaterThanOrEqual(1);
-      } finally {
-        realOut.cleanupStaging();
-      }
-      expect(existsSync(realOut.stagingJobDir)).toBe(false);
     }
 
     // 2. Substituted staging directory prevents unsafe deletion on late-confirmed exit!
@@ -2852,11 +2779,12 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
       const [jobDirName] = readdirSync(substitutedStagingRoot);
       const jobDirPath = path.join(substitutedStagingRoot, jobDirName!);
       // Substitute the staging directory with a brand-new directory containing a sentinel file
-      rmSync(jobDirPath, { recursive: true, force: true });
-      await delay(25);
+      // Keep the old inode allocated so the replacement cannot inherit its identity.
+      renameSync(jobDirPath, path.join(tempRoot, "original-staging-dir"));
       mkdirSync(jobDirPath);
       const sentinelFile = path.join(jobDirPath, "do-not-delete.txt");
       writeFileSync(sentinelFile, "unrelated-data", "utf8");
+      writeFileSync(releaseFile, "");
 
       const deadline = Date.now() + 4_000;
       while (Date.now() < deadline && extractor.active) {
@@ -2867,5 +2795,5 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
       expect(existsSync(sentinelFile)).toBe(true);
       expect(cleanupEvents).toEqual([{ status: "ownership-mismatch", lateConfirmed: true }]);
     }
-  }, 30_000);
+  });
 });

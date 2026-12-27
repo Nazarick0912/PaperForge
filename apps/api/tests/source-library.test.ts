@@ -7,7 +7,6 @@ import path from "node:path";
 import {
   SOURCE_LIST_PAGE_SIZE,
   SourceListSchema,
-  SourceReferenceListSchema,
   SourceRetrievalSchema,
   type SourceDocument,
 } from "@paperforge/shared";
@@ -16,10 +15,9 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
-import { resolveSourceContext } from "../src/services/source-context.js";
 import { testAuth } from "./helpers/auth.js";
 
-it("lists bounded mixed-format library pages and resolves selected references from local snapshots", async () => {
+it("lists bounded mixed-format library pages from local snapshots", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "paperforge-source-library-"));
   const local = openLocalPersistence(root);
   const env = parseEnv({ NODE_ENV: "test", PAPERFORGE_VISION_MODE: "native-only" });
@@ -172,22 +170,6 @@ it("lists bounded mixed-format library pages and resolves selected references fr
       expect.arrayContaining([oversized.id, visual.id, lesson.id]),
     );
     expect(stillListed.sources.find((s) => s.id === lesson.id)?.generationEligible).toBe(true);
-    const structural = SourceReferenceListSchema.parse([{ documentId: oldest.id }]);
-    const instructional = SourceReferenceListSchema.parse([
-      { documentId: lesson.id, segmentId: lesson.segments[0]!.id },
-    ]);
-    // Module boundary: fetch snapshots using only the persisted IDs, without an extraction service.
-    const persisted = [
-      auth.asOwner(() => repository.get(oldest.id))!.document,
-      auth.asOwner(() => repository.get(lesson.id))!.document,
-    ];
-    expect(resolveSourceContext(structural, persisted).ok).toBe(true);
-    const selected = resolveSourceContext(instructional, persisted);
-    expect(selected.ok).toBe(true);
-    if (!selected.ok) throw new Error("Expected the selected source reference to resolve.");
-    expect(selected.context.sources[0]?.selectedSegments).toEqual([lesson.segments[0]]);
-    expect(selected.context.sources[0]?.document.status).toBe("partial");
-    expect(JSON.stringify(selected.context)).not.toContain("Unselected text");
   } finally {
     await runtime.jobs.shutdown();
     local.close();

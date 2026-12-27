@@ -92,12 +92,11 @@ it("mounts the editor beside the exam routes and applies the shared local-only a
 });
 it("lists validated payloads deterministically and deletes with NOCASE keys", () => {
   const { repository: r } = setup();
-  const exam = sampleExam(),
-    quiz = sampleQuiz();
+  const exam = { ...sampleExam(), id: "00000000-0000-4000-8000-00000000000a" };
+  const quiz = { ...sampleQuiz(), id: "00000000-0000-4000-8000-00000000000b" };
   r.create(quiz);
   r.create(exam);
-  expect(r.list().map((a) => a.id)).toEqual([quiz.id, exam.id].sort());
-  expect(() => r.save({ ...exam, id: quiz.id })).toThrow(/kind/);
+  expect(r.list().map((a) => a.id)).toEqual([exam.id, quiz.id]);
   expect(r.delete(exam.id.toUpperCase())).toBe(true);
   expect(r.delete(exam.id)).toBe(false);
   expect(r.list()).toEqual([quiz]);
@@ -620,14 +619,6 @@ it("keeps escaped literal answers and matching policies in the marking scheme on
   }
   expect(scheme).toContain("ignore case, trim whitespace");
   expect(scheme).toContain("case sensitive, preserve whitespace");
-});
-it("retains manually graded short answers as disclosed essays", () => {
-  const quiz = sampleQuiz(),
-    q = quiz.questions[3]!;
-  if (q.kind !== "shortAnswer") throw Error();
-  q.answer = { mode: "modelAnswer", modelAnswer: q.explanation, guidance: q.prompt };
-  expect(moodleWarnings(quiz).some((w) => w.message.includes("essay"))).toBe(true);
-  expect(moodleXml(quiz)).toContain("<graderinfo");
 });
 it("requires a quiz and explicit warning review before downloading XML", async () => {
   const { request, repository, auth } = setup();

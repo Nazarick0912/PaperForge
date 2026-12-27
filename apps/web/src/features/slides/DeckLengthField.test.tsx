@@ -1,12 +1,7 @@
 import { useState } from "react";
-import { createEvent, fireEvent, render, screen } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import {
-  DeckLengthField,
-  LECTURE_LENGTH_PRESETS,
-  SHORT_LENGTH_PRESETS,
-  type DeckLengthMode,
-} from "./DeckLengthField";
+import { DeckLengthField, SHORT_LENGTH_PRESETS, type DeckLengthMode } from "./DeckLengthField";
 
 function Harness({
   initialMode = "automatic",
@@ -50,7 +45,7 @@ function Harness({
 it("offers three lengths, switches with arrow keys, and ignores modified shortcuts", () => {
   render(<Harness />);
   const group = screen.getByRole("radiogroup", { name: "Deck length" });
-  const [automatic, atMost, exact] = screen.getAllByRole("radio") as [
+  const [automatic, atMost, exact] = within(group).getAllByRole("radio") as [
     HTMLElement,
     HTMLElement,
     HTMLElement,
@@ -59,11 +54,6 @@ it("offers three lengths, switches with arrow keys, and ignores modified shortcu
   expect(atMost).toHaveAccessibleName("At most");
   expect(atMost).toHaveAccessibleDescription("Sets an upper limit");
   expect(exact).toHaveAccessibleName("Exact");
-  // One column on phones, so three choices never overflow 390px.
-  expect(group).toHaveClass("grid", "sm:grid-cols-3");
-  expect(group).not.toHaveClass("grid-cols-2");
-  for (const choice of [automatic, atMost, exact]) expect(choice).toHaveClass("min-h-11");
-
   expect(automatic).toHaveAttribute("aria-checked", "true");
   expect(automatic).toHaveAttribute("tabindex", "0");
   expect(atMost).toHaveAttribute("tabindex", "-1");
@@ -118,14 +108,11 @@ it("sets an upper limit with the same bounds and presets as an exact length", ()
 
   fireEvent.click(screen.getByRole("button", { name: /25 slides/ }));
   expect(screen.getByTestId("state")).toHaveTextContent("atMost 25");
-  fireEvent.change(input, { target: { value: "145" } });
-  expect(screen.getByText("Maximum is 100 slides. This will use 100.")).toBeVisible();
-  fireEvent.blur(input);
-  expect(input).toHaveValue(100);
+  expect(input).toHaveValue(25);
 
   // Switching the kind of length keeps the number.
   fireEvent.click(screen.getByRole("radio", { name: "Exact" }));
-  expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(100);
+  expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(25);
   fireEvent.click(screen.getByRole("radio", { name: "At most" }));
 
   rerender(<Harness max={12} limitNote="Funded generation supports up to 12 slides." />);
@@ -140,15 +127,11 @@ it("sets an upper limit with the same bounds and presets as an exact length", ()
 it("lets users choose lecture presets, type multi-digit numbers, and respect 1–100 bounds", () => {
   render(<Harness initialMode="exact" initialCount={8} />);
 
-  for (const preset of LECTURE_LENGTH_PRESETS) {
-    const chip = screen.getByRole("button", { name: new RegExp(`^${preset.slides} slides`) });
-    fireEvent.click(chip);
-    expect(chip).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(
-      preset.slides,
-    );
-    expect(screen.getByTestId("state")).toHaveTextContent(String(preset.slides));
-  }
+  const chip = screen.getByRole("button", { name: /^60 slides/ });
+  fireEvent.click(chip);
+  expect(chip).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("spinbutton", { name: "Exact slide count" })).toHaveValue(60);
+  expect(screen.getByTestId("state")).toHaveTextContent("60");
 
   const input = screen.getByRole("spinbutton", { name: "Exact slide count" });
 

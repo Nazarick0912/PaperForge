@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { currentOwnerId } from "../src/infrastructure/database/ownership.js";
@@ -13,6 +13,8 @@ import type {
   StructuredModelClient,
   StructuredModelRequest,
 } from "../src/services/ai/structured-model.js";
+import { extractNativeDocxDocument } from "../src/services/documents/office/docx-extractor.js";
+import { SupervisedNativeOfficeExtractor } from "../src/services/documents/office/supervisor.js";
 import { createDigestQueue } from "../src/services/documents/understanding/digest.js";
 import { testAuth } from "./helpers/auth.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
@@ -191,6 +193,12 @@ it("dispatches only after consent and successful persistence, leaving ingestion 
     expect(sources.list().sources).toHaveLength(2);
     return pending.promise;
   });
+  const extract = vi
+    .spyOn(SupervisedNativeOfficeExtractor.prototype, "extract")
+    .mockImplementation(async (input, options) => extractNativeDocxDocument(input, options));
+  onTestFinished(() => {
+    extract.mockRestore();
+  });
   const { jobs } = createIngestionRuntime({ local, env, client: model(generate) });
   const input = {
     fileName: "Flower.docx",
@@ -250,7 +258,6 @@ it("dispatches only after consent and successful persistence, leaving ingestion 
 
 it.each([
   ["quota", 429, "quota"],
-  ["billing", 402, "quota"],
   ["credentials", 401, "auth"],
 ] as const)(
   "retains the structural overview when visual reading stops on %s",

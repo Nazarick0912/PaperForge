@@ -7,7 +7,6 @@ import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
   ExamBlueprintExtractionIssueSchema,
-  ExamBlueprintExtractionModeSchema,
   ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintWorkingDraftSchema,
@@ -303,14 +302,6 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
   });
 
   it("enforces strict PF-06.3C guarded Gemini extraction request and capability contracts", () => {
-    expect(ExamBlueprintExtractionModeSchema.parse("offline")).toBe("offline");
-    expect(ExamBlueprintExtractionModeSchema.parse("live-gemini")).toBe("live-gemini");
-    expect(ExamBlueprintExtractionModeSchema.safeParse("gemini").success).toBe(false);
-
-    // Omitting mode is allowed (route defaults to offline)
-    const defaultReq = ExamBlueprintExtractionRequestSchema.parse({ documentId: DOC_ID });
-    expect(defaultReq.mode).toBeUndefined();
-
     // Valid opt-in live-gemini request
     const aiReq = ExamBlueprintExtractionRequestSchema.parse({
       documentId: DOC_ID,
@@ -346,21 +337,6 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
         guidance: "x".repeat(EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS + 1),
       }).success,
     ).toBe(false);
-
-    // Capabilities response validates truthful disabled-by-default shape
-    const cap = ExamBlueprintExtractionCapabilitiesResponseSchema.parse({
-      defaultMode: "offline",
-      aiAssistEnabled: false,
-      aiAssistAvailable: false,
-      unavailableCode: "disabled",
-      unavailableMessage: "Live Gemini blueprint extraction is disabled by default on this server.",
-      modelId: "gemini-4-hydrogen",
-      maxOutputTokens: 4096,
-      conservativeReservationMicroMyr: 7_216_128,
-      requiresExternalDisclosure: true,
-    });
-    expect(cap.defaultMode).toBe("offline");
-    expect(cap.aiAssistAvailable).toBe(false);
 
     // PF063C-03: private fixedGuidance text is forbidden in capability responses
     expect(

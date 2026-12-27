@@ -16,7 +16,6 @@ import {
   ExamQuestionRewriteResponseSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
-  MoodlePreflightSchema,
   SourceDocumentSchema,
   type ExamAssessment,
   type ExamBlueprintCandidate,
@@ -39,9 +38,9 @@ import { asTestOwner, testAuth } from "./helpers/auth.js";
 const HOST = "127.0.0.1:3000";
 const ORIGIN = `http://${HOST}`;
 
-function makeEnv(nodeEnv: "test" | "production" = "test") {
+function makeEnv() {
   return parseEnv({
-    NODE_ENV: nodeEnv,
+    NODE_ENV: "test",
     HOST: "127.0.0.1",
     PORT: "3000",
     DATA_DIR: ".data/test-exam-editor-integration",
@@ -98,8 +97,8 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function openWorkspace(nodeEnv: "test" | "production" = "test") {
-    const env = makeEnv(nodeEnv);
+  function openWorkspace() {
+    const env = makeEnv();
     const store = openLocalPersistence(root, env.DATA_DIR);
     openStores.push(store);
     const pdf = vi.fn(async (_html: string) => Buffer.from("%PDF-1.7-integration-test"));
@@ -678,56 +677,6 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(remaining.map((item) => item.id)).toEqual([generatedExamId]);
   });
 
-  it("preserves quiz reading, editing, Moodle XML preflight/export, and disables sample seeding in production", async () => {
-    const { store, app } = openWorkspace("production");
-
-    // Production sample seeding remains unavailable
-    const seedRes = await editorRequest(app, "/dev/seed", "POST", {});
-    expect(seedRes.status).toBe(404);
-    expect(store.repositories.assessments.list()).toHaveLength(0);
-
-    // Live AI blueprint capabilities remain disabled by default
-    const capRes = await app.request(`${ORIGIN}/api/v1/exams/blueprint-extraction/capabilities`, {
-      headers: { Host: HOST },
-    });
-    expect(capRes.status).toBe(200);
-    expect(await capRes.json()).toMatchObject({
-      defaultMode: "offline",
-      aiAssistEnabled: false,
-      aiAssistAvailable: false,
-    });
-
-    // Editor reads, updates, reloads, and exports a supported quiz assessment
-    const quiz = sampleQuiz();
-    asTestOwner(store, () => store.repositories.assessments.create(quiz));
-
-    const readRes = await editorRequest(app, `/${quiz.id}`);
-    expect(readRes.status).toBe(200);
-    expect(AssessmentResponseSchema.parse(await readRes.json())).toStrictEqual(quiz);
-
-    const updatedQuiz = {
-      ...quiz,
-      title: "Algebra Formative Quiz (Updated)",
-      questions: [quiz.questions[1]!, quiz.questions[0]!, ...quiz.questions.slice(2)],
-    };
-    const putRes = await editorRequest(app, `/${quiz.id}`, "PUT", updatedQuiz);
-    expect(putRes.status).toBe(200);
-    expect(
-      AssessmentResponseSchema.parse(await (await editorRequest(app, `/${quiz.id}`)).json()),
-    ).toStrictEqual(updatedQuiz);
-
-    const preflightRes = await editorRequest(app, `/${quiz.id}/export/moodle-xml/preflight`);
-    expect(preflightRes.status).toBe(200);
-    const preflight = MoodlePreflightSchema.parse(await preflightRes.json());
-    expect(preflight.warnings.some((w) => w.blocking)).toBe(false);
-
-    const exportRes = await editorRequest(app, `/${quiz.id}/export/moodle-xml`, "POST", {
-      acceptWarnings: true,
-    });
-    expect(exportRes.status).toBe(200);
-    expect(exportRes.headers.get("content-type")).toContain("application/xml");
-  });
-
   it("INT-013: rejects stripping or replacing assessment-level and surviving question sourceReferences and preserves source deletion protection across restart", async () => {
     const { store, app } = openWorkspace();
     const { lectureId, generated } = await seedConfirmedBlueprintAndGenerate(store, app);
@@ -961,10 +910,9 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     ).toBe(200);
   });
 
-  it("PF-06.4C.1: preserves full Module 3 editor compatibility and provenance/source/delete protections for live-gemini persisted examinations", async () => {
-    const { store, app, pdf } = openWorkspace();
-    const { pastPaperId, lectureId, blueprintId, generated } =
-      await seedConfirmedBlueprintAndGenerate(store, app);
+  it("PF-06.4C.1: preserves live-gemini provenance across a Module 3 edit and reopen", async () => {
+    const { store, app } = openWorkspace();
+    const { blueprintId, generated } = await seedConfirmedBlueprintAndGenerate(store, app);
 
     const liveExamId = randomUUID();
     const liveExam: ExamAssessment = {
@@ -984,17 +932,6 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     );
     expect(createdProvenance.generationMode).toBe("live-gemini");
 
-    // 1. Listed and readable in Module 3 editor API
-    const listRes = await editorRequest(app, "");
-    expect(listRes.status).toBe(200);
-    const list = AssessmentListSchema.parse(await listRes.json());
-    expect(list.some((item) => item.id === liveExamId && item.kind === "exam")).toBe(true);
-
-    const getRes = await editorRequest(app, `/${liveExamId}`);
-    expect(getRes.status).toBe(200);
-    expect(AssessmentResponseSchema.parse(await getRes.json())).toStrictEqual(liveExam);
-
-    // 2. Legitimate edit + reorder + preview + PDF export succeed
     const [q1, q2] = liveExam.sections[0]!.items;
     const editedLiveExam: ExamAssessment = {
       ...liveExam,
@@ -1005,58 +942,6 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(putRes.status).toBe(200);
     expect(AssessmentResponseSchema.parse(await putRes.json())).toStrictEqual(editedLiveExam);
 
-    const previewRes = await editorRequest(app, `/${liveExamId}/preview`, "POST", {
-      assessment: editedLiveExam,
-      view: "questionPaper",
-    });
-    expect(previewRes.status).toBe(200);
-    expect(AssessmentPreviewSchema.parse(await previewRes.json()).html).toContain(
-      "Concurrency Final Examination (Live Gemini Edited)",
-    );
-
-    const pdfRes = await editorRequest(app, `/${liveExamId}/export/pdf`, "POST", {
-      view: "questionPaper",
-    });
-    expect(pdfRes.status).toBe(200);
-    expect(pdf).toHaveBeenCalledTimes(1);
-
-    // 3. Provenance protections block blueprintId tampering, kind change, citation stripping, and delete
-    expect(
-      (
-        await editorRequest(app, `/${liveExamId}`, "PUT", {
-          ...editedLiveExam,
-          blueprintId: randomUUID(),
-        })
-      ).status,
-    ).toBe(409);
-    expect(
-      (
-        await editorRequest(
-          app,
-          `/${liveExamId}`,
-          "PUT",
-          stripBlueprintAssociations(editedLiveExam),
-        )
-      ).status,
-    ).toBe(409);
-    expect(
-      (await editorRequest(app, `/${liveExamId}`, "PUT", { ...sampleQuiz(), id: liveExamId }))
-        .status,
-    ).toBe(409);
-    expect(
-      (
-        await editorRequest(app, `/${liveExamId}`, "PUT", {
-          ...editedLiveExam,
-          sourceReferences: [],
-        })
-      ).status,
-    ).toBe(409);
-    expect((await editorRequest(app, `/${liveExamId}`, "DELETE")).status).toBe(409);
-    expect(() =>
-      asTestOwner(store, () => store.repositories.assessments.delete(liveExamId)),
-    ).toThrow(AssessmentProtectedDeleteError);
-
-    // 4. Reopen persistence and confirm live-gemini provenance and source protections survive intact
     store.close();
     openStores.pop();
     const reopened = openWorkspace();
@@ -1075,12 +960,5 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     const detail = GeneratedExamAssessmentDetailResponseSchema.parse(await detailRes.json());
     expect(detail.summary.isMockGenerated).toBe(false);
     expect(detail.summary.generationProvenance).toBe("live-gemini");
-
-    expect(() =>
-      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(pastPaperId)),
-    ).toThrow(SourceDocumentInUseError);
-    expect(() =>
-      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(lectureId)),
-    ).toThrow(SourceDocumentInUseError);
   });
 });

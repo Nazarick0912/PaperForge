@@ -7,7 +7,7 @@ import {
   type SourceDocument,
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { runAsOwner } from "../src/infrastructure/database/ownership.js";
@@ -30,15 +30,19 @@ import { persistEnrichedSource } from "./helpers/enriched-instructional-source.j
 import { testAuth } from "./helpers/auth.js";
 import { withTable } from "./helpers/exam-structural-sources.js";
 
-let root: string;
-let db: ReturnType<typeof openLocalPersistence>;
-beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "paperforge-packing-"));
-  db = openLocalPersistence(root);
-});
+let fixture: { root: string; db: ReturnType<typeof openLocalPersistence> } | undefined;
+function persistence() {
+  if (!fixture) {
+    const root = mkdtempSync(join(tmpdir(), "paperforge-packing-"));
+    fixture = { root, db: openLocalPersistence(root) };
+  }
+  return fixture.db;
+}
 afterEach(() => {
-  db.close();
-  rmSync(root, { recursive: true, force: true });
+  if (!fixture) return;
+  fixture.db.close();
+  rmSync(fixture.root, { recursive: true, force: true });
+  fixture = undefined;
 });
 
 function save(pages: string[][]) {
@@ -56,7 +60,7 @@ function save(pages: string[][]) {
       })),
     ),
   };
-  db.repositories.sources.save(document);
+  persistence().repositories.sources.save(document);
   return document;
 }
 const whole = (...docs: SourceDocument[]) => docs.map((d) => ({ documentId: d.id }));
@@ -69,7 +73,10 @@ const pages = Array.from({ length: 9 }, (_, i) => [
 it("releases the small source's unused share, spreads sections and repacks without widening", () => {
   const large = save(pages),
     small = save([["Brief detail."]]);
-  const scope = resolveInstructionalContext(whole(large, small), db.repositories.sources);
+  const scope = resolveInstructionalContext(
+    whole(large, small),
+    persistence().repositories.sources,
+  );
   const onCoverage = vi.fn();
   const packed = prepareEvidence(scope, { budget: 1600, onCoverage });
   const selected = evidencePassages(packed);
@@ -92,7 +99,7 @@ it("releases the small source's unused share, spreads sections and repacks witho
 it("shares even a window smaller than two full passages", () => {
   const docs = [save([["Water ".repeat(245)]]), save([["Earth ".repeat(245)]])];
   const packed = prepareEvidence(
-    resolveInstructionalContext(whole(...docs), db.repositories.sources),
+    resolveInstructionalContext(whole(...docs), persistence().repositories.sources),
     { budget: 1500 },
   );
   expect(evidencePassages(packed).map((p) => p.text.length)).toEqual([750, 750]);
@@ -101,7 +108,7 @@ it("shares even a window smaller than two full passages", () => {
 it("shares the pilot wire budget across multilingual sources and preserves reauthorization", () => {
   const docs = Array.from({ length: 8 }, () => save([["植物".repeat(735)]]));
   const packed = preparePilotEvidence(
-    resolveInstructionalContext(whole(...docs), db.repositories.sources),
+    resolveInstructionalContext(whole(...docs), persistence().repositories.sources),
   );
   const passages = evidencePassages(packed);
   expect(passages.map((p) => p.source)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
@@ -109,16 +116,18 @@ it("shares the pilot wire budget across multilingual sources and preserves reaut
   expect(evidencePassages(preparePilotEvidence(packed))).toEqual(passages);
 });
 it("uses owner-scoped BM25 hits without discarding all unmatched sections", () => {
-  const owner = testAuth(db.repositories).user.id;
+  const owner = testAuth(persistence().repositories).user.id;
   const doc = runAsOwner(owner, () =>
     save(pages.map((p, i) => (i === 2 ? [...p, "calibration"] : p))),
   );
   const refs = whole(doc);
   expect(() =>
-    runAsOwner(randomUUID(), () => resolveInstructionalContext(refs, db.repositories.sources)),
+    runAsOwner(randomUUID(), () =>
+      resolveInstructionalContext(refs, persistence().repositories.sources),
+    ),
   ).toThrow(/resolved/);
   runAsOwner(owner, () => {
-    const context = resolveInstructionalContext(refs, db.repositories.sources);
+    const context = resolveInstructionalContext(refs, persistence().repositories.sources);
     expect(
       evidencePassages(prepareEvidence(context, { query: "calibration", budget: 1100 })).map(
         (p) => p.location?.from,
@@ -134,7 +143,7 @@ it("uses owner-scoped BM25 hits without discarding all unmatched sections", () =
 it("clips evidence to exact selected lines including split chunks", () => {
   const doc = save([["Hidden title", "selected ".repeat(240), "secret neighbour"]]);
   const refs = [{ documentId: doc.id, segmentId: doc.segments[1]!.id }];
-  const sources = resolveInstructionalContext(refs, db.repositories.sources);
+  const sources = resolveInstructionalContext(refs, persistence().repositories.sources);
   const plan = buildQuizAiPrompt(
     {
       config: { title: "Quiz", sourceReferences: refs, questionCounts: { mcq: 1 } },
@@ -206,12 +215,12 @@ it("includes compact observations and equations but no interpretation in the pro
 });
 it("asks only for gaps on selected pages", () => {
   const doc = save([["Clear page"], ["Lost ".repeat(20) + "\uFFFD\uE000\uE000"]]);
-  const all = resolveInstructionalContext(whole(doc), db.repositories.sources);
+  const all = resolveInstructionalContext(whole(doc), persistence().repositories.sources);
   expect(all.hasPartialSources).toBe(true);
   expect(() => requireGapConfirmation(all, false)).toThrow(/needs checking.*page 2/);
   const clear = resolveInstructionalContext(
     [{ documentId: doc.id, segmentId: doc.segments[0]!.id }],
-    db.repositories.sources,
+    persistence().repositories.sources,
   );
   expect(clear.hasPartialSources).toBe(false);
   expect(() => requireGapConfirmation(clear, false)).not.toThrow();
@@ -236,7 +245,7 @@ it.each([true, false])(
     else provider.mockRejectedValueOnce(Error("offline"));
     const quiz = await createQuizAiGeneration({ provider, limits }).generateQuiz({
       config: { title: "Test", sourceReferences: refs, questionCounts: { trueFalse: 2 } },
-      instructionalSources: resolveInstructionalContext(refs, db.repositories.sources),
+      instructionalSources: resolveInstructionalContext(refs, persistence().repositories.sources),
     });
     expect(provider).toHaveBeenCalledTimes(2);
     expect(quiz.sourceReferences.length).toBe(success ? 2 : 1);
@@ -250,7 +259,7 @@ it("validates the configurable evidence window", () => {
 
 it("builds a reordered deck from surviving slides alone despite stale aggregates", async () => {
   const doc = save([["First lesson"], ["Removed lesson"], ["Third lesson"]]);
-  const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
+  const scope = resolveInstructionalContext(whole(doc), persistence().repositories.sources);
   const service = createSlideGeneration();
   const outline = await service.generateSlideOutline({
     config: { title: "Lesson", sourceReferences: whole(doc), targetSlideCount: 3 },
@@ -282,7 +291,7 @@ it("searches the approved selection for each added slide beside a cited one", as
     ]),
   );
   const refs = doc.segments.slice(0, 14).map((s) => ({ documentId: doc.id, segmentId: s.id }));
-  const scope = resolveInstructionalContext(refs, db.repositories.sources);
+  const scope = resolveInstructionalContext(refs, persistence().repositories.sources);
   const cited = refs.slice(0, 1);
   const slides = [
     { id: randomUUID(), title: "Basics", sourceReferences: cited },
@@ -313,7 +322,7 @@ it("shares a small window across cited lines even when one passage has 24", () =
     Array.from({ length: 24 }, (_, i) => "Line " + i + " detail"),
     ...Array.from({ length: 35 }, (_, i) => ["Topic " + i + " information ".repeat(8)]),
   ]);
-  const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
+  const scope = resolveInstructionalContext(whole(doc), persistence().repositories.sources);
   const all = evidencePassages(prepareEvidence(scope));
   expect(all).toHaveLength(36);
   const packed = evidencePassages(
@@ -334,7 +343,7 @@ it.each([true, false])(
         Array.from({ length: 24 }, (_, j) => "Lesson " + i + " detail " + j),
       ),
     );
-    const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
+    const scope = resolveInstructionalContext(whole(doc), persistence().repositories.sources);
     const all = evidencePassages(prepareEvidence(scope));
     const slides = Array.from({ length: 12 }, (_, i) => {
       const cited = all.slice(i * 4, i * 4 + 4);
@@ -373,7 +382,7 @@ it("ranks partial passages only on selected text, including real selected hits",
   const other = save([["Entropy and probability"]]);
   const scope = resolveInstructionalContext(
     [{ documentId: partial.id, segmentId: partial.segments[1]!.id }, ...whole(other)],
-    db.repositories.sources,
+    persistence().repositories.sources,
   );
   const targets = (query: string) =>
     evidencePassages(prepareEvidence(scope, { query })).map((p) => p.source);
@@ -385,7 +394,7 @@ it.each(["and the of in with", "dan yang di dengan untuk"])(
   "ignores function words in topic focus (%s)",
   (words) => {
     const docs = [save([[words]]), save([["Huffman"]])];
-    const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+    const scope = resolveInstructionalContext(whole(...docs), persistence().repositories.sources);
     const targets = (query: string) =>
       evidencePassages(prepareEvidence(scope, { query })).map((p) => p.source);
     expect(targets(words + " entropy")).toEqual([1, 2]);
@@ -395,7 +404,7 @@ it.each(["and the of in with", "dan yang di dengan untuk"])(
 
 it("reuses just the clipped outline passage with the same text and citations", () => {
   const docs = ["a", "b"].map((c) => save([[c.repeat(600), "next ".repeat(100), "omitted"]]));
-  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+  const scope = resolveInstructionalContext(whole(...docs), persistence().repositories.sources);
   const [first] = evidencePassages(prepareEvidence(scope, { budget: 1500 }));
   expect(first!.references).toHaveLength(2);
   const deck = evidencePassages(
@@ -405,7 +414,7 @@ it("reuses just the clipped outline passage with the same text and citations", (
 });
 it("pins one chunk per long citation and shares a smaller budget", () => {
   const docs = ["a", "b"].map((c) => save([[c.repeat(95936)]]));
-  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+  const scope = resolveInstructionalContext(whole(...docs), persistence().repositories.sources);
   const required = docs.map((d) => ({ documentId: d.id, segmentId: d.segments[0]!.id }));
   const deck = evidencePassages(
     prepareEvidence(scope, { budget: 1500, plans: [{ sourceReferences: required }] }),
@@ -413,11 +422,11 @@ it("pins one chunk per long citation and shares a smaller budget", () => {
   expect(deck.map((p) => p.text.length)).toEqual([750, 750]);
 });
 it("targets strong BM25 matches and shares equally for ties and misses", () => {
-  const docs = ["entropy coding", "unrelated", "entropy coding"].map((t) =>
-    save(Array.from({ length: 6 }, (_, i) => [t + " " + i + " other ".repeat(90)])),
+  const docs = ["entropy coding", "unrelated subject", "entropy coding"].map((t) =>
+    save(Array.from({ length: 6 }, (_, i) => [t + " " + i + " diffusion ".repeat(90)])),
   );
-  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
-  for (const topicFocus of ["entropy", "other", "absent", undefined]) {
+  const scope = resolveInstructionalContext(whole(...docs), persistence().repositories.sources);
+  for (const topicFocus of ["entropy", "diffusion", "absent", undefined]) {
     const plan = buildQuizAiPrompt(
       {
         config: {
@@ -451,7 +460,7 @@ it("combines sources in about one quiz question in five, hardest first", () => {
     const plan = buildQuizAiPrompt(
       {
         config: { title: "Revision", sourceReferences: refs, questionCounts },
-        instructionalSources: resolveInstructionalContext(refs, db.repositories.sources),
+        instructionalSources: resolveInstructionalContext(refs, persistence().repositories.sources),
       },
       limits,
     );
@@ -471,7 +480,7 @@ it("combines sources in about one quiz question in five, hardest first", () => {
 
 it("keeps each cited line represented if a restored deck has a smaller budget", () => {
   const docs = ["a", "b"].map((c) => save([[c.repeat(800), "last line " + c]]));
-  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+  const scope = resolveInstructionalContext(whole(...docs), persistence().repositories.sources);
   const outline = evidencePassages(prepareEvidence(scope, { budget: 2000 }));
   const deck = evidencePassages(
     prepareEvidence(scope, {

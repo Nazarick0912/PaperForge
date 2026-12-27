@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SourceDocument } from "@paperforge/shared";
 import { runAsOwner } from "../src/infrastructure/database/index.js";
 import type { DocumentExtractionInput } from "../src/services/documents/index.js";
@@ -64,6 +64,15 @@ beforeEach(() => {
   extract.mockReset().mockImplementation(async () => document());
   runHybrid.mockReset();
 });
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** Lets the last job begin, then runs every timer of the next second. A late start shows too. */
+async function settle() {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await vi.advanceTimersByTimeAsync(1_000);
+}
 
 function createJobs(deadlineMs?: number) {
   const extractor = {
@@ -142,6 +151,7 @@ it("refuses a second job of the same mode as busy and admits it once the first e
 });
 
 it("never runs two native workers at once, whichever job arrives first", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const jobs = createJobs();
   const first = visualJob();
   const visual = start(jobs, alice, "hybrid");
@@ -149,7 +159,7 @@ it("never runs two native workers at once, whichever job arrives first", async (
   const pending = deferred<SourceDocument>();
   extract.mockImplementationOnce(() => pending.promise);
   const text = start(jobs, bob, "native-only");
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
   expect(text.status()).toBe("queued");
   expect(extract).not.toHaveBeenCalled();
 
@@ -159,7 +169,7 @@ it("never runs two native workers at once, whichever job arrives first", async (
   await vi.waitFor(() => expect(visual.status()).toBe("completed"));
   visualJob();
   const waiting = start(jobs, alice, "hybrid");
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
   expect(waiting.status()).toBe("queued");
   expect(runHybrid).toHaveBeenCalledTimes(1);
 
@@ -170,6 +180,7 @@ it("never runs two native workers at once, whichever job arrives first", async (
 });
 
 it("cancels only the owner's job while it waits for the worker", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const jobs = createJobs();
   const { rendered, read } = visualJob();
   const visual = start(jobs, alice, "hybrid");
@@ -189,7 +200,7 @@ it("cancels only the owner's job while it waits for the worker", async () => {
 
   // The cancelled job must not have taken or released the other job's turn.
   const next = start(jobs, bob, "native-only");
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
   expect(next.status()).toBe("queued");
   rendered.resolve();
   await vi.waitFor(() => expect(next.status()).toBe("completed"));

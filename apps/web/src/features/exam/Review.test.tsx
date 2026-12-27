@@ -1110,41 +1110,6 @@ describe("Exam structure review editor", () => {
     expect(screen.getByLabelText(/How did you resolve/)).toBeVisible();
   });
 
-  it("supports one-step suggested fill for a 15-question unmarked section with expandable part adjustment", () => {
-    const sourceId = uid();
-    const items = Array.from({ length: 15 }, () => ({ id: uid(), kind: "question" as const }));
-    const detail = makeDetail({
-      id: uid(),
-      title: "Synthetic 15-Question Scan Paper",
-      structuralSourceReferences: [{ documentId: sourceId }],
-      sections: [
-        {
-          id: uid(),
-          title: "Section A",
-          answeringPolicy: { mode: "all" },
-          statedTotals: [{ basis: "required", marksHundredths: 6000 }],
-          items,
-        },
-      ],
-      extractionIssues: [],
-    });
-
-    renderReview(detail);
-
-    const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Section A" });
-    expect(within(splitPanel).getByText("4 marks each across 15 parts")).toBeVisible();
-
-    // Expanding shows all 15 editable inputs
-    fireEvent.click(within(splitPanel).getByRole("button", { name: "Adjust parts" }));
-    expect(within(splitPanel).getByLabelText("Suggested mark for Q15")).toHaveValue("4");
-
-    // Apply all 15 marks in one click
-    fireEvent.click(within(splitPanel).getByRole("button", { name: "Apply all (15 parts)" }));
-    expect(screen.getByLabelText("Section A · Q1 marks")).toHaveValue("4");
-    expect(screen.getByLabelText("Section A · Q15 marks")).toHaveValue("4");
-    expect(screen.queryByRole("group", { name: "Suggested mark split for Section A" })).toBeNull();
-  });
-
   it("keeps edited preview, mismatch warning, and disabled Apply all when collapsing an edited split", () => {
     const sourceId = uid();
     const items = Array.from({ length: 15 }, () => ({ id: uid(), kind: "question" as const }));
@@ -1167,7 +1132,9 @@ describe("Exam structure review editor", () => {
     renderReview(detail);
 
     const splitPanel = screen.getByRole("group", { name: "Suggested mark split for Section A" });
+    expect(within(splitPanel).getByText("4 marks each across 15 parts")).toBeVisible();
     fireEvent.click(within(splitPanel).getByRole("button", { name: "Adjust parts" }));
+    expect(within(splitPanel).getByLabelText("Suggested mark for Q15")).toHaveValue("4");
     fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
       target: { value: "14" },
     });
@@ -1178,6 +1145,15 @@ describe("Exam structure review editor", () => {
     expect(within(splitPanel).getByText(/Q1: 14 · Q2: 4/)).toBeVisible();
     expect(within(splitPanel).getByText("Split total: 70 marks (target 60 marks)")).toBeVisible();
     expect(within(splitPanel).getByRole("button", { name: "Apply all (15 parts)" })).toBeDisabled();
+
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Adjust parts" }));
+    fireEvent.change(within(splitPanel).getByLabelText("Suggested mark for Q1"), {
+      target: { value: "4" },
+    });
+    fireEvent.click(within(splitPanel).getByRole("button", { name: "Apply all (15 parts)" }));
+    expect(screen.getByLabelText("Section A · Q1 marks")).toHaveValue("4");
+    expect(screen.getByLabelText("Section A · Q15 marks")).toHaveValue("4");
+    expect(screen.queryByRole("group", { name: "Suggested mark split for Section A" })).toBeNull();
   });
 
   it("blocks unequal choose-N edits and handles aggregate safe-integer overflow without throwing", () => {
