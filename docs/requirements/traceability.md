@@ -1,6 +1,6 @@
 # Requirements Traceability Matrix
 
-This document traces PaperForge requirements from [System Requirements](./system-requirements.md) to their authority basis, owning module or shared foundation, verification approach, and current implementation status as of **Phase 01 completion (merged baseline `67c5c8e`, code revision `4598b66`) and `PF-02.1-E` educational domain architecture alignment ([ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md))**. All 47 requirement statuses are synchronized 1:1 with [System Requirements](./system-requirements.md).
+This matrix traces [system requirements](./system-requirements.md) to their owners and milestone evidence. The rows record foundation and contract status as of the milestones named in each row. For the current implementation, see the [architecture overview](../architecture/overview.md) and [roadmap](../roadmap.md).
 
 > **Status Definitions**:
 >
