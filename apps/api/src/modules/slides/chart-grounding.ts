@@ -55,9 +55,12 @@ function isUnit(text: string) {
   );
 }
 
-function unitOf(text: string | undefined) {
+export function unitOf(text: string | undefined) {
   if (!text) return;
-  const suffix = /(?:\(|\[|\bin\s+|\/\s+)([%\p{L}°µ/²³]+)[\])]?\s*$/u.exec(text)?.[1];
+  const suffix =
+    /(?:\(|\[|\bin\s+|\/\s+)\s*([%\p{L}°²³]+(?:\s*\/\s*[%\p{L}°²³]+)*)\s*[\])]?\s*$/u.exec(
+      text,
+    )?.[1];
   const last = text.trim().split(/\s+/u).at(-1)!;
   // "Group B" ends in a name, not in bytes.
   return suffix ?? (isUnit(last) && !/^\p{Lu}$/u.test(last) ? last : undefined);
@@ -70,10 +73,15 @@ const spelled: Record<string, string> = {
   millimetre: "mm", millimeter: "mm", foot: "ft", feet: "ft", inch: "in", mile: "mi", litre: "L", liter: "L", millilitre: "mL", milliliter: "mL", percent: "%",
 };
 /** One name for each unit, so "minutes" and "min" agree and "minutes" and "hours" do not. */
-function unitName(unit: string | undefined) {
+export function unitName(unit: string | undefined) {
   if (!unit) return;
-  const word = spelled[unit.toLowerCase().replace(/(?<=ch)es$|(?<=\p{L}{2})s$/u, "")];
-  return word ?? (isUnit(unit) ? unit : undefined);
+  const symbol = unit
+    .trim()
+    .replaceAll("μ", "µ")
+    .replace(/\s*\/\s*/gu, "/");
+  const word = symbol.toLowerCase().replace(/(?<=ch)es$|(?<=\p{L}{2})s$/u, "");
+  if (Object.hasOwn(spelled, word)) return spelled[word];
+  return isUnit(symbol) ? symbol : undefined;
 }
 
 /** The unit written straight after a heading, as in "Mass (kg) Time (ms)". */
@@ -678,7 +686,7 @@ function equationText(equation: Item["data"]["equation"]) {
   return [...new Set(lines)].join("\n");
 }
 
-export function sameUnit(a: string, b: string) {
+function sameUnit(a: string, b: string) {
   return a === b || (!!unitName(a) && unitName(a) === unitName(b));
 }
 

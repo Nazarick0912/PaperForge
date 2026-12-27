@@ -2,7 +2,11 @@ import type { SlideChart, SlideDiagram } from "@paperforge/shared";
 import { expect, it } from "vitest";
 import { checkChart, mentions, textGrids } from "../src/modules/slides/chart-grounding.js";
 import { linksSupported } from "../src/modules/slides/diagram-grounding.js";
-import { draftVisual, settleVisual } from "../src/modules/slides/generated-visual.js";
+import {
+  draftVisual,
+  inspectVisual,
+  settleVisual,
+} from "../src/modules/slides/generated-visual.js";
 import { relationshipsSupported } from "../src/modules/slides/visual-grounding.js";
 
 const passages = (text: string) => [
@@ -29,6 +33,20 @@ const diagram = (
   ...(directed === undefined ? {} : { directed }),
 });
 const supported = (d: SlideDiagram, t: string) => relationshipsSupported(d, passages(t), [], []);
+const inspected = (d: SlideDiagram, text: string) =>
+  inspectVisual(
+    {
+      id: crypto.randomUUID(),
+      title: "Results",
+      layout: "titleAndContent",
+      body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Compare" }] }] },
+      sourceReferences: [],
+    },
+    { kind: "diagram", description: "Compare results" },
+    d,
+    passages(text),
+    "academic-clean",
+  );
 
 it("keeps the grid caption above the header across a separator", () => {
   const header = "Group | Time\n";
@@ -50,6 +68,14 @@ it("orders events on the same date by their names in the source", () => {
     linksSupported(diagram("timeline", labels, [[0, 1]]), source, [], () => false);
   expect(check(["2024: Alpha", "2024: Beta"])).toBe(true);
   expect(check(["2024: Beta", "2024: Alpha"])).toBe(false);
+});
+
+it.each([
+  ["2024: Workshop", "2024: Conference", true],
+  ["2024: Conference", "2024: Workshop", false],
+])("orders the dated occurrence from %s to %s", (from, to, accepted) => {
+  const source = "2023: Conference, then 2024: Workshop, then 2024: Conference.";
+  expect(!!inspected(diagram("timeline", [from, to], [[0, 1]]), source).visual).toBe(accepted);
 });
 
 it("reads the direction of left and right arrows", () => {
@@ -79,6 +105,37 @@ it("checks a link weight against the unit in its own clause", () => {
   expect(check("5", "Alpha → Beta at 5.")).toBe(true);
   expect(check("5 kg")).toBe(false);
   expect(check("6 kg")).toBe(false);
+});
+
+it.each([
+  ["Alpha → Beta at 5  ms.", "5 ms", true],
+  ["Alpha → Beta at 5\u00a0ms.", "5 ms", true],
+  ["Alpha → Beta at 5  ms.", "5 kg", false],
+  ["Alpha → Beta at 5\u00a0ms.", "5 kg", false],
+  ["Alpha → Beta at 5 µs.", "5 μs", true],
+  ["Alpha → Beta at 5 μs.", "5 µs", true],
+  ["Alpha → Beta at 5 μs.", "5 ms", false],
+  ["From | To | Latency (ms)\n--- | --- | ---\nAlpha | Beta | 5", "5 ms", true],
+  ["From | To | Latency (ms)\n--- | --- | ---\nAlpha | Beta | 5", "5 kg", false],
+  ["Latency in ms\nFrom | To | Latency\n--- | --- | ---\nAlpha | Beta | 5", "5 ms", true],
+  ["Latency in ms\nFrom | To | Latency\n--- | --- | ---\nAlpha | Beta | 5", "5 kg", false],
+  ["Alpha → Beta at 5 ms.", "5 (kg)", false],
+  ["Alpha → Beta at 5 ms.", "5 [kg]", false],
+  ["Alpha → Beta at 5 ms.", "5 (ms)", true],
+  ["Alpha → Beta at 5 ms.", "5 [ms]", true],
+  ["Alpha → Beta at 5 ms.", "5 ( ms )", true],
+  ["Alpha → Beta at 5 (ms).", "5 ms", true],
+  ["Alpha → Beta at 5 [ms].", "5 kg", false],
+  ["Alpha → Beta at 5 with low jitter.", "5 ms", true],
+  ["Alpha → Beta at 5 ms.", "5 with", true],
+  ["Alpha → Beta at 5 milliseconds.", "5 ms", true],
+  ["Alpha → Beta at ms 5.", "ms 5", true],
+  ["Alpha → Beta at ms 5.", "5 kg", false],
+  ["Alpha → Beta at 5 ms.", "6 ms", false],
+])("checks the link weight in %j against %j", (source, label, accepted) => {
+  const d = diagram("network", ["Alpha", "Beta"], [[0, 1, label]], true);
+  const text = source + "\nAn unrelated sample weighed 5 kg with readings of 5 ms and 6 ms.";
+  expect(!!inspected(d, text).visual).toBe(accepted);
 });
 
 it("draws a network link only when the source states that relation, weight and direction", () => {

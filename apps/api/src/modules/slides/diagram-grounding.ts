@@ -2,9 +2,10 @@ import type { SlideDiagram } from "@paperforge/shared";
 import {
   mentions,
   readings,
-  sameUnit,
   sourceGrids,
   textGrids,
+  unitName,
+  unitOf,
   type Mention,
 } from "./chart-grounding.js";
 import type { Evidence } from "./slide-evidence.js";
@@ -69,45 +70,56 @@ function sameDate(label: EventDate, source: EventDate) {
 }
 
 /** The dates one statement gives an event. The narrowest clause that names both decides. */
-function eventDates(statement: string, name: string) {
-  if (!name) return dates(statement);
-  if (!holds(statement, name)) return [];
-  function nearest(text: string) {
+function eventDates(statement: string, name: RegExp | undefined) {
+  if (!name) return dates(statement).map((date) => ({ ...date, position: date.start }));
+  const nearest = (text: string, offset: number) => {
+    const names = [...text.matchAll(name)];
+    if (!names.length) return;
     const all = dates(text);
-    if (all.length < 2) return all;
-    const lower = text.toLowerCase();
-    const terms = words(name);
-    const start = lower.indexOf(terms[0] ?? "");
-    const last = terms.at(-1) ?? "";
-    const end = lower.indexOf(last, start) + last.length;
-    const far = (d: EventDate) => Math.max(0, d.start - end, start - d.end);
-    const best = Math.min(...all.map(far));
-    const closest = all.filter((d) => far(d) === best);
-    // Two dates at the same distance leave it open which one is meant.
-    return closest.length === 1 ? closest : [];
+    if (!all.length) return;
+    return names.flatMap(({ 0: mention, index: start }) => {
+      const end = start + mention.length;
+      const far = (d: EventDate) => Math.max(0, d.start - end, start - d.end);
+      const best = Math.min(...all.map(far));
+      const closest = all.filter((d) => far(d) === best);
+      // Two dates at the same distance leave it open which one is meant.
+      return closest.length === 1 ? [{ ...closest[0]!, position: offset + start }] : [];
+    });
+  };
+  const dated: NonNullable<ReturnType<typeof nearest>>[] = [];
+  let offset = 0;
+  const breaks = /,?\s+(?:and|while|whereas|but|then)\s+|,(?!\s*\d{4}\b(?!\s*:))\s+|$/giu;
+  for (const { 0: separator, index } of statement.matchAll(breaks)) {
+    const events = nearest(statement.slice(offset, index), offset);
+    if (events) dated.push(events);
+    offset = index + separator.length;
   }
-  const dated = statement
-    .split(/,?\s+(?:and|while|whereas|but|then)\s+|,(?!\s*\d{4}\b)\s+/iu)
-    .filter((clause) => holds(clause, name) && dates(clause).length);
-  return dated.length ? dated.flatMap(nearest) : nearest(statement);
+  return dated.length ? dated.flat() : (nearest(statement, 0) ?? []);
 }
 
 /** Undefined when the source does not date every event, so their written order has to decide. */
 function datedOrder({ labels, links }: SlideDiagram, source: string): boolean | undefined {
   // The full stop of "Jan. 2001" does not end a sentence.
-  const text = source.replace(new RegExp(`\\b(${monthName})\\.(?=\\s+\\d)`, "giu"), "$1");
+  const text = source
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(new RegExp(`\\b(${monthName})\\.(?=\\s+\\d)`, "gu"), "$1");
   const statements = statementsOf(text);
   const events = labels.map((label) => {
     const own = dates(label)[0];
-    const name = own
-      ? (label.slice(0, own.start) + " " + label.slice(own.end)).replace(/^[\s:–—-]+/u, "").trim()
-      : label;
+    const name = phrase(
+      own ? label.slice(0, own.start) + " " + label.slice(own.end) : label,
+    ).trim();
+    const wordPart = "\\p{L}\\p{M}\\p{N}";
+    const mentions = name
+      ? new RegExp(
+          `(?<![${wordPart}])${name.replaceAll(" ", `[^${wordPart}]+`)}(?![${wordPart}])`,
+          "gu",
+        )
+      : undefined;
     for (const [line, statement] of statements.entries()) {
-      const match = eventDates(statement, name).find((d) => !own || sameDate(own, d));
-      if (match) {
-        const position = name ? phrase(statement).indexOf(phrase(name)) : match.start;
-        return { ...match, line, position };
-      }
+      const match = eventDates(statement, mentions).find((d) => !own || sameDate(own, d));
+      if (match) return { ...match, line };
     }
     return undefined;
   });
@@ -317,7 +329,30 @@ function nodeMentions(text: string, labels: string[]): Mention[] {
 }
 
 /** A link the source states, the values given for it and the words around it. */
-type Found = { directed: boolean; weights: string[]; wording?: string };
+type Weight = { text: string; unit?: string };
+type Found = { directed: boolean; weights: Weight[]; wording?: string };
+
+const unitToken = "[%\\p{L}°²³]+(?:\\s*/\\s*[%\\p{L}°²³]+)*";
+const weightSuffix = new RegExp(
+  `^\\s*(?:\\(\\s*(?<parenthesized>${unitToken})\\s*\\)|\\[\\s*(?<bracketed>${unitToken})\\s*\\]|(?<bare>${unitToken})(?![\\p{L}\\p{M}\\p{N}%°/²³]))`,
+  "u",
+);
+
+function weightUnit(suffix: string, whole = false) {
+  const match = weightSuffix.exec(suffix);
+  if (!match || (whole && suffix.slice(match[0].length).trim())) return;
+  const { parenthesized, bracketed, bare } = match.groups!;
+  return unitName(parenthesized ?? bracketed ?? bare);
+}
+
+function readingUnit(text: string, { start, end }: { start: number; end: number }) {
+  return weightUnit(text.slice(end)) ?? unitName(unitOf(text.slice(0, start)));
+}
+
+function writtenWeight(text: string, inherited?: string): Weight {
+  const [value] = readings(text);
+  return { text, unit: (value && readingUnit(text, value)) ?? inherited };
+}
 
 const indirect = /(?<!\bnot\s)\bindirect(?:ly)?\b/iu;
 /** Stands before the label that a link passes through, as in "to Beta via Gamma". */
@@ -330,7 +365,10 @@ function statedLink(text: string, labels: string[], from: number, to: number): F
   const at = nodeMentions(text, labels);
   const found: Found[] = [];
   const numbersIn = (part: string) =>
-    readings(part).map((r) => (r.next ? r.text + " " + r.next : r.text));
+    readings(part).map((r): Weight => ({
+      text: r.next ? r.text + " " + r.next : r.text,
+      unit: readingUnit(part, r),
+    }));
   for (const [i, a] of at.entries())
     for (const [j, b] of at.entries()) {
       if (i >= j) continue;
@@ -525,24 +563,30 @@ function structuredLinks(diagram: SlideDiagram, link: Link, text: string, eviden
       if (!same && !(ends[0] === to && ends[1] === from)) continue;
       if (r.direction === "directed" && !same && diagram.directed !== false) continue;
       const label = r.label && (r.isApproximate ? "≈" + r.label.replace(/^[≈~]\s*/u, "") : r.label);
-      found.push({ directed: r.direction === "directed" && same, weights: label ? [label] : [] });
+      found.push({
+        directed: r.direction === "directed" && same,
+        weights: label ? [writtenWeight(label)] : [],
+      });
     }
   }
-  for (const { header, rows } of [...sourceGrids(evidence), ...textGrids(text)]) {
+  for (const { header, rows, caption } of [...sourceGrids(evidence), ...textGrids(text)]) {
+    const units = header.map((heading) => unitName(unitOf(heading)) ?? unitName(unitOf(caption)));
     const column = header.findIndex((cell) => normalize(cell) === to);
     const back = header.findIndex((cell) => normalize(cell) === from);
     for (const cells of rows) {
       const plain = cells.map(normalize);
       const [i, j] = [plain.indexOf(from), plain.indexOf(to)];
       if (i >= 0 && j >= 0) {
-        const rest = cells.filter((_, k) => k !== i && k !== j);
+        const rest = cells.flatMap((cell, k) =>
+          k === i || k === j ? [] : [writtenWeight(cell, units[k])],
+        );
         found.push({ directed: i < j, weights: rest });
       }
       // Rows and columns that both name the nodes form a matrix.
       const value = plain[0] === from ? cells[column] : undefined;
       const mirrored = plain[0] === to ? cells[back] : undefined;
       if (column > 0 && value && !/^(?:0|[-–—∞]|no|x)$/iu.test(value.trim()))
-        found.push({ directed: true, weights: [value] });
+        found.push({ directed: true, weights: [writtenWeight(value, units[column])] });
       if (
         back > 0 &&
         diagram.directed === false &&
@@ -550,27 +594,27 @@ function structuredLinks(diagram: SlideDiagram, link: Link, text: string, eviden
         !/^(?:0|[-–—∞]|no|x)$/iu.test(mirrored.trim())
       )
         // prettier-ignore
-        found.push({ directed: false, weights: [mirrored] });
+        found.push({ directed: false, weights: [writtenWeight(mirrored, units[back])] });
     }
   }
   return found;
 }
 
 function weightMatches(found: Found, label: string) {
-  const [value, ...rest] = readings(label);
-  if (value && !rest.length && /^[≈~]?\s*[-+−]?[\d.,]+\s*\S*$/u.test(label.trim())) {
-    return found.weights.some((weight) => {
-      const all = readings(weight);
+  const text = label.trim();
+  const [value, ...rest] = readings(text);
+  const unit = value && weightUnit(text.slice(value.end), true);
+  if (value?.start === 0 && !rest.length && (unit || /^[≈~]?\s*[-+−]?[\d.,]+\s*\S*$/u.test(text))) {
+    return found.weights.some(({ text, unit: sourceUnit }) => {
+      const [source, ...others] = readings(text);
+      if (!source || others.length || source.value !== value.value) return false;
       return (
-        all.length === 1 &&
-        all[0]!.value === value.value &&
-        (!value.next || sameUnit(value.next, all[0]!.next ?? "")) &&
-        (!all[0]!.approximate || value.approximate)
+        (!unit || !sourceUnit || unit === sourceUnit) && (!source.approximate || value.approximate)
       );
     });
   }
   return (
-    found.weights.some((weight) => normalize(weight) === normalize(label)) ||
+    found.weights.some(({ text }) => normalize(text) === normalize(label)) ||
     (!!found.wording && holds(found.wording, label))
   );
 }
@@ -589,7 +633,9 @@ function networkSupported(diagram: SlideDiagram, text: string, evidence: Item[])
     const numeric = readings(link.label);
     if (numeric.length !== 1) return true;
     const stated = new Set(
-      found.flatMap(({ weights }) => weights.flatMap((w) => readings(w).map((r) => r.value))),
+      found.flatMap(({ weights }) =>
+        weights.flatMap(({ text }) => readings(text).map((r) => r.value)),
+      ),
     );
     return stated.size === 1;
   });
