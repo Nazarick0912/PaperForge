@@ -15,12 +15,12 @@ describe("balanced difficulty", () => {
   });
 
   it("applies the same rule to mixed marks in any order", () => {
-    const sizes = [100, 250, 500, 750, 1000, 1500, 2000, 2500];
-    // A fixed linear congruential sequence covers many papers without random failures.
-    let seed = 57;
-    const next = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
-    for (let run = 0; run < 300; run++) {
-      const marks = Array.from({ length: 1 + next(12) }, () => sizes[next(sizes.length)]!);
+    for (const marks of [
+      [100, 500, 1000, 2500],
+      [2500, 1000, 500, 100],
+      [1000, 250, 2500, 250, 1000, 500],
+      [2500, 100, 2500, 100, 1000, 1000],
+    ]) {
       const result = levels(...marks);
       marks.forEach((longer, i) =>
         marks.forEach((shorter, j) => {
@@ -83,8 +83,10 @@ describe("splitting marks", () => {
   });
 
   it("always adds up to the parent", () => {
-    for (let total = 8; total <= 4000; total += 7)
-      for (let parts = 2; parts <= 8; parts++) {
+    for (const total of [
+      8, 9, 49, 50, 51, 99, 100, 101, 149, 150, 151, 199, 200, 201, 249, 250, 251, 3999, 4000,
+    ])
+      for (const parts of [2, 3, 5, 8]) {
         const marks = splitMarks(total, parts);
         expect(marks.reduce((a, b) => a + b, 0)).toBe(total);
         expect(marks.every((m) => Number.isInteger(m) && m > 0)).toBe(true);

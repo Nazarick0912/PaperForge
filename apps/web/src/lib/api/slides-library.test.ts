@@ -26,14 +26,6 @@ afterEach(() => vi.unstubAllGlobals());
 
 it.each([
   {
-    path: "/api/v1/slides",
-    method: "GET",
-    call: () => listSlideDecks(),
-    response: { decks: [deck] },
-    expected: [deck],
-    intent: null,
-  },
-  {
     path: `/api/v1/slides/${deck.id}`,
     method: "DELETE",
     call: () => deleteSlideDeck(deck.id),
@@ -77,9 +69,20 @@ it("returns all decks when an older deck has null timestamps", async () => {
     updatedAt: null,
   };
   const decks = [deck, olderDeck];
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ decks })));
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ decks }));
+  vi.stubGlobal("fetch", fetcher);
 
   await expect(listSlideDecks()).resolves.toStrictEqual(decks);
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+    "/api/v1/slides",
+    expect.objectContaining({
+      method: "GET",
+      body: undefined,
+      credentials: "same-origin",
+      redirect: "error",
+    }),
+  );
+  expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).has("X-PaperForge-Intent")).toBe(false);
 });
 
 it("rejects deletion confirmation for another deck", async () => {

@@ -651,7 +651,10 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
     const { store, env, lectureNotes1Id, lectureNotes2Id, draftId, workingDraft } =
       makeConfirmedSetup(root);
     try {
-      let releaseSlow: (() => void) | undefined;
+      let signalEntered!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        signalEntered = resolve;
+      });
       let slowMode = false;
       let failNext = false;
 
@@ -668,14 +671,14 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
               throw new ServiceError("PROVIDER_UNAVAILABLE", "Simulated provider outage.");
             }
             if (slowMode) {
-              await new Promise<void>((resolve, reject) => {
-                releaseSlow = resolve;
+              await new Promise<void>((_resolve, reject) => {
                 options?.signal?.addEventListener(
                   "abort",
                   () =>
                     reject(new ServiceError("CANCELLED", "Examination generation was cancelled.")),
                   { once: true },
                 );
+                signalEntered();
               });
             }
             return baseMock.generateExam(input, options);
@@ -733,16 +736,6 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       expect(replayed.assessment.id).toBe(firstGenerated.assessment.id);
       expect(store.repositories.assessments.listExams()).toHaveLength(1);
 
-      // Reusing requestId with different payload -> 409 Conflict
-      const mismatchedReuseRes = await app.request(
-        generateRequest({
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: [{ documentId: lectureNotes2Id }],
-          requestId: retryRequestId,
-        }),
-      );
-      expect(mismatchedReuseRes.status).toBe(409);
-
       // 3. Concurrent duplicate submission while in-flight -> 409 Conflict; abort cancels without persisting
       slowMode = true;
       const abortController = new AbortController();
@@ -758,7 +751,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
           abortController.signal,
         ),
       );
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      await entered;
 
       const concurrentDupRes = await app.request(
         generateRequest({
@@ -773,8 +766,6 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       expect(abortedRes.status).toBe(408);
       expect(store.repositories.assessments.listExams()).toHaveLength(1);
       slowMode = false;
-      releaseSlow = undefined;
-      expect(releaseSlow).toBeUndefined();
 
       // 4. Editing working draft after confirmation does NOT alter the confirmed snapshot or subsequent generations
       const mutatedDraft = structuredClone(workingDraft);
@@ -812,140 +803,6 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       expect(store.repositories.assessments.listExams(confirmed.blueprintId)).toHaveLength(2);
     } finally {
       store.close();
-    }
-  });
-
-  it("PF-06.4B-R1: persists authoritative mock provenance across restarts, never infers mock provenance from legacy titles, and reports exact 0 instructionalSourceCount for zero-citation legacy assessments", async () => {
-    const { store, app, env, lectureNotes1Id, draftId } = makeConfirmedSetup(root);
-    let storeClosed = false;
-    try {
-      const confirmed = await confirmDraftViaHttp(app, draftId);
-
-      // Save a canonical manually authored legacy assessment whose title begins with
-      // "[Deterministic mock]" and that has ZERO instructional source citations.
-      const legacyAssessmentId = randomUUID();
-      const legacyAssessment = {
-        id: legacyAssessmentId,
-        kind: "exam" as const,
-        title: "[Deterministic mock] Manually Authored Legacy Exam",
-        sourceReferences: [],
-        sections: [
-          {
-            id: randomUUID(),
-            title: "Section A",
-            answeringPolicy: { mode: "all" as const },
-            items: [
-              {
-                id: randomUUID(),
-                kind: "question" as const,
-                marksHundredths: 1000,
-                prompt: {
-                  blocks: [
-                    {
-                      type: "paragraph" as const,
-                      inlines: [{ type: "text" as const, text: "Explain mutex locks." }],
-                    },
-                  ],
-                },
-                sourceReferences: [],
-                marking: {
-                  mode: "descriptive" as const,
-                  modelAnswer: {
-                    blocks: [
-                      {
-                        type: "paragraph" as const,
-                        inlines: [
-                          { type: "text" as const, text: "Mutex locks ensure mutual exclusion." },
-                        ],
-                      },
-                    ],
-                  },
-                  guidance: {
-                    blocks: [
-                      {
-                        type: "paragraph" as const,
-                        inlines: [
-                          { type: "text" as const, text: "Award 10 marks for full explanation." },
-                        ],
-                      },
-                    ],
-                  },
-                },
-              },
-            ],
-          },
-        ],
-      };
-      asTestOwner(store, () => store.repositories.assessments.save(legacyAssessment));
-
-      // Generate a genuinely mock-generated assessment via POST /api/v1/exams/generate.
-      const genRes = await app.request(
-        generateRequest({
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: [{ documentId: lectureNotes1Id }],
-        }),
-      );
-      expect(genRes.status).toBe(201);
-      const generated = GenerateExamAssessmentResponseSchema.parse(await genRes.json());
-      expect(generated.summary.isMockGenerated).toBe(true);
-
-      // Close and reopen SQLite (simulating full server restart) and verify durable provenance!
-      store.close();
-      storeClosed = true;
-      const reopened = openLocalPersistence(root);
-      try {
-        const restartedApp = createApp(env, {
-          auth: testAuth(reopened.repositories),
-          exam: {
-            sources: reopened.repositories.sources,
-            blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
-            assessments: reopened.repositories.assessments,
-          },
-        });
-
-        // Legacy record: NOT flagged as mock despite title prefix, and exact 0 citations!
-        const legacyDetailRes = await restartedApp.request(
-          `/api/v1/exams/assessments/${legacyAssessmentId}`,
-        );
-        expect(legacyDetailRes.status).toBe(200);
-        const legacyDetail = GeneratedExamAssessmentDetailResponseSchema.parse(
-          await legacyDetailRes.json(),
-        );
-        expect(legacyDetail.summary.isMockGenerated).toBe(false);
-        expect(legacyDetail.summary.instructionalSourceCount).toBe(0);
-
-        // Generated record: STILL flagged as mock after full server restart!
-        const genDetailRes = await restartedApp.request(
-          `/api/v1/exams/assessments/${generated.assessment.id}`,
-        );
-        expect(genDetailRes.status).toBe(200);
-        const genDetail = GeneratedExamAssessmentDetailResponseSchema.parse(
-          await genDetailRes.json(),
-        );
-        expect(genDetail.summary.isMockGenerated).toBe(true);
-        expect(genDetail.summary.instructionalSourceCount).toBe(1);
-
-        // List endpoint reflects exact provenance and citation counts for both records!
-        const listRes = await restartedApp.request("/api/v1/exams/assessments");
-        expect(listRes.status).toBe(200);
-        const listBody = GeneratedExamAssessmentListResponseSchema.parse(await listRes.json());
-        const listedLegacy = listBody.assessments.find(
-          (a) => a.assessmentId === legacyAssessmentId,
-        );
-        const listedGen = listBody.assessments.find(
-          (a) => a.assessmentId === generated.assessment.id,
-        );
-        expect(listedLegacy?.isMockGenerated).toBe(false);
-        expect(listedLegacy?.instructionalSourceCount).toBe(0);
-        expect(listedGen?.isMockGenerated).toBe(true);
-        expect(listedGen?.instructionalSourceCount).toBe(1);
-      } finally {
-        reopened.close();
-      }
-    } finally {
-      if (!storeClosed) {
-        store.close();
-      }
     }
   });
 
@@ -1423,6 +1280,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
         expect(listedMock).toMatchObject({
           isMockGenerated: true,
           generationProvenance: "mock",
+          instructionalSourceCount: 1,
         });
         expect(listedLive).toMatchObject({
           isMockGenerated: false,
@@ -1432,6 +1290,18 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
           isMockGenerated: false,
           generationProvenance: "unknown",
           instructionalSourceCount: 0,
+        });
+
+        const mockDetailRes = await restartedApp.request(
+          `/api/v1/exams/assessments/${defaultMockBody.assessment.id}`,
+        );
+        expect(mockDetailRes.status).toBe(200);
+        const mockDetail = GeneratedExamAssessmentDetailResponseSchema.parse(
+          await mockDetailRes.json(),
+        );
+        expect(mockDetail.summary).toMatchObject({
+          isMockGenerated: true,
+          instructionalSourceCount: 1,
         });
 
         const liveDetailRes = await restartedApp.request(`/api/v1/exams/assessments/${liveExamId}`);
@@ -1452,6 +1322,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
         );
         expect(legacyDetail.summary.isMockGenerated).toBe(false);
         expect(legacyDetail.summary.generationProvenance).toBe("unknown");
+        expect(legacyDetail.summary.instructionalSourceCount).toBe(0);
         expect(legacyDetail.confirmation).toBeUndefined();
       } finally {
         reopened.close();

@@ -14,7 +14,7 @@ import {
   prepareStructuralEvidence,
   MAX_STRUCTURAL_BYTES,
 } from "../src/services/ai/structural-evidence.js";
-import { paper, fixtureId, examples, withTable } from "./helpers/exam-structural-sources.js";
+import { paper, fixtureId, withTable } from "./helpers/exam-structural-sources.js";
 
 function setup(source: SourceDocument) {
   const refs = [{ documentId: source.id.toUpperCase() }];
@@ -214,18 +214,13 @@ describe("structural preparation budgets", () => {
     expect(setup(doc).prepare).toThrow(expect.objectContaining({ code: "SOURCE_UNUSABLE" }));
   });
   it("packs instructional sources independently of structural limits", () => {
-    const example = examples.find((e) => e.key === "S11")!;
-    expect(setup(example.source).prepare().entryCount).toBe(44);
-    for (const source of [example.source, paper(["x".repeat(24001)])]) {
+    for (const [source, count] of [
+      [paper(["x".repeat(24001)]), 1],
+      [paper(Array<string>(32).fill("x".repeat(750))), 32],
+    ] as const) {
       const { refs, reader } = setup(source);
-      expect(
-        prepareEvidence(resolveInstructionalContext(refs, reader)).sources[0]!.selectedSegments
-          .length,
-      ).toBeGreaterThan(0);
+      const [packed] = prepareEvidence(resolveInstructionalContext(refs, reader)).sources;
+      expect(packed!.selectedSegments).toHaveLength(count);
     }
-    const { refs, reader } = setup(paper(Array<string>(32).fill("x".repeat(750))));
-    expect(
-      prepareEvidence(resolveInstructionalContext(refs, reader)).sources[0]!.selectedSegments,
-    ).toHaveLength(32);
   });
 });

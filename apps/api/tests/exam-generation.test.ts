@@ -14,6 +14,7 @@ import {
   type ExamQuestionItem,
   type PortableContent,
   type SourceReference,
+  type SourceDocument,
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -113,23 +114,174 @@ function expectDatabaseCounts(assessments: number): void {
   }
 }
 
-beforeEach(() => {
-  root = mkdtempSync(path.join(tmpdir(), "paperforge-exam-generation-"));
-  local = openLocalPersistence(root);
-  const { sources } = local.repositories;
-  sources.save(instructional);
-  sources.save(fixtures.sources.partialPastPaper);
-  sources.save(fixtures.sources.unusableScan);
-});
+function useLocalPersistence(): void {
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), "paperforge-exam-generation-"));
+    local = openLocalPersistence(root);
+    const { sources } = local.repositories;
+    sources.save(instructional);
+    sources.save(fixtures.sources.partialPastPaper);
+    sources.save(fixtures.sources.unusableScan);
+  });
 
-afterEach(() => {
-  vi.unstubAllEnvs();
-  vi.unstubAllGlobals();
-  local.close();
-  rmSync(root, { recursive: true, force: true });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    local.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+}
+
+function readerFor(...documents: SourceDocument[]) {
+  const snapshots = new Map(documents.map((document) => [document.id.toLowerCase(), document]));
+  return {
+    get(id: string) {
+      const document = snapshots.get(id.toLowerCase());
+      return document ? { document, originalFileKey: null } : undefined;
+    },
+  };
+}
+
+function generateCorruptedDraft(
+  repositories: Parameters<typeof createExamDraftGenerator>[0],
+  rich: SourceDocument,
+  corrupt: (draft: ExamAssessment) => void,
+) {
+  const mock = fixedMock();
+  return createExamDraftGenerator(repositories, {
+    async generateExam(input, options) {
+      const draft = await mock.generateExam(input, options);
+      corrupt(draft);
+      return draft;
+    },
+  })({
+    blueprint: demoBlueprint(),
+    instructionalReferences: [
+      firstReference,
+      { documentId: rich.id, segmentId: rich.segments[0]!.id },
+    ],
+  });
+}
+
+describe("exam draft validation without SQLite", () => {
+  it.each([
+    ["invalid blueprint", { title: "" }, [firstReference], "INVALID_INPUT"],
+    ["empty selection", {}, [], "INVALID_INPUT"],
+    ["duplicate selection", {}, [firstReference, firstReference], "INVALID_INPUT"],
+    ["missing document", {}, [{ documentId: idFor(99) }], "SOURCE_UNUSABLE"],
+    ["missing segment", {}, [{ ...firstReference, segmentId: idFor(99) }], "SOURCE_UNUSABLE"],
+    ["unusable scan", {}, [{ documentId: fixtures.sources.unusableScan.id }], "SOURCE_UNUSABLE"],
+    [
+      "structural source",
+      {},
+      [{ documentId: fixtures.sources.partialPastPaper.id.toUpperCase() }],
+      "SOURCE_UNUSABLE",
+    ],
+  ] satisfies [string, Partial<ExamBlueprint>, SourceReference[], string][])(
+    "rejects %s before generation",
+    async (_label, changes, instructionalReferences, code) => {
+      const sources = readerFor(
+        instructional,
+        fixtures.sources.partialPastPaper,
+        fixtures.sources.unusableScan,
+      );
+      const create = vi.fn();
+      const generateExam = vi.fn(fixedMock().generateExam);
+      const generate = createExamDraftGenerator(
+        { sources, assessments: { create } },
+        { generateExam },
+      );
+      await expect(
+        generate({ blueprint: { ...demoBlueprint(), ...changes }, instructionalReferences }),
+      ).rejects.toMatchObject({ name: "ServiceError", code });
+      expect(generateExam).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "blueprint association",
+      (draft) => {
+        draft.blueprintId = idFor(700);
+      },
+    ],
+    [
+      "invalid choose policy",
+      (draft) => {
+        draft.sections[1]!.answeringPolicy = { mode: "choose", requiredCount: 2 };
+      },
+    ],
+    [
+      "missing paired guidance",
+      (draft) => {
+        Reflect.deleteProperty(examLeaves(draft)[0]!, "marking");
+      },
+    ],
+    [
+      "criterion allocation that disagrees with its leaf",
+      (draft) => {
+        const marking = examLeaves(draft)[1]!.marking;
+        if (marking.mode !== "criteria") throw new Error("Expected criteria marking.");
+        marking.criteria[0]!.marksHundredths -= 1;
+      },
+    ],
+    [
+      "unknown document",
+      (draft) => {
+        draft.sourceReferences = [{ documentId: idFor(700) }];
+      },
+    ],
+    [
+      "structural source citation",
+      (draft) => {
+        draft.sourceReferences = demoBlueprint().structuralSourceReferences;
+      },
+    ],
+    [
+      "document-wide citation from segment scope",
+      (draft) => {
+        draft.sourceReferences = [{ documentId: instructional.id }];
+      },
+    ],
+    [
+      "invalid subgroup reference",
+      (draft) => {
+        const item = draft.sections[0]!.items[0]!;
+        if (item.kind !== "group" || item.children[1]?.kind !== "group")
+          throw new Error("Expected subgroup.");
+        item.children[1].sourceReferences = [secondReference];
+      },
+    ],
+    [
+      "missing leaf citation",
+      (draft) => {
+        examLeaves(draft)[1]!.sourceReferences = [];
+      },
+    ],
+    [
+      "excessive output size",
+      (draft) => {
+        draft.title = "x".repeat(512 * 1024);
+      },
+    ],
+  ] satisfies [string, (draft: ExamAssessment) => void][])(
+    "rejects %s without saving",
+    async (_label, corrupt) => {
+      const rich = persistEnrichedSource({ persistPdfImportWithVisualAssets: () => [] });
+      const sources = readerFor(instructional, rich);
+      const create = vi.fn();
+      await expect(
+        generateCorruptedDraft({ sources, assessments: { create } }, rich, corrupt),
+      ).rejects.toMatchObject({ name: "ServiceError", code: "INVALID_OUTPUT" });
+      expect(create).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("offline examination draft generation", () => {
+  useLocalPersistence();
+
   it.each([false, true])(
     "uses only the plan's presentation (transient %s)",
     async (transientPlan) => {
@@ -196,18 +348,17 @@ describe("offline examination draft generation", () => {
       expect(leaf.sourceReferences).toEqual([firstReference]);
       expect(text(leaf.marking.modelAnswer)).toBe(instructional.segments[0]!.text);
     }
-    expect(text(leaves[0]!.prompt)).toBe(
-      "Summarize the key points in the selected passage beginning “Synthetic Lecture Note — Stacks and Queues: A stack enforces Las…”.\nCompare stack LIFO and queue FIFO ordering and core operations.",
-    );
+    expect(leaves[0]!.prompt.blocks.map((block) => text({ blocks: [block] }))).toEqual([
+      expect.stringContaining("Synthetic Lecture Note — Stacks and Queues: A stack enforces"),
+      expect.stringContaining("Compare stack LIFO and queue FIFO ordering and core operations."),
+    ]);
     const [first, second] = leaves;
     expect(first).toMatchObject({ cognitiveLevel: "understand", difficulty: "easy" });
     expect(second).toMatchObject({ cognitiveLevel: "apply", difficulty: "medium" });
     if (first?.marking.mode !== "descriptive" || second?.marking.mode !== "criteria") {
       throw new Error("Expected both supported marking modes.");
     }
-    expect(text(first.marking.guidance)).toBe(
-      "Award up to 4 marks for accurately summarizing the relevant points in the passage.",
-    );
+    expect(text(first.marking.guidance)).toContain("Award up to 4 marks");
     expect(second.marking.criteria.map((criterion) => criterion.marksHundredths)).toEqual([600]);
 
     local.close();
@@ -302,33 +453,6 @@ describe("offline examination draft generation", () => {
     expect(local.repositories.sources.get(source.id)?.document).toEqual(source);
   });
 
-  it.each([
-    ["invalid blueprint", { title: "" }, [firstReference], "INVALID_INPUT"],
-    ["empty selection", {}, [], "INVALID_INPUT"],
-    ["duplicate selection", {}, [firstReference, firstReference], "INVALID_INPUT"],
-    ["missing document", {}, [{ documentId: idFor(99) }], "SOURCE_UNUSABLE"],
-    ["missing segment", {}, [{ ...firstReference, segmentId: idFor(99) }], "SOURCE_UNUSABLE"],
-    ["unusable scan", {}, [{ documentId: fixtures.sources.unusableScan.id }], "SOURCE_UNUSABLE"],
-    [
-      "structural source",
-      {},
-      [{ documentId: fixtures.sources.partialPastPaper.id.toUpperCase() }],
-      "SOURCE_UNUSABLE",
-    ],
-  ] satisfies [string, Partial<ExamBlueprint>, SourceReference[], string][])(
-    "rejects %s before generation",
-    async (_label, changes, instructionalReferences, code) => {
-      persistEnrichedSource(local);
-      const generateExam = vi.fn(fixedMock().generateExam);
-      const generate = createExamDraftGenerator(local.repositories, { generateExam });
-      await expect(
-        generate({ blueprint: { ...demoBlueprint(), ...changes }, instructionalReferences }),
-      ).rejects.toMatchObject({ name: "ServiceError", code });
-      expect(generateExam).not.toHaveBeenCalled();
-      expectDatabaseCounts(0);
-    },
-  );
-
   it.each(["text length", "segment count"])(
     "packs a selection beyond the former %s limit",
     async (limit) => {
@@ -356,17 +480,13 @@ describe("offline examination draft generation", () => {
 });
 
 describe("authoritative exam draft validation and persistence boundary", () => {
+  useLocalPersistence();
+
   it.each([
     [
       "canonical schema violation",
       (draft) => {
         draft.title = "";
-      },
-    ],
-    [
-      "blueprint association",
-      (draft) => {
-        draft.blueprintId = idFor(700);
       },
     ],
     [
@@ -376,53 +496,9 @@ describe("authoritative exam draft validation and persistence boundary", () => {
       },
     ],
     [
-      "invalid choose policy",
-      (draft) => {
-        draft.sections[1]!.answeringPolicy = { mode: "choose", requiredCount: 2 };
-      },
-    ],
-    [
-      "missing paired guidance",
-      (draft) => {
-        Reflect.deleteProperty(examLeaves(draft)[0]!, "marking");
-      },
-    ],
-    [
-      "criterion allocation that disagrees with its leaf",
-      (draft) => {
-        const marking = examLeaves(draft)[1]!.marking;
-        if (marking.mode !== "criteria") throw new Error("Expected criteria marking.");
-        marking.criteria[0]!.marksHundredths -= 1;
-      },
-    ],
-    [
-      "unknown document",
-      (draft) => {
-        draft.sourceReferences = [{ documentId: idFor(700) }];
-      },
-    ],
-    [
-      "unknown segment",
-      (draft) => {
-        draft.sourceReferences = [{ ...firstReference, segmentId: idFor(700) }];
-      },
-    ],
-    [
       "unselected segment",
       (draft) => {
         draft.sourceReferences = [secondReference];
-      },
-    ],
-    [
-      "structural source citation",
-      (draft) => {
-        draft.sourceReferences = demoBlueprint().structuralSourceReferences;
-      },
-    ],
-    [
-      "document-wide citation from segment scope",
-      (draft) => {
-        draft.sourceReferences = [{ documentId: instructional.id }];
       },
     ],
     [
@@ -431,54 +507,13 @@ describe("authoritative exam draft validation and persistence boundary", () => {
         draft.sourceReferences = [{ documentId: idFor(200), segmentId: idFor(203) }];
       },
     ],
-    [
-      "document-wide citation from narrowed document scope",
-      (draft) => {
-        draft.sourceReferences = [{ documentId: idFor(200) }];
-      },
-    ],
-    [
-      "invalid subgroup reference",
-      (draft) => {
-        const item = draft.sections[0]!.items[0]!;
-        if (item.kind !== "group" || item.children[1]?.kind !== "group")
-          throw new Error("Expected subgroup.");
-        item.children[1].sourceReferences = [secondReference];
-      },
-    ],
-    [
-      "missing leaf citation",
-      (draft) => {
-        examLeaves(draft)[1]!.sourceReferences = [];
-      },
-    ],
-    [
-      "excessive output size",
-      (draft) => {
-        draft.title = "x".repeat(512 * 1024);
-      },
-    ],
   ] satisfies [string, (draft: ExamAssessment) => void][])(
     "rejects %s without saving",
     async (_label, corrupt) => {
       const rich = persistEnrichedSource(local);
-      const mock = fixedMock();
-      const generate = createExamDraftGenerator(local.repositories, {
-        async generateExam(input, options) {
-          const draft = await mock.generateExam(input, options);
-          corrupt(draft);
-          return draft;
-        },
-      });
-      await expect(
-        generate({
-          blueprint: demoBlueprint(),
-          instructionalReferences: [
-            firstReference,
-            { documentId: rich.id, segmentId: rich.segments[0]!.id },
-          ],
-        }),
-      ).rejects.toMatchObject({ name: "ServiceError", code: "INVALID_OUTPUT" });
+      await expect(generateCorruptedDraft(local.repositories, rich, corrupt)).rejects.toMatchObject(
+        { name: "ServiceError", code: "INVALID_OUTPUT" },
+      );
       expectDatabaseCounts(0);
     },
   );

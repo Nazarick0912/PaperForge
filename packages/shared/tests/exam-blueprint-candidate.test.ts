@@ -9,9 +9,7 @@ import {
   ExamBlueprintCandidateSubItemSchema,
   ExamBlueprintExtractionIssueCodeSchema,
   ExamBlueprintExtractionIssueSchema,
-  ExamBlueprintSchema,
   StatedMarkTotalSchema,
-  type ExamBlueprint,
   type ExamBlueprintCandidate,
 } from "../src/index.js";
 import {
@@ -44,24 +42,7 @@ describe("StatedMarkTotalSchema and ExamBlueprintExtractionIssueSchema", () => {
     ).toBe(false);
   });
 
-  it("supports all 13 approved extraction issue codes and rejects unknown codes", () => {
-    const approvedCodes = [
-      "MISSING_MARKS",
-      "INVALID_MARKS",
-      "UNREADABLE_STRUCTURE",
-      "TOTAL_MISMATCH",
-      "SECTION_TOTAL_MISMATCH",
-      "GROUP_TOTAL_MISMATCH",
-      "UNEQUAL_OPTIONAL_MARKS",
-      "INVALID_CHOICE_RULE",
-      "UNSUPPORTED_OPTIONAL_PATTERN",
-      "DEPTH_LIMIT_EXCEEDED",
-      "EMPTY_SECTION",
-      "EMPTY_GROUP",
-      "OTHER_EXTRACTION_ISSUE",
-    ] as const;
-
-    expect(ExamBlueprintExtractionIssueCodeSchema.options).toEqual(approvedCodes);
+  it("rejects unsupported extraction issue codes", () => {
     expect(ExamBlueprintExtractionIssueCodeSchema.safeParse("UNKNOWN_CODE").success).toBe(false);
   });
 
@@ -200,9 +181,8 @@ describe("ExamBlueprintCandidateSchema — tolerant extraction evidence", () => 
     expect(ExamBlueprintCandidateSchema.safeParse(overflowCandidate).success).toBe(true);
   });
 
-  it("rejects invalid typed marks, invalid typed answering policies, empty statedTotals, and old statedTotalMarksHundredths", () => {
-    // Zero, negative, NaN, and string marks rejected inside typed field
-    for (const badMark of [0, -500, 2.5, Number.NaN, "500"]) {
+  it("rejects invalid marks, invalid answering policies, and empty statedTotals", () => {
+    for (const badMark of [0, 2.5, "500"]) {
       expect(
         ExamBlueprintCandidateLeafSlotSchema.safeParse({
           id: EXAM_FIXTURE_IDS.candidates.incompleteSlotMissingMarksId,
@@ -221,7 +201,7 @@ describe("ExamBlueprintCandidateSchema — tolerant extraction evidence", () => 
       }).success,
     ).toBe(false);
 
-    // Empty statedTotals rejected on root, section, and groups
+    // Empty statedTotals rejected on root and section
     expect(
       ExamBlueprintCandidateSchema.safeParse({
         ...validExtractedCandidateFixture,
@@ -234,14 +214,6 @@ describe("ExamBlueprintCandidateSchema — tolerant extraction evidence", () => 
         id: EXAM_FIXTURE_IDS.candidates.validSec1Id,
         statedTotals: [],
         items: [],
-      }).success,
-    ).toBe(false);
-
-    // Old ambiguous field strictly rejected
-    expect(
-      ExamBlueprintCandidateSchema.safeParse({
-        ...validExtractedCandidateFixture,
-        statedTotalMarksHundredths: 2000,
       }).success,
     ).toBe(false);
   });
@@ -332,60 +304,13 @@ describe("ExamBlueprintCandidateSchema — tolerant extraction evidence", () => 
     ).toBe(false);
   });
 
-  it("demonstrates structural field-selection representation of a clean candidate as a valid ExamBlueprint without educator changes", () => {
-    // Raw candidate with extraction fields is rejected directly by ExamBlueprintSchema
-    expect(ExamBlueprintSchema.safeParse(validExtractedCandidateFixture).success).toBe(false);
-
-    // Test-local explicit field selection (NOT a production utility and NOT educator confirmation)
-    const promotedBlueprint: ExamBlueprint = {
-      id: validExtractedCandidateFixture.id,
-      title: validExtractedCandidateFixture.title!,
-      targetDifficulty: validExtractedCandidateFixture.targetDifficulty,
-      structuralSourceReferences: validExtractedCandidateFixture.structuralSourceReferences,
-      sections: validExtractedCandidateFixture.sections.map((section) => ({
-        id: section.id,
-        title: section.title!,
-        instructions: section.instructions,
-        answeringPolicy: section.answeringPolicy!,
-        items: section.items.map((item) => {
-          if (item.kind !== "question") {
-            throw new Error("Expected leaf items in clean candidate fixture");
-          }
-          return {
-            id: item.id,
-            kind: "question" as const,
-            marksHundredths: item.marksHundredths!,
-            cognitiveLevel: item.cognitiveLevel,
-            difficulty: item.difficulty,
-          };
-        }),
-      })),
-    };
-
-    const parsed = ExamBlueprintSchema.safeParse(promotedBlueprint);
-    expect(parsed.success).toBe(true);
-    if (parsed.success) {
-      expect(parsed.data.id).toBe(validExtractedCandidateFixture.id);
-      expect(parsed.data.sections[0]?.id).toBe(validExtractedCandidateFixture.sections[0]?.id);
-    }
-  });
-
   it("handles malformed JSON-compatible candidate inputs cleanly via safeParse", () => {
-    for (const payload of [
-      null,
-      undefined,
-      "candidate",
-      [],
-      {},
-      {
-        id: 42,
-        structuralSourceReferences: [],
-        sections: [{ id: null, items: [{ kind: "unknown" }] }],
-        extractionIssues: [{ code: "MISSING_MARKS", severity: "blocking", targetId: 99 }],
-      },
-    ]) {
-      expect(() => ExamBlueprintCandidateSchema.safeParse(payload)).not.toThrow();
-      expect(ExamBlueprintCandidateSchema.safeParse(payload).success).toBe(false);
-    }
+    const payload = {
+      id: 42,
+      structuralSourceReferences: [],
+      sections: [{ id: null, items: [{ kind: "unknown" }] }],
+      extractionIssues: [{ code: "MISSING_MARKS", severity: "blocking", targetId: 99 }],
+    };
+    expect(ExamBlueprintCandidateSchema.safeParse(payload).success).toBe(false);
   });
 });

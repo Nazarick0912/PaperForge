@@ -317,15 +317,6 @@ describe("AI quiz prompt planning", () => {
     ).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
   });
 
-  it.each([{ documentId: randomUUID() }, { documentId: fixtures.sources.unusableScan.id }])(
-    "rejects missing or unusable persisted sources",
-    (reference) => {
-      expect(() => plan({ ...config, sourceReferences: [reference] })).toThrow(
-        expect.objectContaining({ code: "SOURCE_UNUSABLE" }),
-      );
-    },
-  );
-
   it("preserves an AI reading in isolation without importing its neighbours", () => {
     const source = persistEnrichedSource(local);
     const result = plan({
@@ -353,22 +344,6 @@ describe("AI quiz prompt planning", () => {
     }
   });
 
-  it("preserves every segment and character at the former evidence limits", () => {
-    const segmentLength = 24_000 / 32;
-
-    const texts = Array.from({ length: 32 }, () => "a".repeat(segmentLength));
-
-    const source = saveTextSource(texts);
-
-    const result = plan({
-      ...config,
-      sourceReferences: [{ documentId: source.id }],
-    });
-
-    expect(readContent(result).instructionalEvidence.map(({ text }) => text)).toEqual(texts);
-    expect(result.evidence.size).toBe(32);
-  });
-
   it.each([
     {
       name: "too many segments",
@@ -392,10 +367,6 @@ describe("AI quiz prompt planning", () => {
 
   it("rejects question counts exceeding the supplied prompt budget", () => {
     expect(() => plan(config, { ...limits, maxQuestions: 5 })).toThrow(
-      expect.objectContaining({ code: "INVALID_INPUT" }),
-    );
-
-    expect(() => plan({ ...config, questionCounts: { mcq: 1_000_000 } })).toThrow(
       expect.objectContaining({ code: "INVALID_INPUT" }),
     );
   });

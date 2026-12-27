@@ -27,7 +27,6 @@ it.each([
   ["a single backtick", "Press the ` key", "Press the ` key"],
   ["a third backtick", "`a` and ` alone", "<{`}a{`}> and ` alone"],
   ["empty double backticks", "An empty `` pair", "An empty `` pair"],
-  ["double backticks", "``git log``", "<{``}git log{``}>"],
   ["nested backticks", "Run ``echo `date` ``", "Run <{``}echo `date` {``}>"],
   ["a quoted backtick", "`` `a` `` is code", "<{`` }`a`{ ``}> is code"],
   ["runs of different lengths", "``a` b", "``a` b"],

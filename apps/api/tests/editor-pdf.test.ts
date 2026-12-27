@@ -235,10 +235,11 @@ it("prints the document's course code on every paper unless the author replaced 
         const printed = { ...paper, presentationProfile: profile(settings) };
         return printHtml(printed, view, undefined, undefined, code);
       };
-      expect(printHtml(paper, view, undefined, undefined, "WEB <101>")).toBe(print());
-      expect(body(print())).toContain('<header class="standard">');
-      expect(body(print())).toContain(header + "WEB &lt;101&gt;</div>");
-      expect(print()).toContain('@top-right {content:"WEB \\3c 101\\3e "');
+      const standard = print();
+      expect(printHtml(paper, view, undefined, undefined, "WEB <101>")).toBe(standard);
+      expect(body(standard)).toContain('<header class="standard">');
+      expect(body(standard)).toContain(header + "WEB &lt;101&gt;</div>");
+      expect(standard).toContain('@top-right {content:"WEB \\3c 101\\3e "');
       expect(body(print(undefined, null))).not.toContain(header);
       for (const paperStyle of [
         "standard",
@@ -246,16 +247,14 @@ it("prints the document's course code on every paper unless the author replaced 
         "mixed-test",
         "objective-test",
       ] as const) {
-        expect(body(print({ paperStyle }))).toContain(header + "WEB &lt;101&gt;</div>");
+        const inherited = paperStyle === "standard" ? standard : print({ paperStyle });
+        expect(body(inherited)).toContain(header + "WEB &lt;101&gt;</div>");
         const cleared = print({ paperStyle, headerMeta: { courseCode: null } });
         expect(cleared).not.toMatch(/WEB (?:&lt;|<|\\3c)/);
+        if (paperStyle === "standard") expect(body(cleared)).toContain('<header class="standard">');
         const own = body(print({ paperStyle, headerMeta: { courseCode: "WEB 102" } }));
         expect(own).toContain(header + "WEB 102</div>");
       }
-      // Clearing the code keeps the standard header.
-      expect(body(print({ headerMeta: { courseCode: null } }))).toContain(
-        '<header class="standard">',
-      );
     }
 });
 

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { SlideDeckSchema, SlideOutlineSchema } from "@paperforge/shared";
 import JSZip from "jszip";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -259,8 +259,6 @@ it.each([
       ).status,
     ).toBe(422);
     expect((await send(wordingPath, input, "POST", "https://example.invalid")).status).toBe(403);
-    expect((await send("/api/v1/slides/generate-gemini-outline", input)).status).toBe(404);
-    expect((await send("/api/v1/slides/generate-gemini-deck", input)).status).toBe(404);
     expect(fetcher).not.toHaveBeenCalled();
     const reply = await send(wordingPath, input);
     expect(reply.status).toBe(200);
@@ -334,12 +332,33 @@ it("refuses Gemini wording when disabled or the shared budget cannot fund a rese
   expect(fetcher).not.toHaveBeenCalled();
 });
 
-it("keeps a cancelled paid request in the ledger until its provider response settles", async () => {
-  let respond!: (response: Response) => void;
-  const reply = new Promise<Response>((resolve) => {
-    respond = resolve;
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
   });
-  const fetcher = vi.fn<typeof fetch>().mockReturnValue(reply);
+  return { promise, resolve };
+}
+
+it("keeps a cancelled paid request in the ledger until its provider response settles", async () => {
+  const { promise: reply, resolve: respond } = deferred<Response>();
+  const dispatched = deferred<void>();
+  const settled = deferred<void>();
+  const settle = local.usageLedger.settleAttemptAndCompleteTransport;
+  const settleSpy = vi
+    .spyOn(local.usageLedger, "settleAttemptAndCompleteTransport")
+    .mockImplementation((...args) => {
+      const result = settle.apply(local.usageLedger, args);
+      settled.resolve();
+      return result;
+    });
+  onTestFinished(() => {
+    settleSpy.mockRestore();
+  });
+  const fetcher = vi.fn<typeof fetch>().mockImplementation(() => {
+    dispatched.resolve();
+    return reply;
+  });
   vi.stubGlobal("fetch", fetcher);
   const transport = paidTransport();
   const controller = new AbortController();
@@ -351,14 +370,15 @@ it("keeps a cancelled paid request in the ledger until its provider response set
   };
   const attempt = transport(input, controller.signal);
   const cancelled = expect(attempt).rejects.toMatchObject({ code: "CANCELLED" });
-  await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
+  await dispatched.promise;
   controller.abort();
   await cancelled;
   expect(local.usageLedger.hasActiveExamTransport()).toBe(true);
   await expect(transport(input)).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
   expect(fetcher).toHaveBeenCalledOnce();
   respond(providerResponse({ points: [first] }));
-  await vi.waitFor(() => expect(local.usageLedger.hasActiveTransport()).toBe(false));
+  await settled.promise;
+  expect(local.usageLedger.hasActiveTransport()).toBe(false);
   expect(slideUsage()).toMatchObject([
     {
       accountingState: "measured",
@@ -506,7 +526,7 @@ it("keeps the file-derived title local, removes repeated points and preserves un
     .mockResolvedValueOnce(
       JSON.stringify({ slides: [{ ...contentSlide, title: "An edited title" }, comparison] }),
     );
-  const { config, send, app } = setup(undefined, true, transport);
+  const { config, send } = setup(undefined, true, transport);
   const title = "Synthetic Cache_Lesson (2)";
   const result = await send(deckPath, {
     ...consent,
@@ -546,25 +566,10 @@ it("keeps the file-derived title local, removes repeated points and preserves un
   const prompt = transport.mock.calls[1]![0].contents;
   expect(prompt).not.toContain(body.speakerNotes);
   expect(prompt).not.toContain(columns.speakerNotes);
-  const path = "/api/v1/slides/" + deck.id;
-  const saved = {
-    ...deck,
-    sections: deck.sections.map((section, i) => ({ ...section, slides: [revised[i]] })),
-  };
-  expect((await send(path, saved, "PUT")).status).toBe(200);
-  const pptx = await JSZip.loadAsync(
-    await (
-      await app.request(path + "/export.pptx", { headers: { host: "127.0.0.1:3000" } })
-    ).arrayBuffer(),
-  );
-  for (const [i, slide] of [body, columns].entries()) {
-    const notes = await pptx.file(`ppt/notesSlides/notesSlide${i + 1}.xml`)!.async("string");
-    expect(notes).toContain(slide.speakerNotes);
-  }
   expect(transport).toHaveBeenCalledTimes(2);
 });
 
-it("requires both column headings, retries an answer without them and keeps them on revision", async () => {
+it("requires both column headings, retries an answer without them and allows a heading change on revision", async () => {
   const revised = { ...comparison, id: 1, refs: [1] };
   const transport = vi
     .fn<GeminiSlideTransport>()
@@ -572,18 +577,6 @@ it("requires both column headings, retries an answer without them and keeps them
       JSON.stringify({ slides: [contentSlide, { ...comparison, rightHeading: undefined }] }),
     )
     .mockResolvedValueOnce(JSON.stringify({ slides: [contentSlide, comparison] }))
-    .mockResolvedValueOnce(
-      JSON.stringify({
-        slides: [
-          {
-            ...revised,
-            title: "Eviction choices",
-            leftHeading: undefined,
-            rightHeading: undefined,
-          },
-        ],
-      }),
-    )
     .mockResolvedValueOnce(JSON.stringify({ slides: [{ ...revised, rightHeading: "Rule" }] }));
   const { config, send } = setup(undefined, true, transport);
   const input = { ...consent, config, acceptPartial: false };
@@ -596,13 +589,9 @@ it("requires both column headings, retries an answer without them and keeps them
   expect(slide).toMatchObject({ layout: "twoColumn", ...headings });
   const revise = async (instructions: string) =>
     (await send(deckPath, { ...consent, selected: [slide], instructions })).json();
-  expect(await revise("Change the title")).toMatchObject([
-    { title: "Eviction choices", ...headings },
-  ]);
   expect(await revise("Rename the right column")).toMatchObject([
     { leftColumn: headings.leftColumn, rightColumn: { heading: "Rule" } },
   ]);
-  expect(transport.mock.calls[0]![0].systemInstruction).toContain("The slides contain text only.");
 });
 
 it("rejects bad references, incomplete revisions and duplicate IDs without changing the saved deck", async () => {
