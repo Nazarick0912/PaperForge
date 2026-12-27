@@ -2566,6 +2566,42 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(result.document.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe("UNREADABLE_SOURCE");
   });
 
+  it("reports a table gap without a count when one visual contains two unreadable tables", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      pdfPages: digitalPage,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: makeBaseObservation(target.regionId, {
+            contentClassification: "table",
+            tables: ["Table 1. Sensor readings", "Table 2. Calibration results"].map((caption) => ({
+              caption,
+              headers: [],
+              rows: [[{ displayText: "", status: "unreadable" }]],
+            })),
+          }),
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(buildSourceUnderstanding(result.document).readiness).toEqual({
+      state: "needs-check",
+      reasons: [
+        {
+          code: "tables",
+          severity: "gap",
+          message: "Some tables could not be fully read.",
+          location: { unit: "page", numbers: [1] },
+        },
+      ],
+    });
+  });
+
   it("normalizes mathematical expressions with inferred derivation, approximation, uncertainty, and rejects formatting-only math without speculative repair", () => {
     const { doc, jobId, unresolvedId, target } = buildNativeMixedDoc();
 
@@ -3834,7 +3870,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     const tables = {
       code: "tables",
       severity: "gap",
-      message: "1 table could not be fully read.",
+      message: "Some tables could not be fully read.",
       location: { unit: "page", numbers: [1] },
     };
     expect(buildSourceUnderstanding(result.document).readiness).toEqual({

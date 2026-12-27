@@ -852,7 +852,7 @@ it.each(refreshCases)("refreshes v8 listings in place with another loss: %s", (l
     expect(readiness.reasons).toContainEqual({
       code: "tables",
       severity: "gap",
-      message: "1 table could not be fully read.",
+      message: "Some tables could not be fully read.",
       location: { unit: "page", numbers: [1] },
     });
   expect(passages()).toEqual(before);
