@@ -30,9 +30,9 @@ Always follow this checklist before editing files:
 1. **Inspect Git state**: Run `git status --short --branch` and `git log -n 5 --oneline`. Confirm which branch you are on and that you are starting from a clean, coordinated foundation commit.
 2. **Read the required documentation**:
    - [AGENTS.md](./AGENTS.md) — canonical engineering rules and boundaries.
-   - [docs/development/phase-02-handover.md](./docs/development/phase-02-handover.md) — Phase 02 module readiness, fixture strategy, export-readiness matrix, and parallel development tracks.
+   - For contract history and pending owner reviews, see the [Phase 02 handover record](./docs/development/phase-02-handover.md#7-module-owner-review-checklist).
    - [docs/architecture/overview.md](./docs/architecture/overview.md) and [docs/architecture/module-boundaries.md](./docs/architecture/module-boundaries.md) — runtime layout and directory ownership.
-   - Your assigned module specification under [docs/modules/](./docs/modules/01-exam-generator.md):
+   - Your assigned module specification under [`docs/modules/`](./docs/modules/).
      - Module 1: [docs/modules/01-exam-generator.md](./docs/modules/01-exam-generator.md)
      - Module 2: [docs/modules/02-quiz-generator.md](./docs/modules/02-quiz-generator.md)
      - Module 3: [docs/modules/03-assessment-editor.md](./docs/modules/03-assessment-editor.md)
