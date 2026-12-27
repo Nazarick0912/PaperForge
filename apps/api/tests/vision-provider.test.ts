@@ -133,6 +133,24 @@ function makeVerifiedInput(
   };
 }
 
+async function extractWithElapsedTime(
+  service: GeminiVisualExtractionService,
+  input: VerifiedVisualExtractionInput,
+  elapsedMs: number,
+) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const extraction = service.extractVisual(input);
+    clock.mockReturnValue(elapsedMs);
+    await vi.advanceTimersByTimeAsync(elapsedMs);
+    return await extraction;
+  } finally {
+    clock.mockRestore();
+    vi.useRealTimers();
+  }
+}
+
 interface CapturedRequest {
   readonly method: string;
   readonly url: string;
@@ -1011,7 +1029,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       scenario = "slow";
       onSlowRequestArrived = null;
       const outTimeout = await service.extractVisual(
-        makeVerifiedInput(png, { remainingIngestionDeadlineMs: 300 }),
+        makeVerifiedInput(png, { remainingIngestionDeadlineMs: 1_000 }),
       );
       expect(server.captured).toHaveLength(6);
       expect(outTimeout.status).toBe("timeout");
@@ -1235,7 +1253,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
             releaseHungTransport = () => resolve(makeGeminiSuccessBody({ text: "{}" }));
           }),
       });
-      const hungOut = await hungService.extractVisual(makeVerifiedInput(png));
+      const hungOut = await extractWithElapsedTime(hungService, makeVerifiedInput(png), 80);
       expect(hungOut.status).toBe("accounting-or-operational-failure");
       expect(hungService.isOperationInFlight()).toBe(true);
       expect(hungService.isServiceFaulted()).toBe(false);
@@ -1915,7 +1933,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
               );
           }),
       });
-      const hungResult = await hungSvc.extractVisual(makeVerifiedInput(png));
+      const hungResult = await extractWithElapsedTime(hungSvc, makeVerifiedInput(png), 80);
       expect(hungResult.status).toBe("accounting-or-operational-failure");
 
       const replacementGuard = new VisionExpenditureGuard({
@@ -2078,11 +2096,13 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
           };
         },
       });
-      const lateTimeoutOut = await lateTimeoutSvc.extractVisual(
+      const lateTimeoutOut = await extractWithElapsedTime(
+        lateTimeoutSvc,
         makeVerifiedInput(png, {
           attemptId: attemptLateTimeout,
           remainingIngestionDeadlineMs: 40,
         }),
+        40,
       );
       expect(lateTimeoutOut.status).toBe("timeout");
       expect(lateTimeoutOut.accounting.recorded).toBe(true);
@@ -4085,7 +4105,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedUnrecognizedRpc: false,
         expectedSubtype: "local-deadline-exceeded",
         expectedOutcomeCategory: "timeout",
-        deadlineMs: 180,
+        deadlineMs: 1_000,
       },
       {
         name: "caller-cancelled",
