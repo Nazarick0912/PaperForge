@@ -5,6 +5,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { createCompatibleVisionService } from "../src/services/documents/vision/compatible-provider.js";
 import { createCanvas } from "@napi-rs/canvas";
@@ -656,6 +657,89 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
   afterEach(async () => {
     await cleanupTrackedVisionResources();
     removeDirSafe(root);
+  });
+
+  it.each([
+    ["before claim", 100, 0],
+    ["during claim", 80, 20],
+    ["during transport", 30, 10],
+  ] as const)("honors the ingestion deadline %s", async (stage, preparationMs, claimMs) => {
+    const store = openLocalPersistence(root);
+    const guard = new VisionExpenditureGuard({
+      ledger: store.usageLedger,
+      availableMonthlyBudgetMicroMyr: 10_000_000,
+      coordinator: new VisionExecutionCoordinator(),
+    });
+    const attemptId = randomUUID();
+    const input = makeVerifiedInput(makeVerifiedPng(), {
+      attemptId,
+      remainingIngestionDeadlineMs: 100,
+    });
+    let now = 1_000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const reserve = guard.reserveBeforeDispatch.bind(guard);
+    vi.spyOn(guard, "reserveBeforeDispatch").mockImplementation((input) => {
+      now += preparationMs;
+      return reserve(input);
+    });
+    const claim = guard.claimDispatch.bind(guard);
+    const dispatch = vi.spyOn(guard, "claimDispatch").mockImplementation((...args) => {
+      const result = claim(...args);
+      now += claimMs;
+      return result;
+    });
+    const aborted: boolean[] = [];
+    const transport = vi.fn(
+      async ({ abortSignal }: { abortSignal: AbortSignal; timeoutMs: number }) => {
+        now += 59;
+        vi.advanceTimersByTime(59);
+        aborted.push(abortSignal.aborted);
+        now += 1;
+        vi.advanceTimersByTime(1);
+        aborted.push(abortSignal.aborted);
+        throw new Error("Synthetic transport stopped");
+      },
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const service = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "synthetic",
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        transportOverrideForTest: transport,
+        onProviderDiagnostic: vi.fn(),
+      });
+      const outcome = await service.extractVisual(input);
+      const record = guard.getAttempt(attemptId);
+      if (stage === "during transport") {
+        expect(transport).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 60 }));
+        expect(aborted).toEqual([false, true]);
+      } else {
+        expect(transport).not.toHaveBeenCalled();
+      }
+      expect(outcome.status).toBe("timeout");
+      expect(guard.hasActiveLocalDispatch()).toBe(false);
+      if (stage === "before claim") {
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(record).toMatchObject({
+          dispatchedAt: null,
+          accountingState: "confirmed-not-dispatched",
+          effectiveMicroMyr: 0,
+        });
+      } else {
+        expect(record).toMatchObject({
+          dispatchedAt: expect.any(String),
+          transportState: "completed",
+          accountingState: "unknown-potentially-chargeable",
+          effectiveMicroMyr: record?.reservedMicroMyr,
+        });
+      }
+    } finally {
+      vi.useRealTimers();
+      dispatch.mockRestore();
+      clock.mockRestore();
+    }
   });
 
   it("sends exact generateContent wire structure, reserves in SQLite BEFORE HTTP dispatch, ignores ambient SDK env overrides, and settles measured usage", async () => {
