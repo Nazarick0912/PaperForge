@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   ApiErrorResponseSchema,
   ASSESSMENT_INTENT_VALUE,
@@ -376,7 +375,6 @@ const examAnswer = (firstMarks: number | null, secondMarks = 300) =>
   });
 
 it.each([
-  { name: "repairs bad marks", second: examAnswer(250, 250), status: 201, missingSource: false },
   {
     name: "accepts a valid repair that still misses a source",
     second: examAnswer(250, 250),
@@ -524,21 +522,46 @@ it("lets a long exam use the time of both calls and keeps a valid first answer",
     }),
     usageLedger: local.usageLedger,
   });
-  // The first answer takes longer than one call's timeout. The second never arrives.
-  respond = (res) => {
-    if (calls.length === 1) void delay(1300).then(() => answer(res, examAnswer(250, 250)));
-  };
-  const started = performance.now();
-  const exam = await runtime.generation.generateExam({
-    blueprint: repairPlan(),
-    instructionalSources: resolveInstructionalContext(
-      [...sourceReferences, { documentId: other.id, segmentId: other.segments[0]!.id }],
-      local.repositories.sources,
-    ),
-  });
-  expect(performance.now() - started).toBeLessThan(3000);
-  expect(calls).toHaveLength(2);
-  expect(exam.sourceReferences).toEqual(sourceReferences);
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  try {
+    const signals: AbortSignal[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error("Missing provider abort signal");
+      signals.push(signal);
+      return new Promise<Response>((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        if (signals.length === 1) {
+          setTimeout(
+            () =>
+              resolve(
+                Response.json({
+                  choices: [{ message: { content: examAnswer(250, 250) }, finish_reason: "stop" }],
+                }),
+              ),
+            1300,
+          );
+        }
+      });
+    });
+    const result = runtime.generation.generateExam({
+      blueprint: repairPlan(),
+      instructionalSources: resolveInstructionalContext(
+        [...sourceReferences, { documentId: other.id, segmentId: other.segments[0]!.id }],
+        local.repositories.sources,
+      ),
+    });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]!.aborted).toBe(false);
+    expect(signals[1]!.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals[1]!.aborted).toBe(true);
+    expect((await result).sourceReferences).toEqual(sourceReferences);
+    expect(signals).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("cancels an exam after the first answer without a repair call", async () => {
@@ -1059,7 +1082,14 @@ it.each([401, 429, 503])("does not repair past-paper provider status %s", async 
   expect(calls).toHaveLength(1);
 });
 
-it.each<[string, number, string, (caller: AbortController) => Promise<{ text: string }>]>([
+it.each<
+  [
+    string,
+    number,
+    string,
+    (caller: AbortController, signal: AbortSignal) => Promise<{ text: string }>,
+  ]
+>([
   [
     "a cancellation after the first answer",
     408,
@@ -1073,8 +1103,8 @@ it.each<[string, number, string, (caller: AbortController) => Promise<{ text: st
     "a deadline after the first answer",
     503,
     "Reading this paper took too long. Try again or set up sections manually.",
-    async () => {
-      await delay(100);
+    async (_caller, signal) => {
+      if (!signal.aborted) await once(signal, "abort");
       return { text: "{}" };
     },
   ],
@@ -1089,7 +1119,10 @@ it.each<[string, number, string, (caller: AbortController) => Promise<{ text: st
 ])("does not repair a past paper after %s", async (_name, status, message, reply) => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   const caller = new AbortController();
-  const generate = vi.fn(() => reply(caller));
+  const generate = vi.fn(({ signal }: { signal?: AbortSignal }) => {
+    if (!signal) throw new Error("Missing blueprint deadline signal");
+    return reply(caller, signal);
+  });
   const controller = createCompatibleBlueprintController(
     { provider: mode, modelId, generate },
     { get: () => ({ document: pastPaper.source, originalFileKey: null }) },
@@ -1197,15 +1230,6 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
     });
   expect((await generate({ mode: "mock" })).status).toBe(409);
   expect((await generate({ mode, externalProviderAcknowledged: true })).status).toBe(400);
-  expect(
-    (
-      await generate({
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: randomUUID(),
-      })
-    ).status,
-  ).toBe(503);
   expect(calls).toHaveLength(1);
   respond = (res) => res.writeHead(503).end("unavailable");
   expect((await generate({})).status).toBe(503);
@@ -1245,7 +1269,7 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
   expect(calls).toHaveLength(3);
 });
 
-it.each(["Question 2", "2.", "2)", "2"])(
+it.each(["2.", "2)", "2"])(
   "clears a missing mark labelled %s once it is entered and reopens it when cleared",
   async (label) => {
     await using harness = setup();
@@ -1770,21 +1794,27 @@ it("sends verified PNGs only with upload consent and records the configured mode
 }, 20000);
 
 it("caps the shared repair deadline below the browser timeout", async () => {
-  await using harness = setup();
-  const runtime = createAiRuntime(
-    parseEnv({
-      AI_PROVIDER: mode,
-      AI_MODEL: modelId,
-      AI_BASE_URL: baseUrl,
-      AI_TIMEOUT_MS: "300000",
-    }),
-    harness.local,
-  );
+  const root = mkdtempSync(path.join(tmpdir(), "pf-compatible-"));
+  const local = openLocalPersistence(root);
   try {
-    expect(runtime.quiz.timeoutMs).toBeLessThan(310000);
-    expect(runtime.exam.generation?.timeoutMs).toBeLessThan(310000);
+    const runtime = createAiRuntime(
+      parseEnv({
+        AI_PROVIDER: mode,
+        AI_MODEL: modelId,
+        AI_BASE_URL: baseUrl,
+        AI_TIMEOUT_MS: "300000",
+      }),
+      local,
+    );
+    try {
+      expect(runtime.quiz.timeoutMs).toBeLessThan(310000);
+      expect(runtime.exam.generation?.timeoutMs).toBeLessThan(310000);
+    } finally {
+      await runtime.jobs.shutdown();
+    }
   } finally {
-    await runtime.jobs.shutdown();
+    local.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

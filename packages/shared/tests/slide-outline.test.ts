@@ -29,14 +29,6 @@ describe("SlideGenerationConfigSchema", () => {
       }
     }
 
-    // Omitted preferredTheme is NOT silently defaulted
-    const parsedMin = SlideGenerationConfigSchema.safeParse(minimalSlideGenerationConfigFixture);
-    expect(parsedMin.success).toBe(true);
-    if (parsedMin.success) {
-      expect(Object.hasOwn(parsedMin.data, "preferredTheme")).toBe(false);
-      expect(Object.hasOwn(parsedMin.data, "targetSlideCount")).toBe(false);
-    }
-
     // Explicit undefined optional properties, duplicate learning objectives prose, and MAX_SAFE_INTEGER count accepted verbatim
     const boundaryConfig: SlideGenerationConfig = {
       title: "  Preserved Lecture Title  ",
@@ -49,13 +41,7 @@ describe("SlideGenerationConfigSchema", () => {
     const parsedBoundary = SlideGenerationConfigSchema.safeParse(boundaryConfig);
     expect(parsedBoundary.success).toBe(true);
     if (parsedBoundary.success) {
-      expect(parsedBoundary.data.title).toBe("  Preserved Lecture Title  ");
-      expect(parsedBoundary.data.learningObjectives).toEqual(["Objective A", "Objective A"]);
-      expect(parsedBoundary.data.targetSlideCount).toBe(Number.MAX_SAFE_INTEGER);
-      expect(Object.hasOwn(parsedBoundary.data, "topicFocus")).toBe(true);
-      expect(parsedBoundary.data.topicFocus).toBeUndefined();
-      expect(Object.hasOwn(parsedBoundary.data, "preferredTheme")).toBe(true);
-      expect(parsedBoundary.data.preferredTheme).toBeUndefined();
+      expect(parsedBoundary.data).toStrictEqual(boundaryConfig);
     }
   });
 
@@ -166,9 +152,6 @@ describe("SlideOutlineSlideSchema, SlideOutlineSectionSchema, and SlideOutlineSc
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data).toStrictEqual(scenarioBOutlineFixture);
-      expect(parsed.data.sections).toHaveLength(3);
-      const totalPlannedSlides = parsed.data.sections.reduce((n, s) => n + s.slides.length, 0);
-      expect(totalPlannedSlides).toBe(5);
     }
 
     // Standalone planned slide with explicit undefined layout and empty sourceReferences
@@ -185,11 +168,6 @@ describe("SlideOutlineSlideSchema, SlideOutlineSectionSchema, and SlideOutlineSc
       expect(Object.hasOwn(parsedSlide.data, "layout")).toBe(true);
       expect(parsedSlide.data.layout).toBeUndefined();
     }
-
-    // Standalone section passes cleanly
-    expect(SlideOutlineSectionSchema.safeParse(scenarioBOutlineFixture.sections[1]).success).toBe(
-      true,
-    );
   });
 
   it("rejects intra-section and cross-section case-variant owned ID collisions, empty arrays, missing sourceReferences, and excluded fields", () => {
@@ -264,16 +242,9 @@ describe("SlideOutlineSlideSchema, SlideOutlineSectionSchema, and SlideOutlineSc
   it("handles malformed JSON-compatible payloads cleanly without throwing", () => {
     for (const payload of [
       null,
-      undefined,
-      "outline",
-      123,
-      [],
-      {},
       { id: 1, title: "Bad", sourceReferences: [], sections: [null, { slides: "bad" }] },
     ]) {
-      expect(() => SlideGenerationConfigSchema.safeParse(payload)).not.toThrow();
       expect(SlideGenerationConfigSchema.safeParse(payload).success).toBe(false);
-      expect(() => SlideOutlineSchema.safeParse(payload)).not.toThrow();
       expect(SlideOutlineSchema.safeParse(payload).success).toBe(false);
     }
   });

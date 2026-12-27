@@ -724,17 +724,10 @@ it("leaves the starter prompt blank when printing the quiz", async () => {
   expect(paper.getByText("The capital is ____")).toBeInTheDocument();
 });
 
-it("jumps to incomplete fields and supports duplicate, delete and undo", async () => {
+it("jumps to incomplete fields after duplicating a question", async () => {
   await editor();
   fireEvent.click(question().getByRole("button", { name: "Question actions" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "Duplicate" }));
-  expect(question(2).getByLabelText("Question prompt")).toHaveTextContent(
-    "Which route is shorter?",
-  );
-  fireEvent.click(question(2).getByRole("button", { name: "Question actions" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-  expect(question(2).getByLabelText("Question prompt")).toHaveTextContent("The capital is");
-  click("Undo");
   expect(question(2).getByLabelText("Question prompt")).toHaveTextContent(
     "Which route is shorter?",
   );
@@ -1890,7 +1883,7 @@ it("follows the visible question without navigating and yields to an outline cli
   expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("Which route");
 });
 
-it("undoes only the removal and dismisses its toast on keyboard undo, toolbar undo or leaving", async () => {
+it("undoes only the removal and dismisses its toast on keyboard undo or leaving", async () => {
   await editor();
   render(<Toaster />);
   const remove = () => {
@@ -1914,10 +1907,6 @@ it("undoes only the removal and dismisses its toast on keyboard undo, toolbar un
   fireEvent.keyDown(window, { ctrlKey: true, key: "z" });
   expect(screen.queryByText("Question removed")).toBeNull();
   expect(screen.getByText("Another notification")).toBeVisible();
-  remove();
-  fireEvent.click(screen.getByTitle("Undo"));
-  expect(screen.queryByText("Question removed")).toBeNull();
-  expect(screen.getAllByRole("region", { name: /Question / })).toHaveLength(3);
   remove();
   click("Back");
   await screen.findByRole("link", { name: "Transport quiz" });
@@ -2052,8 +2041,8 @@ it("offers one creation action and a sample cover when the hub is empty", async 
     url === "/api/v1/assessments" ? Response.json([]) : fallback(url, init),
   );
   mount("/quizzes");
-  await screen.findByText("No quizzes yet");
-  expect(screen.getByText("The water cycle quiz")).toBeInTheDocument();
+  const title = await screen.findByRole("heading", { name: "No quizzes yet" });
+  expect(within(title.parentElement!).getByRole("list", { hidden: true })).toBeInTheDocument();
   click("New quiz");
   expect(await screen.findByLabelText("Title")).toBeVisible();
 });

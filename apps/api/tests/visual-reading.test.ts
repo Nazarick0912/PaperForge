@@ -18,7 +18,8 @@ import { runHybridPdfIngestion } from "../src/services/documents/hybrid-ingestio
 import { resolveNativePdfLimits } from "../src/services/documents/limits.js";
 import { detectDocumentVisualRegions } from "../src/services/documents/pdf/visual-detection.js";
 import type { ExtractedPdfWithVisualAssets } from "../src/services/documents/pdf/supervisor.js";
-import { renderingExtractor } from "./helpers/pdf-rendering.js";
+import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
+import { extractStagedPdf, renderingExtractor } from "./helpers/pdf-rendering.js";
 import { createCompatibleVisionService } from "../src/services/documents/vision/compatible-provider.js";
 import { isBlankVisual } from "../src/services/documents/visual-triage.js";
 import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
@@ -216,14 +217,13 @@ it("includes nearby labels outside a diagram crop and excludes distant prose", (
 it("only excuses an image-only end page when the rendered page is blank or decorative", async () => {
   const white = { ...scan, images: [makeSolidRgbImage("Diagram", 100, 80, [255, 255, 255])] };
   const body = { width: 180, height: 140, operations: [pdfTextOp("Flowering plants", 10, 80, 12)] };
-  const extractor = renderingExtractor();
-  const read = async (last: typeof scan) =>
-    buildSourceUnderstanding(
-      await extractor.extract({
-        ...input,
-        content: buildSyntheticPdf([white, body, last]),
-      }),
-    ).readiness;
+  const read = async (last: typeof scan) => {
+    const { document } = await extractNativePdfDocument({
+      fileName: input.fileName,
+      content: buildSyntheticPdf([white, body, last]),
+    });
+    return buildSourceUnderstanding(document).readiness;
+  };
   expect(await read(white)).toEqual({ state: "ready", reasons: [] });
   expect(await read(scan)).toMatchObject({
     state: "needs-check",
@@ -250,10 +250,10 @@ it("budgets across the document before staging and joins fragmented figures", as
     page("CamScanner"),
     page("4"),
   ]);
-  const extractor = renderingExtractor({ maxStagedVisualAssetsPerDocument: 3 });
-  const result = await extractor.extractWithVisualAssets(
+  const result = await extractStagedPdf(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
+    { maxStagedVisualAssetsPerDocument: 3 },
   );
   try {
     expect(result.visualAssets.map((asset) => asset.descriptor.provenance)).toMatchObject([
@@ -299,7 +299,7 @@ it("distinguishes margin scans, opaque covers and digital backgrounds across ret
       ],
     },
   ]);
-  const pdf = await renderingExtractor().extractWithVisualAssets(
+  const pdf = await extractStagedPdf(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
   );
@@ -356,16 +356,13 @@ it("checks tiled, partial and transformed scans even with faint or tiny OCR", as
     );
   const note = pdfTextOp("StudentA", 100, 398, 12);
   const inset = pdfImageOp("Diagram", 0, 0, 600, 400);
-  const content = buildSyntheticPdf([
+  const pages = [
     { ...page, operations: [note, ...tiles(2)] },
     { ...page, operations: [note, ...tiles(16)] },
-    ...[40, 50, 59].map((percent) => ({
+    {
       ...page,
-      operations: [
-        pdfImageOp("Diagram", 0, 0, 600, percent * 8),
-        pdfTextOp("StudentA", 100, 150, 12),
-      ],
-    })),
+      operations: [pdfImageOp("Diagram", 0, 0, 600, 59 * 8), pdfTextOp("StudentA", 100, 150, 12)],
+    },
     { ...page, rotate: 90, operations: [...tiles(2), note] },
     { ...page, rotate: 270, cropBox: [30, 30, 570, 770], operations: [inset, note] },
     { ...page, operations: [inset, "0.999 g", note] },
@@ -381,24 +378,27 @@ it("checks tiled, partial and transformed scans even with faint or tiny OCR", as
     },
     // A smaller image can still cover the text.
     { ...page, operations: [note, pdfImageOp("Diagram", 80, 360, 150, 160)] },
-  ]);
-  const pdf = await renderingExtractor().extractWithVisualAssets(
-    { ...input, content },
+  ] satisfies Parameters<typeof buildSyntheticPdf>[0];
+  const pdf = await extractStagedPdf(
+    { ...input, content: buildSyntheticPdf(pages) },
     { stagingRootDir, combineRegions: true },
   );
   try {
     expect(pdf.pages?.map((p) => p.textLayer)).toEqual([
       "scan",
       "scan",
-      ...Array<string>(9).fill("mixed"),
+      ...Array<string>(pages.length - 2).fill("mixed"),
     ]);
-    expect(pdf.document.segments.filter((s) => s.text.includes("StudentA"))).toHaveLength(11);
+    expect(pdf.document.segments.filter((s) => s.text.includes("StudentA"))).toHaveLength(
+      pages.length,
+    );
     const { source } = await run(
       async (request) => answer(request, { handwrittenText: ["StudentA."] }),
       { pdf },
     ).result;
     const text = checkOutputs(source, "Recovered", ["StudentA"]);
-    for (let page = 1; page <= 11; page++) expect(text.split("\n")).toContain("Recovered " + page);
+    for (let page = 1; page <= pages.length; page++)
+      expect(text.split("\n")).toContain("Recovered " + page);
     expect(buildSourceUnderstanding(source).readiness).toMatchObject({
       state: "needs-check",
       reasons: expect.arrayContaining([
@@ -567,7 +567,7 @@ it("retains unmarked print with gradients, banners and failed readings", async (
       ],
     },
   ]);
-  const pdf = await renderingExtractor().extractWithVisualAssets(
+  const pdf = await extractStagedPdf(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
   );

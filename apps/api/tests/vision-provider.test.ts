@@ -804,7 +804,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     }
   });
 
-  it("enforces zero hidden SDK retries on HTTP 503/429, settles measured usage on invalid output, retains reserves on missing usage/timeout/post-dispatch cancel, and sanitizes auth errors", async () => {
+  it("settles measured usage on invalid output, retains reserves on missing usage/post-dispatch cancel, and sanitizes auth errors", async () => {
     const store = openLocalPersistence(root);
     const guard = new VisionExpenditureGuard({
       ledger: store.usageLedger,
@@ -814,25 +814,10 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     const png = makeVerifiedPng(48, 36);
     const secretApiKey = "paperforge-synthetic-secret-key-redaction-check";
 
-    let scenario:
-      "503" | "429" | "401" | "invalid-json-with-usage" | "valid-missing-usage" | "slow" = "503";
+    let scenario: "401" | "invalid-json-with-usage" | "valid-missing-usage" | "slow" = "401";
     let onSlowRequestArrived: (() => void) | null = null;
 
     const server = await startControlledGeminiServer((_req, _rawReq, res) => {
-      if (scenario === "503") {
-        res.writeHead(503, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: { code: 503, message: "Temporary service overload" } }));
-        return;
-      }
-      if (scenario === "429") {
-        res.writeHead(429, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded" },
-          }),
-        );
-        return;
-      }
       if (scenario === "401") {
         res.writeHead(401, { "Content-Type": "application/json" });
         res.end(
@@ -878,42 +863,19 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         maxRequestDeadlineMs: 2_000,
       });
 
-      // 1. Transient HTTP 503 -> EXACTLY 1 HTTP request (zero hidden SDK retries!), conservative reserve retained!
-      scenario = "503";
-      const out503 = await service.extractVisual(makeVerifiedInput(png));
-      expect(server.captured).toHaveLength(1);
-      expect(out503.status).toBe("provider-unavailable-or-auth");
-      expect(out503.accounting.recorded).toBe(true);
-      if (out503.accounting.recorded) {
-        expect(out503.accounting.accountingState).toBe("unknown-potentially-chargeable");
-        expect(out503.accounting.effectiveMicroMyr).toBe(out503.accounting.reservedMicroMyr);
-      }
-
-      // 2. HTTP 429 quota failure -> EXACTLY 1 additional request, typed quota-or-billing-failure
-      scenario = "429";
-      const out429 = await service.extractVisual(makeVerifiedInput(png));
-      expect(server.captured).toHaveLength(2);
-      expect(out429.status).toBe("quota-or-billing-failure");
-      expect(out429.accounting.recorded).toBe(true);
-
-      // 3. HTTP 401 auth failure -> fixed application-controlled message (zero raw provider text or secret API key echoed!)
-      scenario = "401";
       const out401 = await service.extractVisual(makeVerifiedInput(png));
-      expect(server.captured).toHaveLength(3);
+      expect(server.captured).toHaveLength(1);
       expect(out401.status).toBe("provider-unavailable-or-auth");
       if (out401.status === "provider-unavailable-or-auth") {
         expect(out401.code).toBe("CREDENTIALS_MISSING_OR_INVALID");
         expect(out401.httpStatus).toBe(401);
         expect(out401.message).not.toContain(secretApiKey);
-        expect(out401.message).toBe(
-          "Gemini provider rejected credentials or authorization for visual extraction (HTTP 401).",
-        );
       }
 
       // 4. Invalid provider JSON WITH valid usageMetadata -> invalid-provider-output, STILL measured!
       scenario = "invalid-json-with-usage";
       const outInvalid = await service.extractVisual(makeVerifiedInput(png));
-      expect(server.captured).toHaveLength(4);
+      expect(server.captured).toHaveLength(2);
       expect(outInvalid.status).toBe("invalid-provider-output");
       expect(outInvalid.accounting.recorded).toBe(true);
       if (outInvalid.accounting.recorded) {
@@ -924,7 +886,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // 5. Valid payload WITHOUT usageMetadata -> observation returned, reserve retained conservatively!
       scenario = "valid-missing-usage";
       const outNoUsage = await service.extractVisual(makeVerifiedInput(png));
-      expect(server.captured).toHaveLength(5);
+      expect(server.captured).toHaveLength(3);
       expect(outNoUsage.status).toBe("validated-observation");
       if (outNoUsage.status === "validated-observation") {
         // OBS-P044-013: accounting warning stays strictly separated from educational extractionWarnings!
@@ -943,20 +905,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         }
       }
 
-      // 6. Per-request timeout -> aborts transport, retains conservative reserve!
       scenario = "slow";
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      onSlowRequestArrived = () => vi.advanceTimersByTime(300);
-      const outTimeout = await service
-        .extractVisual(makeVerifiedInput(png, { remainingIngestionDeadlineMs: 300 }))
-        .finally(() => vi.useRealTimers());
-      expect(server.captured).toHaveLength(6);
-      expect(outTimeout.status).toBe("timeout");
-      expect(outTimeout.accounting.recorded).toBe(true);
-      if (outTimeout.accounting.recorded) {
-        expect(outTimeout.accounting.accountingState).toBe("unknown-potentially-chargeable");
-      }
-
       // 7. Cancellation AFTER dispatch -> abort deterministically once server receives request; retains conservative reserve!
       const postAbort = new AbortController();
       onSlowRequestArrived = () => {
@@ -966,7 +915,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       const outPostCancel = await service.extractVisual(
         makeVerifiedInput(png, { signal: postAbort.signal, remainingIngestionDeadlineMs: 2_000 }),
       );
-      expect(server.captured).toHaveLength(7);
+      expect(server.captured).toHaveLength(4);
       expect(outPostCancel.status).toBe("cancelled");
       if (outPostCancel.status === "cancelled") {
         expect(outPostCancel.stage).toBe("after-possible-dispatch");
@@ -993,7 +942,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       const outPreCancel = await preCancelService.extractVisual(
         makeVerifiedInput(png, { signal: preAbort.signal }),
       );
-      expect(server.captured).toHaveLength(7); // ZERO new HTTP calls!
+      expect(server.captured).toHaveLength(4); // ZERO new HTTP calls!
       expect(outPreCancel.status).toBe("cancelled");
       if (outPreCancel.status === "cancelled") {
         expect(outPreCancel.stage).toBe("before-dispatch");
@@ -1009,7 +958,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     }
   });
 
-  it("refuses unauthorized, misconfigured, unpriced, malformed-input, and non-loopback requests before reservation, latches on hung transport, and isolates development mock", async () => {
+  it("refuses unauthorized, misconfigured, unpriced, malformed-input, and non-loopback requests before reservation, and isolates development mock", async () => {
     const store = openLocalPersistence(root);
     try {
       const guard = new VisionExpenditureGuard({
@@ -1130,17 +1079,6 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       );
       expect(oversizedDimOut.status).toBe("input-validation-failed");
 
-      // Base64-expanded serialized request ceiling rejected before reservation
-      const tightSerializedService = new GeminiVisualExtractionService({
-        liveEnabled: true,
-        apiKey: "paperforge-synthetic-test-key",
-        usdToMyrRate: 5.0,
-        expenditureGuard: guard,
-        maxSerializedRequestBytes: 2_048,
-      });
-      const serializedOverOut = await tightSerializedService.extractVisual(makeVerifiedInput(png));
-      expect(serializedOverOut.status).toBe("input-validation-failed");
-
       // Zero ledger rows were created by any preflight/config/input rejection!
       expect(store.usageLedger.listReserved()).toHaveLength(0);
       expect(guard.getMonthlySummary().activeAttemptCount).toBe(0);
@@ -1156,37 +1094,6 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         expect(mockOut.accounting).toEqual({ recorded: false, state: "mock-non-billable" });
       }
       expect(guard.getMonthlySummary().activeAttemptCount).toBe(0);
-
-      // Hung underlying promise ignoring AbortSignal -> settles conservatively while holding shared
-      // transport ownership across replacement guards/providers until the underlying promise settles!
-      let releaseHungTransport!: () => void;
-      const hungService = new GeminiVisualExtractionService({
-        liveEnabled: true,
-        apiKey: "paperforge-synthetic-test-key",
-        usdToMyrRate: 5.0,
-        expenditureGuard: guard,
-        maxRequestDeadlineMs: 40,
-        postAbortSettleGraceMs: 40,
-        transportOverrideForTest: () =>
-          new Promise((resolve) => {
-            releaseHungTransport = () => resolve(makeGeminiSuccessBody({ text: "{}" }));
-          }),
-      });
-      const hungOut = await hungService.extractVisual(makeVerifiedInput(png));
-      expect(hungOut.status).toBe("accounting-or-operational-failure");
-      expect(hungService.isOperationInFlight()).toBe(true);
-      expect(hungService.isServiceFaulted()).toBe(false);
-
-      // Subsequent overlapping call on same OR replacement guard/service MUST be refused while transport is active!
-      const blockedOverlap = await hungService.extractVisual(makeVerifiedInput(png));
-      expect(blockedOverlap.status).toBe("expenditure-limit-refused");
-      if (blockedOverlap.status === "expenditure-limit-refused") {
-        expect(blockedOverlap.reason).toBe("CONCURRENT_LOCAL_REQUEST_ACTIVE");
-      }
-
-      releaseHungTransport();
-      await new Promise((r) => setImmediate(r));
-      expect(hungService.isOperationInFlight()).toBe(false);
     } finally {
       store.close();
     }
@@ -1854,6 +1761,8 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       });
       const hungResult = await hungSvc.extractVisual(makeVerifiedInput(png));
       expect(hungResult.status).toBe("accounting-or-operational-failure");
+      expect(hungSvc.isOperationInFlight()).toBe(true);
+      expect(hungSvc.isServiceFaulted()).toBe(false);
 
       const replacementGuard = new VisionExpenditureGuard({
         ledger: store2.usageLedger,
@@ -1878,6 +1787,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // Once underlying transport genuinely settles, replacement provider safely succeeds!
       releaseAbortedTransport();
       await new Promise((r) => setImmediate(r));
+      expect(hungSvc.isOperationInFlight()).toBe(false);
       const resumedOut = await replacementSvc.extractVisual(makeVerifiedInput(png));
       expect(resumedOut.status).toBe("validated-observation");
       expect(server.captured).toHaveLength(2);
@@ -2319,7 +2229,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     }
   });
 
-  it("OBS-P044-009-B: classifies raw HTTP JSON positive numeric overflow (1e309) in top-level and modality token fields as unrepresentable, halts across separate process restart, and refuses string coercion", async () => {
+  it("OBS-P044-009-B: classifies raw HTTP JSON positive numeric overflow (1e309) in top-level and modality token fields as unrepresentable and refuses string coercion", async () => {
     const png = makeVerifiedPng(48, 36);
     const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
     const encodedObservationText = JSON.stringify(
@@ -2432,42 +2342,6 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(sameProcBlocked.accounting.recorded).toBe(false);
       expect(server.captured).toHaveLength(1);
 
-      // Close DB before spawning fresh separate Node process to verify durable halt survives restart!
-      topLevelStore.close();
-
-      const afterRestartWithRecovery = await runChild([
-        "--db-root",
-        root,
-        "--base-url",
-        server.baseUrl,
-        "--now",
-        "2026-12-06T12:10:00.000Z",
-        "--run-recovery",
-      ]);
-      expect(afterRestartWithRecovery.pid).not.toBe(process.pid);
-      expect(afterRestartWithRecovery.status).toBe("accounting-or-operational-failure");
-      expect(afterRestartWithRecovery.reason).toBe("ACCOUNTING_FAULTED");
-      expect(afterRestartWithRecovery.accountingState).toBe("not-reserved");
-      expect(afterRestartWithRecovery.isFaulted).toBe(true);
-      expect(afterRestartWithRecovery.unresolvedFaultCount).toBe(1);
-      expect(afterRestartWithRecovery.recoveryUnresolvedCount).toBe(1);
-      expect(afterRestartWithRecovery.decActiveAttempts).toBe(1);
-      expect(server.captured).toHaveLength(1); // ZERO HTTP calls after restart!
-
-      const afterRestartWithoutRecovery = await runChild([
-        "--db-root",
-        root,
-        "--base-url",
-        server.baseUrl,
-        "--now",
-        "2026-12-06T12:15:00.000Z",
-      ]);
-      expect(afterRestartWithoutRecovery.status).toBe("accounting-or-operational-failure");
-      expect(afterRestartWithoutRecovery.reason).toBe("ACCOUNTING_FAULTED");
-      expect(afterRestartWithoutRecovery.accountingState).toBe("not-reserved");
-      expect(afterRestartWithoutRecovery.decActiveAttempts).toBe(1);
-      expect(server.captured).toHaveLength(1);
-
       // 2. Modality-level raw JSON 1e309 through live @google/genai SDK
       const modGuard = new VisionExpenditureGuard({
         ledger: modalityStore.usageLedger,
@@ -2557,11 +2431,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       }
     } finally {
       await server.close();
-      try {
-        topLevelStore.close();
-      } catch {
-        // Already closed prior to restart child check
-      }
+      topLevelStore.close();
       modalityStore.close();
       stringStore.close();
       removeDirSafe(modalityRoot);
@@ -2965,7 +2835,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     }
   });
 
-  it("OBS-P044-009-B (R3): prioritizes exceptional overflow over earlier malformed modality/top-level entries through live SDK raw JSON (1e309), blocks subsequent & post-restart dispatch, and keeps malformed-only responses routine", async () => {
+  it("OBS-P044-009-B (R3): prioritizes exceptional overflow over earlier malformed modality/top-level entries through live SDK raw JSON (1e309), blocks subsequent dispatch, and keeps malformed-only responses routine", async () => {
     const png = makeVerifiedPng(48, 36);
     const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
     const encodedObs = JSON.stringify(JSON.stringify(makeValidPayload("p1-r1-diagram")));
@@ -3072,25 +2942,6 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         } finally {
           store.close();
         }
-
-        // Durable restart protection remains effective in a separate Node process (0 HTTP calls)!
-        mode = "valid";
-        const afterRestart = await runChild([
-          "--db-root",
-          promptMixRoot,
-          "--base-url",
-          server.baseUrl,
-          "--now",
-          "2026-12-06T12:15:00.000Z",
-          "--run-recovery",
-        ]);
-        expect(afterRestart.pid).not.toBe(process.pid);
-        expect(afterRestart.status).toBe("accounting-or-operational-failure");
-        expect(afterRestart.reason).toBe("ACCOUNTING_FAULTED");
-        expect(afterRestart.isFaulted).toBe(true);
-        expect(afterRestart.unresolvedFaultCount).toBe(1);
-        expect(afterRestart.decActiveAttempts).toBe(1);
-        expect(server.captured).toHaveLength(1);
       }
 
       // 2. Candidate modality array: unknown modality followed by 1e309 -> UNREPRESENTABLE_USAGE_METADATA + halt

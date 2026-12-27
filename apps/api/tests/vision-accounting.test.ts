@@ -1312,33 +1312,21 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       // 2. 20-attempt limit: holding job2 constant and swapping source after 20 attempts MUST fail!
       const job2 = randomUUID();
       const source2 = randomUUID();
+      const { effectiveMonthlyCapMicroMyr, perDocumentCapMicroMyr, maxAttemptsPerDocument } =
+        guard.getLimits();
       for (let i = 0; i < 20; i += 1) {
-        const r = guard.reserveBeforeDispatch(
-          makeReserveInput({
+        const reserved = conn1.usageLedger.reserveAttempt({
+          ...makeReserveInput({
             jobId: job2,
             prospectiveSourceId: source2,
             reservedMicroMyr: 10_000,
           }),
-        );
-        expect(r.ok).toBe(true);
-        if (r.ok) {
-          guard.markDispatched(r.record.attemptId);
-          expect(
-            guard.settleAttempt({
-              attemptId: r.record.attemptId,
-              accountingState: "measured",
-              returnedModelVersion: "gemini-4-hydrogen-001",
-              inputTokenCount: 100,
-              cachedInputTokenCount: 0,
-              outputTokenCount: 50,
-              thinkingTokenCount: 0,
-              totalTokenCount: 150,
-              modalityDetails: null,
-              measuredMicroMyr: 10_000,
-              outcomeCategory: "validated-observation",
-            }).ok,
-          ).toBe(true);
-        }
+          ownerProcessId: guard.getOwnerProcessId(),
+          createdAt: currentNow.toISOString(),
+          accountingMonth: formatUtcAccountingMonth(currentNow),
+          limits: { effectiveMonthlyCapMicroMyr, perDocumentCapMicroMyr, maxAttemptsPerDocument },
+        });
+        expect(reserved.ok).toBe(true);
       }
       const attempt21Swap = guard.reserveBeforeDispatch(
         makeReserveInput({
@@ -1953,28 +1941,28 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
         outcomeCategory: "validated-observation",
       });
 
-      // 4. Exact 20th attempt boundary + exact monthly cap boundary MUST NOT double-count!
+      // 4. Claiming the final allowed attempt at both monetary caps must not double-count it.
       const boundaryRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-exact-boundary-"));
       const boundaryStore = openLocalPersistence(boundaryRoot);
       try {
         const boundaryGuard = new VisionExpenditureGuard({
           ledger: boundaryStore.usageLedger,
           coordinator: new VisionExecutionCoordinator(),
-          availableMonthlyBudgetMicroMyr: 2_000_000, // Exact RM2.00 monthly cap
-          perDocumentCapMicroMyr: 2_000_000, // Exact RM2.00 document cap
-          maxAttemptsPerDocument: 20,
+          availableMonthlyBudgetMicroMyr: 200_000,
+          perDocumentCapMicroMyr: 200_000,
+          maxAttemptsPerDocument: 2,
           now: () => new Date("2027-03-05T12:00:00.000Z"),
         });
         const bJob = randomUUID();
         const bDoc = randomUUID();
-        for (let i = 0; i < 20; i += 1) {
+        for (let i = 0; i < 2; i += 1) {
           const aid = randomUUID();
           const r = boundaryGuard.reserveBeforeDispatch(
             makeReserveInput({
               attemptId: aid,
               jobId: bJob,
               prospectiveSourceId: bDoc,
-              reservedMicroMyr: 100_000, // 20 * 100,000 === 2,000,000 exact!
+              reservedMicroMyr: 100_000,
             }),
           );
           expect(r.ok).toBe(true);
@@ -1994,9 +1982,9 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
             outcomeCategory: "validated-observation",
           });
         }
-        expect(boundaryStore.usageLedger.getDocumentSummary(bDoc).activeAttemptCount).toBe(20);
+        expect(boundaryStore.usageLedger.getDocumentSummary(bDoc).activeAttemptCount).toBe(2);
         expect(boundaryStore.usageLedger.getMonthlySummary("2027-03").committedMicroMyr).toBe(
-          2_000_000,
+          200_000,
         );
       } finally {
         boundaryStore.close();

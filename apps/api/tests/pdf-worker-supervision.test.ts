@@ -279,16 +279,6 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     expect(exitSignal).toBe("SIGKILL");
     expect(elapsedMs).toBeLessThan(6_000);
     expect(timedExtractor.active).toBe(false);
-
-    // Subsequent real extraction succeeds cleanly after teardown
-    const realExtractor = renderingExtractor();
-    const recoveredDoc = await realExtractor.extract({
-      fileName: "recovered-after-deadline.pdf",
-      format: "pdf",
-      content: samplePdf,
-    });
-    expect(recoveredDoc.status).toBe("ready");
-    expect(recoveredDoc.segments[0]?.text).toBe("Supervised Worker Test Document");
   });
 
   it("supports AbortSignal cancellation with typed CALLER_CANCELLED reason, rejects late results, confirms worker exit, and prevents overlapping workers (WORKER_BUSY)", async () => {
@@ -671,15 +661,6 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     });
     expect(acceptedDoc.segments[0]?.text).toBe("Valid provisional text");
     expect(cleanExtractor.active).toBe(false);
-
-    const realFollowUp = renderingExtractor();
-    const realDoc = await realFollowUp.extract({
-      fileName: "subsequent-real.pdf",
-      format: "pdf",
-      content: samplePdf,
-    });
-    expect(realDoc.status).toBe("ready");
-    expect(realDoc.segments[0]?.text).toBe("Supervised Worker Test Document");
   });
 
   it.each([

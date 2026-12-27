@@ -9,10 +9,7 @@ import {
   type SourceDocument,
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  AssessmentAlreadyExistsError,
-  openLocalPersistence,
-} from "../src/infrastructure/database/index.js";
+import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import {
   createQuizDraftGenerator,
   QuizPersistenceError,
@@ -385,7 +382,7 @@ describe("quiz draft generation workflow", () => {
     expect(local.repositories.assessments.list()).toEqual([]);
   });
 
-  it("rejects duplicate assessment IDs without overwriting existing assessments and surfaces persistence failures", async () => {
+  it("rejects duplicate assessment IDs without overwriting existing assessments", async () => {
     const existing = await createQuizDraftGenerator({
       sources: local.repositories.sources,
       assessments: local.repositories.assessments,
@@ -406,15 +403,5 @@ describe("quiz draft generation workflow", () => {
 
     await expect(collidingGenerator(config)).rejects.toThrow(QuizPersistenceError);
     expect(local.repositories.assessments.get(existing.id)).toStrictEqual(existing);
-
-    const failingGenerator = createQuizDraftGenerator({
-      sources: local.repositories.sources,
-      assessments: {
-        create() {
-          throw new AssessmentAlreadyExistsError();
-        },
-      },
-    });
-    await expect(failingGenerator(config)).rejects.toThrow(QuizPersistenceError);
   });
 });

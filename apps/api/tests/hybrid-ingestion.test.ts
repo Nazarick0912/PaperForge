@@ -22,7 +22,7 @@ import {
 } from "../src/services/index.js";
 import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
 import { ciTimeout } from "./helpers/ci-timeouts.js";
-import { renderingExtractor } from "./helpers/pdf-rendering.js";
+import { extractStagedPdf, renderingExtractor } from "./helpers/pdf-rendering.js";
 import {
   buildSyntheticPdf,
   makeLabeledCardRgbImage,
@@ -253,6 +253,8 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     rmSync(root, { recursive: true, force: true });
   });
 
+  const directRendering = { active: false, extractWithVisualAssets: extractStagedPdf };
+
   function createHarness(
     overrides: {
       readonly perDocumentCapMicroMyr?: number;
@@ -262,6 +264,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       readonly maxRequestDeadlineMs?: number;
       readonly liveEnabled?: boolean;
       readonly persistWithVisualAssets?: typeof local.persistPdfImportWithVisualAssets;
+      readonly renderInProcess?: boolean;
     } = {},
   ) {
     const extractor = renderingExtractor();
@@ -294,7 +297,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       persist: local.persistPdfImport,
       ...(overrides.deadlineMs !== undefined ? { deadlineMs: overrides.deadlineMs } : {}),
       hybrid: {
-        extractor,
+        extractor: overrides.renderInProcess ? directRendering : extractor,
         stagingRootDir,
         visionService,
         usageLedger: local.usageLedger,
@@ -591,7 +594,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       );
     };
 
-    const { jobs } = createHarness();
+    const { jobs } = createHarness({ renderInProcess: true });
     const ticket = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "partial-invalid-test" },
@@ -802,6 +805,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
   it("never erases committed vision expenditure when source persistence fails after inference", async () => {
     let capturedSource: SourceDocument | undefined;
     const { jobs } = createHarness({
+      renderInProcess: true,
       persistWithVisualAssets: (extraction) => {
         capturedSource = extraction.document;
         throw new Error("Simulated SQLite write failure");
@@ -847,7 +851,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         throw new Error("Redundant post-commit association should not be called.");
       });
 
-    const { jobs } = createHarness();
+    const { jobs, extractor } = createHarness();
     const ticket = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "obs-p044-010-atomic-check" },
@@ -883,6 +887,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       throw new Error("Simulated post-commit accounting summary read failure");
     });
 
+    vi.spyOn(extractor, "extractWithVisualAssets").mockImplementation(extractStagedPdf);
     const ticket2 = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "obs-p044-010-summary-fault" },
@@ -990,7 +995,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       unresolvedVisuals: doc.ingestion?.unresolvedVisuals,
     });
 
-    const { jobs } = createHarness();
+    const { jobs, extractor } = createHarness();
 
     // Run 1: Complete measured usage metadata -> status "ready", accounting state "measured".
     loopbackHandler = (req, res) => {
@@ -1029,6 +1034,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         }),
       );
     };
+    vi.spyOn(extractor, "extractWithVisualAssets").mockImplementation(extractStagedPdf);
     const t2 = jobs.admit({
       mode: "hybrid",
       liveInferenceAuthorization: { authorized: true, purpose: "obs-p044-013-missing-usage" },
@@ -1548,7 +1554,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         extractor,
         persist: local.persistPdfImport,
         hybrid: {
-          extractor,
+          extractor: sc === scenarios[0] ? extractor : directRendering,
           stagingRootDir,
           visionService,
           usageLedger: local.usageLedger,
@@ -1722,7 +1728,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         extractor,
         persist: local.persistPdfImport,
         hybrid: {
-          extractor,
+          extractor: mode === transientModes[0] ? extractor : directRendering,
           stagingRootDir,
           visionService,
           usageLedger: local.usageLedger,

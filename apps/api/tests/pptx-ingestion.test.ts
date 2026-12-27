@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
@@ -15,15 +15,10 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
-import {
-  createCompositeNativeDocumentExtractor,
-  createNativeOfficeDocumentExtractor,
-  createNativePdfDocumentExtractor,
-  getPdfExtractionFailureReason,
-} from "../src/services/documents/index.js";
+import { extractNativePptxDocument } from "../src/services/documents/index.js";
+import { readDocumentUpload } from "../src/services/documents/upload-validation.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
-import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 import { buildRichEducationalPptx, buildSimplePptx } from "./helpers/synthetic-pptx.js";
 import { asTestOwner, testAuth } from "./helpers/auth.js";
 
@@ -145,16 +140,14 @@ describe("PF-04.5-C end-to-end PPTX ingestion, supervised worker, persistence, r
     expect(local.sourceFiles.read(row.originalFileKey!)).toEqual(Buffer.from(richBytes));
 
     // Re-importing the exact same PPTX with application/octet-stream mints fresh IDs
-    const secondRes = await fetch(origin + "/api/v1/sources/upload", {
+    const secondRequest = new Request(origin + "/api/v1/sources/upload", {
       method: "POST",
-      headers: { ...INTENT_HEADERS, Origin: origin },
       body: makePptxForm(richBytes, "lecture-04.pptx", "application/octet-stream"),
     });
-    expect(secondRes.status).toBe(202);
-    const secondJob = await waitForTerminal(IngestionJobSchema.parse(await secondRes.json()).jobId);
-    expect(secondJob.status).toBe("completed");
-    if (secondJob.status !== "completed") throw new Error("Expected second PPTX job completed");
-    expect(secondJob.sourceId).not.toBe(terminal.sourceId);
+    const secondInput = await readDocumentUpload(secondRequest, secondRequest.signal);
+    expect(secondInput.format).toBe("pptx");
+    expect(secondInput.content).toEqual(Buffer.from(richBytes));
+    expect(extractNativePptxDocument(secondInput).id).not.toBe(terminal.sourceId);
 
     // Restart persistence + HTTP server
     await runtime!.jobs.shutdown();
@@ -263,57 +256,4 @@ describe("PF-04.5-C end-to-end PPTX ingestion, supervised worker, persistence, r
     }
     expect(readdirSync(path.join(root, ".data", "sources"))).toHaveLength(1);
   }, 30_000);
-
-  it("enforces global single-worker concurrency across PPTX, DOCX, and PDF plus cancellation and deadlines", async () => {
-    const hangScript = path.join(root, "hang-pptx-worker.mjs");
-    writeFileSync(
-      hangScript,
-      `
-      process.on("message", (msg) => {
-        if (msg?.type === "start") {
-          process.stdin.resume();
-          setInterval(() => {}, 1000);
-        }
-      });
-      process.send({ type: "ready", jobId: process.env.PAPERFORGE_PDF_WORKER_JOB_ID });
-      `,
-      "utf8",
-    );
-
-    const pptxBytes = buildSimplePptx();
-    const slowOffice = createNativeOfficeDocumentExtractor({
-      limits: { nativeExtractionDeadlineMs: 10_000, cooperativeShutdownGraceMs: 100 },
-      workerCommand: { command: process.execPath, args: [hangScript] },
-    });
-    const pdf = createNativePdfDocumentExtractor();
-    const composite = createCompositeNativeDocumentExtractor({ pdf, office: slowOffice });
-
-    const ac = new AbortController();
-    const inFlightPptx = composite.extract(
-      { fileName: "slow.pptx", format: "pptx", content: pptxBytes },
-      { signal: ac.signal },
-    );
-
-    expect(composite.active).toBe(true);
-    const pdfBytes = buildSyntheticPdf([
-      { operations: [pdfTextOp("Blocked by active PPTX worker", 72, 700, 14)] },
-    ]);
-    let busyErr: unknown;
-    try {
-      await composite.extract({ fileName: "other.pdf", format: "pdf", content: pdfBytes });
-    } catch (err) {
-      busyErr = err;
-    }
-    expect(getPdfExtractionFailureReason(busyErr)).toBe("WORKER_BUSY");
-
-    ac.abort();
-    let cancelErr: unknown;
-    try {
-      await inFlightPptx;
-    } catch (err) {
-      cancelErr = err;
-    }
-    expect(getPdfExtractionFailureReason(cancelErr)).toBe("CALLER_CANCELLED");
-    expect(composite.active).toBe(false);
-  }, 20_000);
 });

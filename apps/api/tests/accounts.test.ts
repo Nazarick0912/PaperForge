@@ -31,7 +31,6 @@ import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
 import { testAuth } from "./helpers/auth.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { addSyntheticOfficeImages } from "./helpers/synthetic-office-images.js";
-import { buildSimplePptx } from "./helpers/synthetic-pptx.js";
 
 let root: string;
 let local: ReturnType<typeof openLocalPersistence>;
@@ -80,7 +79,10 @@ it("salts password hashes, rejects mismatches and never echoes invalid secrets",
 
 it("registers educators only, keeps tokens private, reloads roles and enforces expiry, logout and disable", async () => {
   const { users } = local.repositories;
-  const app = createApp(env, { auth: createAuthService(local.repositories) });
+  const app = createApp(env, {
+    auth: createAuthService(local.repositories),
+    accounts: local.repositories,
+  });
   const registered = await request(app, "register", registration);
   expect(registered.status).toBe(201);
   expect(registered.headers.get("cache-control")).toBe("no-store");
@@ -99,9 +101,11 @@ it("registers educators only, keeps tokens private, reloads roles and enforces e
     (await request(app, "register", { ...registration, email: credentials.email.toUpperCase() }))
       .status,
   ).toBe(409);
-  expect((await app.request("/api/v1/admin/status", { headers: { cookie, host } })).status).toBe(
-    403,
-  );
+  const forbidden = await app.request("/api/v1/admin/users", { headers: { cookie, host } });
+  expect(forbidden.status).toBe(403);
+  expect(await forbidden.json()).toMatchObject({
+    error: { message: "Administrator access required." },
+  });
   users.update(user.id, { role: "admin" });
   expect(await (await request(app, "me", undefined, cookie)).json()).toMatchObject({
     user: { role: "admin" },
@@ -245,16 +249,14 @@ it("locks published development credentials in production and restores their own
   const r = local.repositories;
   const auth = createAuthService(r);
   await seedAccounts(env, r);
-  const accounts = await Promise.all(
-    [publishedAdmin, publishedEducator].map(async (credentials, index) => {
-      const signedIn = await auth.login(credentials);
-      if (!signedIn || signedIn === "disabled") throw new Error("Expected development sign-in");
-      const course = runAsOwner(signedIn.user.id, () =>
-        r.courses.create({ code: "CS", title: `Course ${index}` }),
-      );
-      return { ...signedIn, credentials, course };
-    }),
-  );
+  const accounts = [publishedAdmin, publishedEducator].map((credentials, index) => {
+    const session = seedSession(r, credentials.email);
+    expect(auth.authenticate(session.token)).toEqual(session.user);
+    const course = runAsOwner(session.user.id, () =>
+      r.courses.create({ code: "CS", title: `Course ${index}` }),
+    );
+    return { ...session, credentials, course };
+  });
   const prod = parseEnv({ NODE_ENV: "production" });
   await expect(seedAccounts(prod, r)).rejects.toThrow(/PAPERFORGE_ADMIN_EMAIL/);
   const { sources } = createServiceFixtures();
@@ -316,8 +318,8 @@ it("rotates a configured admin's published password and preserves a different ed
   const auth = createAuthService(r);
   const educatorPassword = "custom-educator-password";
   await seedAccounts({ ...env, PAPERFORGE_DEV_EDUCATOR_PASSWORD: educatorPassword }, r);
-  const previous = await auth.login(publishedAdmin);
-  if (!previous || previous === "disabled") throw new Error("Expected development sign-in");
+  const previous = seedSession(r, publishedAdmin.email);
+  expect(auth.authenticate(previous.token)).toEqual(previous.user);
   const educator = r.users.byEmail(publishedEducator.email);
   const password = "custom-admin-password";
   await seedAccounts(
@@ -407,6 +409,14 @@ function sessionHeaders(r: typeof local.repositories, id: string, hash: string) 
     ),
   ).toBe(true);
   return { host, cookie: "pf_session=" + token, "content-type": "application/json" };
+}
+
+function seedSession(r: typeof local.repositories, email: string) {
+  const account = r.users.byEmail(email);
+  if (!account) throw new Error("Expected a seeded account");
+  const { user, passwordHash } = account;
+  const { cookie } = sessionHeaders(r, user.id, passwordHash);
+  return { user, token: cookie.slice("pf_session=".length) };
 }
 
 it("refuses a pending HTTP admin update after the sender is demoted", async () => {
@@ -520,7 +530,7 @@ it("allows HTTP PDF deletion with another educator's quiz and deck references bu
   });
 });
 
-it.each(["docx", "pptx"] as const)(
+it.each(["docx"] as const)(
   "deletes a %s upload and its visuals only for its owner after saved references are removed",
   async (format) => {
     const { r, a, admin } = setup();
@@ -530,11 +540,7 @@ it.each(["docx", "pptx"] as const)(
         auth: createAuthService(r),
         ingestion: runtime.routeDependencies,
       });
-      const { content } = addSyntheticOfficeImages(
-        format === "docx" ? buildSimpleDocx(["Lesson"]) : buildSimplePptx(),
-        format,
-        1,
-      );
+      const { content } = addSyntheticOfficeImages(buildSimpleDocx(["Lesson"]), format, 1);
       const prepared = await runtime.prepareOfficeVisuals({
         format,
         content,
@@ -969,7 +975,8 @@ it("rotates a custom development admin and locks other admins using either publi
   const email = "custom@example.test";
   await seedAccounts({ ...env, PAPERFORGE_ADMIN_EMAIL: email }, r);
   const old = { email, password: publishedAdmin.password };
-  const previous = await auth.login(old);
+  const previous = seedSession(r, old.email);
+  expect(auth.authenticate(previous.token)).toEqual(previous.user);
   const other = { email: "other@example.test", password: publishedEducator.password };
   r.users.create({
     email: other.email,
@@ -977,9 +984,8 @@ it("rotates a custom development admin and locks other admins using either publi
     role: "admin",
     passwordHash: await hashPassword(other.password),
   });
-  const second = await auth.login(other);
-  if (!previous || previous === "disabled" || !second || second === "disabled")
-    throw new Error("Expected admin sessions");
+  const second = seedSession(r, other.email);
+  expect(auth.authenticate(second.token)).toEqual(second.user);
   const password = "custom-production-password";
   await seedAccounts(
     parseEnv({

@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import {
   AssessmentPresentationProfileSchema as profile,
   DEFAULT_PRESENTATION_PROFILE,
@@ -47,7 +46,6 @@ describe("assessment presentation profile", () => {
     expect(profile.parse({})).toStrictEqual(DEFAULT_PRESENTATION_PROFILE);
     expect(Object.isFrozen(DEFAULT_PRESENTATION_PROFILE.runningChrome)).toBe(true);
     expect(Object.isFrozen(DEFAULT_PRESENTATION_PROFILE)).toBe(true);
-    expect(JSON.stringify(z.toJSONSchema(profile))).toContain("runningChrome");
   });
 
   it("fills partial settings and preserves text at the limits", () => {

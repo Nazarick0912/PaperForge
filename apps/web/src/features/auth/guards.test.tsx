@@ -137,23 +137,23 @@ for (const Guard of [RequireAuth, RequireAdmin]) {
     });
     expect(rendered).not.toHaveBeenCalled();
   });
-
-  it(`${Guard.name} offers Retry on failure and renders the outlet on recovery`, async () => {
-    fetcher.mockRejectedValueOnce(new TypeError("offline")).mockResolvedValueOnce(signedIn());
-    const rendered = renderGuard(Guard, true);
-    expect(await screen.findByRole("alert")).toBeVisible();
-    expect(rendered).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("button", { name: "Sign out" })).toBeVisible();
-  });
-
-  it(`${Guard.name} discards the return path after signing out`, async () => {
-    fetcher.mockResolvedValueOnce(signedIn()).mockResolvedValueOnce(Response.json({ ok: true }));
-    renderGuard(Guard);
-    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
-    await expectDestination("/login", null);
-  });
 }
+
+it(`${RequireAuth.name} offers Retry on failure and renders the outlet on recovery`, async () => {
+  fetcher.mockRejectedValueOnce(new TypeError("offline")).mockResolvedValueOnce(signedIn());
+  const rendered = renderGuard(RequireAuth, true);
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(rendered).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("button", { name: "Sign out" })).toBeVisible();
+});
+
+it(`${RequireAuth.name} discards the return path after signing out`, async () => {
+  fetcher.mockResolvedValueOnce(signedIn()).mockResolvedValueOnce(Response.json({ ok: true }));
+  renderGuard(RequireAuth);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+  await expectDestination("/login", null);
+});
 
 it("checks once on tab activation, retaining drafts only for the same user", async () => {
   const check = deferredResponse();

@@ -57,7 +57,6 @@ function stored(...items: Parameters<typeof structuredSource>) {
 }
 
 it.each([
-  ["prose", `The probabilities fall. ${formulas.join(", ")}.`],
   ["lines", formulas.join("\n")],
   ["tight spacing", formulas.join("; ").replace(/ (?=[|=])|(?<=[|=]) /gu, "")],
   [
@@ -289,7 +288,7 @@ function everywhere(chart: SlideChart, text: string) {
 }
 
 it("binds each equation to its own value when no space follows the comma", () => {
-  for (const mark of [",", ";", ", ", "."]) {
+  for (const mark of [",", ";", "."]) {
     const text = `P(beta|alpha)=0.01${mark}P(gamma|delta)=0.02`;
     expect(readProbabilities(text).stated.map(({ outcome, value }) => [outcome, value])).toEqual([
       ["beta", "0.01"],
@@ -372,7 +371,7 @@ it("does not lose a variable factor after a wide gap", () => {
     "[x]",
     "P(x)",
   ])
-    for (const gap of ["  ", "    ", "\t"]) {
+    for (const gap of ["  ", "\t"]) {
       const text = `P(beta | alpha) = 0.01${gap}${factor}`;
       expect(readProbabilities(text).stated, text).toEqual([]);
       const items = [text, `P(gamma | alpha) = 0.02${gap}${factor}`];

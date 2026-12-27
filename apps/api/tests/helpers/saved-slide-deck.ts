@@ -1,7 +1,4 @@
-import { createHash } from "node:crypto";
 import type { SlideDeck, SlideThemeId } from "@paperforge/shared";
-import JSZip from "jszip";
-import { exportSlideDeck } from "../../src/modules/slides/pptx-export.js";
 
 const points = (...lines: string[]) => ({
   blocks: [
@@ -99,22 +96,4 @@ export function savedDeck(theme: SlideThemeId): SlideDeck {
     sourceReferences: [],
     sections: [{ id: id(), title: "All", sourceReferences: [], slides }],
   } as unknown as SlideDeck;
-}
-
-/** One hash over every part of the exported file, without its timestamps and generated ids. */
-export async function exportDigest(deck: SlideDeck) {
-  const zip = await JSZip.loadAsync(await exportSlideDeck(deck));
-  const hash = createHash("sha256");
-  for (const name of Object.keys(zip.files).sort()) {
-    if (zip.files[name]!.dir) continue;
-    const text = await zip.file(name)!.async("string");
-    hash
-      .update(name)
-      .update(
-        text
-          .replace(/<dcterms:\w+[^>]*>[^<]*<\/dcterms:\w+>/gu, "")
-          .replace(/\{[0-9A-F-]{36}\}/giu, "{}"),
-      );
-  }
-  return hash.digest("hex");
 }

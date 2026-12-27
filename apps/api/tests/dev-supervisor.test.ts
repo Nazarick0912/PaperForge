@@ -966,19 +966,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(sup.getLogs()).toContain("Change detected (api/source.ts)");
   });
 
-  it("restarts when an API file is created and when it is deleted", async () => {
-    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-api-file-");
-    const source = path.join(srcDir, "new-file.ts");
-    const { sup } = await startWatchFixture(dir, entryFile, srcDir);
-
-    writeFileSync(source, "export const version = 1;\n");
-    await expectWatchRestarts(sup, 1);
-
-    rmSync(source);
-    await expectWatchRestarts(sup, 2);
-  });
-
-  it("ignores empty API directory creation and restarts when a populated directory is renamed", async () => {
+  it("ignores an empty directory and restarts on a populated directory rename, file creation and deletion", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-api-dir-");
     const nested = path.join(srcDir, "nested");
     mkdirSync(nested);
@@ -991,6 +979,13 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     renameSync(nested, path.join(srcDir, "renamed"));
     await expectWatchRestarts(sup, 1);
     expect(isProcessAlive(pid)).toBe(false);
+
+    const source = path.join(srcDir, "new-file.ts");
+    writeFileSync(source, "export const version = 1;\n");
+    await expectWatchRestarts(sup, 2);
+
+    rmSync(source);
+    await expectWatchRestarts(sup, 3);
   });
 
   it("ignores identical shared JavaScript and declaration or map changes, then restarts on changed JavaScript", async () => {
@@ -1435,19 +1430,23 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
 
   it("handles unexpected post-readiness child IPC disconnect explicitly and recovers on next edit", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-child-ipc-drop-");
+    const release = path.join(dir, "disconnect");
     writeFileSync(
       entryFile,
       `
+        import { existsSync } from "node:fs";
         console.log("IPC_DROP_V1_PID=" + process.pid);
         process.send?.({
           type: "paperforge:ready",
           pid: process.pid,
           token: process.env.PAPERFORGE_DEV_INSTANCE_TOKEN ?? null,
         });
-        setTimeout(() => {
+        const poll = setInterval(() => {
+          if (!existsSync(${JSON.stringify(release)})) return;
+          clearInterval(poll);
           console.log("IPC_DROP_SELF_DISCONNECT");
           process.disconnect?.();
-        }, 300);
+        }, 25);
         setInterval(() => {}, 10_000);
       `,
       "utf8",
@@ -1467,6 +1466,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       8_000,
     );
     const v1Pid = Number(sup.getLogs().match(/IPC_DROP_V1_PID=(\d+)/)?.[1]);
+    writeFileSync(release, "");
 
     await waitForCondition(
       () =>
@@ -1494,9 +1494,32 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(isProcessAlive(recoveredPid)).toBe(false);
   });
 
-  it("R3: retains ownership across async IPC shutdown-send EPIPE on real PaperForge backend, terminates child via escalation, and starts replacement on same port", async () => {
+  it("R3: retains ownership across async IPC shutdown-send EPIPE on an HTTP fixture, terminates child via escalation, and starts replacement on same port", async () => {
     const port = await allocateEphemeralPort();
-    const { srcDir } = createFixtureWorkspace("pf-r3-real-epipe-");
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-r3-http-epipe-");
+    writeFileSync(
+      entryFile,
+      `
+      import { createServer } from "node:http";
+      const server = createServer((_req, res) => {
+        res.setHeader("Connection", "close");
+        res.end(JSON.stringify({ pid: process.pid }));
+      });
+      const shutdown = () => server.close(() => process.exit(0));
+      process.on("message", (msg) => {
+        if (msg?.type === "paperforge:shutdown") shutdown();
+      });
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+      server.listen(Number(process.env.PORT), process.env.HOST, () => {
+        process.send({
+          type: "paperforge:ready",
+          pid: process.pid,
+          token: process.env.PAPERFORGE_DEV_INSTANCE_TOKEN,
+        });
+      });
+    `,
+    );
     const triggerFile = path.join(srcDir, "trigger.ts");
     writeFileSync(triggerFile, "export const rev = 1;\n", "utf8");
 
@@ -1506,19 +1529,18 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       extraOptions.spawnProcess = (...args) => {
         spawnCount += 1;
         const idx = spawnCount;
-        const child = realSpawn(...args);
+        const [command, argv, options] = args;
+        const child = realSpawn(command, [argv.at(-1)], options);
         console.log("R3_REAL_SPAWN_" + idx + "_PID=" + child.pid);
         child.once("exit", (code, sig) => {
           console.log("R3_REAL_EXIT_" + idx + "_PID=" + child.pid + "_CODE=" + code + "_SIG=" + sig);
         });
         if (idx === 1) {
-          // Synchronize injected async EPIPE with live child #1 across both Windows and POSIX:
-          // on POSIX, stopChildRecord sends SIGTERM immediately after child.send(); withholding
-          // graceful SIGTERM on child #1 ensures the async send error deterministically runs while
-          // the real backend child is still alive, and that bounded SIGKILL escalation terminates it.
+          // Withhold graceful signals so only escalation can stop the first child.
           const origKill = child.kill.bind(child);
           child.kill = function (sig) {
             if (sig === "SIGKILL") {
+              console.log("R3_FORCE_KILL=" + child.pid);
               return origKill("SIGKILL");
             }
             return false;
@@ -1542,8 +1564,8 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     `;
 
     const sup = spawnSupervisor({
-      cwd: API_PACKAGE_DIR,
-      entryFile: API_INDEX_PATH,
+      cwd: dir,
+      entryFile,
       watchDir: srcDir,
       gracefulStopTimeoutMs: 500,
       extraEnv: {
@@ -1555,7 +1577,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     });
     trackSupervisor(sup);
 
-    // 1. Real backend #1 reaches readiness and serves HTTP 200.
+    // The first listener must serve before the edit.
     await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG));
     const child1Pid = Number(sup.getLogs().match(/R3_REAL_SPAWN_1_PID=(\d+)/)?.[1]);
     expect(child1Pid).toBeGreaterThan(0);
@@ -1563,6 +1585,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
 
     const res1 = await fetch(`http://127.0.0.1:${port}/api/v1/health`);
     expect(res1.status).toBe(200);
+    expect(await res1.json()).toEqual({ pid: child1Pid });
 
     // 2. Trigger watched source change -> shutdown send fails asynchronously with EPIPE.
     writeFileSync(triggerFile, "export const rev = 2;\n", "utf8");
@@ -1584,6 +1607,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(isProcessAlive(child1Pid)).toBe(false);
     processRegistry.retireDescendant(child1Pid);
     expect(logs).toContain("R3_INJECTED_ASYNC_SEND_ERROR_WHILE_ALIVE=true");
+    expect(logs).toContain(`R3_FORCE_KILL=${child1Pid}`);
     expect(logs).toContain("Failed to deliver IPC shutdown message to PaperForge API");
     expect(logs).not.toContain("already in use");
 
@@ -1595,8 +1619,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     // Replacement serves HTTP 200 on the same port and no uncontrolled retries occurred.
     const res2 = await fetch(`http://127.0.0.1:${port}/api/v1/health`);
     expect(res2.status).toBe(200);
-    const body2 = (await res2.json()) as { data?: { status?: string } };
-    expect(body2.data?.status).toBe("ok");
+    expect(await res2.json()).toEqual({ pid: child2Pid });
     expect((logs.match(/R3_REAL_SPAWN_\d+_PID=/g) ?? []).length).toBe(2);
 
     sup.requestShutdown("SIGTERM");
