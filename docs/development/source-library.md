@@ -4,7 +4,7 @@ The ingestion page opens saved PDF, DOCX, and PPTX snapshots from the same libra
 
 ## Educator workspace
 
-`/sources` shows document length and reading status from the derived source summaries. Ready sources can have reading notes. A source that needs a check lists the affected locations in its details. Document details show the available overview and one page, slide, or document section of extracted content at a time. When the browser window regains focus, an open structural overview refreshes so it can pick up a completed AI overview.
+`/sources` shows document length and reading status from the derived source summaries. Uncertain reading order appears in the reading notes. On its own it leaves the source Ready. Other reading gaps still show the affected locations in the details. **What this covers** and the notes appear first. Choose **Show extracted content** to inspect text and images one page, slide or section at a time. A citation opens the drawer at the cited page. When the browser window regains focus, an open structural overview refreshes so it can pick up a completed AI overview.
 
 Upload reads figures and scans by default when the configured service supports visual reading. The dialog discloses that images and text can go to the AI service and offers text-only reading. Text-only uploads send nothing to the AI service. The queue uses the same readiness labels as the library.
 
@@ -22,7 +22,9 @@ Progress checks retry a network failure, a 502 or a 503 up to eight times over a
 
 Structural overviews show section titles and locations. An AI overview adds summaries, topics and key concepts. Unusable sources include a next step. The library remembers text-only uploads for the active workspace session because list responses omit the reading mode.
 
-Assign one source from its Course cell, or use **Assign to a course** to choose several unassigned documents. The first-course prompt can create a course and assign documents in one flow. The browser remembers dismissal separately for each signed-in account.
+Assign one source from its Course cell, or open **Assign to a course** to choose several unassigned documents. **Create a course** opens a dialog with the unassigned documents selected. Opening it from a row selects only that document. The browser remembers dismissal separately for each signed-in account.
+
+The dialog sends one `PATCH /api/v1/sources` with `ids` and a `courseCode` string or `null`. Both source PATCH routes require `X-PaperForge-Intent: ingestion` and limit JSON to 16 KiB. A batch accepts 1 to 400 distinct UUIDs. The server updates owned rows in one transaction and returns their metadata in `sources`. Missing and other users’ IDs are omitted. The dialog offers to retry only the remaining documents and keeps any course it already created.
 
 ## Listing contract
 

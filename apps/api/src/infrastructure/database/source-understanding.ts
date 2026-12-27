@@ -17,7 +17,7 @@ import {
 } from "../../services/documents/understanding/builder.js";
 import { owned } from "./ownership.js";
 
-const builderVersion = 8;
+const builderVersion = 9;
 const sourceMetadata = z.object({
   format: SourceDocumentFormatSchema,
   fileName: z.string().optional().catch(undefined),
@@ -42,9 +42,11 @@ function insertOverview(
     );
 }
 
-export function indexSource(database: DatabaseSync, document: SourceDocument) {
-  const { passages, overview, readiness, contentSummary } = buildSourceUnderstanding(document);
-  const listing = {
+function sourceListing(
+  document: SourceDocument,
+  { readiness, contentSummary }: ReturnType<typeof buildSourceUnderstanding>,
+) {
+  return {
     fileName: document.fileName,
     format: document.format,
     status: document.status,
@@ -56,7 +58,12 @@ export function indexSource(database: DatabaseSync, document: SourceDocument) {
     readiness,
     contentSummary,
   };
-  insertOverview(database, document.id, builderVersion, listing, overview);
+}
+
+export function indexSource(database: DatabaseSync, document: SourceDocument) {
+  const built = buildSourceUnderstanding(document);
+  const { passages, overview } = built;
+  insertOverview(database, document.id, builderVersion, sourceListing(document, built), overview);
   const insert = database.prepare(
     "INSERT INTO source_passages(source_id,ordinal,section_index,provenance,body,heading,topics) VALUES(?,?,?,?,?,?,?)",
   );
@@ -78,7 +85,7 @@ export function indexSource(database: DatabaseSync, document: SourceDocument) {
 export function rebuildUnderstanding(database: DatabaseSync) {
   const missing = database
     .prepare(
-      "SELECT id FROM source_documents LEFT JOIN source_understanding ON source_id=id WHERE builder_version IS NOT ?",
+      "SELECT id,builder_version FROM source_documents LEFT JOIN source_understanding ON source_id=id WHERE builder_version IS NOT ?",
     )
     .all(builderVersion);
   if (!missing.length) return;
@@ -86,24 +93,33 @@ export function rebuildUnderstanding(database: DatabaseSync) {
   const read = database.prepare(
     "SELECT CASE WHEN json_valid(payload) THEN payload END AS payload FROM source_documents WHERE id=?",
   );
-  for (const { id } of missing) {
+  const refresh = database.prepare(
+    "UPDATE source_understanding SET listing=?,builder_version=? WHERE source_id=?",
+  );
+  for (const { id, builder_version: version } of missing) {
     if (typeof id !== "string") continue;
-    remove.run(id);
     const key = z.uuidv4().safeParse(id);
-    if (!key.success) continue;
-    const payload = read.get(key.data)?.payload;
-    if (typeof payload !== "string") continue;
+    const payload = key.success ? read.get(key.data)?.payload : undefined;
     let raw: unknown;
     try {
-      raw = JSON.parse(payload);
+      if (typeof payload === "string") raw = JSON.parse(payload);
     } catch {
+      remove.run(id);
       continue;
     }
     const parsed = SourceDocumentSchema.safeParse(raw);
-    if (parsed.success && parsed.data.id.toLowerCase() === key.data.toLowerCase()) {
-      indexSource(database, parsed.data);
+    if (parsed.success && parsed.data.id.toLowerCase() === id.toLowerCase()) {
+      if (version === 8) {
+        const listing = sourceListing(parsed.data, buildSourceUnderstanding(parsed.data));
+        refresh.run(JSON.stringify(listing), builderVersion, id);
+      } else {
+        remove.run(id);
+        indexSource(database, parsed.data);
+      }
       continue;
     }
+    remove.run(id);
+    if (!key.success) continue;
     // Keep a recognizable source visible, but never index or cite its unvalidated text.
     const metadata = sourceMetadata.safeParse(raw);
     if (!metadata.success) continue;

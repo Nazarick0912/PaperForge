@@ -6,6 +6,7 @@ import {
   INGESTION_EXTRACTION_MODE_HEADER,
   INGESTION_INTENT_HEADER,
   SOURCE_INGESTION_SCHEMA_VERSION,
+  SourceAssignmentSchema,
   SourceDocumentSchema,
   projectSourceSegmentText,
   type Course,
@@ -113,6 +114,7 @@ let items: SourceList["sources"];
 const fetcher = vi.fn<typeof fetch>();
 let upload: (url: string, init?: RequestInit) => Response | Promise<Response>;
 let job: (id: string, method?: string) => Response;
+let assign: (ids: string[], courseCode: string | null) => Promise<Response>;
 let patch: (init?: RequestInit, id?: string) => Response;
 let removal: (init?: RequestInit) => Response;
 let retrieved: SourceDocument;
@@ -157,6 +159,15 @@ beforeEach(() => {
   };
   upload = job = removal = useUnexpected;
   patch = (init, id = sourceId) => saveMetadata(id, init);
+  assign = async (ids, courseCode) => {
+    const sources = await Promise.all(
+      ids.map(async (id) => {
+        const response = saveMetadata(id, { body: JSON.stringify({ courseCode }) });
+        return (await response.json()).source;
+      }),
+    );
+    return Response.json({ sources });
+  };
   courses = [course];
   capabilities = () => Response.json({ defaultMode: "native-only", hybridAvailable: true });
   addCourse = (init) => {
@@ -172,6 +183,11 @@ beforeEach(() => {
       if (url.startsWith("/api/v1/sources/upload")) return upload(url, init);
       if (url.startsWith("/api/v1/ingestion-jobs/"))
         return job(url.split("/").at(-1)!, init?.method);
+      if (url === "/api/v1/sources" && init?.method === "PATCH") {
+        expect(new Headers(init.headers).get(INGESTION_INTENT_HEADER)).toBe("ingestion");
+        const { ids, courseCode } = SourceAssignmentSchema.parse(JSON.parse(String(init.body)));
+        return assign(ids, courseCode);
+      }
       if (url.startsWith("/api/v1/sources/") && init?.method === "PATCH")
         return patch(init, url.split("/").at(-1));
       if (url === "/api/v1/sources/" + sourceId) {
@@ -353,22 +369,21 @@ it("creates a first course once and retries only sources that could not be assig
   const creation = vi.fn(addCourse);
   addCourse = creation;
   const second = items[1]!.id;
-  let failed = false;
-  const assignment = vi.fn((init?: RequestInit, id = sourceId) => {
-    if (id === second && !failed) {
-      failed = true;
-      return new Response(null, { status: 503 });
-    }
-    return saveMetadata(id, init);
-  });
-  patch = assignment;
+  const assignSaved = assign;
+  const assignment = vi.fn(assign).mockImplementationOnce((ids, code) =>
+    assignSaved(
+      ids.filter((id) => id !== second),
+      code,
+    ),
+  );
+  assign = assignment;
   open();
   expect(
     await screen.findByRole("heading", { name: "Organise your library by course" }),
   ).toBeVisible();
   click("Create a course");
-  expect(screen.queryByRole("dialog")).toBeNull();
-  const form = within(screen.getByRole("form", { name: "Create a course" }));
+  expect(screen.getByText("Organise your library by course")).toBeVisible();
+  const form = within(screen.getByRole("dialog", { name: "Create a course" }));
   expect(form.getByRole("checkbox", { name: "Teaching notes" })).toBeChecked();
   expect(form.getByRole("checkbox", { name: "Seminar slides" })).toBeChecked();
   edit("Course code", "BIO101");
@@ -377,11 +392,87 @@ it("creates a first course once and retries only sources that could not be assig
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "BIO101 was created. 1 assigned, 1 could not be assigned.",
   );
+  expect(form.getByText("Could not assign this source.")).toBeVisible();
   click("Retry assignment");
-  expect(await screen.findByText("2 sources added to BIO101.")).toBeVisible();
+  const notice = await screen.findByText("2 sources added to BIO101.");
+  await waitFor(() => expect(notice).toHaveFocus());
+  expect(screen.queryByRole("dialog")).toBeNull();
   expect(creation).toHaveBeenCalledOnce();
-  expect(assignment.mock.calls.map(([, id]) => id)).toEqual([sourceId, second, second]);
+  expect(assignment.mock.calls).toEqual([
+    [[sourceId, second], "BIO101"],
+    [[second], "BIO101"],
+  ]);
   expect(items.every((item) => item.courseCode === "BIO101")).toBe(true);
+});
+
+it("restores row focus on cancel and focuses a duplicate code in the dialog", async () => {
+  courses = [];
+  items[0] = { ...source, courseCode: null };
+  addCourse = () =>
+    Response.json({ error: { code: "HTTP_ERROR", message: "Duplicate" } }, { status: 409 });
+  open();
+  const trigger = await screen.findByRole("button", { name: /Course for Seminar slides/ });
+  trigger.focus();
+  fireEvent.click(trigger);
+  const dialog = within(screen.getByRole("dialog", { name: "Create a course" }));
+  expect(dialog.getByRole("checkbox", { name: "Teaching notes" })).not.toBeChecked();
+  expect(dialog.getByRole("checkbox", { name: "Seminar slides" })).toBeChecked();
+  edit("Course code", "BIO101");
+  edit("Course title", "Biology");
+  click("Create course");
+  await dialog.findByText("A course already uses this code. Enter a different code.");
+  expect(dialog.getByLabelText("Course code")).toHaveFocus();
+  click("Cancel");
+  await waitFor(() => expect(trigger).toHaveFocus());
+});
+
+it.each(["Create a course", /Course for Seminar slides/])(
+  "moves focus to assignment when the %s trigger disappears after a failed assignment",
+  async (name) => {
+    courses = [];
+    items[0] = { ...source, courseCode: null };
+    assign = async () => new Response(null, { status: 503 });
+    open();
+    const trigger = await screen.findByRole("button", { name });
+    trigger.focus();
+    fireEvent.click(trigger);
+    edit("Course code", "BIO101");
+    edit("Course title", "Biology");
+    click("Create course");
+    expect(await screen.findByRole("alert")).toHaveTextContent("BIO101 was created.");
+    expect(trigger).not.toBeInTheDocument();
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(within(dialog).getByText("Close", { selector: "button" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const fallback = screen.getByRole("button", { name: "Assign to a course" });
+    await waitFor(() => expect(fallback).toHaveFocus());
+  },
+);
+
+it("blocks dismissal during a batch and retries a failed request without recreating the course", async () => {
+  courses = [];
+  items[0] = { ...source, courseCode: null };
+  const creation = vi.fn(addCourse);
+  addCourse = creation;
+  const assignment = vi.fn(assign).mockResolvedValueOnce(new Response(null, { status: 503 }));
+  assign = assignment;
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Create a course" }));
+  const held = holdRequest("/api/v1/sources");
+  edit("Course code", "BIO101");
+  edit("Course title", "Biology");
+  click("Create course");
+  await held.reached();
+  const dialog = screen.getByRole("dialog");
+  fireEvent(dialog, new Event("cancel", { cancelable: true }));
+  expect(dialog).toBeVisible();
+  expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+  await held.release();
+  expect(await screen.findByRole("alert")).toHaveTextContent("0 assigned, 2 could not be assigned");
+  click("Retry assignment");
+  await screen.findByText("2 sources added to BIO101.");
+  expect(creation).toHaveBeenCalledOnce();
+  expect(assignment.mock.calls[0]).toEqual(assignment.mock.calls[1]);
 });
 
 it("searches and selects unassigned sources for bulk assignment", async () => {
@@ -399,7 +490,8 @@ it("searches and selects unassigned sources for bulk assignment", async () => {
   await act(() => reload());
   expect(screen.getByText("7 documents have no course")).toBeVisible();
   click("Assign to a course");
-  const form = within(screen.getByRole("form", { name: "Assign sources to a course" }));
+  expect(screen.getByText("7 documents have no course")).toBeVisible();
+  const form = within(screen.getByRole("dialog", { name: "Assign sources to a course" }));
   expect(form.getByLabelText("Course")).toHaveValue(course.code);
   edit("Find unassigned sources", "Chapter 4");
   expect(form.getAllByRole("checkbox")).toHaveLength(1);
@@ -408,6 +500,9 @@ it("searches and selects unassigned sources for bulk assignment", async () => {
   click("Assign sources");
   expect(await screen.findByText("6 sources added to CAT 304.")).toBeVisible();
   expect(items.find((item) => item.title === "Chapter 4")?.courseCode).toBeNull();
+  const writes = fetcher.mock.calls.filter(([, init]) => init?.method === "PATCH");
+  expect(writes.map(([url]) => url)).toEqual(["/api/v1/sources"]);
+  expect(screen.getByText("1 document has no course")).toBeVisible();
 });
 
 it("keeps dismissal per account and tolerates unavailable local storage", async () => {
@@ -732,7 +827,9 @@ it.each(["", "&page=-2", "&page=abc", "&page=2.5", "&page=99"])(
   async (suffix) => {
     const reveals = trackReveals();
     open("/sources?open=" + sourceId + suffix);
-    expect(await screen.findByRole("article", { name: "Page 1" })).toBeVisible();
+    const toggle = await screen.findByRole("button", { name: "Show extracted content" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("article")).toBeNull();
     expect(reveals).toEqual([]);
     expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
   },
@@ -753,15 +850,23 @@ it("follows the cited page while the same source stays open", async () => {
       </UploadProvider>
     </MemoryRouter>,
   );
-  await screen.findByRole("article", { name: "Page 1" });
+  await screen.findByRole("button", { name: "Show extracted content" });
   expect(reveals).toEqual([]);
   for (const page of [6, 11]) {
     act(() => void go("/sources?open=" + sourceId + "&page=" + page));
     expect(screen.getByRole("article", { name: "Page " + page })).toBeVisible();
+    const toggle = screen.getByRole("button", { name: "Hide extracted content" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("article")).toBeNull();
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveFocus();
+    fireEvent.click(toggle);
   }
   expect(reveals).toEqual([revealed, revealed]);
   act(() => void go("/sources?open=" + sourceId));
-  expect(screen.getByRole("article", { name: "Page 1" })).toBeVisible();
+  expect(screen.queryByRole("article")).toBeNull();
   expect(reveals).toHaveLength(2);
 });
 
@@ -909,7 +1014,7 @@ it("keeps docx source edits on failure and shows the server refusal after confir
   patch = () => unavailable("The source is busy.");
   removal = () => unavailable("The quiz Midterm still uses this source.");
   open("/sources?open=" + sourceId);
-  await screen.findByText(/^Part 1\b/);
+  await screen.findByRole("button", { name: "Show extracted content" });
   click("Edit title and course");
   edit("Title", "Revised notes");
   fireEvent.change(within(screen.getByRole("dialog")).getByLabelText("Course"), {
@@ -954,7 +1059,7 @@ it("asks before deleting unconfirmed exam plans and repeats the warning when the
   };
   answer = warn("It has an unconfirmed exam plan, “Final”.", "first");
   open("/sources?open=" + sourceId);
-  await screen.findByText(/^Part 1\b/);
+  await screen.findByRole("button", { name: "Show extracted content" });
   click("Delete source");
   click("Confirm deletion");
   expect(await screen.findByText(/unconfirmed exam plan, “Final”/)).toBeVisible();
@@ -1220,7 +1325,15 @@ it("renders structured evidence from a saved source and retrieves a visual by it
     },
   );
   open("/sources?open=" + sourceId);
+  const toggle = await screen.findByRole("button", { name: "Show extracted content" });
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(screen.queryByText("Images from this document")).toBeNull();
+  expect(fetcher.mock.calls.some(([url]) => String(url).includes("/assets/"))).toBe(false);
+  fireEvent.click(toggle);
   const table = await screen.findByRole("table");
+  expect(
+    globalThis.document.getElementById(toggle.getAttribute("aria-controls")!),
+  ).toContainElement(table);
   expect(within(table).getByRole("columnheader", { name: "Reading" })).toBeVisible();
   expect(within(table).getByText("20.0")).toBeVisible();
   expect(within(table).getByLabelText("Empty cell")).toBeVisible();
@@ -1279,6 +1392,7 @@ it("shows the original line once when the overview excludes a repeated image rea
   open("/sources?open=" + sourceId);
   await screen.findByRole("heading", { name: "Lab exercise" });
   expect(screen.queryByText("A lab exercise with measurements.")).toBeNull();
+  click("Show extracted content");
   expect(screen.getAllByText(original.text)).toHaveLength(1);
   expect(screen.getByRole("table")).toBeVisible();
 });
@@ -1338,6 +1452,7 @@ it("previews an Office JPEG and its derived PNG and releases both object URLs", 
     },
   );
   open("/sources?open=" + sourceId);
+  fireEvent.click(await screen.findByRole("button", { name: "Show extracted content" }));
   fireEvent.click(await screen.findByText("Images from this document"));
   const image = () => screen.findByRole("img", { name: "Extracted document image" });
   expect(await image()).toHaveAttribute("src", "blob:image/jpeg");
@@ -2748,13 +2863,11 @@ it("returns focus to the shell main when the slide editor has no upload button o
 it("starts a new count when retrying a partial assignment in another course", async () => {
   courses.push({ ...course, id: crypto.randomUUID(), code: "BIO" });
   items[0] = { ...source, courseCode: null };
-  patch = (init, id) =>
-    id !== sourceId && String(init?.body).includes(course.code)
-      ? new Response(null, { status: 503 })
-      : saveMetadata(id!, init);
+  const save = assign;
+  assign = (ids, code) => save(code === course.code ? [sourceId] : ids, code);
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
-  const form = within(screen.getByRole("form", { name: "Assign sources to a course" }));
+  const form = within(screen.getByRole("dialog", { name: "Assign sources to a course" }));
   const select = form.getByLabelText("Course");
   fireEvent.change(select, { target: { value: course.code } });
   click("Assign sources");
@@ -2771,8 +2884,8 @@ it("reveals remaining sources when a partial assignment shrinks the search list"
     title: "Chapter " + i,
     courseCode: null,
   }));
-  patch = (init, id) =>
-    id === items[6]!.id ? new Response(null, { status: 503 }) : saveMetadata(id!, init);
+  const save = assign;
+  assign = (ids, code) => save(ids.slice(0, 6), code);
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
   edit("Find unassigned sources", "Chapter 0");

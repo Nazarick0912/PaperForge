@@ -8,8 +8,10 @@ import {
   type SlideThemeId,
 } from "@paperforge/shared";
 import { Fragment, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 
-import { Button } from "./Controls";
+import { Button, IconButton } from "./Controls";
 import { VisualPreview, measureEquation } from "./VisualPreview";
 import type { ReactNode } from "react";
 
@@ -128,6 +130,7 @@ export function SlidePreview({
   footer,
   thumbnail,
   canvas,
+  pageSlot,
   editor,
 }: {
   slide: Slide;
@@ -137,6 +140,8 @@ export function SlidePreview({
   footer?: string;
   thumbnail?: boolean;
   canvas?: boolean;
+  /** Omit for inline navigation. A hidden review layer has no slot. */
+  pageSlot?: HTMLElement | null;
   editor?: {
     onCitation?: (text: string) => void;
     hideVisualPicture?: boolean;
@@ -208,41 +213,67 @@ export function SlidePreview({
       {number !== undefined && <Footer theme={theme} text={footer} number={number + pageIndex} />}
     </article>
   );
+  const controls = !thumbnail && pages.length > 1 && (
+    <div
+      className={
+        pageSlot
+          ? "flex items-center gap-1 whitespace-nowrap text-xs tabular-nums"
+          : "mt-2.5 flex flex-wrap items-center justify-between gap-2 text-sm"
+      }
+      aria-label="Continuation pages"
+      onMouseDown={(event) => {
+        if (editor && document.activeElement?.closest(".ed-slide-canvas")) event.preventDefault();
+      }}
+    >
+      <p role="status" className="text-ed-ink-2">
+        PPTX page {pageIndex + 1} of {pages.length}
+        {!pageSlot && " for this slide"}
+      </p>
+      {pageSlot ? (
+        <>
+          <IconButton
+            compact
+            label="Previous page"
+            disabled={pageIndex === 0}
+            onClick={() => setIndex(pageIndex - 1)}
+          >
+            <ChevronLeft />
+          </IconButton>
+          <IconButton
+            compact
+            label="Next page"
+            disabled={pageIndex === pages.length - 1}
+            onClick={() => setIndex(pageIndex + 1)}
+          >
+            <ChevronRight />
+          </IconButton>
+        </>
+      ) : (
+        <div className="flex gap-2">
+          <Button
+            compact
+            variant="secondary"
+            disabled={pageIndex === 0}
+            onClick={() => setIndex(pageIndex - 1)}
+          >
+            Previous page
+          </Button>
+          <Button
+            compact
+            variant="secondary"
+            disabled={pageIndex === pages.length - 1}
+            onClick={() => setIndex(pageIndex + 1)}
+          >
+            Next page
+          </Button>
+        </div>
+      )}
+    </div>
+  );
   return (
     <>
       {canvas ? <div className="ed-slide-canvas">{article}</div> : article}
-      {!thumbnail && pages.length > 1 && (
-        <div
-          className="mt-2.5 flex flex-wrap items-center justify-between gap-2"
-          aria-label="Continuation pages"
-          onMouseDown={(event) => {
-            if (editor && document.activeElement?.closest(".ed-slide-canvas"))
-              event.preventDefault();
-          }}
-        >
-          <p role="status" className="text-sm text-ed-ink-2">
-            PPTX page {pageIndex + 1} of {pages.length} for this slide
-          </p>
-          <div className="flex gap-2">
-            <Button
-              compact
-              variant="secondary"
-              disabled={pageIndex === 0}
-              onClick={() => setIndex(pageIndex - 1)}
-            >
-              Previous page
-            </Button>
-            <Button
-              compact
-              variant="secondary"
-              disabled={pageIndex === pages.length - 1}
-              onClick={() => setIndex(pageIndex + 1)}
-            >
-              Next page
-            </Button>
-          </div>
-        </div>
-      )}
+      {pageSlot === undefined ? controls : pageSlot && createPortal(controls, pageSlot)}
     </>
   );
 }

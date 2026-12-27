@@ -138,10 +138,12 @@
 .ed-writing[data-tone="dark"] {
   --ed-sweep: var(--color-ed-board-ink);
 }
-.ed-writing > * {
+.ed-writing:not(.ed-slide-stage *) > *,
+.ed-slide-stage .ed-writing .ed-slide-canvas article {
   opacity: 0.65;
 }
-.ed-writing::after {
+.ed-writing:not(.ed-slide-stage *)::after,
+.ed-slide-stage .ed-writing .ed-slide-canvas article::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -155,6 +157,10 @@
   background-size: 250% 100%;
   animation: ed-sweep 1.9s linear -0.95s infinite;
 }
+.ed-slide-stage .ed-writing .ed-slide-canvas article::after {
+  border-radius: inherit;
+  z-index: 8;
+}
 @keyframes ed-sweep {
   from {
     background-position: 130% 0;
@@ -164,7 +170,8 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ed-writing::after {
+  .ed-writing:not(.ed-slide-stage *)::after,
+  .ed-slide-stage .ed-writing .ed-slide-canvas article::after {
     animation: none;
     background: color-mix(in srgb, var(--ed-sweep) 7%, transparent);
   }
@@ -222,8 +229,7 @@
     grid-template-rows: minmax(0, 1fr) auto;
   }
   .ed-slide-stage .ed-review-surface {
-    /* Both versions share the canvas, continuation controls and empty-field rows. */
-    grid-template-rows: minmax(0, 1fr) auto auto;
+    grid-template-rows: minmax(0, 1fr) auto;
   }
   .ed-slide-stage .ed-review-layer {
     display: grid;
@@ -238,9 +244,6 @@
   }
   .ed-slide-canvas article {
     width: min(100cqw, 100cqh * 16 / 9);
-  }
-  .ed-slide-canvas + [aria-label="Continuation pages"] {
-    justify-content: center;
   }
   .ed-slide-stage .ed-item-pill {
     margin-inline: auto;

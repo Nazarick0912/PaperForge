@@ -25,12 +25,14 @@ const taps = [
 ];
 
 /**
- * Clips the active frame's handles out of an empty hint at x, y, so they work through it.
- * The sizes match .slide-handle, including the side handles that hide on small frames.
+ * Clips the desktop handles' rectangular targets out of an empty hint at x, y.
+ * The round dots sit above the hint. The rectangles stay outside the frame.
  * On a phone the handles are larger and sit above the hints instead.
  */
 export function handleHoles(frame: VisualRect, x: number, y: number) {
-  const half = (side: number) => `clamp(0px, (${scale(side)} - 23.99px) * 999, 12px)`;
+  const halfHit = 12;
+  const halfSide = (side: number) =>
+    `clamp(0px, (${scale(side)} / 2 - ${halfHit - 0.01}px) * 9999 / 2, ${halfHit}px)`;
   // The outline passes the box so that rounding cannot shave a row off its edge.
   const start = "-9px -9px";
   const far = "calc(100% + 9px)";
@@ -38,13 +40,14 @@ export function handleHoles(frame: VisualRect, x: number, y: number) {
   for (const row of [0, 0.5, 1])
     for (const column of [0, 0.5, 1]) {
       if (row === 0.5 && column === 0.5) continue;
-      const size = row === 0.5 ? half(frame.height) : column === 0.5 ? half(frame.width) : "12px";
-      const centerX = `${scale(frame.x + column * frame.width - x)} + ${column * 24 - 12}px`;
-      const centerY = `${scale(frame.y + row * frame.height - y)} + ${row * 24 - 12}px`;
-      const left = `calc(${centerX} - ${size})`;
-      const right = `calc(${centerX} + ${size})`;
-      const top = `calc(${centerY} - ${size})`;
-      const bottom = `calc(${centerY} + ${size})`;
+      const halfWidth = column === 0.5 ? halfSide(frame.width) : `${halfHit}px`;
+      const halfHeight = row === 0.5 ? halfSide(frame.height) : `${halfHit}px`;
+      const centerX = `${scale(frame.x + column * frame.width - x)} + ${(2 * column - 1) * halfHit}px`;
+      const centerY = `${scale(frame.y + row * frame.height - y)} + ${(2 * row - 1) * halfHit}px`;
+      const left = `calc(${centerX} - ${halfWidth})`;
+      const right = `calc(${centerX} + ${halfWidth})`;
+      const top = `calc(${centerY} - ${halfHeight})`;
+      const bottom = `calc(${centerY} + ${halfHeight})`;
       points.push(
         `${left} ${top}`,
         `${left} ${bottom}`,

@@ -16,7 +16,9 @@ import {
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
   TABLE_CONTENT_OMITTED,
+  TABLE_NO_READABLE_CELLS,
   TABLE_TOO_DEEP,
+  TABLE_VALIDATION_FAILED,
 } from "../source-markers.js";
 import { hasMaterialTextLoss } from "../visual-triage.js";
 
@@ -60,11 +62,23 @@ const messages = {
   partial: "Small details may be missing or uncertain.",
   handwriting: "Handwritten notes were found and left out.",
 };
-const notes = new Set<keyof typeof messages>(["disabled", "partial", "handwriting", "legacyCells"]);
+const notes = new Set<keyof typeof messages>([
+  "disabled",
+  "partial",
+  "handwriting",
+  "legacyCells",
+  "order",
+]);
 
 function visualIssue(visual: UnresolvedSourceVisual, usable: boolean, documentHasContent: boolean) {
-  const { reasonCode, explanation } = visual;
+  const { reasonCode, explanation, limitations } = visual;
   if (reasonCode === "OTHER_LIMITATION" && explanation.startsWith(NO_READING_NEEDED_PREFIX)) return;
+  if (
+    limitations?.some(
+      (item) => item === TABLE_NO_READABLE_CELLS || item === TABLE_VALIDATION_FAILED,
+    )
+  )
+    return "tables";
   const disabled =
     reasonCode === "VISUAL_PROCESSING_DISABLED" ||
     reasonCode === "EXTERNAL_PROCESSING_UNAUTHORIZED";
@@ -163,6 +177,8 @@ export function readiness(
   for (const [number, { size, damaged }] of text) {
     if (hasMaterialTextLoss(damaged, size)) add("loss", number);
   }
+  let lostTables = 0;
+  let hasUnknownTableCount = false;
   for (const visual of document.ingestion?.unresolvedVisuals ?? []) {
     const at = position(visual.provenance);
     const hasContent =
@@ -170,9 +186,9 @@ export function readiness(
         ? (visual.visualAssetIds?.some((id) => usableVisualAssets.has(id.toLowerCase())) ?? false)
         : at === undefined || usable.has(at);
     const issue = visualIssue(visual, hasContent, usable.size > 0);
+    if (issue === "tables") hasUnknownTableCount = true;
     if (issue) add(issue, at);
   }
-  let lostTables = 0;
   for (const evidence of document.ingestion?.segmentEvidence ?? []) {
     if (evidence.kind !== "table") continue;
     const losses = evidence.extractionLosses ?? [];
@@ -252,7 +268,7 @@ export function readiness(
             new Intl.ListFormat("en").format(numbers.map(String));
       message = where + " could not be read.";
     }
-    if (code === "tables")
+    if (code === "tables" && !hasUnknownTableCount)
       message =
         lostTables + (lostTables === 1 ? " table" : " tables") + " could not be fully read.";
     const overlap = code === "handwriting" && (removed || ambiguousHandwriting);

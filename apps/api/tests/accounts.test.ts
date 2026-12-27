@@ -607,6 +607,20 @@ it("blocks self restriction and loss of the last active administrator inside tra
   expect(r.users.diagnosticsCounts()).toMatchObject({ users: 2, admins: 1, educators: 1 });
 });
 
+it("rolls back every source when a course assignment fails after a write", () => {
+  const { r, a } = setup();
+  const source = createServiceFixtures().sources.instructional;
+  const ids = [source.id, randomUUID()];
+  a.asOwner(() => {
+    for (const id of ids) r.sources.save({ ...source, id });
+    db.exec(`CREATE TRIGGER fail_assignment AFTER UPDATE OF course_code ON source_documents
+      WHEN (SELECT count(*) FROM source_documents WHERE course_code='CS') = 2
+      BEGIN SELECT RAISE(FAIL,'stop assignment'); END`);
+    expect(() => r.sources.assignCourse({ ids, courseCode: "CS" })).toThrow("stop assignment");
+    expect(r.sources.list().sources.map((row) => row.courseCode)).toEqual([null, null]);
+  });
+});
+
 it("keeps metadata through saves and cascades case-insensitive course edits only within one account", () => {
   const { r, a, b } = setup();
   const { exam, slides, sources } = createServiceFixtures();

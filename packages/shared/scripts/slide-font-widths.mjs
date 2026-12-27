@@ -9,7 +9,7 @@ if (!directory) throw new Error("Pass the folder that holds the theme fonts.");
 
 const files = {
   Arial: ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
-  Georgia: ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"],
+  "Times New Roman": ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
   "Trebuchet MS": ["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"],
   "Segoe UI": ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"],
 };

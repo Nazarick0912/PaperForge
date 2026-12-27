@@ -39,6 +39,7 @@ import {
   IconButton,
   InlineText,
   Menu,
+  Popover,
   useProposal,
   ReviewSurface,
 } from "../../components/studio";
@@ -76,6 +77,49 @@ function removedContent(slide: SlideDoc) {
     : null;
 }
 
+function VisualNotice({ missing, dismiss }: { missing: unknown; dismiss: () => void }) {
+  if (typeof missing !== "string" || missing.length > MAX_DECK_SLIDES * 5) return null;
+  const slides = missing.split(", ").map(Number);
+  if (
+    slides.join(", ") !== missing ||
+    slides.some((n, i) => !Number.isInteger(n) || n <= (slides[i - 1] ?? 0) || n > MAX_DECK_SLIDES)
+  )
+    return null;
+  const many = slides.length > 3;
+  const which = many
+    ? `${slides.length} slides`
+    : "slides " + slides.slice(0, -1).join(", ") + " and " + slides.at(-1);
+  return (
+    <div
+      role="status"
+      className="flex shrink-0 items-center justify-between gap-2 bg-ed-surface px-4 py-1 text-sm text-ed-ink"
+    >
+      <div>
+        {slides.length === 1
+          ? `The planned visual on slide ${missing} was left out because it didn't pass our checks.`
+          : `Planned visuals on ${which} were left out because they didn't pass our checks.`}{" "}
+        The slide text is unchanged.
+        {many && (
+          <Popover
+            label="Slides without planned visuals"
+            className="w-72 text-sm"
+            trigger={
+              <Button compact variant="ghost">
+                Show slides
+              </Button>
+            }
+          >
+            <p>Slides {missing}</p>
+          </Popover>
+        )}
+      </div>
+      <Button compact variant="ghost" onClick={dismiss}>
+        Dismiss
+      </Button>
+    </div>
+  );
+}
+
 export function SlidesEditor() {
   const { id = "" } = useParams();
   return <Studio key={id} id={id} />;
@@ -86,7 +130,6 @@ function Studio({ id }: { id: string }) {
   const { key, state } = useLocation();
   const selected = params.get("slide"),
     field = params.get("field");
-  const missingVisuals = typeof state?.missingVisuals === "string" ? state.missingVisuals : "";
   const [pickingFigureSlide, setPickingFigureSlide] = useState<string>();
   const [visualFocusToken, setVisualFocusToken] = useState(0);
   const visualTriggerRef = useRef<HTMLButtonElement>(null);
@@ -95,6 +138,7 @@ function Studio({ id }: { id: string }) {
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
   const scrollPane = useRef<HTMLDivElement>(null);
+  const [pageSlot, setPageSlot] = useState<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     const pane = scrollPane.current;
     const viewport = window.visualViewport;
@@ -323,26 +367,12 @@ function Studio({ id }: { id: string }) {
   }
   return (
     <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
-      {missingVisuals && (
-        <div
-          role="status"
-          className="flex shrink-0 items-center justify-between gap-2 bg-ed-surface px-4 py-1 text-sm text-ed-warn"
-        >
-          <span>
-            Visuals could not be verified on {missingVisuals.includes(",") ? "slides" : "slide"}{" "}
-            {missingVisuals}. The text was kept.
-          </span>
-          <Button
-            compact
-            variant="ghost"
-            onClick={() =>
-              setParams(params, { replace: true, state: { ...state, missingVisuals: undefined } })
-            }
-          >
-            Dismiss
-          </Button>
-        </div>
-      )}
+      <VisualNotice
+        missing={state?.missingVisuals}
+        dismiss={() =>
+          setParams(params, { replace: true, state: { ...state, missingVisuals: undefined } })
+        }
+      />
       <EditorBar
         doc={deck}
         onStatus={(status) =>
@@ -555,11 +585,11 @@ function Studio({ id }: { id: string }) {
           ref={scrollPane}
           className="ed-slide-scroll flex min-w-0 flex-1 flex-col overflow-auto"
         >
-          <div className="flex shrink-0 items-center gap-2 px-4 py-2 text-sm text-ed-ink-2">
+          <div className="flex h-11 shrink-0 items-center gap-1 px-2 text-sm text-ed-ink-2 sm:h-10 sm:gap-2 sm:px-4">
             <span className="shrink-0 text-ed-ink-3">Section {s + 1}</span>
             <InlineText
               label="Section title"
-              className="font-semibold"
+              className="truncate font-semibold"
               value={section.title}
               placeholder="Section title"
               onChange={(title) =>
@@ -571,6 +601,7 @@ function Studio({ id }: { id: string }) {
                 )
               }
             />
+            <div ref={setPageSlot} inert={busy} className="shrink-0" />
           </div>
           <div className="ed-slide-stage px-2 py-2 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:max-lg:max-h-[calc(56.25vw+104px)]">
             <ReviewSurface
@@ -582,6 +613,7 @@ function Studio({ id }: { id: string }) {
               original={
                 <Canvas
                   slide={original}
+                  pageSlot={comparing ? pageSlot : null}
                   theme={deck.theme}
                   number={numbers?.get(original.id)}
                   footer={deck.footer}
@@ -592,6 +624,7 @@ function Studio({ id }: { id: string }) {
             >
               <Canvas
                 key={slide.id + slide.layout + key}
+                pageSlot={comparing ? null : pageSlot}
                 slide={slide}
                 deck={deck}
                 theme={deck.theme}

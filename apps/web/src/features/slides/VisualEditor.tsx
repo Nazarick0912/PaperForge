@@ -5,6 +5,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
 } from "react";
 import {
@@ -762,6 +763,7 @@ export function VisualCanvasOverlay({
 }
 
 export function VisualToolbar({
+  children,
   visual,
   activeCell,
   activeNode,
@@ -778,6 +780,7 @@ export function VisualToolbar({
   onReturn,
   onTabOut,
 }: {
+  children: ReactNode;
   visual: SlideVisual;
   activeCell: { row: number; col: number };
   activeNode: number;
@@ -797,7 +800,7 @@ export function VisualToolbar({
   return (
     <div
       data-visual-toolbar=""
-      className="flex flex-wrap items-center justify-center gap-1.5 text-sm text-ed-ink-2"
+      className="flex h-full min-w-0 max-w-full items-center gap-1.5"
       onKeyDown={(e) => {
         const controls = Array.from(e.currentTarget.querySelectorAll(FOCUSABLE));
         if (e.key === "Escape" || (e.key === "Tab" && e.shiftKey && e.target === controls[0])) {
@@ -808,62 +811,67 @@ export function VisualToolbar({
         }
       }}
     >
-      {visual.kind === "table" && (
-        <TableControls
-          value={visual}
-          activeCell={activeCell}
-          onChange={(next) => onChange(next)}
-          onSelectCell={onSelectCell}
-        />
-      )}
-      {visual.kind === "diagram" && (
-        <DiagramControls
-          value={visual}
-          activeNode={activeNode}
-          activeLink={activeLink}
-          onChange={onChange}
-          onSelectNode={onSelectNode}
-          onSelectLink={onSelectLink}
-        />
-      )}
-      {visual.kind === "chart" && (
-        <ChartControls
-          value={visual}
-          activeCell={activeCell}
-          onChange={onChange}
-          onSelectCell={onSelectCell}
-        />
-      )}
-      {visual.kind === "code" && (
-        <span className="text-xs text-ed-ink-3">Tabs span four spaces.</span>
-      )}
-      {visual.kind === "maths" && (
-        <span className="text-xs text-ed-ink-3">Enter LaTeX without dollar signs.</span>
-      )}
-      {visual.kind === "figure" && (
-        <Button compact variant="secondary" onClick={onToggleFigurePicker}>
-          <Image size={15} />
-          Replace figure
+      <div
+        tabIndex={-1}
+        className="flex h-full min-w-0 items-center justify-center-safe gap-1.5 overflow-x-auto [scrollbar-width:thin] [&>*]:shrink-0"
+      >
+        {children}
+        {visual.kind === "table" && (
+          <TableControls
+            value={visual}
+            activeCell={activeCell}
+            onChange={(next) => onChange(next)}
+            onSelectCell={onSelectCell}
+          />
+        )}
+        {visual.kind === "diagram" && (
+          <DiagramControls
+            value={visual}
+            activeNode={activeNode}
+            activeLink={activeLink}
+            onChange={onChange}
+            onSelectNode={onSelectNode}
+            onSelectLink={onSelectLink}
+          />
+        )}
+        {visual.kind === "chart" && (
+          <ChartControls
+            value={visual}
+            activeCell={activeCell}
+            onChange={onChange}
+            onSelectCell={onSelectCell}
+          />
+        )}
+        {visual.kind === "code" && (
+          <span className="text-xs text-ed-ink-3">Tabs span four spaces.</span>
+        )}
+        {visual.kind === "maths" && (
+          <span className="text-xs text-ed-ink-3">Enter LaTeX without dollar signs.</span>
+        )}
+        {visual.kind === "figure" && (
+          <Button compact variant="secondary" onClick={onToggleFigurePicker}>
+            <Image size={15} />
+            Replace figure
+          </Button>
+        )}
+        <Button compact variant="ghost" className="text-ed-danger" onClick={onRemove}>
+          <Trash2 size={15} />
+          Remove visual
         </Button>
-      )}
-      <Button compact variant="ghost" className="text-ed-danger" onClick={onRemove}>
-        <Trash2 size={15} />
-        Remove visual
-      </Button>
+      </div>
       {error && (
-        <span
-          role="alert"
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-ed-danger"
-        >
-          {error}
-          {hasDraft && " This edit isn’t saved."}
+        <div className="flex max-w-[75%] shrink-0 items-center gap-1.5 bg-ed-desk px-1.5 text-xs font-medium whitespace-normal text-ed-danger">
+          <span role="alert">
+            {error}
+            {hasDraft && " This edit isn’t saved."}
+          </span>
           {hasDraft && (
-            <Button compact variant="ghost" onClick={onRevertDraft}>
+            <Button compact variant="ghost" className="shrink-0" onClick={onRevertDraft}>
               <RotateCcw size={13} />
               Revert
             </Button>
           )}
-        </span>
+        </div>
       )}
     </div>
   );
