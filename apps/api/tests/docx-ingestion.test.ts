@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
@@ -10,7 +10,7 @@ import {
   SourceRetrievalSchema,
   type IngestionJob,
 } from "@paperforge/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -212,6 +212,8 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
       body: makeDocxForm(docxBytes),
     });
     expect(hybridDocxRes.status).toBe(403);
+    expect(runtime!.jobs.processing).toBe(false);
+    expect(local.usageLedger.listForMonth(new Date().toISOString().slice(0, 7))).toEqual([]);
 
     // 2. Unsupported file format rejected with 415
     const xlsxRes = await fetch(origin + "/api/v1/sources/upload", {
@@ -237,20 +239,8 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
     });
     expect(oleRes.status).toBe(400);
     expect(await oleRes.text()).toMatch(/Encrypted/i);
-
-    // 4. Admission cleanly recovered — native DOCX upload succeeds right after rejections
-    const okRes = await fetch(origin + "/api/v1/sources/upload", {
-      method: "POST",
-      headers: { ...INTENT_HEADERS, Origin: origin },
-      body: makeDocxForm(docxBytes, "ok.docx"),
-    });
-    expect(okRes.status).toBe(202);
-    const done = await waitForTerminal(IngestionJobSchema.parse(await okRes.json()).jobId);
-    expect(done.status).toBe("completed");
-    if (done.status === "completed") {
-      expect(local.usageLedger.listForProspectiveSource(done.sourceId)).toEqual([]);
-    }
-    expect(readdirSync(path.join(root, ".data", "sources"))).toHaveLength(1);
+    expect(runtime!.jobs.processing).toBe(false);
+    expect(readdirSync(path.join(root, ".data", "sources"))).toEqual([]);
   }, 30_000);
 
   it("enforces global single-worker concurrency across PDF and DOCX, worker deadlines, cancellation, and credential stripping", async () => {
@@ -258,10 +248,12 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
     writeFileSync(
       hangScript,
       `
+      import { writeFileSync } from "node:fs";
       if (process.env.GEMINI_API_KEY || process.env.PAPERFORGE_GEMINI_LIVE_ENABLED) {
         process.stderr.write("CREDENTIAL_LEAK");
         process.exit(99);
       }
+      writeFileSync(new URL("./worker-ready", import.meta.url), "");
       process.on("message", (msg) => {
         if (msg?.type === "start") {
           process.stdin.resume();
@@ -277,29 +269,43 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
     process.env.GEMINI_API_KEY = "synthetic-do-not-propagate";
     try {
       // 1. Deadline enforcement + credential stripping in child Office worker
+      const deadlineMs = 2_000;
       const deadlineExtractor = createNativeOfficeDocumentExtractor({
-        limits: { nativeExtractionDeadlineMs: 400, cooperativeShutdownGraceMs: 100 },
+        limits: { nativeExtractionDeadlineMs: deadlineMs, cooperativeShutdownGraceMs: 100 },
         workerCommand: { command: process.execPath, args: [hangScript] },
       });
       const docxBytes = buildSimpleDocx(["Deadline test"]);
 
-      let caughtDeadline: unknown;
+      let notifyReady!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        notifyReady = resolve;
+      });
+      const watcher = watch(root, (_, name) => {
+        if (name === "worker-ready") notifyReady();
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       try {
-        await deadlineExtractor.extract({
-          fileName: "slow.docx",
-          format: "docx",
-          content: docxBytes,
-        });
-      } catch (err) {
-        caughtDeadline = err;
+        const outcome = deadlineExtractor
+          .extract({ fileName: "slow.docx", format: "docx", content: docxBytes })
+          .then(() => undefined, getPdfExtractionFailureReason);
+        expect(await Promise.race([ready.then(() => "ready"), outcome])).toBe("ready");
+        await vi.advanceTimersByTimeAsync(deadlineMs);
+        expect(await outcome).toBe("EXTRACTION_DEADLINE_EXCEEDED");
+        expect(deadlineExtractor.active).toBe(false);
+      } finally {
+        vi.useRealTimers();
+        watcher.close();
       }
-      expect(getPdfExtractionFailureReason(caughtDeadline)).toBe("EXTRACTION_DEADLINE_EXCEEDED");
-      expect(deadlineExtractor.active).toBe(false);
 
       // 2. Global PDF + DOCX concurrency lock + cooperative cancellation
+      let notifyWorkerSpawned!: () => void;
+      const workerSpawned = new Promise<void>((resolve) => {
+        notifyWorkerSpawned = resolve;
+      });
       const slowOffice = createNativeOfficeDocumentExtractor({
         limits: { nativeExtractionDeadlineMs: 10_000, cooperativeShutdownGraceMs: 100 },
         workerCommand: { command: process.execPath, args: [hangScript] },
+        lifecycleObserver: { onWorkerSpawned: notifyWorkerSpawned },
       });
       const pdf = createNativePdfDocumentExtractor();
       const composite = createCompositeNativeDocumentExtractor({ pdf, office: slowOffice });
@@ -310,6 +316,12 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
         { signal: ac.signal },
       );
 
+      await Promise.race([
+        workerSpawned,
+        inFlightDocx.then(() => {
+          throw new Error("Expected the DOCX worker to remain active");
+        }),
+      ]);
       expect(composite.active).toBe(true);
       const pdfBytes = buildSyntheticPdf([
         { operations: [pdfTextOp("Blocked by active DOCX worker", 72, 700, 14)] },

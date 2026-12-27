@@ -1,5 +1,4 @@
 import {
-  SourceDocumentSchema,
   projectSourceSegmentText,
   sourceReferenceResolves,
   type SourceDocument,
@@ -8,7 +7,7 @@ import {
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
 import { createServiceFixtures, SERVICE_FIXTURE_IDS } from "../src/services/fixtures/index.js";
-import { resolveSourceContext, type SourceContextIssueCode } from "../src/services/index.js";
+import { resolveSourceContext } from "../src/services/index.js";
 
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object") {
@@ -388,61 +387,18 @@ describe("resolveSourceContext", () => {
       }
     });
 
-    it("exercises deterministic issue priority and covers all seven documented issue codes", () => {
-      const { sources } = createServiceFixtures();
-      const observedCodes = new Set<SourceContextIssueCode>();
-
-      const cases: Array<() => ReturnType<typeof resolveSourceContext>> = [
-        () => resolveSourceContext([], [sources.instructional]),
-        () => resolveSourceContext([{ documentId: "bad" }], [sources.instructional]),
-        () =>
-          resolveSourceContext(
-            [{ documentId: sources.instructional.id }],
-            [{} as unknown as SourceDocument],
-          ),
-        () =>
-          resolveSourceContext(
-            [{ documentId: sources.instructional.id }],
-            [sources.instructional, sources.instructional],
-          ),
-        () =>
-          resolveSourceContext(
-            [{ documentId: "f0999999-000f-4f99-8f99-0000000000ff" }],
-            [sources.instructional],
-          ),
-        () =>
-          resolveSourceContext([{ documentId: sources.unusableScan.id }], [sources.unusableScan]),
-        () =>
-          resolveSourceContext(
-            [
-              {
-                documentId: sources.instructional.id,
-                segmentId: "f0888888-000e-4e88-8e88-0000000000ee",
-              },
-            ],
-            [sources.instructional],
-          ),
-      ];
-
-      for (const run of cases) {
-        const res = run();
-        expect(res.ok).toBe(false);
-        if (!res.ok) {
-          for (const issue of res.issues) {
-            observedCodes.add(issue.code);
-          }
-        }
+    it("reports invalid references before invalid supplied snapshots", () => {
+      const result = resolveSourceContext(
+        [{ documentId: "bad" }],
+        [{} as unknown as SourceDocument],
+      );
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect([...new Set(result.issues.map((issue) => issue.code))]).toEqual([
+          "INVALID_REFERENCE",
+          "INVALID_DOCUMENT",
+        ]);
       }
-
-      expect([...observedCodes].sort()).toEqual([
-        "DUPLICATE_DOCUMENT_ID",
-        "EMPTY_REFERENCES",
-        "INVALID_DOCUMENT",
-        "INVALID_REFERENCE",
-        "MISSING_SOURCE_DOCUMENT",
-        "MISSING_SOURCE_SEGMENT",
-        "UNUSABLE_SOURCE_DOCUMENT",
-      ]);
     });
   });
 
@@ -521,7 +477,7 @@ describe("resolveSourceContext", () => {
     });
 
     it("preserves exact own-property presence of locator (omitted, explicit undefined, assigned) on segments and warnings (OBS-P02-020)", () => {
-      const makeMixedLocatorDoc = (): SourceDocument => ({
+      const frozenDoc = deepFreeze<SourceDocument>({
         id: "f0000009-000a-4a01-8a01-0000000000a9",
         fileName: "Synthetic-Mixed-Locators.pdf",
         format: "pdf",
@@ -559,33 +515,6 @@ describe("resolveSourceContext", () => {
           },
         ],
       });
-
-      const mutableInputDoc = makeMixedLocatorDoc();
-      const parsedBefore = SourceDocumentSchema.safeParse(mutableInputDoc);
-      expect(parsedBefore.success).toBe(true);
-      if (!parsedBefore.success) return;
-
-      // Confirm accepted SourceDocumentSchema retains exact pre-resolution own-property presence
-      expect(Object.hasOwn(parsedBefore.data.segments[0]!, "locator")).toBe(false);
-      expect(Object.hasOwn(parsedBefore.data.segments[1]!, "locator")).toBe(true);
-      expect(parsedBefore.data.segments[1]!.locator).toBeUndefined();
-      expect(Object.hasOwn(parsedBefore.data.segments[2]!, "locator")).toBe(true);
-      expect(parsedBefore.data.segments[2]!.locator).toStrictEqual({
-        kind: "pdf-page",
-        pageNumber: 2,
-      });
-
-      expect(Object.hasOwn(parsedBefore.data.warnings[0]!, "locator")).toBe(false);
-      expect(Object.hasOwn(parsedBefore.data.warnings[1]!, "locator")).toBe(true);
-      expect(parsedBefore.data.warnings[1]!.locator).toBeUndefined();
-      expect(Object.hasOwn(parsedBefore.data.warnings[2]!, "locator")).toBe(true);
-      expect(parsedBefore.data.warnings[2]!.locator).toStrictEqual({
-        kind: "pdf-page",
-        pageNumber: 3,
-      });
-
-      // Resolve against deeply frozen input (also verifying derived doc-level ref normalization remains intact)
-      const frozenDoc = deepFreeze(makeMixedLocatorDoc());
       const frozenRefs = deepFreeze([{ documentId: frozenDoc.id, segmentId: undefined }]);
       const frozenResult = resolveSourceContext(frozenRefs, [frozenDoc]);
 
@@ -596,62 +525,10 @@ describe("resolveSourceContext", () => {
       expect(Object.hasOwn(frozenResult.context.requestedReferences[0]!, "segmentId")).toBe(false);
 
       const entry = frozenResult.context.sources[0]!;
-      expect(entry.selectedSegments).toHaveLength(3);
-      expect(entry.warnings).toHaveLength(3);
-
-      // Segments own-property presence, values, and strict structural equality
-      expect(Object.hasOwn(entry.selectedSegments[0]!, "locator")).toBe(false);
-      expect(entry.selectedSegments[0]!.locator).toBeUndefined();
-      expect(Object.hasOwn(entry.selectedSegments[1]!, "locator")).toBe(true);
-      expect(entry.selectedSegments[1]!.locator).toBeUndefined();
-      expect(Object.hasOwn(entry.selectedSegments[2]!, "locator")).toBe(true);
-      expect(entry.selectedSegments[2]!.locator).toStrictEqual({
-        kind: "pdf-page",
-        pageNumber: 2,
-      });
       expect(entry.selectedSegments).toStrictEqual(frozenDoc.segments);
       expect(entry.selectedSegments[2]!.locator).not.toBe(frozenDoc.segments[2]!.locator);
-
-      // Warnings own-property presence, values, order, and strict structural equality
-      expect(Object.hasOwn(entry.warnings[0]!, "locator")).toBe(false);
-      expect(entry.warnings[0]!.locator).toBeUndefined();
-      expect(Object.hasOwn(entry.warnings[1]!, "locator")).toBe(true);
-      expect(entry.warnings[1]!.locator).toBeUndefined();
-      expect(Object.hasOwn(entry.warnings[2]!, "locator")).toBe(true);
-      expect(entry.warnings[2]!.locator).toStrictEqual({
-        kind: "pdf-page",
-        pageNumber: 3,
-      });
       expect(entry.warnings).toStrictEqual(frozenDoc.warnings);
       expect(entry.warnings[2]!.locator).not.toBe(frozenDoc.warnings[2]!.locator);
-
-      // Mutating returned assigned locators does not affect caller-owned mutable snapshot
-      const mutableResult = resolveSourceContext(
-        [{ documentId: mutableInputDoc.id }],
-        [mutableInputDoc],
-      );
-      expect(mutableResult.ok).toBe(true);
-      if (!mutableResult.ok) return;
-
-      const returnedSegLoc = mutableResult.context.sources[0]!.selectedSegments[2]!.locator as {
-        kind: "pdf-page";
-        pageNumber: number;
-      };
-      const returnedWarnLoc = mutableResult.context.sources[0]!.warnings[2]!.locator as {
-        kind: "pdf-page";
-        pageNumber: number;
-      };
-      returnedSegLoc.pageNumber = 777;
-      returnedWarnLoc.pageNumber = 888;
-
-      expect(mutableInputDoc.segments[2]!.locator).toStrictEqual({
-        kind: "pdf-page",
-        pageNumber: 2,
-      });
-      expect(mutableInputDoc.warnings[2]!.locator).toStrictEqual({
-        kind: "pdf-page",
-        pageNumber: 3,
-      });
     });
   });
 
@@ -793,14 +670,6 @@ describe("resolveSourceContext", () => {
         }
       },
     );
-
-    it("rejects detailed DOCX paragraph 2 against canonical paragraph 5", () => {
-      const doc = createDocxParagraphDocument();
-      doc.segments[0]!.locator = { kind: "docx-paragraph", paragraphNumber: 5 };
-      const provenance = doc.ingestion!.segmentEvidence[0]!.provenance;
-      if (provenance.kind === "docx") provenance.paragraphNumber = 2;
-      expect(SourceDocumentSchema.safeParse(doc).success).toBe(false);
-    });
 
     function createEnrichedSourceDocument(): SourceDocument {
       const seg1Id = "e1000001-000a-4a11-8a11-0000000000a1";

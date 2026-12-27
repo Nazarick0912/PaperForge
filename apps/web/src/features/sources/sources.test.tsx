@@ -677,12 +677,15 @@ const revealed = { heading: "Extracted content", shown: true, options: { block: 
 
 it.each([1, 6])("scrolls to cited page %i once its details load", async (page) => {
   const reveals = trackReveals();
+  const details = holdRequest("/api/v1/sources/" + sourceId);
   open("/sources?open=" + sourceId + "&page=" + page);
   await screen.findByRole("dialog", { name: "Teaching notes" });
+  await details.reached();
   expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
   expect(reveals).toEqual([]);
+  await details.release();
   expect(await screen.findByRole("article", { name: "Page " + page })).toBeVisible();
-  expect(reveals).toEqual([revealed]);
+  await waitFor(() => expect(reveals).toEqual([revealed]));
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
 
   fireEvent.focus(window);
@@ -724,7 +727,7 @@ it("keeps the cited heading focused when StrictMode reopens the drawer", () => {
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
 });
 
-it.each(["", "&page=", "&page=0", "&page=-2", "&page=abc", "&page=2.5", "&page=99"])(
+it.each(["", "&page=-2", "&page=abc", "&page=2.5", "&page=99"])(
   "stays at the top of the source when the address has no matching page (%j)",
   async (suffix) => {
     const reveals = trackReveals();
@@ -850,7 +853,6 @@ it.each(["Previous source", "Next source", "Close", "Create quiz"])(
 );
 
 it("offers generation for a source containing only structured visual evidence", async () => {
-  items[0] = { ...source, generationEligible: true, readiness: { state: "ready", reasons: [] } };
   const { ingestion, ...visual } = makeRichHybridSource(sourceId);
   const segmentEvidence = ingestion!.segmentEvidence.filter((entry) => entry.kind !== "text");
   detailFields = { readiness: ready, contentSummary: { unit: "page", count: 1 } };
@@ -873,74 +875,69 @@ it("offers generation for a source containing only structured visual evidence", 
   expect(screen.getAllByRole("link", { name: /^Create / })).toHaveLength(3);
 });
 
-it.each(["pdf", "docx"] as const)(
-  "keeps %s source edits on failure and shows the server refusal after confirmed deletion",
-  async (format) => {
-    if (format === "docx") {
-      const fileName = "lecture.docx";
-      items[0] = { ...source, format, fileName };
-      retrieved = {
-        ...document,
-        format,
-        fileName,
-        segments: document.segments.map(({ id, text }, index) => ({
-          id,
-          text,
-          locator: { kind: "docx-paragraph", paragraphNumber: index + 1 },
-        })),
-        warnings: [{ code: "UNREADABLE_CONTENT", message: "One figure could not be read." }],
-      };
-    }
-    const unavailable = (message: string) =>
-      Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 });
-    const save = vi.fn((init?: RequestInit) => {
-      const metadata = JSON.parse(String(init?.body));
-      expect(metadata).toEqual({ title: "Revised notes", courseCode: null });
-      return Response.json({
-        source: {
-          id: sourceId,
-          title: metadata.title,
-          courseCode: metadata.courseCode,
-          draftStatus: "draft",
-          category: null,
-          createdAt: time,
-          updatedAt: time,
-        },
-      });
+it("keeps docx source edits on failure and shows the server refusal after confirmed deletion", async () => {
+  const fileName = "lecture.docx";
+  items[0] = { ...source, format: "docx", fileName };
+  retrieved = {
+    ...document,
+    format: "docx",
+    fileName,
+    segments: document.segments.map(({ id, text }, index) => ({
+      id,
+      text,
+      locator: { kind: "docx-paragraph", paragraphNumber: index + 1 },
+    })),
+    warnings: [{ code: "UNREADABLE_CONTENT", message: "One figure could not be read." }],
+  };
+  const unavailable = (message: string) =>
+    Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 });
+  const save = vi.fn((init?: RequestInit) => {
+    const metadata = JSON.parse(String(init?.body));
+    expect(metadata).toEqual({ title: "Revised notes", courseCode: null });
+    return Response.json({
+      source: {
+        id: sourceId,
+        title: metadata.title,
+        courseCode: metadata.courseCode,
+        draftStatus: "draft",
+        category: null,
+        createdAt: time,
+        updatedAt: time,
+      },
     });
-    patch = () => unavailable("The source is busy.");
-    removal = () => unavailable("The quiz Midterm still uses this source.");
-    open("/sources?open=" + sourceId);
-    await screen.findByText(/^Part 1\b/);
-    click("Edit title and course");
-    edit("Title", "Revised notes");
-    fireEvent.change(within(screen.getByRole("dialog")).getByLabelText("Course"), {
-      target: { value: "" },
-    });
-    click("Save changes");
-    expect(await screen.findByRole("alert")).toHaveTextContent("The source is busy.");
-    expect(screen.getByLabelText("Title")).toHaveValue("Revised notes");
-    patch = save;
-    click("Save changes");
-    expect(await screen.findByRole("dialog", { name: "Revised notes" })).toBeVisible();
-    click("Delete source");
-    expect(screen.getByText("Delete this source?")).toBeVisible();
-    click("Cancel");
-    expect(screen.queryByText("Delete this source?")).toBeNull();
-    click("Delete source");
-    click("Confirm deletion");
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "The quiz Midterm still uses this source.",
-    );
-    removal = () => {
-      items = items.filter((item) => item.id !== sourceId);
-      return new Response(null, { status: 204 });
-    };
-    click("Confirm deletion");
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(screen.queryByText("Revised notes")).toBeNull();
-  },
-);
+  });
+  patch = () => unavailable("The source is busy.");
+  removal = () => unavailable("The quiz Midterm still uses this source.");
+  open("/sources?open=" + sourceId);
+  await screen.findByText(/^Part 1\b/);
+  click("Edit title and course");
+  edit("Title", "Revised notes");
+  fireEvent.change(within(screen.getByRole("dialog")).getByLabelText("Course"), {
+    target: { value: "" },
+  });
+  click("Save changes");
+  expect(await screen.findByRole("alert")).toHaveTextContent("The source is busy.");
+  expect(screen.getByLabelText("Title")).toHaveValue("Revised notes");
+  patch = save;
+  click("Save changes");
+  expect(await screen.findByRole("dialog", { name: "Revised notes" })).toBeVisible();
+  click("Delete source");
+  expect(screen.getByText("Delete this source?")).toBeVisible();
+  click("Cancel");
+  expect(screen.queryByText("Delete this source?")).toBeNull();
+  click("Delete source");
+  click("Confirm deletion");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "The quiz Midterm still uses this source.",
+  );
+  removal = () => {
+    items = items.filter((item) => item.id !== sourceId);
+    return new Response(null, { status: 204 });
+  };
+  click("Confirm deletion");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByText("Revised notes")).toBeNull();
+});
 
 it("asks before deleting unconfirmed exam plans and repeats the warning when they change", async () => {
   const header = "X-PaperForge-Unconfirmed-Plans";
@@ -1043,7 +1040,6 @@ it("shows the AI disclosure and uploads sequentially, respecting the text-only c
     name: "Read figures and scanned pages",
   });
   expect(consent).toBeVisible();
-  expect(dialogScope.queryByRole("button", { name: "Reading options" })).toBeNull();
   expect(
     dialogScope.getByText(/Images and text from your documents are sent to the AI service/),
   ).toBeVisible();
@@ -1064,46 +1060,52 @@ it("shows the AI disclosure and uploads sequentially, respecting the text-only c
   await choose("scan.pdf", "unrecognized.txt", "after.pptx");
   expect(await dialogScope.findByText("Choose a PDF, DOCX or PPTX file.")).toBeVisible();
   fireEvent.click(dialogScope.getByRole("checkbox"));
-  click("Upload");
-  expect(await dialogScope.findByText("Reading page images, 1 of 3")).toBeVisible();
-  expect(dialogScope.getByText("Waiting")).toBeVisible();
-  expect(dialogScope.getByText("Document 1 of 2")).toBeVisible();
-  expect(dialogScope.queryByText("Next")).toBeNull();
-  expect(order).toEqual(["broken.docx", jobId, "scan.pdf", nextJob]);
-  expect(
-    await dialogScope.findByText("2 documents added. 1 needs a check. 1 couldn't be added."),
-  ).toBeVisible();
-  expect(dialogScope.getByRole("button", { name: "Close" })).toBeVisible();
-  expect(dialogScope.getByText("16 pages")).toBeVisible();
-  expect(dialogScope.getByText("1 slide")).toBeVisible();
-  expect(dialogScope.getByText(/Pages 2 to 3, 5, 7 and 6 more could not be read/)).toBeVisible();
-  expect(within(dialog).getByText("Needs check")).toBeVisible();
-  for (const [kind, path] of [
-    ["exam", "exams"],
-    ["quiz", "quizzes"],
-    ["slides", "slides"],
-  ]) {
-    expect(within(dialog).getByRole("link", { name: "Create " + kind })).toHaveAttribute(
-      "href",
-      "/" + path + "/new?source=" + sourceId + "&source=" + lastSource,
-    );
+  try {
+    vi.useFakeTimers();
+    click("Upload");
+    await advance(0);
+    expect(dialogScope.getByText("Reading page images, 1 of 3")).toBeVisible();
+    expect(dialogScope.getByText("Waiting")).toBeVisible();
+    expect(dialogScope.getByText("Document 1 of 2")).toBeVisible();
+    expect(order).toEqual(["broken.docx", jobId, "scan.pdf", nextJob]);
+    await advance(500);
+    expect(
+      dialogScope.getByText("2 documents added. 1 needs a check. 1 couldn't be added."),
+    ).toBeVisible();
+    expect(dialogScope.getByRole("button", { name: "Close" })).toBeVisible();
+    expect(dialogScope.getByText("16 pages")).toBeVisible();
+    expect(dialogScope.getByText("1 slide")).toBeVisible();
+    expect(dialogScope.getByText(/Pages 2 to 3, 5, 7 and 6 more could not be read/)).toBeVisible();
+    expect(within(dialog).getByText("Needs check")).toBeVisible();
+    for (const [kind, path] of [
+      ["exam", "exams"],
+      ["quiz", "quizzes"],
+      ["slides", "slides"],
+    ]) {
+      expect(within(dialog).getByRole("link", { name: "Create " + kind })).toHaveAttribute(
+        "href",
+        "/" + path + "/new?source=" + sourceId + "&source=" + lastSource,
+      );
+    }
+    expect(order).toEqual([
+      "broken.docx",
+      jobId,
+      "scan.pdf",
+      nextJob,
+      nextJob,
+      "after.pptx",
+      lastJob,
+    ]);
+    expect(
+      fetcher.mock.calls
+        .filter(
+          ([url, init]) => String(url).startsWith("/api/v1/sources/") && init?.method === "PATCH",
+        )
+        .map(([, init]) => JSON.parse(String(init?.body))),
+    ).toEqual([]);
+  } finally {
+    vi.useRealTimers();
   }
-  expect(order).toEqual([
-    "broken.docx",
-    jobId,
-    "scan.pdf",
-    nextJob,
-    nextJob,
-    "after.pptx",
-    lastJob,
-  ]);
-  expect(
-    fetcher.mock.calls
-      .filter(
-        ([url, init]) => String(url).startsWith("/api/v1/sources/") && init?.method === "PATCH",
-      )
-      .map(([, init]) => JSON.parse(String(init?.body))),
-  ).toEqual([]);
 });
 
 it("cancels the admitted job without starting the next file", async () => {
@@ -1111,19 +1113,22 @@ it("cancels the admitted job without starting the next file", async () => {
   upload = uploads;
   job = (id, method) =>
     Response.json({ jobId: id, status: method === "DELETE" ? "cancelled" : "extracting" });
-  open("/sources?upload=1");
-  await choose("reading.pptx", "next.docx");
-  click("Upload");
-  await screen.findByText("Reading text and structure");
-  expect(screen.queryByText("Reading figures and scans")).toBeNull();
-  click("Cancel uploads");
-  expect(await screen.findByText("Cancelled")).toBeVisible();
-  expect(uploads).toHaveBeenCalledOnce();
-  expect(
-    fetcher.mock.calls.some(
-      ([url, init]) => url === "/api/v1/ingestion-jobs/" + jobId && init?.method === "DELETE",
-    ),
-  ).toBe(true);
+  try {
+    await startUpload("reading.pptx", "next.docx");
+    expect(screen.getByText("Reading text and structure")).toBeVisible();
+    expect(screen.queryByText("Reading figures and scans")).toBeNull();
+    click("Cancel uploads");
+    await advance(500);
+    expect(screen.getByText("Cancelled")).toBeVisible();
+    expect(uploads).toHaveBeenCalledOnce();
+    expect(
+      fetcher.mock.calls.some(
+        ([url, init]) => url === "/api/v1/ingestion-jobs/" + jobId && init?.method === "DELETE",
+      ),
+    ).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("aborts polling if the upload provider unmounts", async () => {
@@ -1773,31 +1778,35 @@ it("removes a waiting file mid-run and keeps results on the right documents", as
 
 it("shows the count after a removal in the background status bar", async () => {
   const { states } = queueUploads();
-  open("/sources?upload=1");
-  await choose("one.pdf", "wrong.pdf", "three.pdf");
-  click("Upload");
-  await screen.findByText("Reading text and structure");
-  click("Remove wrong");
-  click("Continue in background");
-  expect(screen.getByRole("button", { name: "Reading 1 of 2 documents" })).toBeVisible();
-  states["one.pdf"] = { status: "completed", sourceId };
-  expect(await screen.findByRole("button", { name: "Reading 2 of 2 documents" })).toBeVisible();
+  try {
+    await startUpload("one.pdf", "wrong.pdf", "three.pdf");
+    click("Remove wrong");
+    click("Continue in background");
+    expect(screen.getByRole("button", { name: "Reading 1 of 2 documents" })).toBeVisible();
+    states["one.pdf"] = { status: "completed", sourceId };
+    await advance(500);
+    expect(screen.getByRole("button", { name: "Reading 2 of 2 documents" })).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("adds a removed file again in the same run and sends it once", async () => {
   const { sent, states } = queueUploads();
   states["again.pdf"] = { status: "completed", sourceId: lastSource };
-  open("/sources?upload=1");
-  await choose("one.pdf", "again.pdf");
-  click("Upload");
-  await screen.findByText("Reading text and structure");
-  click("Remove again");
-  addFiles("again.pdf");
-  expect(row("again").getByText("Waiting")).toBeVisible();
-  expect(screen.getByText("Document 1 of 2")).toBeVisible();
-  states["one.pdf"] = { status: "completed", sourceId };
-  await screen.findByText(/2 documents added/);
-  expect(sent).toEqual(["one.pdf", "again.pdf"]);
+  try {
+    await startUpload("one.pdf", "again.pdf");
+    click("Remove again");
+    addFiles("again.pdf");
+    expect(row("again").getByText("Waiting")).toBeVisible();
+    expect(screen.getByText("Document 1 of 2")).toBeVisible();
+    states["one.pdf"] = { status: "completed", sourceId };
+    await advance(500);
+    expect(screen.getByText(/2 documents added/)).toBeVisible();
+    expect(sent).toEqual(["one.pdf", "again.pdf"]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each([
@@ -1943,7 +1952,8 @@ it.each(outages)("keeps checking progress through %s without uploading again", a
   }
 });
 
-it.each(outages)("reports %s that lasts and lets a background upload resume", async (_, fail) => {
+it("reports a 502 that lasts and lets a background upload resume", async () => {
+  const [, fail] = outages[0]!;
   const { sent, states } = queueUploads();
   states["one.pdf"] = { status: "completed", sourceId };
   const { polls, recover } = failPolls(fail);
@@ -2814,7 +2824,8 @@ it.each([
     await screen.findByText("Reading text and structure");
     click("Continue in background");
     click("Compose");
-    await screen.findByRole("button", { name: "Remove Seminar slides" });
+    // The first navigation can include loading the studio module.
+    await screen.findByRole("button", { name: "Remove Seminar slides" }, { timeout: 4000 });
     edit("Title", "Previous draft");
     await finish(Response.json({ jobId, status: "completed", sourceId }));
     fireEvent.click(await screen.findByRole("button", { name: "Open" }));

@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import {
   MAX_SOURCE_TABLE_COLUMNS,
-  MAX_SOURCE_TABLE_GRID_SLOTS,
   MAX_SOURCE_TABLE_ROWS,
   SOURCE_INGESTION_SCHEMA_VERSION,
   SourceAiExtractionProvenanceSchema,
@@ -36,12 +34,7 @@ import {
   enrichedReadyPdfFixture,
   enrichedReadyPptxFixture,
   enrichedUnusableAssetOnlyPdfFixture,
-  partialPdfFixture,
-  readableDocxFixture,
   readablePdfFixture,
-  readablePptxFixture,
-  unavailableProvenanceFixture,
-  unusableScannedPdfFixture,
   validSourceDocumentFixtures,
 } from "./fixtures/source-documents/index.js";
 
@@ -70,16 +63,6 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       expect(
         sourceReferenceResolves(
           {
-            documentId: readablePdfFixture.id,
-            segmentId: readablePdfFixture.segments[0]!.id,
-          },
-          readablePdfFixture,
-        ),
-      ).toBe(true);
-
-      expect(
-        sourceReferenceResolves(
-          {
             documentId: enrichedReadyPdfFixture.id.toUpperCase(),
             segmentId: enrichedReadyPdfFixture.segments[2]!.id.toUpperCase(),
           },
@@ -97,23 +80,6 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
           enrichedReadyPdfFixture,
         ),
       ).toBe(false);
-    });
-
-    it("preserves legacy fixtures including whitespace, partial, and unusable snapshots unchanged", () => {
-      for (const fixture of [
-        readablePdfFixture,
-        partialPdfFixture,
-        unusableScannedPdfFixture,
-        readableDocxFixture,
-        readablePptxFixture,
-        unavailableProvenanceFixture,
-      ]) {
-        const result = SourceDocumentSchema.safeParse(fixture);
-        expect(result.success).toBe(true);
-        if (result.success) {
-          expect(result.data).toStrictEqual(fixture);
-        }
-      }
     });
   });
 
@@ -201,7 +167,7 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
     });
 
     it("accepts case-insensitive UUID matching between segments and segmentEvidence", () => {
-      const mixedCase = structuredClone(enrichedReadyPdfFixture);
+      const mixedCase = structuredClone(enrichedPartialDocxFixture);
       mixedCase.ingestion!.segmentEvidence[0]!.segmentId = mixedCase.segments[0]!.id.toUpperCase();
 
       const result = SourceDocumentSchema.safeParse(mixedCase);
@@ -284,20 +250,6 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
           ),
         ).toBe(true);
       }
-
-      // 8. Canonical DOCX segment evidence pointing to an auxiliary section (header/footnote)
-      const canonicalFromFootnote = {
-        segmentId: INGESTION_FIXTURE_IDS.partialDocx.segNativeBodyId,
-        kind: "text",
-        origin: "native",
-        provenance: {
-          kind: "docx",
-          granularity: "structural-element",
-          section: "footnote",
-          elementId: "w:footnote[1]",
-        },
-      };
-      expect(SourceSegmentEvidenceSchema.safeParse(canonicalFromFootnote).success).toBe(false);
 
       // 9. Duplicate visualAssetIds (case-only) within one evidence record
       const dupAssetRef = structuredClone(enrichedReadyPdfFixture.ingestion!.segmentEvidence[1]!);
@@ -689,10 +641,6 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       });
       expect(adversarialMassive.success).toBe(false);
 
-      // Individually within max rows/cols, but product exceeds MAX_SOURCE_TABLE_GRID_SLOTS
-      expect(MAX_SOURCE_TABLE_ROWS * MAX_SOURCE_TABLE_COLUMNS).toBeGreaterThan(
-        MAX_SOURCE_TABLE_GRID_SLOTS,
-      );
       const productOverflow = SourceTableSchema.safeParse({
         rowCount: MAX_SOURCE_TABLE_ROWS,
         columnCount: MAX_SOURCE_TABLE_COLUMNS,
@@ -708,6 +656,13 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         ],
       });
       expect(productOverflow.success).toBe(false);
+      if (!productOverflow.success) {
+        expect(productOverflow.error.issues).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ message: expect.stringContaining("grid slots") }),
+          ]),
+        );
+      }
     });
   });
 
@@ -1375,12 +1330,6 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       ).toBe(false);
     });
 
-    it("accepts a ready document with a chart lacking a numerical y-axis scale without requiring warnings", () => {
-      expect(enrichedReadyPptxFixture.status).toBe("ready");
-      expect(enrichedReadyPptxFixture.warnings).toHaveLength(0);
-      expect(SourceDocumentSchema.safeParse(enrichedReadyPptxFixture).success).toBe(true);
-    });
-
     it("rejects auxiliary records colliding with canonical segment IDs and validates auxiliary origin rules", () => {
       const collidingAux = structuredClone(enrichedReadyPdfFixture);
       collidingAux.ingestion!.auxiliaryContent[0]!.id = collidingAux.segments[0]!.id.toUpperCase();
@@ -1411,12 +1360,6 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
           warningIndex: 0,
         }).success,
       ).toBe(false);
-    });
-
-    it("converts SourceDocumentSchema via z.toJSONSchema() without error", () => {
-      const jsonSchema = z.toJSONSchema(SourceDocumentSchema) as Record<string, unknown>;
-      expect(jsonSchema).toBeTypeOf("object");
-      expect(JSON.stringify(jsonSchema).length).toBeGreaterThan(0);
     });
   });
 

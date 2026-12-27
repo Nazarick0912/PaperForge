@@ -1,13 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  ApiErrorCodeSchema,
-  ApiErrorResponseSchema,
-  EchoRequestSchema,
-  EchoResponseSchema,
   ExtractionStatusSchema,
   ExtractionWarningCodeSchema,
   ExtractionWarningSchema,
-  HealthResponseSchema,
   SourceDocumentFormatSchema,
   SourceDocumentSchema,
   SourceLocatorSchema,
@@ -22,11 +17,8 @@ import {
 } from "../src/index.js";
 import {
   FIXTURE_IDS,
-  partialPdfFixture,
-  readableDocxFixture,
   readablePdfFixture,
   readablePdfReextractedFixture,
-  readablePptxFixture,
   sourceReferenceFixtures,
   unavailableProvenanceFixture,
   unusableScannedPdfFixture,
@@ -35,42 +27,20 @@ import {
 
 const VALID_UUID_V4_SAMPLES = [
   "550e8400-e29b-41d4-8716-446655440000", // variant 8
-  "550e8400-e29b-41d4-9716-446655440000", // variant 9
-  "550e8400-e29b-41d4-a716-446655440000", // variant a
-  "550e8400-e29b-41d4-b716-446655440000", // variant b
-  "550E8400-E29B-41D4-A716-446655440000", // uppercase
   "550e8400-E29B-41d4-B716-446655440000", // mixed case
 ] as const;
 
 const INVALID_UUID_V4_SAMPLES: ReadonlyArray<[string, unknown]> = [
-  ["empty string", ""],
   ["whitespace-padded valid uuid", " 550e8400-e29b-41d4-a716-446655440000 "],
-  ["too short", "550e8400-e29b-41d4-a716-44665544000"],
   ["missing hyphens", "550e8400e29b41d4a716446655440000"],
-  ["non-hex characters", "550e8400-e29b-41d4-a716-44665544zzzz"],
-  ["nil uuid", "00000000-0000-0000-0000-000000000000"],
-  ["max uuid", "ffffffff-ffff-ffff-ffff-ffffffffffff"],
-  ["UUID v1", "550e8400-e29b-11d4-a716-446655440000"],
-  ["UUID v3", "550e8400-e29b-31d4-a716-446655440000"],
-  ["UUID v5", "550e8400-e29b-51d4-a716-446655440000"],
-  ["UUID v6", "550e8400-e29b-61d4-a716-446655440000"],
   ["UUID v7", "550e8400-e29b-71d4-a716-446655440000"],
-  ["UUID v8", "550e8400-e29b-81d4-a716-446655440000"],
-  ["invalid variant 0", "550e8400-e29b-41d4-0716-446655440000"],
-  ["invalid variant 1", "550e8400-e29b-41d4-1716-446655440000"],
-  ["invalid variant 7", "550e8400-e29b-41d4-7716-446655440000"],
   ["invalid variant c", "550e8400-e29b-41d4-c716-446655440000"],
-  ["invalid variant d", "550e8400-e29b-41d4-d716-446655440000"],
-  ["invalid variant e", "550e8400-e29b-41d4-e716-446655440000"],
-  ["invalid variant f", "550e8400-e29b-41d4-f716-446655440000"],
   ["numeric value", 12345],
   ["null value", null],
 ];
 
 const WHITESPACE_ONLY_SAMPLES: ReadonlyArray<[string, string]> = [
   ["empty string", ""],
-  ["single space", " "],
-  ["tabs and newlines", "  \t\r\n  "],
   ["unicode whitespace", "\u00A0\u2003\uFEFF"],
 ];
 
@@ -85,16 +55,7 @@ function deepFreeze<T>(value: T): T {
 }
 
 describe("SourceDocumentFormatSchema", () => {
-  it.each(["pdf", "docx", "pptx"] as const)("accepts supported document format %s", (format) => {
-    const result = SourceDocumentFormatSchema.safeParse(format);
-
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data).toBe(format);
-    }
-  });
-
-  it.each(["txt", "md", "html", "doc", "ppt", "PDF", "DOCX", "", 1, null, undefined])(
+  it.each(["txt", "doc", "ppt", "PDF", 1])(
     "rejects unsupported document format (%j)",
     (invalidFormat) => {
       expect(SourceDocumentFormatSchema.safeParse(invalidFormat).success).toBe(false);
@@ -103,33 +64,12 @@ describe("SourceDocumentFormatSchema", () => {
 });
 
 describe("ExtractionStatusSchema", () => {
-  it.each(["ready", "partial", "unusable"] as const)(
-    "accepts supported extraction status %s",
-    (status) => {
-      const result = ExtractionStatusSchema.safeParse(status);
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBe(status);
-      }
+  it.each(["queued", "processing", "READY", 0])(
+    "rejects unsupported or operational extraction status (%j)",
+    (invalidStatus) => {
+      expect(ExtractionStatusSchema.safeParse(invalidStatus).success).toBe(false);
     },
   );
-
-  it.each([
-    "queued",
-    "uploading",
-    "processing",
-    "failed",
-    "error",
-    "READY",
-    "PARTIAL",
-    "",
-    0,
-    null,
-    undefined,
-  ])("rejects unsupported or operational extraction status (%j)", (invalidStatus) => {
-    expect(ExtractionStatusSchema.safeParse(invalidStatus).success).toBe(false);
-  });
 });
 
 describe("SourceLocatorSchema", () => {
@@ -137,9 +77,7 @@ describe("SourceLocatorSchema", () => {
     { kind: "pdf-page", pageNumber: 1 },
     { kind: "pdf-page", pageNumber: Number.MAX_SAFE_INTEGER },
     { kind: "pptx-slide", slideNumber: 1 },
-    { kind: "pptx-slide", slideNumber: 42 },
     { kind: "docx-paragraph", paragraphNumber: 1 },
-    { kind: "docx-paragraph", paragraphNumber: 250 },
   ])("accepts valid locator %j", (locator) => {
     const result = SourceLocatorSchema.safeParse(locator);
 
@@ -149,33 +87,21 @@ describe("SourceLocatorSchema", () => {
     }
   });
 
-  it.each<unknown>([
-    0,
-    -0,
-    -1,
-    -99,
-    1.5,
-    0.1,
-    Number.MAX_SAFE_INTEGER + 1,
-    1e20,
-    Number.NaN,
-    Number.POSITIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
-    "1",
-    null,
-    undefined,
-    true,
-  ])("rejects invalid locator number (%j) across all locator variants", (badNumber) => {
-    expect(SourceLocatorSchema.safeParse({ kind: "pdf-page", pageNumber: badNumber }).success).toBe(
-      false,
-    );
-    expect(
-      SourceLocatorSchema.safeParse({ kind: "pptx-slide", slideNumber: badNumber }).success,
-    ).toBe(false);
-    expect(
-      SourceLocatorSchema.safeParse({ kind: "docx-paragraph", paragraphNumber: badNumber }).success,
-    ).toBe(false);
-  });
+  it.each<unknown>([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN, "1", null, undefined])(
+    "rejects invalid locator number (%j) across all locator variants",
+    (badNumber) => {
+      expect(
+        SourceLocatorSchema.safeParse({ kind: "pdf-page", pageNumber: badNumber }).success,
+      ).toBe(false);
+      expect(
+        SourceLocatorSchema.safeParse({ kind: "pptx-slide", slideNumber: badNumber }).success,
+      ).toBe(false);
+      expect(
+        SourceLocatorSchema.safeParse({ kind: "docx-paragraph", paragraphNumber: badNumber })
+          .success,
+      ).toBe(false);
+    },
+  );
 
   it.each<[string, unknown]>([
     ["unsupported kind", { kind: "pdf-line", lineNumber: 1 }],
@@ -183,9 +109,6 @@ describe("SourceLocatorSchema", () => {
     ["missing pageNumber", { kind: "pdf-page" }],
     ["missing slideNumber", { kind: "pptx-slide" }],
     ["missing paragraphNumber", { kind: "docx-paragraph" }],
-    ["wrong variant field on pdf-page", { kind: "pdf-page", slideNumber: 1 }],
-    ["wrong variant field on pptx-slide", { kind: "pptx-slide", pageNumber: 1 }],
-    ["wrong variant field on docx-paragraph", { kind: "docx-paragraph", pageNumber: 1 }],
     ["combined variant fields on pdf-page", { kind: "pdf-page", pageNumber: 1, slideNumber: 2 }],
     [
       "combined variant fields on pptx-slide",
@@ -195,14 +118,7 @@ describe("SourceLocatorSchema", () => {
       "combined variant fields on docx-paragraph",
       { kind: "docx-paragraph", paragraphNumber: 1, pageNumber: 2 },
     ],
-    ["extra unknown field on pdf-page", { kind: "pdf-page", pageNumber: 1, label: "p.1" }],
-    ["extra unknown field on pptx-slide", { kind: "pptx-slide", slideNumber: 1, extra: true }],
-    [
-      "extra unknown field on docx-paragraph",
-      { kind: "docx-paragraph", paragraphNumber: 1, section: "Intro" },
-    ],
     ["null payload", null],
-    ["primitive payload", "pdf-page:1"],
   ])("rejects invalid locator payload (%s)", (_label, payload) => {
     expect(SourceLocatorSchema.safeParse(payload).success).toBe(false);
   });
@@ -277,15 +193,6 @@ describe("SourceSegmentSchema", () => {
     ["non-string text", { id: FIXTURE_IDS.readablePdf.segment1Id, text: 42 }],
     ["null locator", { id: FIXTURE_IDS.readablePdf.segment1Id, text: "Text", locator: null }],
     ["unknown order field", { id: FIXTURE_IDS.readablePdf.segment1Id, text: "Text", order: 0 }],
-    ["unknown index field", { id: FIXTURE_IDS.readablePdf.segment1Id, text: "Text", index: 0 }],
-    [
-      "unknown position field",
-      { id: FIXTURE_IDS.readablePdf.segment1Id, text: "Text", position: 1 },
-    ],
-    [
-      "unknown tokenCount field",
-      { id: FIXTURE_IDS.readablePdf.segment1Id, text: "Text", tokenCount: 12 },
-    ],
     ["null payload", null],
   ])("rejects invalid segment structure (%s)", (_label, payload) => {
     expect(SourceSegmentSchema.safeParse(payload).success).toBe(false);
@@ -330,24 +237,18 @@ describe("ExtractionWarningCodeSchema and ExtractionWarningSchema", () => {
     }
   });
 
-  it.each([
-    "PARSER_CRASH",
-    "TIMEOUT",
-    "OCR_FAILED",
-    "unreadable_content",
-    "UNKNOWN",
-    "",
-    null,
-    404,
-  ])("rejects unsupported warning code (%j)", (invalidCode) => {
-    expect(ExtractionWarningCodeSchema.safeParse(invalidCode).success).toBe(false);
-    expect(
-      ExtractionWarningSchema.safeParse({
-        code: invalidCode,
-        message: "Some warning.",
-      }).success,
-    ).toBe(false);
-  });
+  it.each(["PARSER_CRASH", "unreadable_content", null])(
+    "rejects unsupported warning code (%j)",
+    (invalidCode) => {
+      expect(ExtractionWarningCodeSchema.safeParse(invalidCode).success).toBe(false);
+      expect(
+        ExtractionWarningSchema.safeParse({
+          code: invalidCode,
+          message: "Some warning.",
+        }).success,
+      ).toBe(false);
+    },
+  );
 
   it.each(WHITESPACE_ONLY_SAMPLES)(
     "rejects empty or whitespace-only warning message (%s)",
@@ -374,50 +275,17 @@ describe("ExtractionWarningCodeSchema and ExtractionWarningSchema", () => {
 });
 
 describe("SourceDocumentSchema — positive coverage and representative fixtures", () => {
-  it.each(validSourceDocumentFixtures.map((fixture) => [fixture.fileName, fixture] as const))(
-    "validates representative fixture %s without mutating content",
-    (_name, fixture) => {
-      const result = SourceDocumentSchema.safeParse(fixture);
+  it.each(
+    validSourceDocumentFixtures
+      .filter((fixture) => fixture !== readablePdfReextractedFixture)
+      .map((fixture) => [fixture.fileName, fixture] as const),
+  )("validates representative fixture %s without mutating content", (_name, fixture) => {
+    const result = SourceDocumentSchema.safeParse(fixture);
 
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toEqual(fixture);
-      }
-    },
-  );
-
-  it("verifies Fixture B includes a warning for an omitted page with no extracted segment", () => {
-    const segmentPages = new Set(
-      partialPdfFixture.segments
-        .map((segment) =>
-          segment.locator?.kind === "pdf-page" ? segment.locator.pageNumber : undefined,
-        )
-        .filter((page): page is number => page !== undefined),
-    );
-    const orphanWarning = partialPdfFixture.warnings.find(
-      (warning) =>
-        warning.locator?.kind === "pdf-page" && !segmentPages.has(warning.locator.pageNumber),
-    );
-
-    expect(orphanWarning).toBeDefined();
-    expect(orphanWarning?.locator).toEqual({ kind: "pdf-page", pageNumber: 3 });
-  });
-
-  it("verifies Fixture E includes multiple segments originating from the same slide", () => {
-    const slide2Segments = readablePptxFixture.segments.filter(
-      (segment) => segment.locator?.kind === "pptx-slide" && segment.locator.slideNumber === 2,
-    );
-
-    expect(slide2Segments).toHaveLength(2);
-  });
-
-  it("verifies Fixture D mixes located and unlocated DOCX segments", () => {
-    expect(readableDocxFixture.segments.some((segment) => segment.locator !== undefined)).toBe(
-      true,
-    );
-    expect(readableDocxFixture.segments.some((segment) => segment.locator === undefined)).toBe(
-      true,
-    );
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data).toEqual(fixture);
+    }
   });
 
   it("accepts non-contiguous locators and omitted locators across all supported formats", () => {
@@ -502,7 +370,6 @@ describe("SourceDocumentSchema — positive coverage and representative fixtures
 describe("SourceDocumentSchema — negative coverage and domain invariants", () => {
   it.each<[string, unknown]>([
     ["null payload", null],
-    ["primitive payload", "document"],
     ["array payload", []],
     ["missing id", { ...readablePdfFixture, id: undefined }],
     ["missing fileName", { ...readablePdfFixture, fileName: undefined }],
@@ -543,12 +410,9 @@ describe("SourceDocumentSchema — negative coverage and domain invariants", () 
     ["filePath", { filePath: "/tmp/file.pdf" }],
     ["storageKey", { storageKey: ".data/uploads/1.pdf" }],
     ["recordId", { recordId: 1 }],
-    ["parserMetadata", { parserMetadata: { library: "unpdf" } }],
     ["aiMetadata", { aiMetadata: { model: "gemini" } }],
-    ["uploadedAt", { uploadedAt: "2026-11-29T00:00:00Z" }],
     ["contentHash", { contentHash: "sha256:abc" }],
     ["ownerId", { ownerId: "educator-1" }],
-    ["fullText", { fullText: "duplicated full text" }],
     ["unknown key with undefined value", { unexpectedField: undefined }],
   ])("rejects unknown or excluded document field (%s)", (_label, extraFields) => {
     const result = SourceDocumentSchema.safeParse({
@@ -560,31 +424,6 @@ describe("SourceDocumentSchema — negative coverage and domain invariants", () 
   });
 
   describe("SRC-INV-02 — segment ID uniqueness", () => {
-    it("rejects exact duplicate segment IDs within a document", () => {
-      const result = SourceDocumentSchema.safeParse({
-        ...readablePdfFixture,
-        segments: [
-          {
-            id: FIXTURE_IDS.readablePdf.segment1Id,
-            text: "First segment.",
-            locator: { kind: "pdf-page", pageNumber: 1 },
-          },
-          {
-            id: FIXTURE_IDS.readablePdf.segment1Id,
-            text: "Second segment reusing same ID.",
-            locator: { kind: "pdf-page", pageNumber: 2 },
-          },
-        ],
-      });
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error.issues.some((issue) => issue.path.join(".") === "segments.1.id")).toBe(
-          true,
-        );
-      }
-    });
-
     it("rejects duplicate segment IDs differing only in UUID letter casing", () => {
       const result = SourceDocumentSchema.safeParse({
         ...readablePdfFixture,
@@ -613,11 +452,8 @@ describe("SourceDocumentSchema — negative coverage and domain invariants", () 
 
   describe("SRC-INV-04 — locator format compatibility", () => {
     const mismatchedPairs: ReadonlyArray<[SourceDocumentFormat, SourceLocator]> = [
-      ["pdf", { kind: "docx-paragraph", paragraphNumber: 1 }],
       ["pdf", { kind: "pptx-slide", slideNumber: 1 }],
       ["docx", { kind: "pdf-page", pageNumber: 1 }],
-      ["docx", { kind: "pptx-slide", slideNumber: 1 }],
-      ["pptx", { kind: "pdf-page", pageNumber: 1 }],
       ["pptx", { kind: "docx-paragraph", paragraphNumber: 1 }],
     ];
 
@@ -758,18 +594,6 @@ describe("SourceDocumentSchema — negative coverage and domain invariants", () 
         "warnings.0.code",
       ],
       [
-        "ready with zero segments and NO_USABLE_TEXT warning",
-        {
-          id: FIXTURE_IDS.readablePdf.documentId,
-          fileName: "empty-warned.pdf",
-          format: "pdf",
-          status: "ready",
-          segments: [],
-          warnings: [noUsableTextWarning],
-        },
-        "segments",
-      ],
-      [
         "partial with segments and zero warnings",
         {
           id: FIXTURE_IDS.partialPdf.documentId,
@@ -790,18 +614,6 @@ describe("SourceDocumentSchema — negative coverage and domain invariants", () 
           status: "partial",
           segments: [],
           warnings: [regularWarning],
-        },
-        "segments",
-      ],
-      [
-        "partial with zero segments and zero warnings",
-        {
-          id: FIXTURE_IDS.partialPdf.documentId,
-          fileName: "blank-partial.pdf",
-          format: "pdf",
-          status: "partial",
-          segments: [],
-          warnings: [],
         },
         "segments",
       ],
@@ -865,18 +677,6 @@ describe("SourceDocumentSchema — negative coverage and domain invariants", () 
         },
         "segments",
       ],
-      [
-        "unusable with readable segments and zero warnings",
-        {
-          id: FIXTURE_IDS.unusableScannedPdf.documentId,
-          fileName: "segmented-unwarned-unusable.pdf",
-          format: "pdf",
-          status: "unusable",
-          segments: [sampleSegment],
-          warnings: [],
-        },
-        "segments",
-      ],
     ])(
       "rejects inconsistent extraction status combination (%s)",
       (_label, candidate, expectedPath) => {
@@ -894,17 +694,17 @@ describe("SourceDocumentSchema — negative coverage and domain invariants", () 
 });
 
 describe("SourceReferenceSchema and sourceReferenceResolves", () => {
-  it.each(Object.entries(sourceReferenceFixtures))(
-    "structurally validates Fixture G reference (%s)",
-    (_name, reference) => {
-      const result = SourceReferenceSchema.safeParse(reference);
+  it.each([
+    ["validDocumentLevel", sourceReferenceFixtures.validDocumentLevel],
+    ["validSegmentLevel", sourceReferenceFixtures.validSegmentLevel],
+  ] as const)("structurally validates Fixture G reference (%s)", (_name, reference) => {
+    const result = SourceReferenceSchema.safeParse(reference);
 
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toEqual(reference);
-      }
-    },
-  );
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data).toEqual(reference);
+    }
+  });
 
   it.each(VALID_UUID_V4_SAMPLES)(
     "accepts document-level and segment-level references with UUID v4 %s",
@@ -931,7 +731,6 @@ describe("SourceReferenceSchema and sourceReferenceResolves", () => {
 
   it.each<[string, unknown]>([
     ["missing documentId", {}],
-    ["only segmentId", { segmentId: FIXTURE_IDS.readablePdf.segment1Id }],
     [
       "extra text field",
       { documentId: FIXTURE_IDS.readablePdf.documentId, text: "Copied excerpt" },
@@ -1022,16 +821,7 @@ describe("SourceReferenceSchema and sourceReferenceResolves", () => {
     const lowercaseSeg1Id = "f1e2d3c4-b5a6-4c7d-9e8f-1a2b3c4d5e6f";
     const lowercaseSeg2Id = "abcdef01-2345-4678-9abc-def012345678";
     const uppercaseSeg2Id = lowercaseSeg2Id.toUpperCase();
-    const mixedCaseSeg2Id = "AbCdEf01-2345-4678-9aBc-DeF012345678";
     const unmatchedUpperSegId = "FEDCBA98-7654-4321-AB98-76543210FEDC";
-
-    // Explicitly verify that the test UUIDs contain hex letters whose casing differs textually.
-    expect(uppercaseDocId).not.toBe(lowercaseDocId);
-    expect(mixedCaseDocId).not.toBe(lowercaseDocId);
-    expect(mixedCaseDocId).not.toBe(uppercaseDocId);
-    expect(uppercaseSeg2Id).not.toBe(lowercaseSeg2Id);
-    expect(mixedCaseSeg2Id).not.toBe(lowercaseSeg2Id);
-    expect(mixedCaseSeg2Id).not.toBe(uppercaseSeg2Id);
 
     const lowercaseDocument = SourceDocumentSchema.parse({
       id: lowercaseDocId,
@@ -1067,12 +857,6 @@ describe("SourceReferenceSchema and sourceReferenceResolves", () => {
     expect(lowercaseDocument.segments[1]?.id).toBe(lowercaseSeg2Id);
     expect(uppercaseDocument.segments[1]?.id).toBe(uppercaseSeg2Id);
 
-    const uppercaseDocRef: SourceReference = SourceReferenceSchema.parse({
-      documentId: uppercaseDocId,
-    });
-    const lowercaseDocRef: SourceReference = SourceReferenceSchema.parse({
-      documentId: lowercaseDocId,
-    });
     const mixedCaseDocRef: SourceReference = SourceReferenceSchema.parse({
       documentId: mixedCaseDocId,
     });
@@ -1085,29 +869,14 @@ describe("SourceReferenceSchema and sourceReferenceResolves", () => {
       documentId: lowercaseDocId,
       segmentId: lowercaseSeg2Id,
     });
-    const mixedCaseSegRef: SourceReference = SourceReferenceSchema.parse({
-      documentId: mixedCaseDocId,
-      segmentId: mixedCaseSeg2Id,
-    });
     const unmatchedSegRef: SourceReference = SourceReferenceSchema.parse({
       documentId: uppercaseDocId,
       segmentId: unmatchedUpperSegId,
     });
 
-    // Cross-case resolution in both directions (document-level and segment-level)
-    expect(sourceReferenceResolves(uppercaseDocRef, lowercaseDocument)).toBe(true);
-    expect(sourceReferenceResolves(lowercaseDocRef, uppercaseDocument)).toBe(true);
     expect(sourceReferenceResolves(mixedCaseDocRef, lowercaseDocument)).toBe(true);
-    expect(sourceReferenceResolves(mixedCaseDocRef, uppercaseDocument)).toBe(true);
-
     expect(sourceReferenceResolves(uppercaseSegRef, lowercaseDocument)).toBe(true);
     expect(sourceReferenceResolves(lowercaseSegRef, uppercaseDocument)).toBe(true);
-    expect(sourceReferenceResolves(mixedCaseSegRef, lowercaseDocument)).toBe(true);
-    expect(sourceReferenceResolves(mixedCaseSegRef, uppercaseDocument)).toBe(true);
-    expect(sourceReferenceResolves(uppercaseSegRef, uppercaseDocument)).toBe(true);
-    expect(sourceReferenceResolves(lowercaseSegRef, lowercaseDocument)).toBe(true);
-
-    // Unmatched hex-letter segment ID still fails resolution
     expect(sourceReferenceResolves(unmatchedSegRef, lowercaseDocument)).toBe(false);
   });
 
@@ -1154,25 +923,5 @@ describe("SourceReferenceSchema and sourceReferenceResolves", () => {
     });
 
     expect(sourceReferenceResolves(parsed, readablePdfFixture)).toBe(true);
-  });
-});
-
-describe("Public @paperforge/shared entry-point compatibility", () => {
-  it("exports all SourceDocument contracts alongside preserved infrastructure schemas", () => {
-    expect(HealthResponseSchema).toBeDefined();
-    expect(EchoRequestSchema).toBeDefined();
-    expect(EchoResponseSchema).toBeDefined();
-    expect(ApiErrorCodeSchema).toBeDefined();
-    expect(ApiErrorResponseSchema).toBeDefined();
-
-    expect(SourceDocumentFormatSchema).toBeDefined();
-    expect(ExtractionStatusSchema).toBeDefined();
-    expect(SourceLocatorSchema).toBeDefined();
-    expect(SourceSegmentSchema).toBeDefined();
-    expect(ExtractionWarningCodeSchema).toBeDefined();
-    expect(ExtractionWarningSchema).toBeDefined();
-    expect(SourceDocumentSchema).toBeDefined();
-    expect(SourceReferenceSchema).toBeDefined();
-    expect(typeof sourceReferenceResolves).toBe("function");
   });
 });

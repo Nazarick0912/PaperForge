@@ -15,8 +15,8 @@ import { conformingUniformMixedQuizFixture as quiz } from "./fixtures/quizzes/in
 it("uses the canonical assessment for reads and writes", () => {
   for (const draft of [exam, quiz]) {
     expect(SaveAssessmentSchema.parse(draft)).toEqual(draft);
-    expect(AssessmentResponseSchema.safeParse({ ...draft, kind: "slides" }).success).toBe(false);
   }
+  expect(AssessmentResponseSchema.safeParse({ ...exam, kind: "slides" }).success).toBe(false);
   expect(AssessmentSeedSchema.safeParse({ examId: exam.id, quizId: quiz.id }).success).toBe(true);
 });
 it("validates summary metadata without requiring invented dates", () => {

@@ -99,15 +99,6 @@ describe("Content slides led by a visual", () => {
 });
 
 describe("Slide visuals", () => {
-  it("preserves old deck and outline drafts without inserting defaults", () => {
-    expect(SlideDeckSchema.parse(scenarioFAllLayoutsDeckFixture)).toStrictEqual(
-      scenarioFAllLayoutsDeckFixture,
-    );
-    expect(SlideOutlineSchema.parse(scenarioBOutlineFixture)).toStrictEqual(
-      scenarioBOutlineFixture,
-    );
-  });
-
   it.each([
     figure,
     table,

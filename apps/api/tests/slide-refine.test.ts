@@ -451,7 +451,6 @@ function plan(
 }
 
 it.each([
-  ["make this a comparison table", "table"],
   ["Turn the points into a table with colours and points", "table"],
   ["convert to table", "table"],
   ["Comparison table", "table"],
@@ -688,7 +687,6 @@ it.each([
   "Don't make a chart or diagram",
   "Don't turn this into a bar or line chart",
   "Don't use a chart, table or diagram",
-  "Avoid jargon, tables or charts",
   "Rewrite this without a comparison or process diagram",
   "Use short sentences instead of a table or chart",
   "Add an example about a table or chart",

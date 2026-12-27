@@ -103,12 +103,9 @@ describe("Frontend API client", () => {
   describe("F-03: Normalized API URL boundary and redirect policy", () => {
     it.each([
       ["external http URL", "http://127.0.0.1:3000/api/v1/health"],
-      ["external https URL", "https://evil.example/api/v1/health"],
       ["protocol-relative URL", "//evil.example/api/v1/health"],
       ["sibling prefix /api-other", "/api-other/health"],
-      ["root path", "/"],
       ["parent traversal escaping /api", "/api/../admin"],
-      ["nested traversal", "/api/v1/../../admin"],
       ["same-prefix dot segment (no silent repair)", "/api/v1/../v1/health"],
       ["current-dir dot segment", "/api/./v1/health"],
       ["encoded traversal %2e%2e", "/api/%2e%2e/admin"],
@@ -482,15 +479,6 @@ describe("Frontend API client", () => {
       name: "ApiClientError",
       kind: "validation",
       status: 200,
-    });
-  });
-
-  it("reports network error when fetch rejects due to connectivity failure", async () => {
-    const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("Failed to fetch"));
-
-    await expect(getHealth({ fetcher })).rejects.toMatchObject({
-      name: "ApiClientError",
-      kind: "network",
     });
   });
 

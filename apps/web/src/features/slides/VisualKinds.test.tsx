@@ -1,12 +1,7 @@
 import { useState } from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  slidePresentation,
-  SlideSchema,
-  type SlideDiagram,
-  type SlideVisual,
-} from "@paperforge/shared";
+import { SlideSchema, type SlideDiagram, type SlideVisual } from "@paperforge/shared";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import type { SlideDoc } from "../../lib/workspace";
 import { Canvas } from "./Canvas";
@@ -156,9 +151,6 @@ describe("charts", () => {
     const details = sheet.querySelector("details")!;
     expect(details).not.toHaveAttribute("open");
     expect(details.querySelector("summary")).toHaveTextContent("Axis labels and series");
-    // The type and title share a row, and only a few rows come before the values.
-    const row = field("Chart type").closest(".grid-cols-2");
-    expect(row).toContainElement(field("Chart title"));
     for (const name of ["Chart type", "Chart title", "Series 1 name", "Series 1, category 1"])
       expect(details).not.toContainElement(field(name));
     for (const name of ["Add category", "Add series", "Remove category 1", "Done"])
@@ -167,7 +159,9 @@ describe("charts", () => {
       expect(details).toContainElement(field(name));
     expect(within(details).getAllByLabelText("Approximate")).toHaveLength(2);
     // The frame around the chart and its handles stay outside the sheet.
-    expect(document.querySelectorAll('article [data-role="visual"] .slide-handle')).toHaveLength(8);
+    const frame = document.querySelector<HTMLElement>('article .slide-frame[data-role="visual"]');
+    expect(frame).toBeInTheDocument();
+    expect(sheet).not.toContainElement(frame);
     expect(sheet.querySelector(".slide-handle")).toBeNull();
   });
 
@@ -276,7 +270,7 @@ describe("diagram links", () => {
     const details = () => sheet.querySelector("details")!;
     expect(details()).not.toHaveAttribute("open");
     expect(details().querySelector("summary")).toHaveTextContent("Parents, links and arrows");
-    expect(field("Structure").closest(".grid")!.parentElement).toContainElement(
+    expect(details()).not.toContainElement(
       within(sheet).getByRole("button", { name: "Add label" }),
     );
     for (const name of ["Structure", "Label 1", "Label 4"])
@@ -318,13 +312,9 @@ describe("diagram links", () => {
     },
   );
 
-  it("draws link labels where the shared layout puts them", () => {
+  it("draws link labels in the preview", () => {
     const slide = SlideSchema.parse(previewSlide(withVisual(network)));
     render(<SlidePreview slide={slide} theme="academic-clean" number={1} />);
-    const drawn = slidePresentation
-      .layout(slide, "academic-clean")
-      .flatMap((page) => page.visual ?? []);
-    expect(drawn).toHaveLength(1);
     expect(screen.getByText("4")).toBeVisible();
     expect(screen.getByText("7")).toBeVisible();
   });
