@@ -793,7 +793,7 @@ export function VisualToolbar({
   return (
     <div
       data-visual-toolbar=""
-      className="flex flex-wrap items-center justify-center gap-1.5 text-sm text-ed-ink-2"
+      className="flex items-center gap-1.5 text-sm text-ed-ink-2"
       onKeyDown={(e) => {
         const controls = Array.from(e.currentTarget.querySelectorAll(FOCUSABLE));
         if (e.key === "Escape" || (e.key === "Tab" && e.shiftKey && e.target === controls[0])) {

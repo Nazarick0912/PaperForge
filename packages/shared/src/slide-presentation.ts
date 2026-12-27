@@ -19,7 +19,10 @@ import { codeLayout, connection, contain, diagramBreakpoints } from "./slide-vis
 import { readEquation } from "./slide-equation.js";
 
 type ThemeFont = { label: SlideFont; family: string };
-const georgia: ThemeFont = { label: "Georgia", family: 'Georgia, "Times New Roman", serif' };
+const times: ThemeFont = {
+  label: "Times New Roman",
+  family: '"Times New Roman", "Liberation Serif", serif',
+};
 const arial: ThemeFont = { label: "Arial", family: "Arial, Helvetica, sans-serif" };
 const trebuchet: ThemeFont = {
   label: "Trebuchet MS",
@@ -38,7 +41,7 @@ const slideThemes = {
     series: ["#4338ca", "#c2410c", "#0284a8", "#8a6d00"],
     divider: "#1d2b53",
     dividerText: "#ffffff",
-    heading: georgia,
+    heading: times,
     body: arial,
   },
   "slate-minimal": {
@@ -62,7 +65,7 @@ const slideThemes = {
     series: ["#b75035", "#1c6fb0", "#8a7a12", "#8a4bb0"],
     divider: "#67352a",
     dividerText: "#fff4e3",
-    heading: georgia,
+    heading: times,
     body: trebuchet,
   },
   "deep-navy": {

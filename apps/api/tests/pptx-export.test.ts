@@ -206,6 +206,9 @@ it.each(SlideThemeIdSchema.options)("uses theme fonts and colours in %s", async 
   const { read, slides } = await open({ ...deck, theme });
   const { heading, body, ...colors } = slidePresentation.themes[theme];
   const themeXml = await read("ppt/theme/theme1.xml");
+  if (theme === "academic-clean" || theme === "warm-editorial") {
+    expect(themeXml).toContain('<a:majorFont><a:latin typeface="Times New Roman"');
+  }
   for (const [slot, color] of [
     ["dk1", colors.foreground],
     ["lt1", colors.background],

@@ -30,7 +30,12 @@ const taps = [
  * On a phone the handles are larger and sit above the hints instead.
  */
 export function handleHoles(frame: VisualRect, x: number, y: number) {
-  const half = (side: number) => `clamp(0px, (${scale(side)} - 23.99px) * 999, 12px)`;
+  const hit = 24;
+  const inset = 5;
+  const outward = hit / 2 - inset;
+  // A midpoint needs one target width between the two inset corners.
+  const half = (side: number) =>
+    `clamp(0px, (${scale(side)} / 2 + ${outward}px - ${hit - 0.01}px) * 9999 / 2, ${hit / 2}px)`;
   // The outline passes the box so that rounding cannot shave a row off its edge.
   const start = "-9px -9px";
   const far = "calc(100% + 9px)";
@@ -38,9 +43,10 @@ export function handleHoles(frame: VisualRect, x: number, y: number) {
   for (const row of [0, 0.5, 1])
     for (const column of [0, 0.5, 1]) {
       if (row === 0.5 && column === 0.5) continue;
-      const size = row === 0.5 ? half(frame.height) : column === 0.5 ? half(frame.width) : "12px";
-      const centerX = `${scale(frame.x + column * frame.width - x)} + ${column * 24 - 12}px`;
-      const centerY = `${scale(frame.y + row * frame.height - y)} + ${row * 24 - 12}px`;
+      const size =
+        row === 0.5 ? half(frame.height) : column === 0.5 ? half(frame.width) : `${hit / 2}px`;
+      const centerX = `${scale(frame.x + column * frame.width - x)} + ${(2 * column - 1) * outward}px`;
+      const centerY = `${scale(frame.y + row * frame.height - y)} + ${(2 * row - 1) * outward}px`;
       const left = `calc(${centerX} - ${size})`;
       const right = `calc(${centerX} + ${size})`;
       const top = `calc(${centerY} - ${size})`;

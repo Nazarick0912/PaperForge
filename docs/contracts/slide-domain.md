@@ -374,7 +374,7 @@ Deterministic non-confidential fixtures live under `packages/shared/tests/fixtur
 
 ## 9. Preview and PowerPoint export
 
-The browser preview and PowerPoint export use the same canonical deck and shared `slidePresentation` layout. Slides without visuals or boxes keep the existing text areas, wrapping, and continuation pages. See the [module specification](../modules/04-slide-generator.md) for the current text export path.
+The browser preview and PowerPoint export use the same canonical deck and shared `slidePresentation` layout. Academic Clean and Warm Editorial use Times New Roman for headings so digits align with capital letters. Saved decks keep their text and box overrides. Long headings can wrap differently from earlier versions that used Georgia. See the [module specification](../modules/04-slide-generator.md) for the current text export path.
 
 The following links record the original `PF-02.6` design research for PptxGenJS.
 

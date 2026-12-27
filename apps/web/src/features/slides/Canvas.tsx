@@ -213,6 +213,7 @@ export function Canvas({
   onSource,
   update,
   readOnly,
+  pageSlot,
   focus,
   visualFocusToken,
   onSelectionChange,
@@ -227,6 +228,7 @@ export function Canvas({
   onSource?: (source: SourceDocument) => void;
   update: (change: (current: SlideDoc) => SlideDoc, key?: string) => void;
   readOnly?: boolean;
+  pageSlot?: HTMLElement | null;
   focus?: string;
   visualFocusToken?: number;
   onSelectionChange?: (role: SlideBoxRole | undefined) => void;
@@ -622,6 +624,7 @@ export function Canvas({
     <>
       <SlidePreview
         canvas
+        pageSlot={pageSlot}
         slide={preview}
         theme={theme}
         number={number}
@@ -704,7 +707,7 @@ export function Canvas({
             }
           }
         }}
-        className="row-start-3 flex min-h-11 flex-wrap items-center justify-center gap-1 py-1 text-sm text-ed-ink-2"
+        className="flex h-13 min-w-0 items-center justify-center-safe gap-1 overflow-x-auto whitespace-nowrap text-sm text-ed-ink-2 sm:h-11 [&>*]:shrink-0 [scrollbar-width:thin]"
       >
         <span className="sr-only" aria-live="polite">
           {(selected || (narrow && active === "visual")) &&

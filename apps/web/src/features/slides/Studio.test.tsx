@@ -206,7 +206,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   setWorkspaceUser(null);
 });
-function open(path = "/slides/" + deckId, key = id()) {
+function open(path = "/slides/" + deckId, key = id(), state?: Record<string, unknown>) {
   return render(
     <MemoryRouter
       initialEntries={[
@@ -214,6 +214,7 @@ function open(path = "/slides/" + deckId, key = id()) {
           pathname: path.split("?")[0],
           search: path.includes("?") ? "?" + path.split("?")[1] : "",
           key,
+          state,
         },
       ]}
     >
@@ -890,6 +891,9 @@ it("prevents opening an export during slide refinement", async () => {
   open();
   await improve();
   expect(button("Export")).toBeDisabled();
+  const surface = screen.getByRole("article").closest(".ed-review-surface");
+  expect(surface).toHaveAttribute("aria-busy", "true");
+  expect(surface).toHaveAttribute("inert");
   finishRefinement(Response.json({ summary: "Begin at any vertex." }));
   fireEvent.click(await screen.findByRole("button", { name: "Keep" }));
   await waitFor(() => expect(saved).toHaveLength(1));
@@ -1036,8 +1040,14 @@ it("pages through a readable original slide without opening editors", async () =
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
   click("Shorten");
+  await screen.findByRole("radio", { name: "Original" });
+  expect(screen.queryByLabelText("Continuation pages")).toBeNull();
   fireEvent.click(await screen.findByRole("radio", { name: "Original" }));
   const page = screen.getByRole("article", { name: "Finding a path" });
+  expect(screen.getByLabelText("Section title").parentElement).toContainElement(
+    button("Next page"),
+  );
+  expect(screen.getByLabelText("Continuation pages").closest(".ed-slide-stage")).toBeNull();
   expect(page.closest("[inert]")).toBeNull();
   expect(within(page).queryByRole("button", { name: /Edit/ })).toBeNull();
   expect(screen.queryByRole("button", { name: "+ Subtitle" })).toBeNull();
@@ -1809,8 +1819,33 @@ it("changes and removes visual suggestions and identifies slides that kept only 
   expect(first).not.toHaveProperty("visualSuggestion");
   expect(second.visualSuggestion).toEqual({ kind: "diagram", description: "Trace a path" });
   await held[0]!.answer();
-  expect(await screen.findByText(/Visuals could not be verified on slide 2\./)).toBeVisible();
+  expect(await screen.findByText(/The planned visual on slide 2 was left out/)).toBeVisible();
 });
+
+it.each([
+  ["5, 8, 11", "slides 5, 8 and 11"],
+  [Array.from({ length: 34 }, (_, i) => i + 1).join(", "), "34 slides"],
+])("summarizes omitted visuals on %s", async (missingVisuals, which) => {
+  open("/slides/" + deckId, id(), { missingVisuals });
+  const notice = await screen.findByText(
+    `Planned visuals on ${which} were left out because they didn't pass our checks. The slide text is unchanged.`,
+  );
+  expect(notice.closest('[role="status"]')).toBeVisible();
+  if (which === "34 slides") {
+    expect(screen.queryByText("Slides " + missingVisuals)).toBeNull();
+    click("Show slides");
+    expect(await screen.findByText("Slides " + missingVisuals)).toBeVisible();
+  } else expect(screen.queryByRole("button", { name: "Show slides" })).toBeNull();
+});
+
+it.each(["0", "2, ", "1, 1", "2, 3.5", "101", "5, text", 5])(
+  "ignores malformed slide numbers %s",
+  async (missingVisuals) => {
+    open("/slides/" + deckId, id(), { missingVisuals });
+    await screen.findByLabelText("Speaker notes");
+    expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
+  },
+);
 
 it("keeps a dismissed visual notice dismissed after a reload and shows a new one", async () => {
   let location: Partial<Location<Record<string, unknown>>> = {
@@ -1831,20 +1866,24 @@ it("keeps a dismissed visual notice dismissed after a reload and shows a new one
       </MemoryRouter>,
     );
   const page = load();
-  expect(await screen.findByText(/Visuals could not be verified on slides 3, 17\./)).toBeVisible();
+  expect(await screen.findByText(/Planned visuals on slides 3 and 17 were left out/)).toBeVisible();
   click("Dismiss");
-  expect(screen.queryByText(/could not be verified/)).toBeNull();
+  expect(screen.queryByText(/were left out/)).toBeNull();
   page.unmount();
 
   const reloaded = load();
   await screen.findByLabelText("Speaker notes");
-  expect(screen.queryByText(/could not be verified/)).toBeNull();
+  expect(screen.queryByText(/were left out/)).toBeNull();
   expect(location.state).toMatchObject({ fromStudio: true });
   reloaded.unmount();
 
   location = { ...location, state: { missingVisuals: "5" } };
   load();
-  expect(await screen.findByText(/Visuals could not be verified on slide 5\./)).toBeVisible();
+  expect(
+    await screen.findByText(
+      "The planned visual on slide 5 was left out because it didn't pass our checks. The slide text is unchanged.",
+    ),
+  ).toBeVisible();
 });
 
 it("invalidates only the changed visual in the finished slides cache", async () => {

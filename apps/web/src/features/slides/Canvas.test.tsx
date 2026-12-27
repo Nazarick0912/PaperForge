@@ -646,7 +646,10 @@ it.each([
       const move = screen.getByRole("button", { name: "Move " + label });
       act(() => move.focus());
       expectHintOnTop();
-      expect(layer(move.parentElement!)).toBeLessThan(layer(title));
+      expect(layer(move)).toBeLessThan(layer(title));
+      expect(layer(move.parentElement!.querySelector(".slide-handle")!)).toBeGreaterThan(
+        layer(title),
+      );
       expect(hint.style.getPropertyValue("--handle-holes")).toContain("polygon");
       expect(getComputedStyle(hint.firstElementChild!).clipPath).toContain("polygon");
       expect(title.style.getPropertyValue("--handle-holes")).toBe("");
@@ -681,23 +684,25 @@ it("cuts a hole for each visible handle and none for the side handles of a small
     }).filter(([left, , right]) => right! > left!);
   }
   const corners = (right: number, bottom: number) => [
-    [16, 26, 40, 50],
-    [right, 26, right + 24, 50],
-    [16, bottom, 40, bottom + 24],
-    [right, bottom, right + 24, bottom + 24],
+    [21, 31, 45, 55],
+    [right - 5, 31, right + 19, 55],
+    [21, bottom - 5, 45, bottom + 19],
+    [right - 5, bottom - 5, right + 19, bottom + 19],
   ];
   const all = holes(300, 100);
   expect(all).toHaveLength(8);
   expect(all).toEqual(
     expect.arrayContaining([
       ...corners(340, 150),
-      [178, 26, 202, 50],
-      [178, 150, 202, 174],
-      [16, 88, 40, 112],
-      [340, 88, 364, 112],
+      [178, 31, 202, 55],
+      [178, 145, 202, 169],
+      [21, 88, 45, 112],
+      [335, 88, 359, 112],
     ]),
   );
   expect(holes(20, 20)).toEqual(corners(60, 70));
+  expect(holes(33, 33)).toEqual(corners(73, 83));
+  expect(holes(34, 34)).toHaveLength(8);
 });
 
 it("notifies onSelectionChange as focus moves between text fields, visuals and deselection", () => {
