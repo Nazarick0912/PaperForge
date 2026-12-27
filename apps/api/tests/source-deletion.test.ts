@@ -197,15 +197,13 @@ it("warns about unconfirmed plans, then deletes them with the source and its fil
 });
 
 it("uses the file name for an untitled plan and counts plans beyond the first three", async () => {
-  for (let n = 0; n < 5; n++) addPlan(n ? `Plan ${n}` : "");
+  addPlan("");
+  expect((await remove()).message).toContain(`“${past.fileName}”`);
+  for (let n = 1; n < 5; n++) addPlan(`Plan ${n}`);
   const { message } = await remove();
   expect(message).toContain("5 unconfirmed exam plans");
   expect(message).toContain("and 2 more");
   expect(message.match(/“/g)).toHaveLength(3);
-  db.prepare(
-    "DELETE FROM exam_blueprint_drafts WHERE json_extract(working_draft_payload,'$.title')<>''",
-  ).run();
-  expect((await remove()).message).toContain(`“${past.fileName}”`);
 });
 
 it("asks again when a plan is added or edited after the warning", async () => {

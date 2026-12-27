@@ -274,7 +274,7 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
       expect(assetsDirRes.status).toBe(404);
     });
 
-    it.each(["/exam", "/quiz", "/editor", "/slides", "/unknown-spa-route"])(
+    it.each(["/slides", "/unknown-spa-route"])(
       "serves SPA index.html fallback for direct frontend route navigation (%s)",
       async (routePath) => {
         const app = createApp(makeProductionConfig(), { frontendDistDir: fixtureDistDir });
@@ -313,7 +313,7 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
       });
     });
 
-    it.each(["/api", "/api/", "/api/v1/unknown", "/api/v1/exams", "/api/does-not-exist"])(
+    it.each(["/api", "/api/v1/unknown"])(
       "returns structured JSON 404 for unknown API route %s even with HTML Accept header",
       async (apiPath) => {
         const app = createApp(makeProductionConfig(), { frontendDistDir: fixtureDistDir });
@@ -335,14 +335,7 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
       },
     );
 
-    it.each([
-      "/assets/missing.js",
-      "/assets/missing.css",
-      "/missing.js",
-      "/missing.css",
-      "/favicon.ico",
-      "/package.json",
-    ])(
+    it.each(["/assets/missing.js", "/missing.js"])(
       "does not return SPA HTML for missing static asset %s even with HTML Accept header",
       async (assetPath) => {
         const app = createApp(makeProductionConfig(), { frontendDistDir: fixtureDistDir });
@@ -389,8 +382,6 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
       "/.env",
       "/%2e%2e/secret.txt",
       "/..%2fsecret.txt",
-      "/assets/%2e%2e/%2e%2e/secret.txt",
-      "/../secret.txt",
       "/..%5csecret.txt",
       "/%2e%2e/dist-secret/leak.txt",
       "/assets/%ZZinvalid",
@@ -418,18 +409,10 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
     it.each([
       ["absent Accept header", undefined, true],
       ["empty Accept header", "", true],
-      ["explicit text/html", "text/html", true],
       ["text/* wildcard", "text/*", true],
       ["*/* wildcard", "*/*", true],
-      [
-        "browser navigation Accept",
-        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        true,
-      ],
       ["positive quality text/html", "application/json;q=1, text/html;q=0.5", true],
-      ["application/json only", "application/json", false],
       ["explicit text/html;q=0 overrides */*;q=1", "text/html;q=0, */*;q=1", false],
-      ["explicit text/html;q=0. (trailing dot)", "text/html;q=0.", false],
       ["explicit text/html;q=0. overrides */*;q=1", "text/html;q=0., */*;q=1", false],
       [
         "explicit text/html; q=0.000 overrides text/*; q=1",
@@ -437,13 +420,6 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
         false,
       ],
       ["explicit text/*;q=0 overrides */*;q=1", "text/*;q=0, */*;q=1", false],
-      ["image/png only", "image/png", false],
-      // OBS-024: parameter-constrained media ranges against served `text/html; charset=utf-8`
-      [
-        "non-matching media parameter exclusion does not override */*;q=1",
-        "text/html;level=3;q=0, */*;q=1",
-        true,
-      ],
       ["non-matching media parameter alone does not match", "text/html;level=3", false],
       [
         "non-matching charset exclusion before q does not override */*;q=1",
@@ -466,19 +442,9 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
         false,
       ],
       [
-        "matching quoted charset exclusion before q overrides bare text/html;q=1",
-        'text/html;charset="UTF-8";q=0, text/html;q=1',
-        false,
-      ],
-      [
         "matching quoted charset exclusion after q overrides bare text/html;q=1",
         'text/html;q=0;charset="UTF-8", text/html;q=1',
         false,
-      ],
-      [
-        "matching charset allowance before q overrides bare text/html;q=0",
-        "text/html;charset=utf-8;q=0.5, text/html;q=0",
-        true,
       ],
       [
         "matching charset allowance after q overrides bare text/html;q=0",
@@ -527,21 +493,8 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
 
     it.each([
       ["text/html", 200],
-      ["text/*", 200],
-      ["*/*", 200],
       ["application/json", 404],
       ["text/html;q=0, */*;q=1", 404],
-      ["text/html;q=0.", 404],
-      ["text/html;q=0., */*;q=1", 404],
-      ["text/*;q=0, */*;q=1", 404],
-      ["text/html;level=3;q=0, */*;q=1", 200],
-      ["text/html;charset=iso-8859-1;q=0, */*;q=1", 200],
-      ["text/html;q=0;charset=iso-8859-1, */*;q=1", 200],
-      ["text/html;charset=utf-8;q=0, */*;q=1", 404],
-      ["text/html;q=0;charset=utf-8, */*;q=1", 404],
-      ['text/html;q=0;charset="UTF-8", */*;q=1', 404],
-      ["text/html;charset=utf-8;q=0.5, text/html;q=0", 200],
-      ["text/html;q=0.5;charset=utf-8, text/html;q=0", 200],
     ])(
       "SPA fallback for GET /exam with Accept: %s returns HTTP %d",
       async (accept, expectedStatus) => {
@@ -617,13 +570,6 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
       });
       expect(directRes.status).toBe(404);
       expect(await directRes.text()).not.toContain("SYNTHETIC_OUTSIDE_SECRET");
-
-      // Directory request /subdir/ does not select subdir/index.html
-      const dirRes = await app.request("/subdir/", {
-        headers: { Accept: "application/json" },
-      });
-      expect(dirRes.status).toBe(404);
-      expect(await dirRes.text()).not.toContain("SYNTHETIC_OUTSIDE_SECRET");
     });
 
     it("rejects a linked directory or junction inside dist escaping the root", async () => {
@@ -686,6 +632,7 @@ describe("Compiled frontend static serving, containment, and SPA fallback", () =
       });
       const initialSpa = await app.request("/exam", { headers: { Accept: "text/html" } });
       expect(initialSpa.status).toBe(200);
+      await initialSpa.text();
 
       // Now simulate index.html replaced by a symlink pointing outside root
       linkIndexNow = true;

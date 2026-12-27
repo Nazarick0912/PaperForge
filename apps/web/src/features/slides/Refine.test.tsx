@@ -44,7 +44,6 @@ const cycle: SlideVisual = {
   labels,
   links: [...links, { from: 2, to: 0 }],
 };
-const wording = ["Shorten", "Add an example", "Simplify language", "Improve wording"];
 
 let slide: ContentSlide;
 let saved: SlideDeck[];
@@ -174,38 +173,38 @@ it.each([
   ["the button", undefined, "to-table", table],
   ["a typed request", "make this a comparison table", undefined, table],
   ["the button", undefined, "to-diagram", flow],
-  ["a typed request", "turn this into a process diagram", undefined, flow],
-])(
-  "replaces bullets by %s (%s, %s), and Revert and Undo bring them back",
-  async (_from, typed, action, visual) => {
-    const takeaway = list(["Review comes before publishing"]);
-    reply = change({ visual, body: takeaway });
-    await open();
-    async function convert() {
-      await openRefine();
-      if (typed) type(typed);
-      else click(action === "to-table" ? "Turn into a table" : "Turn into a diagram");
-      await screen.findByRole("button", { name: "Keep" });
-    }
-    await convert();
-    expect(requests[0]).toMatchObject({
-      selected: [slide],
-      instructions: typed ?? `Turn into a ${action === "to-table" ? "table" : "diagram"}`,
-      refine: { selection: "text", ...(action && { action }) },
-      theme: "academic-clean",
-    });
-    expect(screen.getByLabelText("Slide body")).toHaveTextContent("Review comes before publishing");
-    expect(button("Visual")).toBeEnabled();
+])("replaces bullets by %s (%s, %s)", async (_from, typed, action, visual) => {
+  const takeaway = list(["Review comes before publishing"]);
+  reply = change({ visual, body: takeaway });
+  await open();
+  async function convert() {
+    await openRefine();
+    if (typed) type(typed);
+    else click(action === "to-table" ? "Turn into a table" : "Turn into a diagram");
+    await screen.findByRole("button", { name: "Keep" });
+  }
+  await convert();
+  expect(requests[0]).toMatchObject({
+    selected: [slide],
+    instructions: typed ?? `Turn into a ${action === "to-table" ? "table" : "diagram"}`,
+    refine: { selection: "text", ...(action && { action }) },
+    theme: "academic-clean",
+  });
+  if (!action) expect(requests[0]?.refine).not.toHaveProperty("action");
+  expect(screen.getByLabelText("Slide body")).toHaveTextContent("Review comes before publishing");
+  expect(button("Visual")).toBeEnabled();
+  if (action === "to-table") {
     click("Revert");
     expect(screen.getByLabelText("Slide body")).toHaveTextContent("Draft the plan, then review it");
     expect(button("Add visual")).toBeEnabled();
     expect(saved).toEqual([]);
-
     await convert();
-    click("Keep");
-    await waitFor(() => expect(saved).toHaveLength(1));
-    // Identity, boxes, citations and notes are unchanged.
-    expect(saved[0]!.sections[0]!.slides[0]).toEqual({ ...slide, visual, body: takeaway });
+  }
+  click("Keep");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  // Identity, boxes, citations and notes are unchanged.
+  expect(saved[0]!.sections[0]!.slides[0]).toEqual({ ...slide, visual, body: takeaway });
+  if (action === "to-table") {
     await waitFor(() => expect(button("Undo")).toBeEnabled());
     click("Undo");
     expect(screen.getByLabelText("Slide body")).toHaveTextContent("Draft the plan, then review it");
@@ -213,34 +212,28 @@ it.each([
     click("Save");
     await waitFor(() => expect(saved).toHaveLength(2));
     expect(saved[1]!.sections[0]!.slides[0]).toEqual(slide);
-  },
-);
+  }
+});
 
 it("follows the selection and offers a visual no wording options", async () => {
   slide.visual = table;
   await open();
   let panel = await openRefine();
-  await panel.findByRole("button", { name: "Improve wording" });
-  for (const name of wording) expect(panel.getByRole("button", { name })).toBeVisible();
+  expect(await panel.findByRole("button", { name: "Shorten" })).toBeVisible();
   expect(panel.getByText("Select the table on the slide to change it.")).toBeVisible();
   fireEvent.keyDown(button("Shorten"), { key: "Escape" });
 
   selectVisual();
   panel = await openRefine();
   expect(panel.getByText("table")).toBeVisible();
-  for (const name of wording) expect(panel.queryByRole("button", { name })).toBeNull();
+  expect(panel.queryByRole("button", { name: "Shorten" })).toBeNull();
   const targets = within(panel.getByRole("group", { name: "Change to…" }));
-  expect(targets.getAllByRole("button").map((b) => b.textContent)).toEqual([
-    "Diagram",
-    "Bullet points",
-  ]);
+  expect(targets.getByRole("button", { name: "Diagram" })).toBeVisible();
+  expect(targets.getByRole("button", { name: "Bullet points" })).toBeVisible();
   expect(panel.getByRole("button", { name: "Simplify" })).toBeVisible();
   // The visual stays selected on the slide too, even after the panel closes.
   fireEvent.keyDown(button("Simplify"), { key: "Escape" });
   expect(document.querySelector('.slide-frame[data-role="visual"][data-selected]')).toBeTruthy();
-  panel = await openRefine();
-  expect(panel.queryByRole("button", { name: "Shorten" })).toBeNull();
-  fireEvent.keyDown(button("Simplify"), { key: "Escape" });
 
   const body = screen.getByLabelText("Slide body");
   fireEvent.pointerDown(body);

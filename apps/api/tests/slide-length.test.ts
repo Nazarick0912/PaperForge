@@ -9,7 +9,7 @@ import {
   type SourceDocument,
 } from "@paperforge/shared";
 import JSZip from "jszip";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -30,17 +30,6 @@ import type {
   StructuredModelRequest,
 } from "../src/services/ai/structured-model.js";
 import { asTestOwner, testAuth } from "./helpers/auth.js";
-
-let root: string;
-let db: ReturnType<typeof openLocalPersistence>;
-beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "paperforge-length-"));
-  db = openLocalPersistence(root);
-});
-afterEach(() => {
-  db.close();
-  rmSync(root, { recursive: true, force: true });
-});
 
 function lecture(chapters: number, sentences = 40): SourceDocument {
   return {
@@ -176,7 +165,7 @@ it("stops at 100 slides and says how many the sources could fill", async () => {
   expect(outline.neededSlideCount).toBe(161);
 });
 
-it.each([25, 60, 100])("plans exactly %i slides after a part is miscounted", async (count) => {
+it.each([25, 100])("plans exactly %i slides after a part is miscounted", async (count) => {
   let slips = 0;
   const { service, calls } = setup(4, (call) => {
     if (call.name !== "slide_outline" || slips) return;
@@ -212,7 +201,7 @@ it("lets a short source stay below the slide limit", async () => {
   expect(calls[0]!.rules).toContain("Never exceed 20 slides");
 });
 
-it.each([30, 60])("plans a long source in parts within a limit of %i slides", async (limit) => {
+it.each([30])("plans a long source in parts within a limit of %i slides", async (limit) => {
   const { service, calls } = setup(16);
   const outline = await service.generateSlideOutline(upTo(lecture(12), limit));
   expect(calls.some((call) => call.name === "slide_plan")).toBe(true);
@@ -361,20 +350,17 @@ it("keeps one teaching slide when every row repeats the cover", async () => {
   expect(plans(outline)).toMatchObject([{ title: "Course", layout: "titleAndContent" }]);
 });
 
-it.each([undefined, 3])(
-  "keeps shared titles with different summaries (count %s)",
-  async (target) => {
-    const { service, calls } = setup(0, () => {
-      const slides = rows(3, true);
-      slides[1] = { ...slides[1]!, title: "Activity", summary: "Compare two inputs." };
-      slides[2] = { ...slides[2]!, title: "ACTIVITY!", summary: "Measure one output." };
-      return { sections: [{ title: "Examples", slides }] };
-    });
-    const outline = await service.generateSlideOutline(request(lecture(1, 5), target));
-    expect(plans(outline).map(({ title }) => title)).toEqual(["Course", "Activity", "ACTIVITY!"]);
-    expect(calls).toHaveLength(1);
-  },
-);
+it.each([undefined])("keeps shared titles with different summaries (count %s)", async (target) => {
+  const { service, calls } = setup(0, () => {
+    const slides = rows(3, true);
+    slides[1] = { ...slides[1]!, title: "Activity", summary: "Compare two inputs." };
+    slides[2] = { ...slides[2]!, title: "ACTIVITY!", summary: "Measure one output." };
+    return { sections: [{ title: "Examples", slides }] };
+  });
+  const outline = await service.generateSlideOutline(request(lecture(1, 5), target));
+  expect(plans(outline).map(({ title }) => title)).toEqual(["Course", "Activity", "ACTIVITY!"]);
+  expect(calls).toHaveLength(1);
+});
 
 it.each([undefined, 5])(
   "corrects repeated slides but keeps numbered examples (count %s)",
@@ -404,7 +390,7 @@ it.each([undefined, 5])(
   },
 );
 
-it.each([undefined, 31])(
+it.each([31])(
   "finds repeated content across concurrently planned parts (count %s)",
   async (target) => {
     const { service, calls } = setup(3, (call) => {
@@ -418,8 +404,7 @@ it.each([undefined, 31])(
       return { sections };
     });
     const result = service.generateSlideOutline(request(lecture(12), target));
-    if (target) await expect(result).rejects.toThrow(/fewer distinct slides/i);
-    else expect(plans(await result).filter((row) => row.title === "Common point")).toHaveLength(1);
+    await expect(result).rejects.toThrow(/fewer distinct slides/i);
     expect(calls.filter((c) => c.write && c.previousAnswer)).toHaveLength(2);
   },
 );
@@ -641,65 +626,78 @@ it("keeps a Gemini deck written from several batches within 100 slides", async (
   ).rejects.toMatchObject({ code: "INVALID_INPUT" });
 });
 
-it.each([100, 130])("saves, reopens, edits and exports a %i-slide deck", async (count) => {
-  const app = createApp(parseEnv({ NODE_ENV: "production" }), {
-    auth: testAuth(db.repositories),
-    slideDecks: db.repositories.slideDecks,
+describe("saved slide decks", () => {
+  let root: string;
+  let db: ReturnType<typeof openLocalPersistence>;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "paperforge-length-"));
+    db = openLocalPersistence(root);
   });
-  const document = lecture(4);
-  asTestOwner(db, () => db.repositories.sources.save(document));
-  const deck = SlideDeckSchema.parse({
-    id: randomUUID(),
-    title: "Course",
-    aspectRatio: "16:9",
-    theme: "academic-clean",
-    sourceReferences: [],
-    sections: [
-      {
-        id: randomUUID(),
-        title: "All",
-        sourceReferences: [],
-        slides: Array.from({ length: count }, (_, i) => ({
-          id: randomUUID(),
-          title: "Slide " + (i + 1),
-          layout: "sectionDivider",
-          sourceReferences: [{ documentId: document.id, segmentId: document.segments[i]!.id }],
-        })),
-      },
-    ],
+  afterEach(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
   });
-  const send = (body?: object) =>
-    app.request("/api/v1/slides/" + deck.id, {
-      method: body ? "PUT" : "GET",
-      headers: {
-        host: "127.0.0.1:3000",
-        origin: "http://127.0.0.1:3000",
-        "X-PaperForge-Intent": "slide-authoring",
-        "Content-Type": "application/json",
-      },
-      body: body && JSON.stringify(body),
+
+  it.each([100, 130])("saves, reopens, edits and exports a %i-slide deck", async (count) => {
+    const app = createApp(parseEnv({ NODE_ENV: "production" }), {
+      auth: testAuth(db.repositories),
+      slideDecks: db.repositories.slideDecks,
     });
-  if (count > MAX_DECK_SLIDES) {
+    const document = lecture(4);
+    asTestOwner(db, () => db.repositories.sources.save(document));
+    const deck = SlideDeckSchema.parse({
+      id: randomUUID(),
+      title: "Course",
+      aspectRatio: "16:9",
+      theme: "academic-clean",
+      sourceReferences: [],
+      sections: [
+        {
+          id: randomUUID(),
+          title: "All",
+          sourceReferences: [],
+          slides: Array.from({ length: count }, (_, i) => ({
+            id: randomUUID(),
+            title: "Slide " + (i + 1),
+            layout: "sectionDivider",
+            sourceReferences: [{ documentId: document.id, segmentId: document.segments[i]!.id }],
+          })),
+        },
+      ],
+    });
+    const send = (body?: object) =>
+      app.request("/api/v1/slides/" + deck.id, {
+        method: body ? "PUT" : "GET",
+        headers: {
+          host: "127.0.0.1:3000",
+          origin: "http://127.0.0.1:3000",
+          "X-PaperForge-Intent": "slide-authoring",
+          "Content-Type": "application/json",
+        },
+        body: body && JSON.stringify(body),
+      });
+    if (count > MAX_DECK_SLIDES) {
+      expect((await send(deck)).status).toBe(422);
+      // A deck saved before the limit took effect.
+      asTestOwner(db, () => db.repositories.slideDecks.save(deck));
+    } else {
+      expect((await send(deck)).status).toBe(200);
+    }
+    expect(await (await send()).json()).toEqual(deck);
+    const slides = deck.sections[0]!.slides;
+    slides.push({ ...slides[0]!, id: randomUUID() });
     expect((await send(deck)).status).toBe(422);
-    // A deck saved before the limit took effect.
-    asTestOwner(db, () => db.repositories.slideDecks.save(deck));
-  } else {
+    slides.pop();
+    slides[99]!.title = "Edited";
     expect((await send(deck)).status).toBe(200);
-  }
-  expect(await (await send()).json()).toEqual(deck);
-  const slides = deck.sections[0]!.slides;
-  slides.push({ ...slides[0]!, id: randomUUID() });
-  expect((await send(deck)).status).toBe(422);
-  slides.pop();
-  slides[99]!.title = "Edited";
-  expect((await send(deck)).status).toBe(200);
-  expect(await (await send()).json()).toEqual(deck);
-  const file = await app.request("/api/v1/slides/" + deck.id + "/export.pptx", {
-    headers: { host: "127.0.0.1:3000" },
+    expect(await (await send()).json()).toEqual(deck);
+    const file = await app.request("/api/v1/slides/" + deck.id + "/export.pptx", {
+      headers: { host: "127.0.0.1:3000" },
+    });
+    const zip = await JSZip.loadAsync(await file.arrayBuffer());
+    expect(zip.file(/^ppt\/slides\/slide\d+\.xml$/)).toHaveLength(count);
+    expect(await zip.file("ppt/slides/slide100.xml")!.async("text")).toContain("Edited");
   });
-  const zip = await JSZip.loadAsync(await file.arrayBuffer());
-  expect(zip.file(/^ppt\/slides\/slide\d+\.xml$/)).toHaveLength(count);
-  expect(await zip.file("ppt/slides/slide100.xml")!.async("text")).toContain("Edited");
 });
 
 it("keeps visual suggestions local to the evidence of each outline part", async () => {

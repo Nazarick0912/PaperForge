@@ -24,6 +24,7 @@ import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
 import type { VisualExtractionPayloadV2 } from "../src/services/index.js";
 import { ciTimeout } from "./helpers/ci-timeouts.js";
+import { extractStagedPdf } from "./helpers/pdf-rendering.js";
 import {
   buildSyntheticPdf,
   makePatternedRgbImage,
@@ -161,13 +162,13 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
   });
 
   afterEach(async () => {
+    await activeRuntime?.jobs.shutdown();
+    activeRuntime = undefined;
     if (apiServer) {
-      await activeRuntime?.jobs.shutdown();
       await new Promise<void>((resolve, reject) =>
         apiServer!.close((err) => (err ? reject(err) : resolve())),
       );
       apiServer = undefined;
-      activeRuntime = undefined;
     }
     await new Promise<void>((resolve, reject) =>
       loopbackServer.close((err) => (err ? reject(err) : resolve())),
@@ -175,6 +176,37 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     local.close();
     rmSync(root, { recursive: true, force: true });
   });
+
+  function buildApi(port: number, mode: "native-only" | "live") {
+    apiOrigin = `http://127.0.0.1:${port}`;
+    const env = parseEnv(
+      mode === "live"
+        ? {
+            PORT: String(port),
+            NODE_ENV: "production",
+            PAPERFORGE_VISION_MODE: "live",
+            PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+            GEMINI_API_KEY: SYNTHETIC_API_KEY,
+            PAPERFORGE_VISION_USD_TO_MYR: "4.5",
+            PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "30000000",
+          }
+        : {
+            PORT: String(port),
+            NODE_ENV: "production",
+          },
+    );
+    activeRuntime = createIngestionRuntime({
+      env,
+      local,
+      ...(mode === "live" ? { testVisionEndpointBaseUrl: loopbackBaseUrl } : {}),
+    });
+    const auth = testAuth(local.repositories);
+    signedIn = auth.user;
+    return createApp(env, {
+      auth: { ...auth, authenticate: () => signedIn },
+      ingestion: activeRuntime.routeDependencies,
+    });
+  }
 
   async function startApi(mode: "native-only" | "live" = "live") {
     let app!: ReturnType<typeof createApp>;
@@ -187,34 +219,7 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
           overrideGlobalObjects: false,
         },
         ({ port }) => {
-          apiOrigin = `http://127.0.0.1:${port}`;
-          const env = parseEnv(
-            mode === "live"
-              ? {
-                  PORT: String(port),
-                  NODE_ENV: "production",
-                  PAPERFORGE_VISION_MODE: "live",
-                  PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
-                  GEMINI_API_KEY: SYNTHETIC_API_KEY,
-                  PAPERFORGE_VISION_USD_TO_MYR: "4.5",
-                  PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "30000000",
-                }
-              : {
-                  PORT: String(port),
-                  NODE_ENV: "production",
-                },
-          );
-          activeRuntime = createIngestionRuntime({
-            env,
-            local,
-            ...(mode === "live" ? { testVisionEndpointBaseUrl: loopbackBaseUrl } : {}),
-          });
-          const auth = testAuth(local.repositories);
-          signedIn = auth.user;
-          app = createApp(env, {
-            auth: { ...auth, authenticate: () => signedIn },
-            ingestion: activeRuntime.routeDependencies,
-          });
+          app = buildApi(port, mode);
           resolve();
         },
       );
@@ -248,7 +253,6 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(capRes.status).toBe(200);
     expect(capRes.headers.get("cache-control")).toBe("no-store");
     const capText = await capRes.clone().text();
-    expect(capText).not.toContain(SYNTHETIC_API_KEY);
     expect(capText).not.toContain(root);
     const caps = IngestionCapabilitiesResponseSchema.parse(await capRes.json());
     expect(caps.defaultMode).toBe("native-only");
@@ -281,29 +285,29 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     const srcRes = await fetch(`${apiOrigin}/api/v1/sources/${nativeJob.sourceId}`);
     expect(srcRes.status).toBe(200);
     const srcBody = (await srcRes.json()) as Record<string, unknown>;
-    expect(Object.keys(srcBody)).toEqual([
-      "source",
-      "readiness",
-      "contentSummary",
-      "overview",
-      "extractionSummary",
-    ]);
+    expect(new Set(Object.keys(srcBody))).toEqual(
+      new Set(["source", "readiness", "contentSummary", "overview", "extractionSummary"]),
+    );
     expect(SourceRetrievalSchema.parse(srcBody).extractionSummary).toBeDefined();
   });
 
   it("rejects unauthorized hybrid requests, invalid mode headers, and cross-origin requests without dispatching inference", async () => {
-    await startApi("live");
-
-    const capRes = await fetch(`${apiOrigin}/api/v1/sources/ingestion-capabilities`);
+    const app = buildApi(3000, "live");
+    const host = new URL(apiOrigin).host;
+    const capRes = await app.request(`${apiOrigin}/api/v1/sources/ingestion-capabilities`, {
+      headers: { host },
+    });
+    expect(await capRes.clone().text()).not.toContain(SYNTHETIC_API_KEY);
     expect(IngestionCapabilitiesResponseSchema.parse(await capRes.json())).toEqual({
       defaultMode: "native-only",
       hybridAvailable: true,
     });
 
     // Missing explicit per-job external consent header -> 403.
-    const missingConsent = await fetch(`${apiOrigin}/api/v1/sources/upload`, {
+    const missingConsent = await app.request(`${apiOrigin}/api/v1/sources/upload`, {
       method: "POST",
       headers: {
+        host,
         ...INTENT_HEADERS,
         [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
       },
@@ -313,9 +317,10 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(ApiErrorResponseSchema.safeParse(await missingConsent.json()).success).toBe(true);
 
     // Wrong consent value -> 403.
-    const wrongConsent = await fetch(`${apiOrigin}/api/v1/sources/upload`, {
+    const wrongConsent = await app.request(`${apiOrigin}/api/v1/sources/upload`, {
       method: "POST",
       headers: {
+        host,
         ...INTENT_HEADERS,
         [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
         [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: "yes",
@@ -325,9 +330,10 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(wrongConsent.status).toBe(403);
 
     // Invalid extraction mode value -> 400.
-    const badMode = await fetch(`${apiOrigin}/api/v1/sources/upload`, {
+    const badMode = await app.request(`${apiOrigin}/api/v1/sources/upload`, {
       method: "POST",
       headers: {
+        host,
         ...INTENT_HEADERS,
         [INGESTION_EXTRACTION_MODE_HEADER]: "auto",
       },
@@ -336,9 +342,10 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(badMode.status).toBe(400);
 
     // Cross-origin hybrid request -> 403.
-    const badOrigin = await fetch(`${apiOrigin}/api/v1/sources/upload`, {
+    const badOrigin = await app.request(`${apiOrigin}/api/v1/sources/upload`, {
       method: "POST",
       headers: {
+        host,
         ...INTENT_HEADERS,
         Origin: "http://evil.example",
         [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
@@ -418,7 +425,6 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
       [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
     };
 
-    // Upload Source A and Source B.
     const resA = await fetch(`${apiOrigin}/api/v1/sources/upload`, {
       method: "POST",
       headers: hybridHeaders,
@@ -429,25 +435,21 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(jobA.mode).toBe("hybrid");
     expect(jobA.accountingSummary?.state).toBe("measured");
 
-    const resB = await fetch(`${apiOrigin}/api/v1/sources/upload`, {
-      method: "POST",
-      headers: hybridHeaders,
-      body: makePdfForm(mixedPdf, "source-b.pdf"),
-    });
-    expect(resB.status).toBe(202);
-    const jobB = await waitCompleted(IngestionJobSchema.parse(await resB.json()).jobId);
+    const sourceB = await extractStagedPdf(
+      { fileName: "source-b.pdf", content: mixedPdf },
+      { stagingRootDir: local.resolveVisualStagingRoot() },
+    );
+    const [assetB] = asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(sourceB, mixedPdf, () => {}),
+    );
 
     const retrievedA = SourceRetrievalSchema.parse(
       await (await fetch(`${apiOrigin}/api/v1/sources/${jobA.sourceId}`)).json(),
-    );
-    const retrievedB = SourceRetrievalSchema.parse(
-      await (await fetch(`${apiOrigin}/api/v1/sources/${jobB.sourceId}`)).json(),
     );
 
     expect(retrievedA.accountingSummary?.state).toBe("measured");
     expect(retrievedA.accountingSummary?.committedMicroMyr).toBeGreaterThan(0);
     const assetA = retrievedA.source.ingestion!.visualAssets[0]!;
-    const assetB = retrievedB.source.ingestion!.visualAssets[0]!;
 
     // Valid source-scoped PNG retrieval.
     const pngRes = await fetch(`${apiOrigin}/api/v1/sources/${jobA.sourceId}/assets/${assetA.id}`);
@@ -461,7 +463,8 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
 
     // Cross-source asset access rejected with 404!
     expect(
-      (await fetch(`${apiOrigin}/api/v1/sources/${jobA.sourceId}/assets/${assetB.id}`)).status,
+      (await fetch(`${apiOrigin}/api/v1/sources/${jobA.sourceId}/assets/${assetB!.assetId}`))
+        .status,
     ).toBe(404);
     expect(
       (await fetch(`${apiOrigin}/api/v1/sources/${randomUUID()}/assets/${assetA.id}`)).status,

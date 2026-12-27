@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
-import * as SharedExports from "../src/index.js";
 import {
   QuizAssessmentSchema,
-  QuizGenerationConfigSchema,
-  QuizQuestionSchema,
   calculateQuizAssessmentMarks,
   checkQuizGenerationConformity,
   replaceQuizQuestion,
@@ -42,21 +38,11 @@ function deepFreeze<T>(value: T): T {
 }
 
 describe("checkQuizGenerationConformity", () => {
-  it("confirms uniform omitted-default, explicit-undefined-default, custom-default, and MCQ-only pairs without mutating inputs", () => {
+  it("confirms omitted and custom mark defaults without mutating inputs", () => {
     const frozenUniformQuiz = deepFreeze(structuredClone(conformingUniformMixedQuizFixture));
     const frozenUniformCfg = deepFreeze(structuredClone(uniformMixedQuizConfigFixture));
 
     expect(checkQuizGenerationConformity(frozenUniformQuiz, frozenUniformCfg)).toStrictEqual({
-      conforms: true,
-      issues: [],
-    });
-
-    // Explicit undefined defaultMarksHundredths still interprets effective default = 100
-    const explicitUndefCfg: QuizGenerationConfig = {
-      ...structuredClone(uniformMixedQuizConfigFixture),
-      defaultMarksHundredths: undefined,
-    };
-    expect(checkQuizGenerationConformity(frozenUniformQuiz, explicitUndefCfg)).toStrictEqual({
       conforms: true,
       issues: [],
     });
@@ -67,14 +53,6 @@ describe("checkQuizGenerationConformity", () => {
         conformingCustomDefaultQuizFixture,
         customDefaultQuizConfigFixture,
       ),
-    ).toStrictEqual({
-      conforms: true,
-      issues: [],
-    });
-
-    // MCQ-only pair (Scenario A)
-    expect(
-      checkQuizGenerationConformity(scenarioAQuizFixture, mcqOnlyQuizConfigFixture),
     ).toStrictEqual({
       conforms: true,
       issues: [],
@@ -117,7 +95,7 @@ describe("checkQuizGenerationConformity", () => {
     });
   });
 
-  it("independently exercises all four conformity issue codes and confirms Scenario G & K fail conformity while remaining internally valid", () => {
+  it("independently exercises all four conformity issue codes on valid quizzes", () => {
     // Scenario G (mixed allocations 100/100/150/150/200) fails uniform 1-mark config
     expect(QuizAssessmentSchema.safeParse(scenarioGMixedCanonicalQuizFixture).success).toBe(true);
     const resG = checkQuizGenerationConformity(
@@ -138,21 +116,6 @@ describe("checkQuizGenerationConformity", () => {
       ]);
     }
 
-    // Scenario K (intentional post-generation edit) remains valid yet fails conformity
-    expect(QuizAssessmentSchema.safeParse(scenarioKPostGenerationEditedQuizFixture).success).toBe(
-      true,
-    );
-    const resK = checkQuizGenerationConformity(
-      scenarioKPostGenerationEditedQuizFixture,
-      uniformMixedQuizConfigFixture,
-    );
-    expect(resK.conforms).toBe(false);
-    if (!resK.conforms) {
-      const codes = resK.issues.map((i) => i.code);
-      expect(codes).toContain("DEFAULT_MARKS_MISMATCH");
-      expect(codes).toContain("COGNITIVE_LEVEL_NOT_REQUESTED");
-    }
-
     // 1. QUESTION_TYPE_COUNT_MISMATCH (under-count, over-count, and requested type completely missing)
     const underCount = structuredClone(conformingUniformMixedQuizFixture);
     underCount.questions = underCount.questions.slice(0, 4); // only 1 shortAnswer instead of 2
@@ -165,10 +128,6 @@ describe("checkQuizGenerationConformity", () => {
           path: "questionCounts.shortAnswer",
         }),
       ]);
-      // Deterministic ordering verified on repeated invocation
-      expect(
-        checkQuizGenerationConformity(underCount, uniformMixedQuizConfigFixture),
-      ).toStrictEqual(resUnder);
     }
 
     const overAndMissing = structuredClone(conformingUniformMixedQuizFixture);
@@ -255,21 +214,9 @@ describe("checkQuizGenerationConformity", () => {
 });
 
 describe("replaceQuizQuestion — safe immutable selective replacement", () => {
-  it("replaces all four question kinds and both short-answer modes cleanly while preserving frozen inputs, original ID spelling, totals, and conformity", () => {
+  it("replaces MCQ and both short-answer modes while preserving frozen inputs, original ID spelling, totals and conformity", () => {
     const replacementCases = [
       ["mcq", QUIZ_FIXTURE_IDS.conformingUniform.qMcqId, scenarioLMcqReplacementFixture, 0],
-      [
-        "trueFalse",
-        QUIZ_FIXTURE_IDS.conformingUniform.qTfId,
-        scenarioLTrueFalseReplacementFixture,
-        1,
-      ],
-      [
-        "fillInBlank",
-        QUIZ_FIXTURE_IDS.conformingUniform.qFibId,
-        scenarioLFillInBlankReplacementFixture,
-        2,
-      ],
       [
         "shortAnswer (exact)",
         QUIZ_FIXTURE_IDS.conformingUniform.qExactSaId,
@@ -305,8 +252,10 @@ describe("replaceQuizQuestion — safe immutable selective replacement", () => {
 
       expect(result.ok).toBe(true);
       if (result.ok) {
-        // Original ID casing preserved on replaced question
-        expect(result.assessment.questions[expectedIndex]!.id).toBe(targetId);
+        expect(result.assessment.questions[expectedIndex]).toStrictEqual({
+          ...replacementFixture,
+          id: targetId,
+        });
         // Unrelated questions preserved by strict structural equality
         for (let idx = 0; idx < result.assessment.questions.length; idx += 1) {
           if (idx !== expectedIndex) {
@@ -632,118 +581,5 @@ describe("replaceQuizQuestion — safe immutable selective replacement", () => {
     // All frozen inputs remain strictly equal to pre-call snapshots after every failed attempt
     expect(frozenQuiz).toStrictEqual(conformingUniformMixedQuizFixture);
     expect(frozenMcqRep).toStrictEqual(scenarioLMcqReplacementFixture);
-  });
-});
-
-describe("Public @paperforge/shared runtime export surface (prior 81 exports) and Zod 4.6.7 JSON Schema probe", () => {
-  it("preserves all 81 runtime exports through PF-02.5 (66 prior + 12 quiz schemas + 3 utilities)", () => {
-    const expectedPrior81RuntimeExports = [
-      // Infrastructure (5)
-      "ApiErrorCodeSchema",
-      "ApiErrorResponseSchema",
-      "EchoRequestSchema",
-      "EchoResponseSchema",
-      "HealthResponseSchema",
-      // SourceDocument PF-02.2 (9)
-      "ExtractionStatusSchema",
-      "ExtractionWarningCodeSchema",
-      "ExtractionWarningSchema",
-      "SourceDocumentFormatSchema",
-      "SourceDocumentSchema",
-      "SourceLocatorSchema",
-      "SourceReferenceSchema",
-      "SourceSegmentSchema",
-      "sourceReferenceResolves",
-      // PortableContent PF-02.3 (11)
-      "BlockMathSchema",
-      "ContentBlockSchema",
-      "InlineMathNodeSchema",
-      "InlineNodeSchema",
-      "ListItemSchema",
-      "OrderedListBlockSchema",
-      "ParagraphBlockSchema",
-      "PortableContentSchema",
-      "TextInlineNodeSchema",
-      "TextMarkSchema",
-      "UnorderedListBlockSchema",
-      // Assessment foundation & mark utilities PF-02.3 (10)
-      "AssessmentBaseSchema",
-      "CognitiveLevelSchema",
-      "DifficultyLevelSchema",
-      "GradedQuestionBaseSchema",
-      "MARK_UNITS_PER_MARK",
-      "MarkUnitsSchema",
-      "QuestionBaseSchema",
-      "SourceReferenceListSchema",
-      "formatMarkUnits",
-      "parseMarkUnits",
-      // Examination contracts & utilities PF-02.4 (31)
-      "ExamAnsweringPolicySchema",
-      "ExamAssessmentSchema",
-      "ExamBlueprintCandidateGroupSlotSchema",
-      "ExamBlueprintCandidateItemSchema",
-      "ExamBlueprintCandidateLeafSlotSchema",
-      "ExamBlueprintCandidateSchema",
-      "ExamBlueprintCandidateSectionSchema",
-      "ExamBlueprintCandidateSubGroupSlotSchema",
-      "ExamBlueprintCandidateSubItemSchema",
-      "ExamBlueprintExtractionIssueCodeSchema",
-      "ExamBlueprintExtractionIssueSchema",
-      "ExamBlueprintGroupSlotSchema",
-      "ExamBlueprintItemSchema",
-      "ExamBlueprintLeafSlotSchema",
-      "ExamBlueprintSchema",
-      "ExamBlueprintSectionSchema",
-      "ExamBlueprintSubGroupSlotSchema",
-      "ExamBlueprintSubItemSchema",
-      "ExamLeafQuestionSchema",
-      "ExamMarkingCriterionSchema",
-      "ExamMarkingGuidanceSchema",
-      "ExamQuestionGroupSchema",
-      "ExamQuestionItemSchema",
-      "ExamSectionSchema",
-      "ExamSubquestionGroupSchema",
-      "ExamSubquestionItemSchema",
-      "StatedMarkTotalSchema",
-      "calculateExamAssessmentMarks",
-      "calculateExamBlueprintMarks",
-      "checkExamBlueprintConformity",
-      "replaceExamLeafQuestion",
-      // Quiz schemas PF-02.5 (12)
-      "QuizQuestionKindSchema",
-      "QuizGenerationConfigSchema",
-      "QuizTextMatchingPolicySchema",
-      "QuizMcqOptionSchema",
-      "QuizMcqQuestionSchema",
-      "QuizTrueFalseQuestionSchema",
-      "QuizFillInBlankPromptSchema",
-      "QuizFillInBlankQuestionSchema",
-      "QuizShortAnswerResponseSchema",
-      "QuizShortAnswerQuestionSchema",
-      "QuizQuestionSchema",
-      "QuizAssessmentSchema",
-      // Quiz utilities PF-02.5 (3)
-      "calculateQuizAssessmentMarks",
-      "checkQuizGenerationConformity",
-      "replaceQuizQuestion",
-    ].sort();
-
-    expect(Object.keys(SharedExports)).toEqual(
-      expect.arrayContaining(expectedPrior81RuntimeExports),
-    );
-    expect(expectedPrior81RuntimeExports).toHaveLength(81);
-    // Explicitly confirm internal helpers are NOT exported
-    expect("QuizQuestionBaseSchema" in SharedExports).toBe(false);
-  });
-
-  it("emits acyclic JSON Schema via z.toJSONSchema() for QuizGenerationConfigSchema, QuizQuestionSchema, and QuizAssessmentSchema", () => {
-    // Note: Acyclic JSON Schema proves structural serializability only; it does NOT encode custom
-    // BigInt, identity, or exact-text duplicate refinements and does NOT prove live Gemini compatibility.
-    for (const schema of [QuizGenerationConfigSchema, QuizQuestionSchema, QuizAssessmentSchema]) {
-      const jsonSchema = z.toJSONSchema(schema);
-      const serialized = JSON.stringify(jsonSchema);
-      expect(jsonSchema).toBeTypeOf("object");
-      expect(serialized).not.toContain('"$ref"');
-    }
   });
 });

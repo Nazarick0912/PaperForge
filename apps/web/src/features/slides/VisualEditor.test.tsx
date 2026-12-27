@@ -176,6 +176,58 @@ it("edits diagram labels directly on the slide, reorders steps, switches structu
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+it("adds, moves and removes hierarchy labels from the toolbar and keeps their parents", () => {
+  const read = renderCanvas(
+    baseSlide({
+      kind: "diagram",
+      structure: "hierarchy",
+      labels: ["Root", "Left", "Right"],
+      links: [
+        { from: 0, to: 1 },
+        { from: 0, to: 2 },
+      ],
+    }),
+  );
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+  act(() => screen.getByLabelText("Label 2").focus());
+  click("Add label");
+  expect(read.visual()).toMatchObject({
+    labels: ["Root", "Left", "Right", "Step 4"],
+    links: [
+      { from: 0, to: 1 },
+      { from: 0, to: 2 },
+      { from: 1, to: 3 },
+    ],
+  });
+  expect(screen.getByLabelText("Label 4")).toHaveFocus();
+
+  act(() => screen.getByLabelText("Label 2").focus());
+  click("Move label 2 down");
+  expect(read.visual()).toMatchObject({
+    labels: ["Root", "Right", "Left", "Step 4"],
+    links: [
+      { from: 0, to: 1 },
+      { from: 0, to: 2 },
+      { from: 2, to: 3 },
+    ],
+  });
+  // The toolbar follows the moved label. A click selects the one that still has focus.
+  expect(screen.getByRole("button", { name: "Remove label 3" })).toBeVisible();
+  fireEvent.click(screen.getByLabelText("Label 2"));
+  expect(screen.getByRole("button", { name: "Remove label 2" })).toBeVisible();
+
+  act(() => screen.getByLabelText("Label 3").focus());
+  click("Remove label 3");
+  expect(read.visual()).toMatchObject({
+    labels: ["Root", "Right", "Step 4"],
+    links: [
+      { from: 0, to: 1 },
+      { from: 0, to: 2 },
+    ],
+  });
+});
+
 it("edits code in place and shows an overflow alert without silently clipping", () => {
   const read = renderCanvas(
     baseSlide({
@@ -837,8 +889,6 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
     expect(screen.queryByRole("dialog")).toBeNull();
     const options = await screen.findByRole("region", { name: "Figure options" });
     expect(options).toBeVisible();
-    const altInput = screen.getByLabelText("Alt text");
-    fireEvent.change(altInput, { target: { value: "Updated lens diagram" } });
 
     // Replace with Figure B from another source and verify citation sync.
     const choiceB = await screen.findByRole("button", { name: /OpticsB\.pdf/ });

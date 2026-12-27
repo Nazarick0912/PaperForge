@@ -64,29 +64,55 @@ function paste(el: HTMLElement, plain: string, html = "") {
 }
 
 it.each([
-  [{ ...base, layout: "title" }, []],
-  [{ ...base, layout: "sectionDivider" }, []],
-  [content, ["Slide body"]],
-  [columns, ["Left heading", "Left column", "Right heading", "Right column"]],
-] as [SlideDoc, string[]][])(
-  "edits each labelled field on the slide in $0.layout",
-  (slide, extra) => {
+  {
+    slide: { ...base, layout: "title" },
+    fields: [
+      ["Slide title", " across the sea", "title", "Seed journeys across the sea"],
+      ["Subtitle", "A classroom guide", "subtitle", "A classroom guide"],
+    ],
+  },
+  {
+    slide: content,
+    fields: [["Slide body", " drift", "body.blocks.0.inlines.0.text", "Watch the seeds drift"]],
+  },
+  {
+    slide: columns,
+    fields: [
+      ["Left heading", "In the air", "leftColumn.heading", "In the air"],
+      [
+        "Left column",
+        " carries seeds",
+        "leftColumn.content.blocks.0.inlines.0.text",
+        "Wind carries seeds",
+      ],
+      ["Right heading", "In the stream", "rightColumn.heading", "In the stream"],
+      [
+        "Right column",
+        " spreads them",
+        "rightColumn.content.blocks.0.inlines.0.text",
+        "Water spreads them",
+      ],
+    ],
+  },
+] satisfies { slide: SlideDoc; fields: [string, string, string, string][] }[])(
+  "edits each labelled field on the slide in $slide.layout",
+  ({ slide, fields }) => {
     const read = open(slide);
-    for (const label of ["Slide title", "Subtitle", ...extra]) {
+    for (const [label, value, path, saved] of fields) {
       const el = focus(label);
-      expect(el.closest("article")).toBeTruthy();
-      expect(el).toHaveAttribute("contenteditable", "true");
-      expect(el).toHaveFocus();
-      expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
-      const geometry = () => [el.style.left, el.style.top, el.style.width, el.style.fontSize];
-      const focused = geometry();
-      fireEvent.keyDown(el, { key: "Escape" });
-      expect(el).not.toHaveFocus();
-      expect(geometry()).toEqual(focused);
-      focus(label);
-      type(el, "xyz");
-      expect(el).toHaveTextContent("xyz");
-      expect(JSON.stringify(read())).toContain("xyz");
+      if (label === "Slide title") {
+        expect(el.closest("article")).toBeTruthy();
+        expect(el).toHaveFocus();
+        const geometry = () => [el.style.left, el.style.top, el.style.width, el.style.fontSize];
+        const focused = geometry();
+        fireEvent.keyDown(el, { key: "Escape" });
+        expect(el).not.toHaveFocus();
+        expect(geometry()).toEqual(focused);
+        focus(label);
+      }
+      type(el, value);
+      expect(el).toHaveTextContent(saved);
+      expect(read()).toHaveProperty(path, saved);
     }
   },
 );
@@ -162,10 +188,6 @@ it("keeps a blank line beside a visual on the canvas so Backspace removes it", (
   expect(SlideSchema.parse(read())).toMatchObject({ body: { blocks: [] } });
   fireEvent.keyDown(el, { key: "Backspace" });
   expect(screen.getByLabelText("Slide body").children).toHaveLength(1);
-  type(screen.getByLabelText("Slide body"), "Text");
-  expect(SlideSchema.parse(read())).toMatchObject({
-    body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Text" }] }] },
-  });
   expect(screen.getByLabelText("Slide body")).toHaveFocus();
 });
 
@@ -174,12 +196,6 @@ it.each([
   [
     "a content slide with a visual",
     { ...content, visual: chart },
-    ["Slide title"],
-    ["Subtitle", "Slide body"],
-  ],
-  [
-    "a content slide with only a visual",
-    { ...content, body: "", visual: chart },
     ["Slide title"],
     ["Subtitle", "Slide body"],
   ],

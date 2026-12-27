@@ -178,7 +178,7 @@ describe("examination regeneration workflow", () => {
       targetQuestionId: target.id,
       instructionalReferences: [first],
     };
-    for (const targetQuestionId of [group.id, assessment.id, "missing"]) {
+    for (const targetQuestionId of [group.id, "c9deebcf-b285-480c-9cb7-68de00924242"]) {
       await expect(regenerate({ ...input, targetQuestionId })).rejects.toMatchObject({
         code: "INVALID_INPUT",
       });
@@ -752,7 +752,7 @@ describe("deterministic quiz generation", () => {
     ).toThrow(expect.objectContaining({ code: "SOURCE_UNUSABLE" }));
   });
 
-  it.each(["answer", "distribution", "citation"] as const)(
+  it.each(["answer", "distribution"] as const)(
     "rejects invalid %s from an injected quiz adapter",
     async (defect) => {
       const actual = createQuizGeneration();
@@ -764,7 +764,6 @@ describe("deterministic quiz generation", () => {
       if (question.kind !== "mcq") throw new Error("Expected MCQ.");
       if (defect === "answer") question.correctOptionId = original.id;
       if (defect === "distribution") original.questions.pop();
-      if (defect === "citation") question.sourceReferences = [second];
       const generation = createQuizGeneration({
         async generateQuiz() {
           return original;

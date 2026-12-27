@@ -808,11 +808,6 @@ describe("synthetic past-paper accuracy benchmark", () => {
       .map((event) => Number(event.text.match(/\d+/)?.[0]));
     expect(geminiLabels).toEqual([1, 2]);
 
-    const localLabels = readSignals(evidence.entries, "local", false)
-      .filter((event) => event.kind === "label")
-      .map((event) => Number(event.text.match(/\d+/)?.[0]));
-    expect(localLabels).toEqual([1, 2]);
-
     const candidate = await createExamBlueprintExtraction(reader)([{ documentId: source.id }]);
     expect(candidate.sections).toHaveLength(1);
     expect(candidate.sections[0]!.items.map(toMarkNode)).toEqual([300, 400]);

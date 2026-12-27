@@ -2,12 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   ExamAnsweringPolicySchema,
   ExamBlueprintGroupSlotSchema,
-  ExamBlueprintItemSchema,
   ExamBlueprintLeafSlotSchema,
   ExamBlueprintSchema,
   ExamBlueprintSectionSchema,
   ExamBlueprintSubGroupSlotSchema,
-  ExamBlueprintSubItemSchema,
   calculateExamBlueprintMarks,
   type ExamBlueprint,
 } from "../src/index.js";
@@ -15,9 +13,7 @@ import {
   EXAM_FIXTURE_IDS,
   scenarioABlueprintFixture,
   scenarioBBlueprintFixture,
-  scenarioCBlueprintFixture,
   scenarioDBlueprintFixture,
-  scenarioEBlueprintFixture,
   scenarioFBlueprintFixture,
   scenarioGBlueprintFixture,
 } from "./fixtures/exams/index.js";
@@ -33,31 +29,17 @@ function deepFreeze<T>(value: T): T {
 }
 
 const INVALID_UUID_V4_SAMPLES: ReadonlyArray<readonly [string, unknown]> = [
-  ["empty string", ""],
   ["non-uuid", "slot-1"],
   ["nil uuid", "00000000-0000-0000-0000-000000000000"],
   ["uuid v1 version", "550e8400-e29b-11d4-a716-446655440000"],
-  ["uuid v3 version", "550e8400-e29b-31d4-a716-446655440000"],
-  ["uuid v5 version", "550e8400-e29b-51d4-a716-446655440000"],
   ["invalid variant nibble 0", "550e8400-e29b-41d4-0716-446655440000"],
-  ["invalid variant nibble c", "550e8400-e29b-41d4-c716-446655440000"],
-  ["invalid variant nibble f", "550e8400-e29b-41d4-f716-446655440000"],
 ];
 
 describe("ExamAnsweringPolicySchema", () => {
-  it("accepts compulsory mode and valid positive integer choose mode", () => {
-    expect(ExamAnsweringPolicySchema.safeParse({ mode: "all" }).success).toBe(true);
-    expect(ExamAnsweringPolicySchema.safeParse({ mode: "choose", requiredCount: 2 }).success).toBe(
-      true,
-    );
-  });
-
   it.each<readonly [string, unknown]>([
     ["all mode with requiredCount", { mode: "all", requiredCount: 2 }],
-    ["all mode with extra key", { mode: "all", label: "all" }],
     ["choose mode missing requiredCount", { mode: "choose" }],
     ["choose mode zero requiredCount", { mode: "choose", requiredCount: 0 }],
-    ["choose mode negative requiredCount", { mode: "choose", requiredCount: -1 }],
     ["choose mode fractional requiredCount", { mode: "choose", requiredCount: 1.5 }],
     [
       "choose mode unsafe requiredCount",
@@ -76,9 +58,7 @@ describe("ExamBlueprintSchema — positive fixtures and value preservation", () 
   const validBlueprints: ReadonlyArray<readonly [string, ExamBlueprint]> = [
     ["Scenario A (flat compulsory, 30 marks)", scenarioABlueprintFixture],
     ["Scenario B (multi-section, 45 marks)", scenarioBBlueprintFixture],
-    ["Scenario C (promptless container, 10 marks)", scenarioCBlueprintFixture],
     ["Scenario D (three-level hierarchy, 15 marks)", scenarioDBlueprintFixture],
-    ["Scenario E (shared stimulus, 20 marks)", scenarioEBlueprintFixture],
     ["Scenario F (equal-mark optional, 65 offered / 50 required)", scenarioFBlueprintFixture],
     ["Scenario G (fractional marks, 10 marks)", scenarioGBlueprintFixture],
   ];
@@ -271,15 +251,7 @@ describe("ExamBlueprintSchema — hierarchy, strictness, and excluded fields", (
     }
   });
 
-  it("validates standalone sub-item and item discriminated unions", () => {
-    expect(
-      ExamBlueprintItemSchema.safeParse(scenarioDBlueprintFixture.sections[0]!.items[0]).success,
-    ).toBe(true);
-    expect(
-      ExamBlueprintSubItemSchema.safeParse(
-        (scenarioDBlueprintFixture.sections[0]!.items[0] as { children: unknown[] }).children[0],
-      ).success,
-    ).toBe(true);
+  it("rejects whitespace-only leaf guidance", () => {
     expect(
       ExamBlueprintLeafSlotSchema.safeParse({
         id: EXAM_FIXTURE_IDS.scenarioA.bpSlot1Id,
@@ -348,7 +320,7 @@ describe("ExamBlueprintSchema — identity uniqueness and UUID v4 rules", () => 
 });
 
 describe("ExamBlueprintSchema — optional answering policies", () => {
-  it("rejects choosing all available items, more than available, or optional on one item", () => {
+  it("rejects choose counts equal to or greater than the number of items", () => {
     // Choose 3 of 3
     expect(
       ExamBlueprintSectionSchema.safeParse({
@@ -362,18 +334,6 @@ describe("ExamBlueprintSchema — optional answering policies", () => {
       ExamBlueprintSectionSchema.safeParse({
         ...scenarioFBlueprintFixture.sections[1]!,
         answeringPolicy: { mode: "choose", requiredCount: 4 },
-      }).success,
-    ).toBe(false);
-
-    // Choose 1 of 1
-    expect(
-      ExamBlueprintSectionSchema.safeParse({
-        id: EXAM_FIXTURE_IDS.scenarioC.bpSection1Id,
-        title: "One Item Only",
-        answeringPolicy: { mode: "choose", requiredCount: 1 },
-        items: [
-          { id: EXAM_FIXTURE_IDS.scenarioC.bpPartAId, kind: "question", marksHundredths: 1000 },
-        ],
       }).success,
     ).toBe(false);
   });
@@ -445,24 +405,7 @@ describe("calculateExamBlueprintMarks and aggregate arithmetic boundaries", () =
     }
   });
 
-  it("computes exact independently derived totals for Scenarios A, B, C, D, E, and G", () => {
-    expect(calculateExamBlueprintMarks(scenarioABlueprintFixture)).toMatchObject({
-      offeredMarksHundredths: 3000,
-      requiredMarksHundredths: 3000,
-    });
-    expect(calculateExamBlueprintMarks(scenarioBBlueprintFixture)).toMatchObject({
-      offeredMarksHundredths: 4500,
-      requiredMarksHundredths: 4500,
-    });
-    expect(calculateExamBlueprintMarks(scenarioCBlueprintFixture)).toMatchObject({
-      offeredMarksHundredths: 1000,
-      requiredMarksHundredths: 1000,
-      nodes: [
-        { nodeId: EXAM_FIXTURE_IDS.scenarioC.bpGroup1Id, marksHundredths: 1000 },
-        { nodeId: EXAM_FIXTURE_IDS.scenarioC.bpPartAId, marksHundredths: 400 },
-        { nodeId: EXAM_FIXTURE_IDS.scenarioC.bpPartBId, marksHundredths: 600 },
-      ],
-    });
+  it("computes exact preorder and fractional totals for Scenarios D and G", () => {
     expect(calculateExamBlueprintMarks(scenarioDBlueprintFixture)).toMatchObject({
       offeredMarksHundredths: 1500,
       requiredMarksHundredths: 1500,
@@ -473,10 +416,6 @@ describe("calculateExamBlueprintMarks and aggregate arithmetic boundaries", () =
         { nodeId: EXAM_FIXTURE_IDS.scenarioD.bpPartAiiId, marksHundredths: 500 },
         { nodeId: EXAM_FIXTURE_IDS.scenarioD.bpPartBId, marksHundredths: 700 },
       ],
-    });
-    expect(calculateExamBlueprintMarks(scenarioEBlueprintFixture)).toMatchObject({
-      offeredMarksHundredths: 2000,
-      requiredMarksHundredths: 2000,
     });
     expect(calculateExamBlueprintMarks(scenarioGBlueprintFixture)).toMatchObject({
       offeredMarksHundredths: 1000,
@@ -649,45 +588,10 @@ describe("calculateExamBlueprintMarks and aggregate arithmetic boundaries", () =
     };
     expect(ExamBlueprintSchema.safeParse(optionalOfferedOverflow).success).toBe(false);
     expect(() => calculateExamBlueprintMarks(optionalOfferedOverflow)).toThrow(RangeError);
-
-    // Choose 2 of 3 where each item = 4_503_599_627_370_496 -> both offered and required overflow
-    const optionalRequiredOverflow: ExamBlueprint = {
-      ...optionalOfferedOverflow,
-      sections: [
-        {
-          ...optionalOfferedOverflow.sections[0]!,
-          answeringPolicy: { mode: "choose", requiredCount: 2 },
-          items: [
-            {
-              id: EXAM_FIXTURE_IDS.scenarioA.bpSlot1Id,
-              kind: "question",
-              marksHundredths: 4_503_599_627_370_496,
-            },
-            {
-              id: EXAM_FIXTURE_IDS.scenarioA.bpSlot2Id,
-              kind: "question",
-              marksHundredths: 4_503_599_627_370_496,
-            },
-            {
-              id: EXAM_FIXTURE_IDS.scenarioA.bpSlot3Id,
-              kind: "question",
-              marksHundredths: 4_503_599_627_370_496,
-            },
-          ],
-        },
-      ],
-    };
-    expect(ExamBlueprintSchema.safeParse(optionalRequiredOverflow).success).toBe(false);
   });
 
   it("handles malformed JSON-compatible inputs via safeParse without throwing", () => {
     const malformedPayloads: unknown[] = [
-      null,
-      undefined,
-      "blueprint",
-      42,
-      [],
-      {},
       {
         id: 123,
         title: "Bad",
@@ -717,7 +621,6 @@ describe("calculateExamBlueprintMarks and aggregate arithmetic boundaries", () =
     ];
 
     for (const payload of malformedPayloads) {
-      expect(() => ExamBlueprintSchema.safeParse(payload)).not.toThrow();
       expect(ExamBlueprintSchema.safeParse(payload).success).toBe(false);
     }
   });

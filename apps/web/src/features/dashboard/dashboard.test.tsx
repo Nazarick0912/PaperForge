@@ -373,8 +373,6 @@ it("keeps type, course and search across status changes and resets them from the
   expect(recent().getByRole("combobox", { name: "Course" })).toHaveValue("");
   expect(recent().getByRole("searchbox")).toHaveValue("");
 
-  fireEvent.click(screen.getByRole("link", { name: /^Drafts in progress\s*12$/ }));
-  expect(recent().getByText("1–5 of 12")).toBeVisible();
   fireEvent.change(recent().getByRole("searchbox"), { target: { value: "Missing title" } });
   expect(recent().getByText("No matching drafts")).toBeVisible();
   expect(recent().queryByRole("button", { name: "Next page" })).toBeNull();

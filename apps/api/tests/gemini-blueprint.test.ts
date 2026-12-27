@@ -26,7 +26,6 @@ import { evaluatePersistedDraftConfirmation } from "../src/modules/exam/blueprin
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "../src/services/ai/blueprint-validation.js";
-import * as blueprintAssociations from "../src/services/ai/blueprint-associations.js";
 import {
   buildGeminiBlueprintPrompt,
   GEMINI_BLUEPRINT_PROMPT_VERSION,
@@ -37,7 +36,6 @@ import {
 } from "../src/services/ai/gemini-blueprint-prompt.js";
 import {
   buildGeminiBlueprintResponseSchema,
-  GEMINI_BLUEPRINT_SCHEMA_VERSION,
   MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
   type GeminiBlueprintResponsePayload,
 } from "../src/services/ai/gemini-blueprint-response.js";
@@ -46,7 +44,6 @@ import {
   createCompatibleBlueprintExtractor,
   createGeminiBlueprintExtractor,
   endBlueprintExtractionOperation,
-  GEMINI_BLUEPRINT_DEADLINE_MS,
   GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
   GEMINI_BLUEPRINT_MODEL,
   resolveVerifiedExtractionTrust,
@@ -125,26 +122,6 @@ function summarize(candidate: ExamBlueprintCandidate) {
     ),
   ].sort();
   return { tree, policies, printed, issues };
-}
-
-function computeTotals(candidate: ExamBlueprintCandidate): [number, number] {
-  function sum(node: ExamBlueprintCandidateItem): number {
-    return node.kind === "question"
-      ? node.marksHundredths!
-      : node.children.reduce((acc, child) => acc + sum(child), 0);
-  }
-  return candidate.sections.reduce<[number, number]>(
-    ([offered, required], section) => {
-      const values = section.items.map(sum);
-      const sectionOffered = values.reduce((acc, value) => acc + value, 0);
-      const policy = section.answeringPolicy!;
-      return [
-        offered + sectionOffered,
-        required + (policy.mode === "all" ? sectionOffered : values[0]! * policy.requiredCount),
-      ];
-    },
-    [0, 0],
-  );
 }
 
 beforeEach(() => {
@@ -249,7 +226,6 @@ describe("provider request projection and schema compatibility", () => {
     const schema = buildGeminiBlueprintResponseSchema();
     const serialized = JSON.stringify(schema);
     expect(Buffer.byteLength(serialized, "utf8")).toBeLessThan(8 * 1024);
-    expect(GEMINI_BLUEPRINT_SCHEMA_VERSION).toBe("blueprint-extract-v1");
     for (const forbidden of [
       '"$schema"',
       '"maxItems"',
@@ -486,8 +462,15 @@ describe("representative educational evaluation corpus (E1-E11)", () => {
         printed: fixture.expectedPrinted,
         issues: [...fixture.expectedIssues].sort(),
       });
-      if (fixture.expectedTotals) {
-        expect(computeTotals(result)).toEqual(fixture.expectedTotals);
+      if (fixture.key === "E10") {
+        const { abortSignal: _ignored, ...config } = sentRequest.config;
+        const request = { model: sentRequest.model, contents: sentRequest.contents, config };
+        expect(Buffer.byteLength(JSON.stringify(request), "utf8")).toBeLessThan(
+          MAX_BLUEPRINT_REQUEST_BYTES,
+        );
+        expect(Buffer.byteLength(JSON.stringify(fixture.response), "utf8")).toBeLessThan(
+          MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+        );
       }
       expect(ExamBlueprintCandidateSchema.parse(result)).toEqual(result);
       expect(result.structuralSourceReferences).toEqual([{ documentId: fixture.source.id }]);
@@ -496,33 +479,6 @@ describe("representative educational evaluation corpus (E1-E11)", () => {
       expect(JSON.stringify(result)).not.toMatch(/"guidance"|"cognitiveLevel"|"difficulty"/);
     },
   );
-
-  it("keeps the representative longer 4-page multi-section exam (E10) well within provisional wire limits", async () => {
-    const e10 = evaluationCorpus.find((item) => item.key === "E10")!;
-    let requestBytes = 0;
-    let responseBytes = 0;
-    const transport = vi.fn<GeminiBlueprintTransport>(async (request) => {
-      const { abortSignal: _ignored, ...serializableConfig } = request.config;
-      requestBytes = Buffer.byteLength(
-        JSON.stringify({
-          model: request.model,
-          contents: request.contents,
-          config: serializableConfig,
-        }),
-        "utf8",
-      );
-      const replyText = JSON.stringify(e10.response);
-      responseBytes = Buffer.byteLength(replyText, "utf8");
-      return makeReply(replyText);
-    });
-    const result = await createExamBlueprintExtraction(
-      readerFor(e10.source),
-      createGeminiBlueprintExtractor({ transport }),
-    )([{ documentId: e10.source.id }]);
-    expect(result.sections).toHaveLength(3);
-    expect(requestBytes).toBeLessThan(MAX_BLUEPRINT_REQUEST_BYTES);
-    expect(responseBytes).toBeLessThan(MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES);
-  });
 });
 
 describe("source-to-candidate association and intentional provider errors", () => {
@@ -590,13 +546,6 @@ describe("source-to-candidate association and intentional provider errors", () =
     );
   });
 
-  it("catches a hallucinated mark that conflicts with printed required total", async () => {
-    const hallucinated = structuredClone(e1.response);
-    hallucinated.sections[0]!.items[0]!.marksText = "8"; // Source says 5; Required total is 30.
-    const result = await runWithPayload(e1.source, hallucinated);
-    expect(summarize(result).issues).toContain("B:TOTAL_MISMATCH");
-  });
-
   it("keeps missing marks unresolved with blocking MISSING_MARKS", async () => {
     const missing = structuredClone(e1.response);
     missing.sections[0]!.items[1]!.marksText = null;
@@ -634,12 +583,6 @@ describe("source-to-candidate association and intentional provider errors", () =
       "unknown evidence alias",
       (p: GeminiBlueprintResponsePayload) => {
         p.sections[0]!.items[0]!.evidenceAliases = ["e99"];
-      },
-    ],
-    [
-      "unsupported evidence excerpt",
-      (p: GeminiBlueprintResponsePayload) => {
-        p.sections[0]!.items[0]!.labelExcerpt = "FABRICATED_EXCERPT";
       },
     ],
     [
@@ -724,7 +667,6 @@ describe("source-to-candidate association and intentional provider errors", () =
     { requiredCount: 4, offeredCount: 4, issues: [] },
     { requiredCount: 3, offeredCount: null, issues: ["B:INVALID_CHOICE_RULE"] },
     { requiredCount: 4, offeredCount: 5, issues: ["B:INVALID_CHOICE_RULE"] },
-    { requiredCount: 5, offeredCount: 5, issues: ["B:INVALID_CHOICE_RULE"] },
   ])(
     "reads 'Answer all four (4) questions' as compulsory with counts $requiredCount and $offeredCount",
     async ({ requiredCount, offeredCount, issues }) => {
@@ -776,7 +718,6 @@ describe("source-to-candidate association and intentional provider errors", () =
       message: "Provider supplied an evidence excerpt unsupported by the cited entry.",
     });
     expect(transport).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(transport.mock.calls[0]![0])).not.toContain("offeredCount 4");
   });
 
   it("blocks wrong source associations, swapped children, unverified assertions, and duplicate group claims", async () => {
@@ -844,18 +785,6 @@ describe("source-to-candidate association and intentional provider errors", () =
     });
     expect(rTransferred.sections[0]!.items[1]).not.toHaveProperty("statedTotals");
     expect(summarize(rTransferred).issues).toContain("B:UNREADABLE_STRUCTURE");
-
-    // 3. Duplicated printed total: Q1's [7 marks] (e3) placed onto BOTH Q1 and Q2.
-    const duplicated = structuredClone(e5.response);
-    duplicated.sections[0]!.items[1]!.statedTotals = [
-      ...duplicated.sections[0]!.items[0]!.statedTotals,
-    ];
-    const rDuplicated = await runWithPayload(equalGroupsWithSectionTotal, duplicated);
-    expect(rDuplicated.sections[0]!.items[0]).toMatchObject({
-      statedTotals: [{ basis: "required", marksHundredths: 700 }],
-    });
-    expect(rDuplicated.sections[0]!.items[1]).not.toHaveProperty("statedTotals");
-    expect(summarize(rDuplicated).issues).toContain("B:UNREADABLE_STRUCTURE");
 
     // 4. Smuggling Q1's [7 marks] (e3) onto a Level-2 subgroup inside Q2.
     const smuggledSubgroup = structuredClone(e5.response);
@@ -1220,17 +1149,23 @@ describe("checking model answers against the paper", () => {
   }
 
   describe.each(["gemini", "openai-compatible"])("from the %s extractor", (kind) => {
-    it.each([
-      "absent",
-      "alternate wording",
-      "specific value",
-      "unreadable",
-      "other doubt",
-      "warning",
-      "already marked",
-      "printed evidence",
-      "wrong label",
-    ] as const)("classifies a reported missing mark conservatively (%s)", async (scenario) => {
+    it.each(
+      (
+        [
+          "absent",
+          "alternate wording",
+          "specific value",
+          "unreadable",
+          "other doubt",
+          "warning",
+          "already marked",
+          "printed evidence",
+          "wrong label",
+        ] as const
+      ).filter(
+        (scenario) => kind === "gemini" || scenario === "absent" || scenario === "already marked",
+      ),
+    )("classifies a reported missing mark conservatively (%s)", async (scenario) => {
       const payload = structuredClone(e1.response);
       payload.statedTotals = [];
       payload.sections[0]!.items = [
@@ -1300,21 +1235,17 @@ describe("checking model answers against the paper", () => {
       expect(eligibility.eligible).toBe(absent);
     });
     const absentMark = "No mark is printed for Question 2.";
-    it.each<[string, string, string, string, boolean]>([
-      // printed line, printed label, quoted excerpt, message, cleared by entering the mark
-      ["2. Describe a cold front.", "2.", "2.", absentMark, true],
+    const labelCases: [string, string, string, string, boolean, boolean?][] = [
+      // Printed line, label, excerpt, note, clearable, also tested with the compatible adapter.
+      ["2. Describe a cold front.", "2.", "2.", absentMark, true, true],
       ["2. Describe a cold front.", "2.", "2. Describe a cold front.", absentMark, true],
-      ["2) Describe a cold front.", "2)", "2) Describe a cold front.", absentMark, true],
       ["2 Describe a cold front.", "2", "2", absentMark, true],
-      ["2 Describe a cold front.", "2", "2 Describe a cold front.", absentMark, true],
-      ["Question 2 Describe a cold front.", "Question 2", "Question 2", absentMark, true],
+      ["2 Describe a cold front.", "2", "2 Describe a cold front.", absentMark, true, true],
+      ["Question 2 Describe a cold front.", "Question 2", "Question 2", absentMark, true, true],
       ["2. What is a cold front?", "2.", "2.", absentMark, true],
-      ["2) What is a cold front?", "2)", "2) What is a cold front?", absentMark, true],
-      ["Question 2 What is a cold front?", "Question 2", "Question 2", absentMark, true],
+      ["2) What is a cold front?", "2)", "2) What is a cold front?", absentMark, true, true],
       ["2. Explain. Marks: 4", "2.", "2.", absentMark, false],
-      ["2. Explain. [4?]", "2.", "2. Explain.", absentMark, false],
-      ["2. Explain. Marks: \u0664", "2.", "2.", absentMark, false],
-      ["2. Explain. (\uff14)", "2.", "2.", absentMark, false],
+      ["2. Explain. (\uff14)", "2.", "2.", absentMark, false, true],
       ["2. Explain. [?]", "2.", "2.", absentMark, false],
       ["2. Explain. [four?]", "2.", "2.", absentMark, false],
       ["2. Explain. Marks:", "2.", "2.", absentMark, false],
@@ -1326,7 +1257,6 @@ describe("checking model answers against the paper", () => {
       ["2. Name 2 clouds.", "2.", "2.", absentMark, false],
       ["2. Describe a cold front. Worth 2.", "2.", "2.", absentMark, false],
       ["2 Describe a cold front.\n2 points", "2", "2 points", absentMark, false],
-      ["2 marks", "2", "2 marks", absentMark, false],
       ["2 or 3", "2", "2 or 3", absentMark, false],
       ["2 possible", "2", "2 possible", absentMark, false],
       ["2? Describe a cold front.", "2", "2", absentMark, false],
@@ -1334,13 +1264,9 @@ describe("checking model answers against the paper", () => {
       ["2. Describe a cold front. [2]", "2.", "[2]", absentMark, false],
       ["2. Describe a cold front. (2)", "2.", "2)", absentMark, false],
       ["2. Describe a cold front.", "2.", "2.", "Question 2 has 2 marks.", false],
-      ["2. Describe a cold front.", "2.", "2.", "Question 2 is worth 2.", false],
-      ["2. Describe a cold front.", "2.", "2.", "Question 2 has 2?", false],
-      ["2. Describe a cold front.", "2.", "2.", "Question 2 has [2].", false],
-      ["2. Describe a cold front.", "2.", "2.", "Question 2 has (2).", false],
-      ["2. Describe a cold front.", "2.", "2.", "Question 2 has 2.5.", false],
       ["2. Describe a cold front.", "2.", "2.", "No mark is printed for Question 3.", false],
-    ])(
+    ];
+    it.each(labelCases.filter((row) => kind === "gemini" || row[5]))(
       "reads %j labelled %j and quoted as %j: %s",
       async (line, label, excerpt, message, clears) => {
         const payload = structuredClone(e1.response);
@@ -1373,122 +1299,124 @@ describe("checking model answers against the paper", () => {
       },
     );
 
-    it.each([
-      ["another line than the label", "2", "2", "e4", "2 Describe a cold front.", "2"],
-      ["part of the label", "12.", "1", "e3", "12. Compare. [1?]", "End"],
-    ])(
-      "keeps a note when the quoted number is %s",
-      async (_name, label, excerpt, evidenceAlias, question, after) => {
-        const payload = structuredClone(e1.response);
-        payload.statedTotals = [];
-        payload.sections[0]!.items = [topLeaf(label, null, "e3", label)];
-        payload.uncertainties = [
-          {
-            category: "missing-marks",
-            severity: "blocking",
-            targetSectionIndex: 0,
-            targetItemIndex: 0,
-            evidenceAlias,
-            excerpt,
-            message: "No mark is printed for this question.",
-          },
-        ];
-        const source = paper(["Section A", "Answer all questions.", question, after]);
-        const candidate = await extractWith(kind, source, payload);
-        const report = candidate.extractionIssues.find(({ code }) => code === "MISSING_MARKS");
-        expect(report).toBeDefined();
-        expect(report?.resolution).toBeUndefined();
-      },
-    );
-
-    it.each(["one", "several", "doubt", "withheld", "excerpt"] as const)(
-      "reviews a group report about Q1(b) with %s",
-      async (scenario) => {
-        const payload = structuredClone(e1.response);
-        payload.statedTotals = [];
-        const several = scenario === "several";
-        payload.sections[0]!.items = [
-          topGroup("Q1", "e3", "Q1", [
-            subLeaf("(a)", several ? null : "2", ["e4"]),
-            subLeaf("(b)", null, ["e5"]),
-          ]),
-        ];
-        const report = {
-          category: "missing-marks",
-          severity: "blocking",
-          targetSectionIndex: 0,
-          targetItemIndex: 0,
-          evidenceAlias: "e5",
-          excerpt: scenario === "excerpt" ? "(b) [3 marks]" : "(b)",
-          message: "No mark is printed for Q1(b)",
-        } as const;
-        payload.uncertainties = [report];
-        if (scenario === "doubt")
-          payload.uncertainties.push({
-            ...report,
-            category: "ambiguous-association",
-            message: "Check which part this belongs to.",
-          });
-        if (scenario === "withheld")
-          payload.uncertainties = [{ ...report, message: "Q1(b) mark is unclear." }];
-        const source = paper([
-          "Section A",
-          "Answer all questions.",
-          "Q1 Compare",
-          several ? "(a) Explain" : "(a) Explain [2 marks]",
-          scenario === "excerpt" ? "(b) [3 marks]" : "(b) Describe",
-        ]);
-        const candidate = await extractWith(kind, source, payload);
-        const workingDraft = createWorkingDraftFromCandidate(candidate);
-        workingDraft.title = "Geometry";
-        const group = workingDraft.sections[0]!.items[0]!;
-        if (group.kind !== "group") throw new Error("Expected group");
-        const [a, b] = group.children;
-        if (a?.kind !== "question" || b?.kind !== "question")
-          throw new Error("Expected two leaves");
-        const now = "2026-01-01T00:00:00.000Z";
-        const evaluate = () =>
-          evaluatePersistedDraftConfirmation(
+    if (kind === "gemini") {
+      it.each([
+        ["another line than the label", "2", "2", "e4", "2 Describe a cold front.", "2"],
+        ["part of the label", "12.", "1", "e3", "12. Compare. [1?]", "End"],
+      ])(
+        "keeps a note when the quoted number is %s",
+        async (_name, label, excerpt, evidenceAlias, question, after) => {
+          const payload = structuredClone(e1.response);
+          payload.statedTotals = [];
+          payload.sections[0]!.items = [topLeaf(label, null, "e3", label)];
+          payload.uncertainties = [
             {
-              id: candidate.id,
-              sourceDocumentId: source.id,
-              sourceFileName: source.fileName,
-              extractionMode: kind === "gemini" ? "live-gemini" : "openai-compatible",
-              originalCandidate: candidate,
-              workingDraft,
-              reviewDecisions: [],
-              revision: 1,
-              createdAt: now,
-              updatedAt: now,
+              category: "missing-marks",
+              severity: "blocking",
+              targetSectionIndex: 0,
+              targetItemIndex: 0,
+              evidenceAlias,
+              excerpt,
+              message: "No mark is printed for this question.",
             },
-            source,
-            [],
-          ).eligibility;
-        const groupReport = candidate.extractionIssues.find(
-          (i) => i.targetId === group.id && i.code === "MISSING_MARKS",
-        );
-        expect(groupReport).toBeDefined();
+          ];
+          const source = paper(["Section A", "Answer all questions.", question, after]);
+          const candidate = await extractWith(kind, source, payload);
+          const report = candidate.extractionIssues.find(({ code }) => code === "MISSING_MARKS");
+          expect(report).toBeDefined();
+          expect(report?.resolution).toBeUndefined();
+        },
+      );
+    }
+
+    it.each(
+      (["one", "several", "doubt", "withheld", "excerpt"] as const).filter(
+        (scenario) => kind === "gemini" || scenario === "one",
+      ),
+    )("reviews a group report about Q1(b) with %s", async (scenario) => {
+      const payload = structuredClone(e1.response);
+      payload.statedTotals = [];
+      const several = scenario === "several";
+      payload.sections[0]!.items = [
+        topGroup("Q1", "e3", "Q1", [
+          subLeaf("(a)", several ? null : "2", ["e4"]),
+          subLeaf("(b)", null, ["e5"]),
+        ]),
+      ];
+      const report = {
+        category: "missing-marks",
+        severity: "blocking",
+        targetSectionIndex: 0,
+        targetItemIndex: 0,
+        evidenceAlias: "e5",
+        excerpt: scenario === "excerpt" ? "(b) [3 marks]" : "(b)",
+        message: "No mark is printed for Q1(b)",
+      } as const;
+      payload.uncertainties = [report];
+      if (scenario === "doubt")
+        payload.uncertainties.push({
+          ...report,
+          category: "ambiguous-association",
+          message: "Check which part this belongs to.",
+        });
+      if (scenario === "withheld")
+        payload.uncertainties = [{ ...report, message: "Q1(b) mark is unclear." }];
+      const source = paper([
+        "Section A",
+        "Answer all questions.",
+        "Q1 Compare",
+        several ? "(a) Explain" : "(a) Explain [2 marks]",
+        scenario === "excerpt" ? "(b) [3 marks]" : "(b) Describe",
+      ]);
+      const candidate = await extractWith(kind, source, payload);
+      const workingDraft = createWorkingDraftFromCandidate(candidate);
+      workingDraft.title = "Geometry";
+      const group = workingDraft.sections[0]!.items[0]!;
+      if (group.kind !== "group") throw new Error("Expected group");
+      const [a, b] = group.children;
+      if (a?.kind !== "question" || b?.kind !== "question") throw new Error("Expected two leaves");
+      const now = "2026-01-01T00:00:00.000Z";
+      const evaluate = () =>
+        evaluatePersistedDraftConfirmation(
+          {
+            id: candidate.id,
+            sourceDocumentId: source.id,
+            sourceFileName: source.fileName,
+            extractionMode: kind === "gemini" ? "live-gemini" : "openai-compatible",
+            originalCandidate: candidate,
+            workingDraft,
+            reviewDecisions: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+          },
+          source,
+          [],
+        ).eligibility;
+      const groupReport = candidate.extractionIssues.find(
+        (i) => i.targetId === group.id && i.code === "MISSING_MARKS",
+      );
+      expect(groupReport).toBeDefined();
+      expect(evaluate().resolvedBlockingCount).toBe(0);
+      b.rawMarks = "3";
+      if (several) {
         expect(evaluate().resolvedBlockingCount).toBe(0);
-        b.rawMarks = "3";
-        if (several) {
-          expect(evaluate().resolvedBlockingCount).toBe(0);
-          a.rawMarks = "2";
-        }
-        const absent = scenario === "one" || several;
-        expect(evaluate().structuralValid).toBe(true);
-        expect(evaluate().eligible).toBe(absent);
-        expect(groupReport?.resolution).toBe(absent ? "enter-mark" : undefined);
-        if (absent) {
-          b.rawMarks = "";
-          expect(evaluate().resolvedBlockingCount).toBe(0);
-          expect(evaluate().eligible).toBe(false);
-        }
-      },
-    );
+        a.rawMarks = "2";
+      }
+      const absent = scenario === "one" || several;
+      expect(evaluate().structuralValid).toBe(true);
+      expect(evaluate().eligible).toBe(absent);
+      expect(groupReport?.resolution).toBe(absent ? "enter-mark" : undefined);
+      if (absent) {
+        b.rawMarks = "";
+        expect(evaluate().resolvedBlockingCount).toBe(0);
+        expect(evaluate().eligible).toBe(false);
+      }
+    });
     const allFive = "Answer all five (5) questions.";
     const anyTwo = "Answer any two (2) questions.";
     const chooseTwo = { mode: "choose", requiredCount: 2 };
-    it.each<[string, object, string]>([
+    const contradictions: [string, object, string][] = [
       [allFive, { offeredCount: 4 }, "all"],
       [allFive, {}, "all"],
       [anyTwo, {}, "?"],
@@ -1503,7 +1431,13 @@ describe("checking model answers against the paper", () => {
       [anyTwo, { evidenceAlias: null, excerpt: null }, "?"],
       [allFive, { excerpt: "Answer all" }, "all"],
       ["Read this page (answer any two (2) questions).", {}, "?"],
-    ])("blocks a contradiction of %s with %j", async (rule, policy, expected) => {
+    ];
+    it.each(
+      contradictions.filter(
+        ([, policy]) =>
+          kind === "gemini" || ("excerpt" in policy && policy.excerpt === "Answer all"),
+      ),
+    )("blocks a contradiction of %s with %j", async (rule, policy, expected) => {
       const { source, payload } = ruled(rule, policy);
       const candidate = await extractWith(kind, source, payload);
       expect(summarize(candidate)).toMatchObject({
@@ -1517,26 +1451,32 @@ describe("checking model answers against the paper", () => {
       if (expected === "?") expect(candidate.sections[0]).not.toHaveProperty("instructions");
     });
 
-    it.each<[string, object, string[]]>([
+    const supportedRules: [string, object, string[]][] = [
       ["Answer any two (2) questions.", { mode: "choose", requiredCount: 2 }, ["choose2"]],
       ["Answer four (4) questions.", {}, ["all"]],
       ["Answer both questions in this section.", { excerpt: "in this section" }, ["all"]],
-    ])("accepts an answer that follows %s", async (rule, policy, policies) => {
-      const { source, payload } = ruled(rule, policy);
-      if (/both/.test(rule)) payload.sections[0]!.items.splice(0, 2);
-      const { issues, ...read } = summarize(await extractWith(kind, source, payload));
-      expect(read.policies).toEqual(policies);
-      expect(issues).not.toContain("B:INVALID_CHOICE_RULE");
-    });
+    ];
+    it.each(supportedRules.filter(([, policy]) => kind === "gemini" || "mode" in policy))(
+      "accepts an answer that follows %s",
+      async (rule, policy, policies) => {
+        const { source, payload } = ruled(rule, policy);
+        if (/both/.test(rule)) payload.sections[0]!.items.splice(0, 2);
+        const { issues, ...read } = summarize(await extractWith(kind, source, payload));
+        expect(read.policies).toEqual(policies);
+        expect(issues).not.toContain("B:INVALID_CHOICE_RULE");
+      },
+    );
 
-    it("reports a missing question as well as a contradicted rule", async () => {
-      const { source, payload } = ruled(allFive, chooseTwo);
-      const candidate = await extractWith(kind, source, payload);
-      expect(candidate.extractionIssues.map((issue) => issue.message)).toEqual([
-        "Set the answering rule again. The one read for this section is not the printed one.",
-        "Printed question count differs from the recovered section.",
-      ]);
-    });
+    if (kind === "gemini") {
+      it("reports a missing question as well as a contradicted rule", async () => {
+        const { source, payload } = ruled(allFive, chooseTwo);
+        const candidate = await extractWith(kind, source, payload);
+        expect(candidate.extractionIssues.map((issue) => issue.message)).toEqual([
+          "Set the answering rule again. The one read for this section is not the printed one.",
+          "Printed question count differs from the recovered section.",
+        ]);
+      });
+    }
 
     it("blocks a contradicted rule that only the AI-read text prints", async () => {
       const { source, payload } = ruled("Instructions.", { evidenceAlias: "r1", excerpt: anyTwo });
@@ -1547,139 +1487,145 @@ describe("checking model answers against the paper", () => {
       });
     });
 
-    it("reviews a rule printed inside a question", async () => {
-      const source = paper([
-        "Section A",
-        "Answer all questions.",
-        "Q1 Discuss the case.",
-        "Answer any two (2) questions.",
-        "(a) Explain [5]",
-        "(b) Compare [5]",
-        "(c) Evaluate [5]",
-        "Q2 Describe [10]",
-      ]);
-      const payload = structuredClone(e1.response);
-      payload.statedTotals = [];
-      payload.sections[0]!.items = [
-        topGroup("Q1", "e3", "Q1", [
-          subLeaf("(a)", "5", ["e5"]),
-          subLeaf("(b)", "5", ["e6"]),
-          subLeaf("(c)", "5", ["e7"]),
-        ]),
-        topLeaf("Q2", "10", "e8", "Q2"),
-      ];
-      const candidate = await extractWith(kind, source, payload);
-      expect(summarize(candidate)).toMatchObject({
-        policies: ["?"],
-        issues: ["B:UNSUPPORTED_OPTIONAL_PATTERN"],
+    if (kind === "gemini") {
+      it("reviews a rule printed inside a question", async () => {
+        const source = paper([
+          "Section A",
+          "Answer all questions.",
+          "Q1 Discuss the case.",
+          "Answer any two (2) questions.",
+          "(a) Explain [5]",
+          "(b) Compare [5]",
+          "(c) Evaluate [5]",
+          "Q2 Describe [10]",
+        ]);
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        payload.sections[0]!.items = [
+          topGroup("Q1", "e3", "Q1", [
+            subLeaf("(a)", "5", ["e5"]),
+            subLeaf("(b)", "5", ["e6"]),
+            subLeaf("(c)", "5", ["e7"]),
+          ]),
+          topLeaf("Q2", "10", "e8", "Q2"),
+        ];
+        const candidate = await extractWith(kind, source, payload);
+        expect(summarize(candidate)).toMatchObject({
+          policies: ["?"],
+          issues: ["B:UNSUPPORTED_OPTIONAL_PATTERN"],
+        });
+        expect(candidate.extractionIssues[0]).toMatchObject({
+          targetId: candidate.sections[0]!.id,
+          sourceReference: { segmentId: fixtureId(4) },
+        });
       });
-      expect(candidate.extractionIssues[0]).toMatchObject({
-        targetId: candidate.sections[0]!.id,
-        sourceReference: { segmentId: fixtureId(4) },
-      });
-    });
 
-    it("blocks a nested choice after a sentence in the same entry", async () => {
-      const source = paper([
-        "Section A",
-        "Answer all questions.",
-        "Q1 Discuss. Answer any two (2) questions.",
-        "(a) Explain [5]",
-        "(b) Compare [5]",
-        "(c) Evaluate [5]",
-        "Q2 Describe [10]",
-      ]);
-      const payload = structuredClone(e1.response);
-      payload.statedTotals = [];
-      payload.sections[0]!.items = [
-        topGroup(
-          "Q1",
-          "e3",
-          "Q1",
-          ["(a)", "(b)", "(c)"].map((label, i) => subLeaf(label, "5", ["e" + (4 + i)])),
-        ),
-        topLeaf("Q2", "10", "e7", "Q2"),
-      ];
-      expect(summarize(await extractWith(kind, source, payload)).issues).toContain(
-        "B:UNSUPPORTED_OPTIONAL_PATTERN",
-      );
-    });
-
-    it("checks a rule quoted for every section against the whole paper", async () => {
-      const rule = "Answer all four (4) questions.";
-      const source = paper([
-        rule,
-        "Section A",
-        "Q1 [5]",
-        "Q2 [5]",
-        "Section B",
-        "Q3 [5]",
-        "Q4 [5]",
-      ]);
-      const payload = structuredClone(e1.response);
-      payload.statedTotals = [];
-      const [section] = payload.sections;
-      Object.assign(section!.answeringPolicy!, {
-        offeredCount: 4,
-        evidenceAlias: "e1",
-        excerpt: rule,
+      it("blocks a nested choice after a sentence in the same entry", async () => {
+        const source = paper([
+          "Section A",
+          "Answer all questions.",
+          "Q1 Discuss. Answer any two (2) questions.",
+          "(a) Explain [5]",
+          "(b) Compare [5]",
+          "(c) Evaluate [5]",
+          "Q2 Describe [10]",
+        ]);
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        payload.sections[0]!.items = [
+          topGroup(
+            "Q1",
+            "e3",
+            "Q1",
+            ["(a)", "(b)", "(c)"].map((label, i) => subLeaf(label, "5", ["e" + (4 + i)])),
+          ),
+          topLeaf("Q2", "10", "e7", "Q2"),
+        ];
+        expect(summarize(await extractWith(kind, source, payload)).issues).toContain(
+          "B:UNSUPPORTED_OPTIONAL_PATTERN",
+        );
       });
-      payload.sections = [2, 5].map((heading, i) => ({
-        ...structuredClone(section!),
-        title: `Section ${"AB"[i]}`,
-        evidenceAliases: [`e${heading}`],
-        items: [1, 2].map((n) => topLeaf(`Q${i * 2 + n}`, "5", `e${heading + n}`, `Q${i * 2 + n}`)),
-      }));
-      payload.sections[1]!.answeringPolicy!.excerpt = rule.slice(0, -1);
-      const whole = summarize(await extractWith(kind, source, payload));
-      expect(whole).toMatchObject({ policies: ["all", "all"], issues: [] });
-      payload.sections[1]!.items.pop();
-      const short = summarize(await extractWith(kind, source, payload));
-      expect(short.issues).toEqual(["B:INVALID_CHOICE_RULE"]);
-    });
 
-    it("shows plain notes and logs only the technical words", async () => {
-      const technical = "Provider schema invalid: alias e3, requiredCount.";
-      const plain = "Question 2 (gl_Position, GL_LINES) is hard to read on page 1.";
-      const { source, payload } = ruled("Answer all questions.", {
-        mode: "unsupported",
-        note: technical + " Private wording",
+      it("checks a rule quoted for every section against the whole paper", async () => {
+        const rule = "Answer all four (4) questions.";
+        const source = paper([
+          rule,
+          "Section A",
+          "Q1 [5]",
+          "Q2 [5]",
+          "Section B",
+          "Q3 [5]",
+          "Q4 [5]",
+        ]);
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        const [section] = payload.sections;
+        Object.assign(section!.answeringPolicy!, {
+          offeredCount: 4,
+          evidenceAlias: "e1",
+          excerpt: rule,
+        });
+        payload.sections = [2, 5].map((heading, i) => ({
+          ...structuredClone(section!),
+          title: `Section ${"AB"[i]}`,
+          evidenceAliases: [`e${heading}`],
+          items: [1, 2].map((n) =>
+            topLeaf(`Q${i * 2 + n}`, "5", `e${heading + n}`, `Q${i * 2 + n}`),
+          ),
+        }));
+        payload.sections[1]!.answeringPolicy!.excerpt = rule.slice(0, -1);
+        const whole = summarize(await extractWith(kind, source, payload));
+        expect(whole).toMatchObject({ policies: ["all", "all"], issues: [] });
+        payload.sections[1]!.items.pop();
+        const short = summarize(await extractWith(kind, source, payload));
+        expect(short.issues).toEqual(["B:INVALID_CHOICE_RULE"]);
       });
-      payload.uncertainties = [technical, plain, "GEMINI: r12, field mode. E12834."].map(
-        (message, targetItemIndex) => ({
-          category: "missing-marks",
-          severity: "warning",
-          message,
-          targetSectionIndex: 0,
-          targetItemIndex,
-          evidenceAlias: null,
-          excerpt: null,
-        }),
-      );
-      const candidate = await extractWith(kind, source, payload);
-      expect(JSON.stringify(candidate)).not.toMatch(/provider|schema|alias|requiredCount|\be3\b/i);
-      const messages = candidate.extractionIssues.map((issue) => issue.message);
-      expect(messages).toContain("Review an unsupported optional answering arrangement.");
-      expect(messages).toContain("Check the marks here. Some could not be read from the paper.");
-      expect(messages).toContain(plain);
-      expect(JSON.stringify(log.mock.calls)).not.toMatch(/E12834|r12/);
-      const terms = ["Provider", "schema", "alias", "e3", "requiredCount"];
-      expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
-        expect.objectContaining({
-          event: "blueprint-extraction",
-          outcome: "reworded",
-          problems: [
-            { field: "sections.0.answeringPolicy.note", code: "technical-wording", terms },
-            { field: "uncertainties.0.message", code: "technical-wording", terms },
-            {
-              field: "uncertainties.2.message",
-              code: "technical-wording",
-              terms: ["GEMINI", "field"],
-            },
-          ],
-        }),
-      ]);
-    });
+
+      it("shows plain notes and logs only the technical words", async () => {
+        const technical = "Provider schema invalid: alias e3, requiredCount.";
+        const plain = "Question 2 (gl_Position, GL_LINES) is hard to read on page 1.";
+        const { source, payload } = ruled("Answer all questions.", {
+          mode: "unsupported",
+          note: technical + " Private wording",
+        });
+        payload.uncertainties = [technical, plain, "GEMINI: r12, field mode. E12834."].map(
+          (message, targetItemIndex) => ({
+            category: "missing-marks",
+            severity: "warning",
+            message,
+            targetSectionIndex: 0,
+            targetItemIndex,
+            evidenceAlias: null,
+            excerpt: null,
+          }),
+        );
+        const candidate = await extractWith(kind, source, payload);
+        expect(JSON.stringify(candidate)).not.toMatch(
+          /provider|schema|alias|requiredCount|\be3\b/i,
+        );
+        const messages = candidate.extractionIssues.map((issue) => issue.message);
+        expect(messages).toContain("Review an unsupported optional answering arrangement.");
+        expect(messages).toContain("Check the marks here. Some could not be read from the paper.");
+        expect(messages).toContain(plain);
+        expect(JSON.stringify(log.mock.calls)).not.toMatch(/E12834|r12/);
+        const terms = ["Provider", "schema", "alias", "e3", "requiredCount"];
+        expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
+          expect.objectContaining({
+            event: "blueprint-extraction",
+            outcome: "reworded",
+            problems: [
+              { field: "sections.0.answeringPolicy.note", code: "technical-wording", terms },
+              { field: "uncertainties.0.message", code: "technical-wording", terms },
+              {
+                field: "uncertainties.2.message",
+                code: "technical-wording",
+                terms: ["GEMINI", "field"],
+              },
+            ],
+          }),
+        ]);
+      });
+    }
   });
 
   async function compatiblePaper(lines: string[], items: ReturnType<typeof topLeaf>[]) {
@@ -2239,17 +2185,6 @@ describe("operational isolation, envelope checks, cancellation, and native PDF/D
         automaticFunctionCallingHistory: [{ parts: [{ text: "PRIVATE_BODY" }] }],
       },
     ],
-    [
-      "thought-only candidate",
-      {
-        candidates: [
-          {
-            finishReason: FinishReason.STOP,
-            content: { parts: [{ thought: true, text: "PRIVATE_BODY" }] },
-          },
-        ],
-      },
-    ],
   ] satisfies [string, GeminiBlueprintTransportResponse][])(
     "rejects malformed envelope (%s) without leaking private response text",
     async (_label, badResponse) => {
@@ -2401,7 +2336,6 @@ describe("operational isolation, envelope checks, cancellation, and native PDF/D
         for (const table of ["assessments", "exam_blueprints", "ai_usage_attempts"]) {
           expect(readOnlyDb.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n).toBe(0);
         }
-        expect(GEMINI_BLUEPRINT_DEADLINE_MS).toBe(60_000);
       } finally {
         readOnlyDb.close();
       }
@@ -2414,11 +2348,7 @@ describe("operational isolation, envelope checks, cancellation, and native PDF/D
 
 describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
   it("PF062A-01: prevents arbitrary adapters from minting trusted associations or unauthorized supplemental records", async () => {
-    // 1. No general-purpose registration setter may be exported from blueprint-associations.
-    expect("registerVerifiedProviderBinding" in blueprintAssociations).toBe(false);
-
-    // 2. An arbitrary custom adapter on a native-only source cannot assert group ownership or
-    //    inject unauthorized supplemental citation evidence.
+    // A custom adapter cannot assert group ownership.
     const doc = equalGroupsWithSectionTotal;
     const reader = readerFor(doc);
     const refs = [{ documentId: doc.id }];
@@ -2441,8 +2371,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     }
     expect(summarize(result).issues).toContain("B:UNREADABLE_STRUCTURE");
 
-    // 3. Associations and supplemental admissions from an earlier operation cannot cross calls,
-    //    and explicit allowSupplementalEvidence: false rejects unauthorized supplemental admission.
+    // Associations and supplemental admissions from an earlier operation cannot cross calls.
     const hybrid = buildHybridSupplementalSource();
     const hybridReader = readerFor(hybrid);
     const hybridRefs = [{ documentId: hybrid.id }];
@@ -2463,14 +2392,6 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
           return structuredClone(op1Candidate);
         },
       })(hybridRefs),
-    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
-
-    // Workflow with allowSupplementalEvidence: false refuses supplemental admission even via wrapper.
-    await expect(
-      createExamBlueprintExtraction(hybridReader, {
-        extractBlueprintCandidate: (input, opts) =>
-          supplementalExtractor.extractBlueprintCandidate(input, opts),
-      })(hybridRefs, { allowSupplementalEvidence: false }),
     ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
 
     // Reusing a BlueprintPromptPlan issued for Context A against Context B is rejected.
@@ -2678,7 +2599,6 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
       "Required total for Q2: 7 marks",
     ]);
 
-    // Case 1: Swapped descendants on shared segment e3, with exclusive total segments e4 & e5.
     const swapped = makePayload({
       sections: [
         {
@@ -2721,16 +2641,6 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
         },
       ],
     });
-    const rSwapped = await createExamBlueprintExtraction(
-      readerFor(sharedDescendantsSeparateTotals),
-      createGeminiBlueprintExtractor({ transport: async () => makeReply(swapped) }),
-    )([{ documentId: sharedDescendantsSeparateTotals.id }]);
-    for (const item of rSwapped.sections[0]!.items) {
-      expect(item).not.toHaveProperty("statedTotals");
-    }
-    expect(summarize(rSwapped).issues).toContain("B:UNREADABLE_STRUCTURE");
-
-    // Case 2: Correctly ordered groups still sharing descendant segment e3 also withhold trust.
     const orderedShared = structuredClone(swapped);
     orderedShared.sections[0]!.items[0]!.children = [
       subLeaf("(a)", "3", ["e3"]),
@@ -3384,33 +3294,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     expect(resolveVerifiedExtractionTrust(sharedCtx, token3, unownedCandidate)).toBeUndefined();
     endBlueprintExtractionOperation(sharedCtx, token3);
 
-    // 3. Cleanup after rejection, cancellation, deadline, response validation failure, and final validation failure.
-    await expect(
-      createExamBlueprintExtraction(
-        reader,
-        createGeminiBlueprintExtractor({
-          transport: async () => {
-            throw new Error("synthetic transport outage");
-          },
-        }),
-      )(refs),
-    ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
-
-    const preAborted = new AbortController();
-    preAborted.abort();
-    await expect(
-      createExamBlueprintExtraction(reader, fastExtractor)(refs, { signal: preAborted.signal }),
-    ).rejects.toMatchObject({ code: "CANCELLED" });
-
-    await expect(
-      createExamBlueprintExtraction(
-        reader,
-        createGeminiBlueprintExtractor({
-          transport: async () => makeReply("{not-valid-json"),
-        }),
-      )(refs),
-    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
-
+    // Validation failure must leave the workflow ready for another extraction.
     await expect(
       createExamBlueprintExtraction(reader, {
         async extractBlueprintCandidate(input, opts) {

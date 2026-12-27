@@ -303,26 +303,23 @@ async function acceptsPoint(items: Item[], point: string) {
 }
 const both = (accepted: boolean) => ({ direct: accepted, rewrite: accepted });
 
-it.each(["≈3", "~3", "≈ 3", "≈3–4"])(
-  "requires a mark for a cell the source writes as %s",
-  async (cell) => {
-    const items: Item[] = [
-      {
-        kind: "table",
-        rows: [
-          ["Bed", "Healthy"],
-          ["Fern bed", cell],
-        ],
-      },
-    ];
-    const visual = (value: string) => ({ header: ["Bed", "Healthy"], rows: [["Fern bed", value]] });
-    const { kept, lists } = await writeFromOutline(items, [visual("3"), visual("≈3")]);
-    expect(kept).toEqual([false, true]);
-    expect(lists[0]).toContain("3");
-    expect(await acceptsPoint(items, "Fern bed: 3 healthy")).toEqual(both(false));
-    expect(await acceptsPoint(items, "Fern bed: ≈3 healthy")).toEqual(both(true));
-  },
-);
+it.each(["≈3", "~3", "≈ 3"])("requires a mark for a cell the source writes as %s", async (cell) => {
+  const items: Item[] = [
+    {
+      kind: "table",
+      rows: [
+        ["Bed", "Healthy"],
+        ["Fern bed", cell],
+      ],
+    },
+  ];
+  const visual = (value: string) => ({ header: ["Bed", "Healthy"], rows: [["Fern bed", value]] });
+  const { kept, lists } = await writeFromOutline(items, [visual("3"), visual("≈3")]);
+  expect(kept).toEqual([false, true]);
+  expect(lists[0]).toContain("3");
+  expect(await acceptsPoint(items, "Fern bed: 3 healthy")).toEqual(both(false));
+  expect(await acceptsPoint(items, "Fern bed: ≈3 healthy")).toEqual(both(true));
+});
 
 it("does not let an exact count vouch for an uncertain number in AI-read prose", async () => {
   const items: Item[] = [

@@ -74,9 +74,29 @@ async function signInToStandardServer(baseUrl: string) {
   };
 }
 
+let windowsUserSid: string | undefined;
+function makePrivateWindowsDirectory(directory: string) {
+  windowsUserSid ??= inspectWindowsAclForTest(directory).currentUserSid;
+  execFileSync(
+    "icacls",
+    [
+      directory,
+      "/inheritance:r",
+      "/grant:r",
+      `*${windowsUserSid}:(OI)(CI)(F)`,
+      "*S-1-5-18:(OI)(CI)(F)",
+      "*S-1-5-32-544:(OI)(CI)(F)",
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  return windowsUserSid;
+}
+
 function createTempRoot(): string {
   const root = mkdtempSync(path.join(tmpdir(), "paperforge-pf064cr2-launcher-"));
   tempRoots.push(root);
+  // Both .data and its children must start private, regardless of the host TEMP ACL.
+  if (process.platform === "win32") makePrivateWindowsDirectory(root);
   return root;
 }
 
@@ -408,7 +428,7 @@ async function spawnStandardLauncherServer(params: {
         }
       });
 
-      child.once("exit", (code, signal) => {
+      child.once("close", (code, signal) => {
         clearTimeout(timer);
         reject(
           new Error(
@@ -591,7 +611,8 @@ async function trySpawnStandardLauncherServer(params: {
       }
     });
 
-    child.once("exit", (code) => {
+    // The error diagnostic can still be in the stderr pipe at exit.
+    child.once("close", (code) => {
       clearTimeout(timer);
       spawnedChildren.delete(child);
       resolve({
@@ -695,9 +716,8 @@ afterEach(async () => {
           } catch {
             // Ignore already-exited child.
           }
-          resolve();
         }, 3_000);
-        child.once("exit", () => {
+        child.once("close", () => {
           clearTimeout(timer);
           resolve();
         });
@@ -1336,19 +1356,7 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
         const posDataDir = ".data/win-private-pos";
         const posSeeded = seedDisposableWorkspace(posRoot, posDataDir);
         const posDirPath = path.join(posRoot, posDataDir);
-        const currentUserSid = inspectWindowsAclForTest(posDirPath).currentUserSid;
-        execFileSync(
-          "icacls",
-          [
-            posDirPath,
-            "/inheritance:r",
-            "/grant:r",
-            `*${currentUserSid}:(OI)(CI)(F)`,
-            "*S-1-5-18:(OI)(CI)(F)",
-            "*S-1-5-32-544:(OI)(CI)(F)",
-          ],
-          { encoding: "utf8", windowsHide: true },
-        );
+        const currentUserSid = makePrivateWindowsDirectory(posDirPath);
 
         const posAttempt = await trySpawnStandardLauncherServer({
           repoRoot: posRoot,
@@ -1418,18 +1426,7 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
         const repDataDir = ".data/child-locked-parent-writable";
         const repSeeded = seedDisposableWorkspace(repRoot, repDataDir);
         const repDirPath = path.join(repRoot, repDataDir);
-        execFileSync(
-          "icacls",
-          [
-            repDirPath,
-            "/inheritance:r",
-            "/grant:r",
-            `*${currentUserSid}:(OI)(CI)(F)`,
-            "*S-1-5-18:(OI)(CI)(F)",
-            "*S-1-5-32-544:(OI)(CI)(F)",
-          ],
-          { encoding: "utf8", windowsHide: true },
-        );
+        makePrivateWindowsDirectory(repDirPath);
         const repAttempt = await trySpawnStandardLauncherServer({
           repoRoot: repRoot,
           dataDir: repDataDir,

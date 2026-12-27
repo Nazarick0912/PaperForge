@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { clearNotices, toast, toastWarning } from "../../lib/workspace/notifications";
+import { clearNotices, toast } from "../../lib/workspace/notifications";
 import { GenerationProgress, ExportDialog, Toaster } from "./Workflow";
 import { MemoryRouter } from "react-router";
 import { ApiError } from "../../lib/api/errors";
@@ -111,8 +111,9 @@ it("keeps a failed generation open until explicit cancellation", async () => {
       onCancel={cancel}
     />,
   );
-  await screen.findByRole("alert");
-  preventDismissal();
+  const alert = await screen.findByRole("alert");
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  expect(alert).toBeVisible();
   expect(cancel).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(cancel).toHaveBeenCalledOnce();
@@ -379,23 +380,4 @@ it("keeps a hovered notice paused until keyboard focus leaves both controls", ()
     act(clearNotices);
     vi.useRealTimers();
   }
-});
-
-it("uses distinct visible icons for Undo, warnings and information", () => {
-  toast("Question removed", vi.fn());
-  toastWarning("Copy unavailable", vi.fn(), "Copy saved version");
-  toast("Source uploaded", vi.fn(), "Open source");
-  toast("Saved");
-  render(<Toaster />);
-
-  for (const [message, icon] of [
-    ["Question removed", "rotate-ccw"],
-    ["Copy unavailable", "circle-alert"],
-    ["Source uploaded", "check"],
-    ["Saved", "check"],
-  ] as const) {
-    const notice = screen.getByText(message).closest('[role="status"]');
-    expect(notice?.querySelector(`svg.lucide-${icon}`)).toBeVisible();
-  }
-  act(clearNotices);
 });

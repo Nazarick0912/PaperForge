@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
   ApiErrorResponseSchema,
@@ -369,6 +370,17 @@ async function verifyCodeBlocks(exportPdf) {
 
 const privateDir = mkdtempSync(join(tmpdir(), "paperforge-editor-pdf-"));
 const db = new DatabaseSync(":memory:");
+// A failed Playwright launch can reject before its process has closed the
+// profile. Observe only browser children using this verifier's private tree.
+const spawning = channel("tracing:child_process.spawn:start");
+const browsers = new Set();
+function trackBrowser({ process: child }) {
+  if (!child.spawnargs.some((arg) => arg.startsWith("--user-data-dir=" + privateDir + sep))) return;
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  browsers.add(closed);
+  void closed.then(() => browsers.delete(closed));
+}
+spawning.subscribe(trackBrowser);
 try {
   migrate(db);
   const repositories = createRepositories(db, () => false);
@@ -610,6 +622,20 @@ try {
   assert.match(html, /role="alert".*Invalid LaTeX in Q1, explanation/s);
   console.log("Invalid hidden LaTeX: PDF 400 VALIDATION_ERROR, preview 200 with location warning");
 } finally {
+  spawning.unsubscribe(trackBrowser);
   db.close();
+  if (browsers.size) {
+    let timer;
+    try {
+      await Promise.race([
+        Promise.all(browsers),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("PDF browser failed to close")), 15_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   rmSync(privateDir, { recursive: true, force: true });
 }

@@ -16,13 +16,23 @@ import {
   SourceListSchema,
   SourceMetadataResponseSchema,
 } from "@paperforge/shared";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
-import { openLocalPersistence, runAsOwner } from "../src/infrastructure/database/index.js";
+import {
+  CURRENT_DATABASE_SCHEMA_VERSION,
+  openLocalPersistence,
+  runAsOwner,
+} from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
 import { createAuthService, hashPassword } from "../src/services/auth.js";
+import {
+  extractNativeDocxDocument,
+  extractNativePptxDocument,
+} from "../src/services/documents/index.js";
+import { SupervisedNativeOfficeExtractor } from "../src/services/documents/office/supervisor.js";
+import { SupervisedNativePdfExtractor } from "../src/services/documents/pdf/supervisor.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { buildSyntheticPdf } from "./helpers/synthetic-pdf.js";
@@ -459,6 +469,45 @@ it("rejects invalid metadata queries before saving or admitting an upload and bo
 });
 
 it("persists upload metadata on native and hybrid PDF, DOCX and PPTX jobs for the uploader", async () => {
+  const pdfExtraction = vi
+    .spyOn(SupervisedNativePdfExtractor.prototype, "extractWithVisualAssets")
+    .mockImplementation(async ({ fileName }, { stagingRootDir }) => ({
+      document: {
+        id: randomUUID(),
+        fileName,
+        format: "pdf",
+        status: "ready",
+        segments: [{ id: randomUUID(), text: "Library lesson" }],
+        warnings: [],
+      },
+      visualAssets: [],
+      rejectedAssets: [],
+      stagingJobDir: stagingRootDir,
+      cleanupStaging: () => {},
+    }));
+  const officeExtraction = vi
+    .spyOn(SupervisedNativeOfficeExtractor.prototype, "extract")
+    .mockImplementation(async (input, options) =>
+      input.format === "docx"
+        ? extractNativeDocxDocument(input, options)
+        : extractNativePptxDocument(input, options),
+    );
+  const prepareOffice = SupervisedNativeOfficeExtractor.prototype.prepareWithVisualAssets;
+  const officeStaging = vi
+    .spyOn(SupervisedNativeOfficeExtractor.prototype, "prepareWithVisualAssets")
+    .mockImplementation(async function (this: SupervisedNativeOfficeExtractor, input, options) {
+      if (input.format === "docx") return prepareOffice.call(this, input, options);
+      return {
+        document: extractNativePptxDocument(input, options),
+        visualAssets: [],
+        targets: [],
+      };
+    });
+  onTestFinished(() => {
+    pdfExtraction.mockRestore();
+    officeExtraction.mockRestore();
+    officeStaging.mockRestore();
+  });
   await createCourse();
   const pdf = buildSyntheticPdf([
     { operations: ["BT /F1 12 Tf 72 720 Td (Library lesson) Tj ET"] },
@@ -538,7 +587,7 @@ it("handles administration, account guards, session revocation, and sanitized di
     aiModel: "library-model",
     aiBaseUrl: "http://127.0.0.1:1234/v1",
     visionMode: "openai-compatible",
-    databaseSchemaVersion: 16,
+    databaseSchemaVersion: CURRENT_DATABASE_SCHEMA_VERSION,
     counts: {
       users: 3,
       admins: 1,
