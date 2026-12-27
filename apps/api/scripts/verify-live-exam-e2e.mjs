@@ -43,13 +43,6 @@ import {
 import { buildSyntheticPdf, pdfTextOp } from "../tests/helpers/synthetic-pdf.ts";
 import { verifierAdminEnv } from "./verifier-auth.mjs";
 
-if (process.argv.length !== 3 || process.argv[2] !== "--offline") {
-  console.error(
-    "Run with --offline to exercise the exam verifier against synthetic loopback only.",
-  );
-  process.exit(1);
-}
-
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const apiRoot = path.resolve(scriptDir, "..");
 const repoRoot = realpathSync(path.resolve(apiRoot, "../.."));
@@ -250,6 +243,7 @@ let browser;
 let liveExamController;
 let liveBlueprintController;
 let ingestionRuntimeRef;
+let failure;
 
 try {
   // 1. Start synthetic Gemini SDK loopback server (127.0.0.1 only, zero real Gemini requests)
@@ -924,12 +918,17 @@ try {
   const { assessments } = GeneratedExamAssessmentListResponseSchema.parse(
     await directoryResponse.json(),
   );
-  assert.deepEqual(assessments.map((item) => item.generationProvenance).sort(), [
-    "live-gemini",
-    "live-gemini",
-    "mock",
-    "unknown",
-  ]);
+  const expectedProvenance = [
+    [mock.assessment.id, "mock"],
+    [liveGenerated.assessment.id, "live-gemini"],
+    [geminiBpExamBody.assessment.id, "live-gemini"],
+    [legacyId, "unknown"],
+  ];
+  assert.equal(assessments.length, expectedProvenance.length);
+  for (const [id, provenance] of expectedProvenance) {
+    const assessment = assessments.find((item) => item.assessmentId === id);
+    assert.equal(assessment?.generationProvenance, provenance, `Exam ${id} provenance`);
+  }
   await page.goto(`${origin}/exams`);
   for (const assessment of assessments) {
     await page
@@ -1239,6 +1238,7 @@ try {
   await new Promise((resolve) => appServer.close(() => resolve()));
   appServer = undefined;
   persistence.close();
+  persistence = undefined;
   persistence = openLocalPersistence(tempRoot, dataDir);
   const userVersion = verifySchemaVersion(databasePath);
   assert.equal(
@@ -1302,22 +1302,35 @@ try {
   console.log(
     "PASS verify-live-exam-e2e: authenticated Exam Studio, SQLite restart, PDF exports, loopback generation and recovery, and accounting verified.",
   );
+} catch (error) {
+  failure = { error };
 } finally {
-  await ingestionRuntimeRef?.jobs.shutdown().catch(() => undefined);
-  await liveExamController?.whenIdle().catch(() => undefined);
-  await liveBlueprintController?.whenIdle().catch(() => undefined);
-  if (browser) {
-    await browser.close().catch(() => undefined);
+  try {
+    try {
+      await ingestionRuntimeRef?.jobs.shutdown().catch(() => undefined);
+      await liveExamController?.whenIdle().catch(() => undefined);
+      await liveBlueprintController?.whenIdle().catch(() => undefined);
+      if (browser) {
+        await browser.close().catch(() => undefined);
+      }
+      if (appServer) {
+        await new Promise((resolve) => appServer.close(() => resolve()));
+      }
+      if (loopbackServer) {
+        loopbackServer.closeAllConnections?.();
+        await new Promise((resolve) => loopbackServer.close(() => resolve()));
+      }
+      persistence?.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  } catch (error) {
+    if (failure) {
+      console.error("Verifier cleanup failed:", error);
+    } else {
+      failure = { error };
+    }
   }
-  if (appServer) {
-    await new Promise((resolve) => appServer.close(() => resolve()));
-  }
-  if (loopbackServer) {
-    loopbackServer.closeAllConnections?.();
-    await new Promise((resolve) => loopbackServer.close(() => resolve()));
-  }
-  if (persistence) {
-    persistence.close();
-  }
-  rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
+
+if (failure) throw failure.error;
