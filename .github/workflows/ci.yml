@@ -46,6 +46,17 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Use a private temp directory on the Windows runner drive
+        if: runner.os == 'Windows'
+        run: |
+          $dir = "$env:RUNNER_TEMP\paperforge"
+          New-Item -ItemType Directory -Path $dir
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $dir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "TEMP=$dir" >> $env:GITHUB_ENV
+          "TMP=$dir" >> $env:GITHUB_ENV
+
       - name: Run quality gate
         run: pnpm check
 
