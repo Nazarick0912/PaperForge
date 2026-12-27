@@ -25,7 +25,7 @@
   font-weight: bold;
 }
 
-/* Text selection takes precedence over every frame, including its neighbours. */
+/* Text stays above move edges, but the selected handles must take the whole dot. */
 .slide-text {
   z-index: 5;
 }
@@ -51,6 +51,7 @@
   /* The width of a handle, and how far it reaches into the box. */
   --hit: 24px;
   --inset: 0px;
+  --offset: 0px;
   /* How far a handle may reach past the slide. */
   --room: 24px;
   container: slide-frame / size;
@@ -62,14 +63,19 @@
   cursor: move;
   touch-action: none;
 }
-.slide-frame[data-selected] {
-  z-index: 4;
-  outline: 1.5px solid var(--frame);
-  box-shadow:
-    0 0 0 2px white,
-    inset 0 0 0 1px white;
+.ed-review-surface[data-tone="dark"] .slide-frame {
+  --frame: #93c5fd;
+}
+.slide-frame[data-selected],
+.slide-frame:has(.slide-move:focus-visible) {
+  outline: 1px solid var(--frame);
+  outline-offset: var(--offset);
+}
+.slide-frame:has(.slide-move:focus-visible) {
+  outline-width: 2px;
 }
 .slide-frame[data-selected] .slide-move {
+  z-index: 4;
   pointer-events: none;
 }
 .slide-frame .edge {
@@ -99,8 +105,6 @@
   right: -11px;
 }
 .slide-frame .slide-handle {
-  display: grid;
-  place-items: center;
   /* The point on the box, in shares of its size, and which way is out from there. */
   --at-x: 0.5;
   --at-y: 0.5;
@@ -109,7 +113,7 @@
   --size: var(--hit);
   --width: var(--size);
   --height: var(--size);
-  /* The handle and its dot sit just outside that point, or further in at the edge of the slide. */
+  /* The target extends out from the border until it reaches the slide gutter. */
   --out: calc(var(--size) / 2 - var(--inset));
   --near: calc(var(--size) / 2 - var(--room));
   --x: clamp(
@@ -125,17 +129,17 @@
   --dot-near: calc(5px - var(--room));
   --dot-x: clamp(
     var(--west) * 100cqw + var(--dot-near),
-    var(--at-x) * 100cqw + var(--out-x) * 5px,
+    var(--at-x) * 100cqw + var(--out-x) * var(--offset),
     var(--east) * 100cqw - var(--dot-near)
   );
   --dot-y: clamp(
     var(--north) * 100cqh + var(--dot-near),
-    var(--at-y) * 100cqh + var(--out-y) * 5px,
+    var(--at-y) * 100cqh + var(--out-y) * var(--offset),
     var(--south) * 100cqh - var(--dot-near)
   );
   width: var(--width);
   height: var(--height);
-  overflow: clip;
+  z-index: 8;
   position: absolute;
   pointer-events: auto;
   touch-action: none;
@@ -162,6 +166,7 @@
 /* A side handle shrinks to nothing unless all of it fits between the two corner handles.
    Corners reach further into the box at the edge of the slide, so measure from where they are. */
 .slide-frame .slide-handle:is(.n, .s, .e, .w) {
+  z-index: 7;
   --corner: calc(var(--hit) / 2 - var(--inset));
   --corner-near: calc(var(--hit) / 2 - var(--room));
   --taken: calc((var(--hit) + var(--size)) / 2 - 0.01px);
@@ -193,21 +198,25 @@
   cursor: ew-resize;
 }
 .slide-handle::after {
+  --dot-size: min(10px, var(--width), var(--height));
   content: "";
-  transform: translate(calc(var(--dot-x) - var(--x)), calc(var(--dot-y) - var(--y)));
-  width: 10px;
-  height: 10px;
+  position: absolute;
+  left: calc(50% + var(--dot-x) - var(--x));
+  top: calc(50% + var(--dot-y) - var(--y));
+  transform: translate(-50%, -50%);
+  width: var(--dot-size);
+  height: var(--dot-size);
   background: white;
-  border: 1.5px solid var(--frame);
-  border-radius: 3px;
+  border: min(1.5px, var(--dot-size) / 2) solid var(--frame);
+  border-radius: 9999px;
 }
 .slide-handle:hover::after,
+.slide-handle:active::after,
 .slide-handle:focus-visible::after {
   background: var(--frame);
 }
-.slide-frame button:focus-visible {
-  outline: 2px solid var(--frame);
-  outline-offset: 3px;
+.slide-frame :is(.slide-move, .slide-handle):focus-visible {
+  outline: none;
 }
 .slide-guide {
   pointer-events: none;
@@ -218,6 +227,10 @@
 /* Keep in step with useNarrowViewport. Only the grip and handles take over a touch here,
    so a swipe anywhere else on the slide still scrolls the page. */
 @media (width < 640px) {
+  /* Opening the visual sheet can make the pane scroll. Keep the same gutter either way. */
+  .ed-slide-scroll {
+    scrollbar-gutter: stable;
+  }
   /* Handles reach eight pixels past the slide: the gutter at its sides, and this gap below it. */
   .ed-slide-canvas {
     padding-bottom: 8px;
@@ -228,6 +241,7 @@
   }
   .slide-frame {
     --hit: 32px;
+    --inset: 5px;
     --room: 8px;
   }
   /* Beside the title there is no space above the text, so take less of it. */
@@ -239,14 +253,9 @@
     --hit: 44px;
     --inset: 12px;
   }
-  .slide-frame[data-selected] {
-    z-index: 7;
-    box-shadow: none;
-  }
   /* The gap keeps the outline off chart labels, which reach the edge of their box. */
   .slide-frame[data-role="visual"][data-selected] {
-    outline: 2px solid var(--frame);
-    outline-offset: 4px;
+    --offset: 4px;
   }
   .slide-frame .slide-move {
     pointer-events: none;

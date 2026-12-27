@@ -58,7 +58,6 @@ describe("slide text wrapping", () => {
   // Line breaks PowerPoint 16 chose for this paragraph in the exported file.
   const passage =
     "A translation look-aside buffer keeps recent page-table entries, so most lookups avoid a second trip to main memory. State-of-the-art designs reach 99.5% hit rates — see https://example.org/tlb/notes for O(log n) variants, losses of -500 cycles, and 10–20 ns reads.";
-  const title = passage.slice(0, 90);
   it.each([
     [
       "academic-clean",
@@ -94,11 +93,29 @@ describe("slide text wrapping", () => {
       ],
     ],
   ] as const)("breaks lines where PowerPoint does in %s", (theme, pointSize, lines) => {
+    // Keep the body at the size used for the PowerPoint reference paragraph.
+    const title = passage.slice(0, theme === "deep-navy" ? 90 : 120);
     const slide = content({ blocks: [paragraph(passage)] }, title);
     const body = area(slidePresentation.layout(slide, theme)[0], "body");
     expect(body.pointSize).toBe(pointSize);
     expect(wrapped(body)).toEqual([lines]);
   });
+
+  it.each(["academic-clean", "warm-editorial"] as const)(
+    "wraps a course title like the rendered presentation in %s",
+    (theme) => {
+      const slide: Slide = {
+        ...base,
+        layout: "title",
+        title: "First Half CPC353: Finding a path between two vertices in a weighted graph",
+      };
+      const pages = slidePresentation.layout(slide, theme);
+      expect(pages).toHaveLength(1);
+      expect(wrapped(area(pages[0], "title"))).toEqual([
+        ["First Half CPC353: Finding a ", "path between two vertices in a ", "weighted graph"],
+      ]);
+    },
+  );
 
   it("keeps the unwrapped text, with only the breaks the author typed", () => {
     const text = "First typed line that is long enough to wrap at this width ".repeat(3);

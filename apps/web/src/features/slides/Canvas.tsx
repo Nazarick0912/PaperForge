@@ -213,6 +213,7 @@ export function Canvas({
   onSource,
   update,
   readOnly,
+  pageSlot,
   focus,
   visualFocusToken,
   onSelectionChange,
@@ -227,6 +228,7 @@ export function Canvas({
   onSource?: (source: SourceDocument) => void;
   update: (change: (current: SlideDoc) => SlideDoc, key?: string) => void;
   readOnly?: boolean;
+  pageSlot?: HTMLElement | null;
   focus?: string;
   visualFocusToken?: number;
   onSelectionChange?: (role: SlideBoxRole | undefined) => void;
@@ -617,11 +619,39 @@ export function Canvas({
     !readOnly && !narrow && !!displayVisual && (active === "visual" || !!visualError);
   const showMobileSheet =
     !readOnly && narrow && !!displayVisual && (isEditingVisual || !!visualError);
+  const toolbarTools = (
+    <>
+      <span className="contents" ref={setGripSlot} />
+      {editing === "title" && slide.title === "Untitled" && (
+        <span role="status">A title is required. Type to replace “Untitled”.</span>
+      )}
+      {editing &&
+        isRich(editing) &&
+        (
+          [
+            ["bold", "Bold", Bold],
+            ["italic", "Italic", Italic],
+            ["unorderedList", "Bulleted list", List],
+            ["orderedList", "Numbered list", ListOrdered],
+          ] as const
+        ).map(([command, label, Icon]) => (
+          <IconButton
+            key={command}
+            label={label}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => tools.current?.run(command)}
+          >
+            <Icon size={16} />
+          </IconButton>
+        ))}
+    </>
+  );
 
   return (
     <>
       <SlidePreview
         canvas
+        pageSlot={pageSlot}
         slide={preview}
         theme={theme}
         number={number}
@@ -704,7 +734,7 @@ export function Canvas({
             }
           }
         }}
-        className="row-start-3 flex min-h-11 flex-wrap items-center justify-center gap-1 py-1 text-sm text-ed-ink-2"
+        className={`flex h-13 min-w-0 items-center justify-center-safe gap-1 whitespace-nowrap text-sm text-ed-ink-2 sm:h-11 ${showVisualToolbar ? "" : "overflow-x-auto [scrollbar-width:thin] [&>*]:shrink-0"}`}
       >
         <span className="sr-only" aria-live="polite">
           {(selected || (narrow && active === "visual")) &&
@@ -712,8 +742,7 @@ export function Canvas({
             !drag &&
             `Position ${Math.round(current.x)}, ${Math.round(current.y)}. Width ${Math.round(current.width)}, height ${Math.round(current.height)} points.`}
         </span>
-        <span className="contents" ref={setGripSlot} />
-        {showVisualToolbar && displayVisual && (
+        {showVisualToolbar && displayVisual ? (
           <VisualToolbar
             visual={displayVisual}
             activeCell={activeCell}
@@ -739,30 +768,12 @@ export function Canvas({
             onRemove={removeVisual}
             onReturn={focusVisual}
             onTabOut={leaveVisualToolbar}
-          />
+          >
+            {toolbarTools}
+          </VisualToolbar>
+        ) : (
+          toolbarTools
         )}
-        {editing === "title" && slide.title === "Untitled" && (
-          <span role="status">A title is required. Type to replace “Untitled”.</span>
-        )}
-        {editing &&
-          isRich(editing) &&
-          (
-            [
-              ["bold", "Bold", Bold],
-              ["italic", "Italic", Italic],
-              ["unorderedList", "Bulleted list", List],
-              ["orderedList", "Numbered list", ListOrdered],
-            ] as const
-          ).map(([command, label, Icon]) => (
-            <IconButton
-              key={command}
-              label={label}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => tools.current?.run(command)}
-            >
-              <Icon size={16} />
-            </IconButton>
-          ))}
       </div>
       {showMobileSheet && displayVisual && (
         <VisualMobileSheet

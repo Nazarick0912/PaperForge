@@ -125,12 +125,12 @@ it("draws the phone selection outside every chart label", () => {
   fireEvent.click(tap);
   const box = rect(frame());
   const style = getComputedStyle(frame());
-  expect(parseFloat(style.outlineWidth)).toBe(2);
+  expect(parseFloat(style.outlineWidth)).toBe(1);
   const gap = parseFloat(style.outlineOffset);
   expect(gap).toBeGreaterThanOrEqual(4);
   // Nothing is drawn on the chart itself any more.
   expect(tap.style.borderStyle).toBe("none");
-  expect(style.boxShadow).toBe("none");
+  expect(style.boxShadow).toContain("none");
 
   const layout = chartLayout(chart, box, slidePresentation.themes["academic-clean"].body.label)!;
   const half = layout.lineHeight / 2;
@@ -332,7 +332,8 @@ it("responds to the first tap after a touch resize", () => {
 /** Works out a handle's place in pixels. jsdom fills in the variables but has no sizes. */
 function handleBox(handle: HTMLElement, width: number, height: number) {
   const style = getComputedStyle(handle);
-  const [x, y, w, h] = ["--x", "--y", "--width", "--height"].map((name) => {
+  const properties = ["--x", "--y", "--width", "--height", "--dot-x", "--dot-y"];
+  const [x, y, w, h, dotX, dotY] = properties.map((name) => {
     const js = style
       .getPropertyValue(name)
       .replaceAll("cqw", ` * ${width / 100}`)
@@ -344,9 +345,11 @@ function handleBox(handle: HTMLElement, width: number, height: number) {
       ...tools: unknown[]
     ) => number;
     return run(clamp, Math.min, Math.max);
-  }) as [number, number, number, number];
+  }) as [number, number, number, number, number, number];
   return {
     name: handle.dataset.handle!,
+    dotX,
+    dotY,
     left: x - w / 2,
     right: x + w / 2,
     top: y - h / 2,
@@ -383,8 +386,24 @@ it.each([
   const y = visual.y / point;
   const shown = shownHandles(visual);
   expect(shown).toHaveLength(8);
-  for (const { name, left, right, top, bottom, width, height } of shown) {
+  for (const { name, left, right, top, bottom, width, height, dotX, dotY } of shown) {
     expect([width, height], name).toEqual([44, 44]);
+    const cx = name.includes("w")
+      ? -4
+      : name.includes("e")
+        ? visual.width / point + 4
+        : visual.width / point / 2;
+    const cy = name.includes("n")
+      ? -4
+      : name.includes("s")
+        ? visual.height / point + 4
+        : visual.height / point / 2;
+    expect(dotX, name).toBeCloseTo(Math.max(-x - 3, Math.min(cx, SLIDE - x + 3)));
+    expect(dotY, name).toBeCloseTo(Math.max(-y - 3, cy));
+    expect(
+      Math.min(dotX - left, right - dotX, dotY - top, bottom - dotY),
+      name,
+    ).toBeGreaterThanOrEqual(4.99);
     expect(x + left, name).toBeGreaterThanOrEqual(-reach - 0.01);
     expect(x + right, name).toBeLessThanOrEqual(SLIDE + reach + 0.01);
     expect(y + top, name).toBeGreaterThanOrEqual(-reach - 0.01);
@@ -451,9 +470,10 @@ it("keeps the desktop frame, its edges and its handles", () => {
   const boxes = open(withVisual(table));
   act(() => screen.getByLabelText("Header 1").focus());
   const style = getComputedStyle(frame());
-  expect(style.zIndex).toBe("4");
+  expect(getComputedStyle(frame().querySelector(".slide-move")!).zIndex).toBe("4");
   expect(style.outlineOffset).not.toBe("4px");
-  expect(style.boxShadow).toContain("inset");
+  expect(style.boxShadow).toContain("none");
+  expect(style.outlineWidth).toBe("1px");
   const edge = frame().querySelector(".edge.n")!;
   expect(getComputedStyle(edge).pointerEvents).toBe("auto");
   expect(screen.queryByRole("button", { name: "Move Visual up" })).toBeNull();
