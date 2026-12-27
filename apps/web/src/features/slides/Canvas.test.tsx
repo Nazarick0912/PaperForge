@@ -681,28 +681,28 @@ it("cuts a hole for each visible handle and none for the side handles of a small
       const xs = hole.filter((_, n) => n % 2 === 0);
       const ys = hole.filter((_, n) => n % 2 === 1);
       return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-    }).filter(([left, , right]) => right! > left!);
+    }).filter(([left, top, right, bottom]) => right! > left! && bottom! > top!);
   }
   const corners = (right: number, bottom: number) => [
-    [21, 31, 45, 55],
-    [right - 5, 31, right + 19, 55],
-    [21, bottom - 5, 45, bottom + 19],
-    [right - 5, bottom - 5, right + 19, bottom + 19],
+    [16, 26, 40, 50],
+    [right, 26, right + 24, 50],
+    [16, bottom, 40, bottom + 24],
+    [right, bottom, right + 24, bottom + 24],
   ];
   const all = holes(300, 100);
   expect(all).toHaveLength(8);
   expect(all).toEqual(
     expect.arrayContaining([
       ...corners(340, 150),
-      [178, 31, 202, 55],
-      [178, 145, 202, 169],
-      [21, 88, 45, 112],
-      [335, 88, 359, 112],
+      [178, 26, 202, 50],
+      [178, 150, 202, 174],
+      [16, 88, 40, 112],
+      [340, 88, 364, 112],
     ]),
   );
   expect(holes(20, 20)).toEqual(corners(60, 70));
-  expect(holes(33, 33)).toEqual(corners(73, 83));
-  expect(holes(34, 34)).toHaveLength(8);
+  expect(holes(23, 23)).toEqual(corners(63, 73));
+  expect(holes(24, 24)).toHaveLength(8);
 });
 
 it("notifies onSelectionChange as focus moves between text fields, visuals and deselection", () => {
@@ -802,4 +802,42 @@ it("reports an invalid visual edit until it is fixed, reverted or left behind", 
   clear();
   unmount();
   expect(seen.slice(4)).toEqual([true, false]);
+});
+
+it("keeps visual editing on a toolbar scrollbar press and closes it on an outside press", () => {
+  open({
+    ...content,
+    visual: { kind: "table", header: ["Route", "Distance"], rows: [["North", "12 km"]] },
+  });
+  const cell = focus("Header 1");
+  const remove = screen.getByRole("button", { name: "Remove visual" });
+  const scroller = remove.closest<HTMLElement>(".overflow-x-auto")!;
+  fireEvent.pointerDown(scroller);
+  expect(cell).toHaveFocus();
+  act(() => scroller.focus());
+  expect(scroller).toHaveFocus();
+  expect(remove).toBeInTheDocument();
+  fireEvent.pointerDown(screen.getByRole("textbox", { name: "Slide body" }));
+  expect(remove).not.toBeInTheDocument();
+});
+
+it("announces an invalid visual edit and keeps Revert outside the scrolling controls", () => {
+  open({
+    ...content,
+    visual: { kind: "table", header: ["Route", "Distance"], rows: [["North", "12 km"]] },
+  });
+  fireEvent.change(focus("Header 1"), { target: { value: "" } });
+  fireEvent.change(focus("Header 2"), { target: { value: "" } });
+  const alert = screen.getByRole("alert");
+  const revert = screen.getByRole("button", { name: "Revert" });
+  const scroller = screen
+    .getByRole("button", { name: "Remove visual" })
+    .closest(".overflow-x-auto")!;
+  expect(alert).toHaveTextContent("This edit isn’t saved.");
+  expect(scroller).not.toContainElement(alert);
+  expect(scroller).not.toContainElement(revert);
+  fireEvent.click(revert);
+  expect(alert).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: "Header 1" })).toHaveValue("");
+  expect(screen.getByRole("textbox", { name: "Header 2" })).toHaveValue("Distance");
 });
