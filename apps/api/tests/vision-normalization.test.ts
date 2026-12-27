@@ -16,7 +16,9 @@ import { buildSourceUnderstanding } from "../src/services/documents/understandin
 import {
   excludeHandwriting,
   handwritingFilter,
+  survivingNativeText,
 } from "../src/services/documents/vision/handwriting.js";
+import type { WorkerPlannedPageGeometry } from "../src/services/documents/pdf/types.js";
 import {
   COMPATIBLE_PROMPT_VERSION_V2,
   COMPATIBLE_SYSTEM_INSTRUCTION_V2,
@@ -222,7 +224,7 @@ function buildNativeMixedDoc(): {
 function readPage(
   native: string[],
   reading: Partial<VisualExtractionPayloadV2>,
-  textLayer: "digital" | "scan" | "mixed" = "scan",
+  textLayer: WorkerPlannedPageGeometry["textLayer"] = "scan",
   secondPage: string[] = [],
   boxes: SourceNormalizedBoundingBox[] = [],
   cropBounds?: SourceNormalizedBoundingBox,
@@ -1750,6 +1752,116 @@ describe("handwriting that shares words with print", () => {
     expect(document.segments.map((s) => s.id)).toEqual(doc.segments.slice(0, 3).map((s) => s.id));
     expect(document.ingestion!.auxiliaryContent[0]).toMatchObject({ kind: "handwriting" });
     expect(understanding.readiness.state).toBe("needs-check");
+  });
+
+  const program = [
+    "Question 2: Complete the handler below.",
+    "if (clicked)",
+    "resetView();",
+    "drawBadge(row, col);",
+    "The menu offers these commands.",
+    "Crimson",
+    "On/Off",
+    "TintLevel",
+    "WipeCanvas",
+  ];
+
+  it.each(["mixed", "annotated"] as const)(
+    "keeps printed calls and labels on a %s page when notes only point at them",
+    (layer) => {
+      const { doc, document, result, text, understanding } = readPage(
+        program,
+        {
+          handwrittenText: [
+            "left button → resetView",
+            "DrawBadge",
+            "(row, col)",
+            "① (beside Crimson)",
+            "② (beside On/Off)",
+            "③ (beside TintLevel)",
+            "④ (beside WipeCanvas)",
+          ],
+          newlyRecoveredText: [
+            ...program.slice(0, 4),
+            "The menu offers these commands. Crimson",
+            ...program.slice(6),
+          ],
+        },
+        layer,
+      );
+      expect(document.segments.slice(0, program.length)).toEqual(doc.segments);
+      expect(text.split("\n")).toEqual(program);
+      // The joined line repeats two printed lines, so it can only go if both survive.
+      expect(result.suppressedDuplicateTextCount).toBe(1);
+      checkOutputs(document, "Crimson", ["beside"]);
+      expect(understanding.readiness).toMatchObject({
+        state: "needs-check",
+        reasons: [{ code: "handwriting", severity: "gap" }],
+      });
+    },
+  );
+
+  it("uses the page type to decide when one entry equals a printed line", () => {
+    const reading = { handwrittenText: ["DrawBadge (row, col)"] };
+    const annotated = readPage(program, reading, "annotated");
+    expect(annotated.text.split("\n")).toEqual(program);
+    expect(annotated.understanding.readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "handwriting", severity: "gap", message: overlap }],
+    });
+    const mixed = readPage(program, reading, "mixed");
+    expect(mixed.text.split("\n")).toEqual(program.filter((line) => !line.startsWith("draw")));
+  });
+
+  it("checks an annotated page even when no note matches the print", () => {
+    const { text, understanding } = readPage(
+      program,
+      { handwrittenText: ["Purple rivers"] },
+      "annotated",
+    );
+    expect(text.split("\n")).toEqual(program);
+    expect(understanding.readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "handwriting", severity: "gap", message: overlap }],
+    });
+  });
+
+  it.each([
+    ["one entry", ["renderViewport()"], ["- RENDERVIEWPORT."]],
+    ["a rewrapped entry", ["It scales the scene"], ["It scales", "the", "scene"]],
+    [
+      "rewrapped entries",
+      ["It scales the scene", "to fit the window"],
+      ["It scales", "the scene to fit", "the", "window"],
+    ],
+    ["neighbouring short entries", ["x = 1", "y = 2", "z = 3"], ["x=1", "y=2", "z=3"]],
+    ["a labelled entry", ["It scales the scene"], ["Margin: It scales the scene"]],
+    ["a labelled copy of two entries", ["It scales", "the scene"], ["Margin: It scales the scene"]],
+    ["an entry read with its label", ["Margin: It scales the scene"], ["It scales the scene"]],
+  ])("removes a native copy of %s from a mixed page", (_name, handwrittenText, copies) => {
+    const segments = ["Question 1", ...copies, "Question 2"];
+    expect(survivingNativeText(segments, handwrittenText, "mixed")).toEqual([
+      "Question 1",
+      ...copies.map(() => ""),
+      "Question 2",
+    ]);
+    expect(survivingNativeText([segments.join("\n")], handwrittenText, undefined)).toEqual([
+      "Question 1\nQuestion 2",
+    ]);
+  });
+
+  it.each([
+    ["part of an entry", ["It scales the scene to fit"], ["scales the scene"]],
+    ["several entries", ["DrawBadge", "(row, col)"], ["drawBadge(row, col);"]],
+    [
+      "several entries next to a short copy",
+      ["42", "DrawBadge", "(row, col)"],
+      ["42", "drawBadge(row, col);"],
+    ],
+    ["a short entry", ["Yes"], ["Yes"]],
+    ["short numbers", ["12", "34", "56"], ["12", "34", "56"]],
+  ])("keeps a native line that matches %s on a mixed page", (_name, handwrittenText, lines) => {
+    expect(survivingNativeText(lines, handwrittenText, "mixed")).toEqual(lines);
   });
 
   it("keeps recovered print, cells and labels on a scan", () => {

@@ -53,7 +53,7 @@ import {
 import { detectMaterialReadingOrderUncertainty } from "../pdf/text-assembly.js";
 import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
 import { bodySegmentIds, readsAsPageFurniture } from "../understanding/builder.js";
-import { excludeHandwriting, handwritingFilter } from "./handwriting.js";
+import { excludeHandwriting, handwritingFilter, survivingNativeText } from "./handwriting.js";
 import { COMPATIBLE_PROMPT_VERSION_V2, DECORATION_ONLY } from "./prompt-v2.js";
 import { z } from "zod";
 import { ServiceError } from "../../errors.js";
@@ -2110,9 +2110,8 @@ export function normalizeHybridDocument(
   const readings = new Map<number | string, VisualReading[]>();
   let suppressedDuplicateTextCount = 0;
 
-  // Compute surviving native PDF text lines per page up front (excluding text that
-  // will be omitted by marked scan/mixed handwriting cleanup) so duplicate suppression
-  // never drops AI recovery against native OCR lines that are about to be removed.
+  // Decide once which native PDF text survives handwriting cleanup. Duplicate suppression
+  // and final assembly both read this, so neither relies on a line the other removes.
   const pdfLayers = new Map(input.pdfPages?.map((page) => [page.pageNumber, page.textLayer]));
   const handwritingTextsByPdfPage = new Map<number, string[]>();
   for (const nativeUnresolved of nativeIngestion.unresolvedVisuals) {
@@ -2131,55 +2130,27 @@ export function normalizeHybridDocument(
     notes.push(text);
     handwritingTextsByPdfPage.set(page, notes);
   }
+  const nativePdfLinesByPage = new Map<number, AlignableNativeLine[]>();
+  nativeIngestion.segmentEvidence.forEach((item, id) => {
+    if (item.kind !== "text" || item.provenance.kind !== "pdf") return;
+    const { pageNumber, bounds } = item.provenance;
+    const lines = nativePdfLinesByPage.get(pageNumber) ?? [];
+    lines.push({ id, text: nativeDocument.segments[id]!.text, bounds });
+    nativePdfLinesByPage.set(pageNumber, lines);
+  });
+  const survivingTextByIndex = new Map<number, string>();
   const survivingNativePdfTextByPage = new Map<number, AlignableNativeLine[]>();
-  {
-    const rawNativeByPage = new Map<
-      number,
-      { id: number; text: string; bounds?: SourceNormalizedBoundingBox }[]
-    >();
-    nativeIngestion.segmentEvidence.forEach((item, index) => {
-      if (item.origin !== "native" || item.kind !== "text" || item.provenance.kind !== "pdf") {
-        return;
-      }
-      const page = item.provenance.pageNumber;
-      const list = rawNativeByPage.get(page) ?? [];
-      list.push({
-        id: index,
-        text: nativeDocument.segments[index]!.text,
-        bounds: item.provenance.bounds,
-      });
-      rawNativeByPage.set(page, list);
-    });
-    for (const [page, entries] of rawNativeByPage) {
-      const notes = handwritingTextsByPdfPage.get(page);
-      const layer = pdfLayers.get(page);
-      if (notes && layer === "scan") {
-        continue;
-      }
-      if (notes && layer !== "digital") {
-        const filter = handwritingFilter(notes);
-        const parts = entries.map((e) => e.text.split(/\r?\n/));
-        const keep = filter.keepLines(parts.flat());
-        let offset = 0;
-        const surviving: AlignableNativeLine[] = [];
-        entries.forEach((e, i) => {
-          const lines = parts[i]!;
-          const kept = lines.filter(() => keep[offset++]);
-          const joined = kept.length === lines.length ? e.text : kept.join("\n");
-          if (joined.trim()) {
-            surviving.push({ id: e.id, text: normalizeForComparison(joined), bounds: e.bounds });
-          }
-        });
-        survivingNativePdfTextByPage.set(page, surviving);
-        continue;
-      }
-      survivingNativePdfTextByPage.set(
-        page,
-        entries
-          .filter((e) => e.text.trim().length > 0)
-          .map((e) => ({ id: e.id, text: normalizeForComparison(e.text), bounds: e.bounds })),
-      );
-    }
+  for (const [page, lines] of nativePdfLinesByPage) {
+    const notes = handwritingTextsByPdfPage.get(page);
+    const texts = lines.map((line) => line.text);
+    const surviving = notes ? survivingNativeText(texts, notes, pdfLayers.get(page)) : texts;
+    lines.forEach(({ id }, i) => survivingTextByIndex.set(id, surviving[i]!));
+    survivingNativePdfTextByPage.set(
+      page,
+      lines
+        .map((line, i) => ({ ...line, text: normalizeForComparison(surviving[i]!) }))
+        .filter((line) => line.text),
+    );
   }
 
   // Process native unresolved visuals in their exact deterministic canonical order.
@@ -2888,8 +2859,6 @@ export function normalizeHybridDocument(
     }
   }
 
-  // Decide once per page after all crops, retries and failures have settled.
-  const layers = new Map(input.pdfPages?.map((page) => [page.pageNumber, page.textLayer]));
   const marked = new Map<number, SourceAuxiliaryContent[]>();
   for (const note of handwriting) {
     if (note.provenance.kind !== "pdf") continue;
@@ -2898,54 +2867,43 @@ export function normalizeHybridDocument(
     notes.push(note);
     marked.set(page, notes);
   }
-  const nativeByPage = new Map<number, SourceSegment[]>();
-  nativeIngestion.segmentEvidence.forEach((item, i) => {
-    const p = item.provenance;
-    if (p.kind !== "pdf" || item.kind !== "text" || !marked.has(p.pageNumber)) return;
-    const lines = nativeByPage.get(p.pageNumber) ?? [];
-    lines.push(nativeDocument.segments[i]!);
-    nativeByPage.set(p.pageNumber, lines);
-  });
-  const omittedSegments = new Set<string>();
   for (const [page, notes] of marked) {
-    const layer = layers.get(page);
-    const segments = nativeByPage.get(page) ?? [];
+    const layer = pdfLayers.get(page);
+    const lines = nativePdfLinesByPage.get(page) ?? [];
     // A visible OCR overlay can look digital. Always compare the native lines,
     // even when the layer determines whether to keep or discard them all.
     const filter = handwritingFilter(notes.map((note) => note.text));
-    const parts = segments.map((segment) => segment.text.split(/\r?\n/));
-    const keep = filter.keepLines(parts.flat());
-    if (filter.limitation || layer === "mixed" || (!layer && segments.length)) {
+    filter.keepLines(lines.flatMap((line) => line.text.split(/\r?\n/)));
+    if (
+      filter.limitation ||
+      layer === "mixed" ||
+      layer === "annotated" ||
+      (!layer && lines.length)
+    ) {
       for (const note of notes)
         note.limitations = [...new Set([...(note.limitations ?? []), HANDWRITING_OVERLAP])];
     }
-    if (layer === "digital" || !segments.length) continue;
-    if (layer === "scan") {
-      for (const segment of segments) omittedSegments.add(normalizeUuid(segment.id));
-      if (
-        pendingUnresolved.some(
-          ({ unresolved: u }) =>
-            u.provenance.kind === "pdf" &&
-            u.provenance.pageNumber === page &&
-            !u.explanation.startsWith(NO_READING_NEEDED_PREFIX),
-        )
+    if (
+      layer === "scan" &&
+      lines.length &&
+      pendingUnresolved.some(
+        ({ unresolved: u }) =>
+          u.provenance.kind === "pdf" &&
+          u.provenance.pageNumber === page &&
+          !u.explanation.startsWith(NO_READING_NEEDED_PREFIX),
       )
-        addNewWarning({
-          code: "UNREADABLE_CONTENT",
-          message: SCAN_INCOMPLETE,
-          locator: { kind: "pdf-page", pageNumber: page },
-        });
-      continue;
-    }
-    // Mixed layers can include both real print and OCR. Preserve the IDs of surviving lines.
-    let offset = 0;
-    segments.forEach((segment, i) => {
-      const lines = parts[i]!;
-      const kept = lines.filter(() => keep[offset++]);
-      if (kept.length === lines.length) return;
-      if (kept.join("").trim()) segment.text = kept.join("\n");
-      else omittedSegments.add(normalizeUuid(segment.id));
-    });
+    )
+      addNewWarning({
+        code: "UNREADABLE_CONTENT",
+        message: SCAN_INCOMPLETE,
+        locator: { kind: "pdf-page", pageNumber: page },
+      });
+  }
+  const omittedSegments = new Set<string>();
+  for (const [index, text] of survivingTextByIndex) {
+    const segment = nativeDocument.segments[index]!;
+    if (text) segment.text = text;
+    else omittedSegments.add(normalizeUuid(segment.id));
   }
 
   // Assemble deterministic final warnings and build exact oldIndex/newRef -> finalIndex mappings.

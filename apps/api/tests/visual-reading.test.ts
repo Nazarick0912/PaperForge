@@ -418,6 +418,62 @@ it("checks tiled, partial and transformed scans even with faint or tiny OCR", as
   }
 }, 20000);
 
+it("keeps print under a transparent ink layer but not text that may come from a scan", async () => {
+  const [width, height] = [1200, 1600];
+  const ink = (name: string, alpha: (pixel: number) => number) => ({
+    ...makeSolidRgbImage(name, width, height, [200, 20, 20]),
+    alphaData: Uint8Array.from({ length: width * height }, (_, pixel) => alpha(pixel)),
+  });
+  const page = {
+    width: 600,
+    height: 800,
+    images: [
+      picture,
+      ink("Ink", (pixel) => (pixel % width < 40 ? 255 : 0)),
+      ink("Sheet", () => 255),
+    ],
+  };
+  const full = (name: string) => pdfImageOp(name, 0, 0, 600, 800);
+  const print = pdfTextOp("spinWheel(speed);", 100, 500, 12);
+  const other = pdfTextOp("Approved", 100, 300, 12);
+  const content = buildSyntheticPdf([
+    { ...page, operations: [print, other, full("Ink")] },
+    { ...page, operations: [print, other, pdfImageOp("Diagram", 400, 600, 60, 60), full("Ink")] },
+    { ...page, operations: [full("Diagram"), print, other] },
+    { ...page, operations: [full("Ink"), print, other] },
+    { ...page, operations: [full("Diagram"), print, other, full("Ink")] },
+    { ...page, operations: [print, other.replace("BT", "BT 3 Tr"), full("Ink")] },
+    { ...page, operations: [print, full("Diagram"), other] },
+    { ...page, operations: [print, other, "q 0 0 600 800 re W n", full("Sheet"), "Q"] },
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    const layers = pdf.pages!.map((p) => p.textLayer);
+    expect(layers).toEqual(["annotated", "annotated", ...Array<string>(6).fill("mixed")]);
+    const { source } = await run(
+      async (request) => answer(request, { handwrittenText: ["SpinWheel (speed)"] }),
+      { pdf },
+    ).result;
+    const kept = source.segments.filter(({ text }) => text.includes("spinWheel"));
+    expect(kept.map(({ locator }) => locator)).toEqual([
+      { kind: "pdf-page", pageNumber: 1 },
+      { kind: "pdf-page", pageNumber: 2 },
+    ]);
+    expect(buildSourceUnderstanding(source).readiness.reasons).toContainEqual(
+      expect.objectContaining({
+        code: "handwriting",
+        severity: "gap",
+        message: expect.stringContaining("may still be included"),
+      }),
+    );
+  } finally {
+    pdf.cleanupStaging();
+  }
+}, 20000);
+
 it("retains unmarked print with gradients, banners and failed readings", async () => {
   const content = buildSyntheticPdf([
     {

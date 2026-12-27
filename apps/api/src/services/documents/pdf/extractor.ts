@@ -665,6 +665,40 @@ export function inspectPdfOperatorList(params: {
   };
 }
 
+interface PdfJsImage {
+  readonly width?: unknown;
+  readonly height?: unknown;
+  readonly kind?: unknown;
+  readonly data?: unknown;
+}
+
+// Images on the operator list decode separately from the rendered page and can finish after it.
+// PDF.js answers null for an image it cannot decode, and never answers after an abort.
+function loadImage(
+  store: pdfjsLib.PDFPageProxy["objs"],
+  key: string,
+  signal: AbortSignal | undefined,
+): Promise<PdfJsImage | null> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error("PDF extraction was aborted."));
+    if (signal?.aborted) return abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    store.get(key, (image: PdfJsImage | null) => {
+      signal?.removeEventListener("abort", abort);
+      resolve(image);
+    });
+  });
+}
+
+function isMostlyClear({ kind, data }: PdfJsImage): boolean {
+  if (kind !== pdfjsLib.ImageKind.RGBA_32BPP || !ArrayBuffer.isView(data)) return false;
+  const rgba = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  let clear = 0;
+  for (let i = 3; i < rgba.length; i += 4) if (rgba[i] === 0) clear += 1;
+  const pixels = rgba.length / 4;
+  return clear >= pixels / 2;
+}
+
 function classifyPdfJsError(error: unknown, aborted: boolean): ServiceError {
   if (error instanceof ServiceError) {
     return error;
@@ -1027,32 +1061,31 @@ export async function extractNativePdfDocument(
         const embeddedImages: EmbeddedImageCandidate[] = [];
         const coverage = unionArea(opInspection.imagePlacements.map((p) => p.bbox));
         const opaqueCovers: SourceNormalizedBoundingBox[] = [];
+        const solidImages: SourceNormalizedBoundingBox[] = [];
+        const transparent = new Map<string, boolean>();
         let possiblyCovered = false;
+        let solidOverText = false;
         for (const placement of opInspection.imagePlacements) {
+          const { objectKey } = placement;
           let kind = placement.inlineKind;
           let pixelWidth = placement.inlineWidth;
           let pixelHeight = placement.inlineHeight;
 
-          if (placement.objectKey) {
-            try {
-              const obj = page.objs.has(placement.objectKey)
-                ? (page.objs.get(placement.objectKey) as
-                    { width?: unknown; height?: unknown; kind?: unknown } | undefined)
-                : page.commonObjs.has(placement.objectKey)
-                  ? (page.commonObjs.get(placement.objectKey) as
-                      { width?: unknown; height?: unknown; kind?: unknown } | undefined)
-                  : undefined;
-              if (obj) {
-                kind = obj.kind;
-                if (typeof obj.width === "number" && obj.width > 0) {
-                  pixelWidth = obj.width;
-                }
-                if (typeof obj.height === "number" && obj.height > 0) {
-                  pixelHeight = obj.height;
-                }
+          if (objectKey) {
+            const obj = await loadImage(
+              objectKey.startsWith("g_") ? page.commonObjs : page.objs,
+              objectKey,
+              input.signal,
+            );
+            if (obj) {
+              kind = obj.kind;
+              if (typeof obj.width === "number" && obj.width > 0) {
+                pixelWidth = obj.width;
               }
-            } catch {
-              // Retain CTM placement bounds even if image object metadata is unavailable
+              if (typeof obj.height === "number" && obj.height > 0) {
+                pixelHeight = obj.height;
+              }
+              if (!transparent.has(objectKey)) transparent.set(objectKey, isMostlyClear(obj));
             }
           }
 
@@ -1077,11 +1110,16 @@ export async function extractNativePdfDocument(
             absB > 0.01 && absC > 0.01 && absA <= absB * 1e-3 && absD <= absC * 1e-3;
           const isAxisAligned = isNormalAxisAligned || isQuarterTurnAxisAligned;
 
+          const clear = objectKey !== undefined && transparent.get(objectKey) === true;
+          if (!clear || placement.paintIndex < opInspection.lastVisibleText)
+            solidImages.push(placement.bbox);
           if (placement.paintIndex > opInspection.firstVisibleText) {
             const box = placement.bbox;
-            possiblyCovered ||= assembledText.blocks.some(
+            const overText = assembledText.blocks.some(
               ({ bounds }) => !bounds || intersectBBox(bounds, box),
             );
+            possiblyCovered ||= overText;
+            solidOverText ||= overText && !clear;
             const opaque =
               kind === pdfjsLib.ImageKind.RGB_24BPP || kind === pdfjsLib.ImageKind.GRAYSCALE_1BPP;
             if (
@@ -1166,14 +1204,20 @@ export async function extractNativePdfDocument(
                 .filter((box) => box !== null);
               return unionArea(covers) >= bboxArea(bounds) - 1e-9;
             }));
-        const digital =
-          coverage < MIXED_RASTER_SHARE - 1e-9 &&
+        const inspected =
           visible &&
           !opInspection.invisibleText &&
-          !possiblyCovered &&
           !visualInspectionIncomplete &&
           !oversizedDetectedInObjs;
-        const textLayer = scan ? "scan" : digital ? "digital" : "mixed";
+        const digital = inspected && coverage < MIXED_RASTER_SHARE - 1e-9 && !possiblyCovered;
+        // Print under a transparent ink layer. Any other large image could be a scan
+        // that the text was read from.
+        const annotated =
+          inspected &&
+          !currentPageOversizedImageWarnings &&
+          unionArea(solidImages) < MIXED_RASTER_SHARE - 1e-9 &&
+          !solidOverText;
+        const textLayer = scan ? "scan" : digital ? "digital" : annotated ? "annotated" : "mixed";
         pageInputs.push({
           textLayer,
           invisibleText: opInspection.invisibleText,
