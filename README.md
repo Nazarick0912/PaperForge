@@ -118,7 +118,7 @@ pnpm test          # Build @paperforge/shared, then run Vitest across all 3 work
 pnpm build         # Dependency-ordered full build
 ```
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs `pnpm install --frozen-lockfile` and `pnpm check` across `ubuntu-latest` and `windows-latest` with `fail-fast: false` (both runners passed at foundation code revision `4598b66`, [run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)).
+GitHub Actions CI runs the `pnpm check` stages and the compiled verifiers in parallel jobs on Ubuntu and Windows. See [Verification Before Integration](./CONTRIBUTING.md#7-verification-before-integration--inspecting-ci-failures) for when it runs and how to read a failure.
 
 ## Documentation Map
 
