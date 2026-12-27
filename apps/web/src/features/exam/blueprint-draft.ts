@@ -9,7 +9,6 @@ import {
   type DifficultyLevel,
   type ExamBlueprint,
   type ExamBlueprintCandidate,
-  type ExamBlueprintCandidateLeafSlot,
   type ExamBlueprintCandidateMarksInput,
   type ExamBlueprintCandidateMarksSummary,
   type ExamBlueprintCandidateNodeMarksSummary,
@@ -79,14 +78,9 @@ export interface BlueprintWorkingDraft {
   readonly sections: readonly DraftSection[];
 }
 
-export type EntityKind = "paper" | "section" | "question" | "group" | "subgroup";
-
 export interface EntityLabelInfo {
-  readonly id: string;
-  readonly kind: EntityKind;
   readonly shortLabel: string;
   readonly fullLabel: string;
-  readonly depth: 0 | 1 | 2 | 3;
 }
 
 export type LeafMarkParseState =
@@ -101,7 +95,6 @@ export type ChoiceCountParseState =
 
 export interface DraftValidationIssue {
   readonly id: string;
-  readonly targetId: string;
   readonly code:
     | "MISSING_TITLE"
     | "EMPTY_BLUEPRINT"
@@ -119,9 +112,6 @@ export interface DraftValidationIssue {
 }
 
 export interface DraftCounts {
-  readonly sections: number;
-  readonly topLevelItems: number;
-  readonly groups: number;
   readonly leaves: number;
 }
 
@@ -155,12 +145,9 @@ export interface WorkingDraftEvaluation {
   readonly draftIssues: readonly DraftValidationIssue[];
   readonly statedTotalChecksByOwnerId: ReadonlyMap<string, readonly StatedTotalCheck[]>;
   readonly markReviews: ReadonlyMap<string, ExamMarkReview>;
-  readonly statedTotalDiscrepancyCount: number;
   readonly validatedBlueprint?: ExamBlueprint;
   readonly canonicalMarks?: ExamMarksSummary;
   readonly isStructurallyValid: boolean;
-  readonly isDirty: boolean;
-  readonly modifiedEntityIds: ReadonlySet<string>;
   readonly counts: DraftCounts;
 }
 
@@ -293,11 +280,8 @@ export function computeDerivedLabels(
   const labels = new Map<string, EntityLabelInfo>();
   const trimmedPaperTitle = root.title?.trim();
   labels.set(normalizeId(root.id), {
-    id: root.id,
-    kind: "paper",
     shortLabel: "Paper",
     fullLabel: trimmedPaperTitle ? `Paper · ${trimmedPaperTitle}` : "Examination paper",
-    depth: 0,
   });
 
   let questionNumber = 0;
@@ -312,11 +296,8 @@ export function computeDerivedLabels(
       "iu",
     );
     labels.set(normalizeId(section.id), {
-      id: section.id,
-      kind: "section",
       shortLabel: sectionTitle,
       fullLabel: ownLabel.test(sectionTitle) ? sectionTitle : `${fallbackTitle} · ${sectionTitle}`,
-      depth: 0,
     });
 
     for (const item of section.items) {
@@ -324,21 +305,15 @@ export function computeDerivedLabels(
       const qLabel = `Q${questionNumber}`;
       if (item.kind === "question") {
         labels.set(normalizeId(item.id), {
-          id: item.id,
-          kind: "question",
           shortLabel: qLabel,
           fullLabel: `${sectionTitle} · ${qLabel}`,
-          depth: 1,
         });
         continue;
       }
 
       labels.set(normalizeId(item.id), {
-        id: item.id,
-        kind: "group",
         shortLabel: qLabel,
         fullLabel: `${sectionTitle} · ${qLabel} (group)`,
-        depth: 1,
       });
 
       for (let childIndex = 0; childIndex < item.children.length; childIndex += 1) {
@@ -347,21 +322,15 @@ export function computeDerivedLabels(
         const subLabel = `${qLabel}(${subLetter})`;
         if (child.kind === "question") {
           labels.set(normalizeId(child.id), {
-            id: child.id,
-            kind: "question",
             shortLabel: subLabel,
             fullLabel: `${sectionTitle} · ${subLabel}`,
-            depth: 2,
           });
           continue;
         }
 
         labels.set(normalizeId(child.id), {
-          id: child.id,
-          kind: "subgroup",
           shortLabel: subLabel,
           fullLabel: `${sectionTitle} · ${subLabel} (subgroup)`,
-          depth: 2,
         });
 
         for (let leafIndex = 0; leafIndex < child.children.length; leafIndex += 1) {
@@ -369,11 +338,8 @@ export function computeDerivedLabels(
           const roman = formatRomanLower(leafIndex + 1);
           const leafLabel = `${subLabel}(${roman})`;
           labels.set(normalizeId(leaf.id), {
-            id: leaf.id,
-            kind: "question",
             shortLabel: leafLabel,
             fullLabel: `${sectionTitle} · ${leafLabel}`,
-            depth: 3,
           });
         }
       }
@@ -487,174 +453,6 @@ function buildMarksInput(
   };
 }
 
-function serializeLeafSignature(
-  leaf: ExamBlueprintCandidateLeafSlot | DraftLeafSlot,
-  markState?: LeafMarkParseState,
-): string {
-  if ("rawMarks" in leaf) {
-    const resolved = markState ?? parseDraftLeafMarks(leaf.rawMarks);
-    return JSON.stringify({
-      id: normalizeId(leaf.id),
-      kind: "question",
-      marks:
-        resolved.kind === "valid"
-          ? resolved.units
-          : resolved.kind === "missing"
-            ? null
-            : `invalid:${leaf.rawMarks.trim()}`,
-      cognitiveLevel: leaf.cognitiveLevel ?? null,
-      difficulty: leaf.difficulty ?? null,
-      guidance: toOptionalTrimmed(leaf.guidance) ?? null,
-    });
-  }
-  return JSON.stringify({
-    id: normalizeId(leaf.id),
-    kind: "question",
-    marks: leaf.marksHundredths ?? null,
-    cognitiveLevel: leaf.cognitiveLevel ?? null,
-    difficulty: leaf.difficulty ?? null,
-    guidance: leaf.guidance?.trim() || null,
-  });
-}
-
-function collectOriginalEntitySignatures(candidate: ExamBlueprintCandidate): Map<string, string> {
-  const map = new Map<string, string>();
-  map.set(
-    normalizeId(candidate.id),
-    JSON.stringify({
-      title: candidate.title?.trim() || null,
-      targetDifficulty: candidate.targetDifficulty ?? null,
-      sectionIds: candidate.sections.map((s) => normalizeId(s.id)),
-    }),
-  );
-  for (const section of candidate.sections) {
-    map.set(
-      normalizeId(section.id),
-      JSON.stringify({
-        title: section.title?.trim() || null,
-        instructions: section.instructions?.trim() || null,
-        policyMode: section.answeringPolicy ? section.answeringPolicy.mode : "unset",
-        requiredCount:
-          section.answeringPolicy?.mode === "choose" ? section.answeringPolicy.requiredCount : null,
-        targetDifficulty: section.targetDifficulty ?? null,
-        itemIds: section.items.map((item) => normalizeId(item.id)),
-      }),
-    );
-    for (const item of section.items) {
-      if (item.kind === "question") {
-        map.set(normalizeId(item.id), serializeLeafSignature(item));
-        continue;
-      }
-      map.set(
-        normalizeId(item.id),
-        JSON.stringify({
-          id: normalizeId(item.id),
-          kind: "group",
-          guidance: item.guidance?.trim() || null,
-          childIds: item.children.map((c) => normalizeId(c.id)),
-        }),
-      );
-      for (const child of item.children) {
-        if (child.kind === "question") {
-          map.set(normalizeId(child.id), serializeLeafSignature(child));
-          continue;
-        }
-        map.set(
-          normalizeId(child.id),
-          JSON.stringify({
-            id: normalizeId(child.id),
-            kind: "group",
-            guidance: child.guidance?.trim() || null,
-            childIds: child.children.map((c) => normalizeId(c.id)),
-          }),
-        );
-        for (const leaf of child.children) {
-          map.set(normalizeId(leaf.id), serializeLeafSignature(leaf));
-        }
-      }
-    }
-  }
-  return map;
-}
-
-function collectDraftEntitySignatures(
-  draft: BlueprintWorkingDraft,
-  leafMarkStates: ReadonlyMap<string, LeafMarkParseState>,
-  choiceCountStates: ReadonlyMap<string, ChoiceCountParseState>,
-): Map<string, string> {
-  const map = new Map<string, string>();
-  map.set(
-    normalizeId(draft.id),
-    JSON.stringify({
-      title: toOptionalTrimmed(draft.title) ?? null,
-      targetDifficulty: draft.targetDifficulty ?? null,
-      sectionIds: draft.sections.map((s) => normalizeId(s.id)),
-    }),
-  );
-  for (const section of draft.sections) {
-    const choiceState = choiceCountStates.get(normalizeId(section.id));
-    map.set(
-      normalizeId(section.id),
-      JSON.stringify({
-        title: toOptionalTrimmed(section.title) ?? null,
-        instructions: toOptionalTrimmed(section.instructions) ?? null,
-        policyMode: section.policyMode,
-        requiredCount:
-          section.policyMode === "choose"
-            ? choiceState?.kind === "valid"
-              ? choiceState.count
-              : `invalid:${section.rawRequiredCount.trim()}`
-            : null,
-        targetDifficulty: section.targetDifficulty ?? null,
-        itemIds: section.items.map((item) => normalizeId(item.id)),
-      }),
-    );
-    for (const item of section.items) {
-      if (item.kind === "question") {
-        map.set(
-          normalizeId(item.id),
-          serializeLeafSignature(item, leafMarkStates.get(normalizeId(item.id))),
-        );
-        continue;
-      }
-      map.set(
-        normalizeId(item.id),
-        JSON.stringify({
-          id: normalizeId(item.id),
-          kind: "group",
-          guidance: toOptionalTrimmed(item.guidance) ?? null,
-          childIds: item.children.map((c) => normalizeId(c.id)),
-        }),
-      );
-      for (const child of item.children) {
-        if (child.kind === "question") {
-          map.set(
-            normalizeId(child.id),
-            serializeLeafSignature(child, leafMarkStates.get(normalizeId(child.id))),
-          );
-          continue;
-        }
-        map.set(
-          normalizeId(child.id),
-          JSON.stringify({
-            id: normalizeId(child.id),
-            kind: "group",
-            guidance: toOptionalTrimmed(child.guidance) ?? null,
-            childIds: child.children.map((c) => normalizeId(c.id)),
-          }),
-        );
-        for (const leaf of child.children) {
-          map.set(
-            normalizeId(leaf.id),
-            serializeLeafSignature(leaf, leafMarkStates.get(normalizeId(leaf.id))),
-          );
-        }
-      }
-    }
-  }
-  return map;
-}
-
 export function evaluateWorkingDraft(
   draft: BlueprintWorkingDraft,
   originalCandidate: ExamBlueprintCandidate,
@@ -663,8 +461,6 @@ export function evaluateWorkingDraft(
   const choiceCountStates = new Map<string, ChoiceCountParseState>();
   const labelsById = computeDerivedLabels(draft);
 
-  let topLevelItems = 0;
-  let groups = 0;
   let leaves = 0;
 
   for (const section of draft.sections) {
@@ -674,21 +470,18 @@ export function evaluateWorkingDraft(
         parseDraftChoiceCount(section.rawRequiredCount),
       );
     }
-    topLevelItems += section.items.length;
     for (const item of section.items) {
       if (item.kind === "question") {
         leaves += 1;
         leafMarkStates.set(normalizeId(item.id), parseDraftLeafMarks(item.rawMarks));
         continue;
       }
-      groups += 1;
       for (const child of item.children) {
         if (child.kind === "question") {
           leaves += 1;
           leafMarkStates.set(normalizeId(child.id), parseDraftLeafMarks(child.rawMarks));
           continue;
         }
-        groups += 1;
         for (const leaf of child.children) {
           leaves += 1;
           leafMarkStates.set(normalizeId(leaf.id), parseDraftLeafMarks(leaf.rawMarks));
@@ -715,7 +508,6 @@ export function evaluateWorkingDraft(
   if (toOptionalTrimmed(draft.title) === undefined) {
     draftIssues.push({
       id: "paper:missing-title",
-      targetId: draft.id,
       code: "MISSING_TITLE",
       message: "Enter an examination title.",
     });
@@ -724,7 +516,6 @@ export function evaluateWorkingDraft(
   if (draft.sections.length === 0) {
     draftIssues.push({
       id: "paper:empty",
-      targetId: draft.id,
       code: "EMPTY_BLUEPRINT",
       message: "Add at least one examination section.",
     });
@@ -746,7 +537,6 @@ export function evaluateWorkingDraft(
     if (toOptionalTrimmed(section.title) === undefined) {
       draftIssues.push({
         id: `${secKey}:missing-title`,
-        targetId: section.id,
         code: "MISSING_SECTION_TITLE",
         message: `${secLabel} requires a title.`,
       });
@@ -760,7 +550,6 @@ export function evaluateWorkingDraft(
     } else if (section.policyMode === "unset") {
       const missingPolicyIssue: DraftValidationIssue = {
         id: `${secKey}:missing-policy`,
-        targetId: section.id,
         code: "MISSING_POLICY",
         message: `${secLabel} requires an answering policy (compulsory or choose-N).`,
       };
@@ -782,7 +571,6 @@ export function evaluateWorkingDraft(
               : `${secLabel} cannot require ${choiceState.count} of ${section.items.length} items (${section.items.length === 2 ? "choose 1" : `choose between 1 and ${section.items.length - 1}`}, or switch to compulsory).`;
         sectionPolicyIssues.push({
           id: `${secKey}:invalid-choice`,
-          targetId: section.id,
           code: "INVALID_CHOICE_RULE",
           message,
         });
@@ -791,7 +579,6 @@ export function evaluateWorkingDraft(
       if (secRequiredReasons.includes("unequal-optional-marks")) {
         sectionPolicyIssues.push({
           id: `${secKey}:unequal-optional`,
-          targetId: section.id,
           code: "UNEQUAL_OPTIONAL_MARKS",
           message: `All top-level items in ${secLabel} must have equal total marks under a choose-N policy.`,
         });
@@ -818,7 +605,6 @@ export function evaluateWorkingDraft(
     if (section.items.length === 0) {
       draftIssues.push({
         id: `${secKey}:empty`,
-        targetId: section.id,
         code: "EMPTY_SECTION",
         message: `${secLabel} must contain at least one question or question group.`,
       });
@@ -831,14 +617,12 @@ export function evaluateWorkingDraft(
       if (state?.kind === "missing") {
         draftIssues.push({
           id: `${leafKey}:missing-marks`,
-          targetId: leaf.id,
           code: "MISSING_MARKS",
           message: `${leafLabel} is missing a mark allocation.`,
         });
       } else if (state?.kind === "invalid") {
         draftIssues.push({
           id: `${leafKey}:invalid-marks`,
-          targetId: leaf.id,
           code: "INVALID_MARKS",
           message: `${leafLabel} has invalid marks ("${leaf.rawMarks.trim()}"). Enter a positive value with up to 2 decimal places.`,
         });
@@ -852,7 +636,6 @@ export function evaluateWorkingDraft(
       if (group.children.length === 0) {
         draftIssues.push({
           id: `${groupKey}:empty-group`,
-          targetId: group.id,
           code: "EMPTY_GROUP",
           message: `${groupLabel} must contain at least one subquestion.`,
         });
@@ -863,7 +646,6 @@ export function evaluateWorkingDraft(
       ) {
         draftIssues.push({
           id: `${groupKey}:overflow`,
-          targetId: group.id,
           code: "MARKS_OVERFLOW",
           message: `${groupLabel} subtotal exceeds the supported maximum mark value.`,
         });
@@ -896,7 +678,6 @@ export function evaluateWorkingDraft(
     ) {
       draftIssues.push({
         id: `${secKey}:overflow`,
-        targetId: section.id,
         code: "MARKS_OVERFLOW",
         message: `${secLabel} total exceeds the supported maximum mark value.`,
       });
@@ -909,7 +690,6 @@ export function evaluateWorkingDraft(
   ) {
     draftIssues.push({
       id: "paper:overflow",
-      targetId: draft.id,
       code: "MARKS_OVERFLOW",
       message: `Paper totals exceed the maximum supported value (${formatMarkUnits(Number(MAX_SAFE_INTEGER_BIGINT))} marks).`,
     });
@@ -957,37 +737,9 @@ export function evaluateWorkingDraft(
       const issue = parsedBlueprint.error.issues[i]!;
       draftIssues.push({
         id: `schema:${i}`,
-        targetId: draft.id,
         code: "SCHEMA_ERROR",
         message: issue.message,
       });
-    }
-  }
-
-  const originalSignatures = collectOriginalEntitySignatures(originalCandidate);
-  const draftSignatures = collectDraftEntitySignatures(draft, leafMarkStates, choiceCountStates);
-  const modifiedEntityIds = new Set<string>();
-  let isDirty = originalSignatures.size !== draftSignatures.size;
-
-  for (const [key, value] of draftSignatures) {
-    const original = originalSignatures.get(key);
-    if (original === undefined || original !== value) {
-      modifiedEntityIds.add(key);
-      isDirty = true;
-    }
-  }
-  for (const key of originalSignatures.keys()) {
-    if (!draftSignatures.has(key)) {
-      isDirty = true;
-    }
-  }
-
-  let statedTotalDiscrepancyCount = 0;
-  for (const checks of statedTotalChecksByOwnerId.values()) {
-    for (const check of checks) {
-      if (check.status === "disagrees") {
-        statedTotalDiscrepancyCount += 1;
-      }
     }
   }
 
@@ -1002,16 +754,10 @@ export function evaluateWorkingDraft(
     draftIssues,
     statedTotalChecksByOwnerId,
     markReviews,
-    statedTotalDiscrepancyCount,
     ...(validatedBlueprint !== undefined ? { validatedBlueprint } : {}),
     ...(canonicalMarks !== undefined ? { canonicalMarks } : {}),
     isStructurallyValid: validatedBlueprint !== undefined,
-    isDirty,
-    modifiedEntityIds,
     counts: {
-      sections: draft.sections.length,
-      topLevelItems,
-      groups,
       leaves,
     },
   };
@@ -1036,15 +782,6 @@ export function createEmptyLeaf(rawMarks = ""): DraftLeafSlot {
     kind: "question",
     rawMarks,
     guidance: "",
-  };
-}
-
-export function createEmptySubGroup(): DraftSubGroupSlot {
-  return {
-    id: createEntityId(),
-    kind: "group",
-    guidance: "",
-    children: [createEmptyLeaf()],
   };
 }
 
@@ -1229,7 +966,6 @@ export function addChildToDraftGroup(
   draft: BlueprintWorkingDraft,
   sectionId: string,
   groupId: string,
-  kind: "question" | "group",
 ): BlueprintWorkingDraft {
   const gKey = normalizeId(groupId);
   return updateDraftSection(draft, sectionId, (section) => ({
@@ -1237,13 +973,7 @@ export function addChildToDraftGroup(
     items: section.items.map((item) => {
       if (item.kind !== "group") return item;
       if (normalizeId(item.id) === gKey) {
-        const nextChild: DraftSubItem =
-          kind === "question" ? createEmptyLeaf() : createEmptySubGroup();
-        return { ...item, children: [...item.children, nextChild] };
-      }
-      if (kind === "group") {
-        // Depth 4 is structurally forbidden (`EXAM-INV-03`).
-        return item;
+        return { ...item, children: [...item.children, createEmptyLeaf()] };
       }
       return {
         ...item,

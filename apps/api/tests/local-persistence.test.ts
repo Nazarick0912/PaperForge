@@ -1063,23 +1063,24 @@ describe("private storage containment", () => {
   });
 });
 
-function buildEnrichedVisualFixture(params?: {
+function buildEnrichedVisualFixture({
+  docId = randomUUID(),
+  visualSpecs = [
+    { width: 120, height: 80, bytes: makeRealPng(120, 80, "#286ed2") },
+    { width: 140, height: 90, bytes: makeRealPng(140, 90, "#23a55f") },
+  ],
+}: {
   readonly docId?: string;
   readonly visualSpecs?: readonly {
     readonly width: number;
     readonly height: number;
     readonly bytes: Uint8Array;
+    readonly sha256?: string;
   }[];
-}) {
-  const docId = params?.docId ?? randomUUID();
+} = {}) {
   const segId = randomUUID();
-  const specs = params?.visualSpecs ?? [
-    { width: 120, height: 80, bytes: makeRealPng(120, 80, "#286ed2") },
-    { width: 140, height: 90, bytes: makeRealPng(140, 90, "#23a55f") },
-  ];
-  const assets = specs.map((spec, index) => {
+  const assets = visualSpecs.map((spec, index) => {
     const assetId = randomUUID();
-    const sha256 = sha256Hex(spec.bytes);
     return {
       assetId,
       bytes: spec.bytes,
@@ -1088,7 +1089,7 @@ function buildEnrichedVisualFixture(params?: {
         kind: "rendered-region" as const,
         mimeType: "image/png" as const,
         byteLength: spec.bytes.byteLength,
-        sha256,
+        sha256: spec.sha256 ?? sha256Hex(spec.bytes),
         widthPx: spec.width,
         heightPx: spec.height,
         provenance: {
@@ -2304,27 +2305,18 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(first.repositories.sources.get(fixtureC.document.id)).toBeUndefined();
 
       // Hash mismatch in persistPdfImportWithVisualAssets is rejected before writing files.
-      const expectedPng = makeRealPng(80, 60, "#1144aa");
-      const tamperedPng = makeRealPng(80, 60, "#aa1144");
-      const badBytesFixture = buildEnrichedVisualFixture({
-        visualSpecs: [{ width: 80, height: 60, bytes: expectedPng }],
+      const png = makeRealPng(80, 60, "#1144aa");
+      const wrongDigestFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 80, height: 60, bytes: png, sha256: "0".repeat(64) }],
       });
       const filesBefore = readdirSync(path.join(root, ".data", "source-visuals"));
       expect(() =>
         first.persistPdfImportWithVisualAssets(
-          {
-            document: badBytesFixture.document,
-            visualAssets: [
-              {
-                assetId: badBytesFixture.visualAssets[0]!.assetId,
-                bytes: tamperedPng,
-              },
-            ],
-          },
+          wrongDigestFixture,
           Buffer.from("%PDF-1.4 tampered"),
           () => {},
         ),
-      ).toThrow(/byte length|SHA-256/i);
+      ).toThrow(/SHA-256/i);
       expect(readdirSync(path.join(root, ".data", "source-visuals"))).toEqual(filesBefore);
     } finally {
       first.close();
@@ -2514,23 +2506,25 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(countVisualRows(assetBearing.document.id)).toBe(0);
       expect(readdirSync(sourcesDir)).toEqual(sourceFilesBefore);
 
-      // 3. Direct saveWithVisualAssets() rejects a different retained PNG of the EXACT same dimensions and byte length (SHA-256 mismatch).
-      const pngA = makeRealPng(120, 80, "#286ed2");
-      const pngSameSizeDifferentPixels = makeRealPng(120, 80, "#d26e28");
-      const sameDimFixture = buildEnrichedVisualFixture({
-        visualSpecs: [{ width: 120, height: 80, bytes: pngA }],
+      // 3. Direct saveWithVisualAssets() rejects a SHA-256 mismatch.
+      const png = makeRealPng(120, 80, "#286ed2");
+      const wrongDigestFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 120, height: 80, bytes: png, sha256: "0".repeat(64) }],
       });
       const origKey1 = store.sourceFiles.write(origPdfBytes);
-      const wrongContentKey = store.sourceVisualFiles.write(pngSameSizeDifferentPixels);
+      const pngKey = store.sourceVisualFiles.write(png);
       expect(() =>
-        store.repositories.sources.saveWithVisualAssets(sameDimFixture.document, origKey1, [
-          { assetId: sameDimFixture.visualAssets[0]!.assetId, storageKey: wrongContentKey },
+        store.repositories.sources.saveWithVisualAssets(wrongDigestFixture.document, origKey1, [
+          { assetId: wrongDigestFixture.visualAssets[0]!.assetId, storageKey: pngKey },
         ]),
-      ).toThrow(/SHA-256|byte length/i);
-      expect(countSourceRows(sameDimFixture.document.id)).toBe(0);
-      expect(countVisualRows(sameDimFixture.document.id)).toBe(0);
+      ).toThrow(/SHA-256/i);
+      expect(countSourceRows(wrongDigestFixture.document.id)).toBe(0);
+      expect(countVisualRows(wrongDigestFixture.document.id)).toBe(0);
 
       // 4. Direct saveWithVisualAssets() rejects mismatched byte length explicitly.
+      const sameDimFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 120, height: 80, bytes: png }],
+      });
       const differentSizePng = makeRealPng(200, 150, "#197278");
       const differentSizeKey = store.sourceVisualFiles.write(differentSizePng);
       expect(() =>

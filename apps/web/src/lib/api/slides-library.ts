@@ -9,7 +9,7 @@ import {
   type SourceMetadataUpdate,
 } from "@paperforge/shared";
 
-import { apiRequest } from "./client";
+import { apiRequest, revisionHeaders } from "./client";
 
 export async function listSlideDecks(signal?: AbortSignal) {
   const { decks } = await apiRequest({
@@ -20,11 +20,11 @@ export async function listSlideDecks(signal?: AbortSignal) {
   return decks;
 }
 
-export function deleteSlideDeck(id: string, signal?: AbortSignal) {
+export function deleteSlideDeck(id: string, signal?: AbortSignal, expected?: string) {
   return apiRequest({
     path: `/api/v1/slides/${encodeURIComponent(id)}`,
     method: "DELETE",
-    headers: { "X-PaperForge-Intent": "slide-authoring" },
+    headers: { "X-PaperForge-Intent": "slide-authoring", ...revisionHeaders(expected) },
     schema: DeletedResponseSchema.refine((result) => result.id.toLowerCase() === id.toLowerCase()),
     signal,
   });

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../app/App";
+import { documentResponse } from "./document-response";
 import { listCourses } from "../lib/api/courses";
 import { setWorkspaceUser } from "../lib/workspace";
 import { clearNotices } from "../lib/workspace/notifications";
@@ -68,7 +69,7 @@ beforeEach(() => {
         case "/api/v1/health":
           return Response.json({ data: { status: "ok" } });
         case "/api/v1/assessments/" + id:
-          if (kind) return Response.json(docs[kind]);
+          if (kind) return documentResponse(docs[kind]);
           break;
         case "/api/v1/courses":
           return Response.json({ courses: [] });

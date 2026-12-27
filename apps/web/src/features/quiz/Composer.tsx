@@ -43,6 +43,9 @@ import {
   newQuiz,
   newQuizQuestion,
   rememberDoc,
+  loadDocument,
+  metadata,
+  sameValue,
   useLibrary,
   type QuizDoc,
 } from "../../lib/workspace";
@@ -162,20 +165,43 @@ export function QuizComposer() {
     generated.current = quiz;
     if (quiz.title !== action.config.title) {
       saving("Saving quiz details");
-      const saved = await saveAssessment(
-        { ...quiz, title: action.config.title },
+      const intended = { ...quiz, title: action.config.title };
+      const current = await loadDocument({ id: quiz.id, kind: "quiz" }, signal);
+      checkSession();
+      const { courseCode, status } = current.doc;
+      if (
+        status === "draft" &&
+        courseCode === action.course &&
+        sameValue(current.value, intended)
+      ) {
+        rememberDoc(current.value, metadata(current.doc));
+        return quiz.id;
+      }
+      if (status !== "draft" || courseCode !== "" || !sameValue(current.value, quiz))
+        throw new Error("This quiz changed elsewhere. Open it from Quizzes to review the changes.");
+      const { value: saved, revision } = await saveAssessment(
+        intended,
         { courseCode: action.course, status: "draft" },
         signal,
+        current.revision,
       );
       checkSession();
       if (saved.kind !== "quiz" || saved.id !== quiz.id || saved.title !== action.config.title)
         throw new Error("PaperForge returned a different quiz.");
-      rememberDoc(saved, { courseCode: action.course });
+      rememberDoc(saved, {
+        ...metadata(current.doc),
+        courseCode: action.course,
+        updatedAt: revision,
+      });
     } else if (action.course) {
       saving("Saving course");
       const meta = await setGeneratedQuizCourse(quiz.id, action.course, signal);
+      const saved = await loadDocument(
+        { ...meta, kind: "quiz", courseCode: meta.courseCode ?? "" },
+        signal,
+      );
       checkSession();
-      rememberDoc(quiz, { ...meta, courseCode: meta.courseCode ?? "" });
+      rememberDoc(saved.value, metadata(saved.doc));
     }
     return quiz.id;
   }

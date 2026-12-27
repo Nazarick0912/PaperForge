@@ -18,7 +18,8 @@ The Phase 03 implementation is undergoing acceptance in [PR #3](https://github.c
 
 - Repositories store schema-validated JSON. Optional object properties with an explicit value of `undefined` are omitted by JSON serialization. Assigned values, IDs, references, and array order are retained. Reads validate the parsed JSON with the same schemas. Pure domain utilities still preserve own-property presence for in-memory objects.
 - `ExamBlueprintCandidate` and `SlideOutline` have no repositories in Phase 03. They are intermediate review objects for future module workflows. Generation configurations and transient editor state also stay outside Phase 03 storage.
-- The repositories expose `save` and `get`. Assessment, blueprint, and deck updates use the last successful save. Resource listing, deletion, revision history, and stale-write protection for mutable documents belong to future integration work as needed.
+- For assessments and slide decks, `updated_at` is the current revision. Every content save, metadata patch and course-code cascade uses the later of the current UTC time and the stored value plus one millisecond. Rows without a timestamp use `1970-01-01T00:00:00.000Z` as the initial revision until edited. No migration or revision history is needed.
+- The repository reads content and revision together. When the caller supplies an expected revision, the repository compares it with the owner's row under the same SQLite write lock as the save or delete. A conditional save cannot recreate a missing row. Unconditional writes remain available for creation and existing clients.
 
 ## Consequences
 

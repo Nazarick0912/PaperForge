@@ -18,6 +18,7 @@ import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { buildGeminiBlueprintPrompt } from "../src/services/ai/gemini-blueprint-prompt.js";
 import { buildGeminiBlueprintResponseSchema } from "../src/services/ai/gemini-blueprint-response.js";
+import { evaluateGeminiResponseAccounting } from "../src/services/ai/gemini-usage.js";
 import { resolveStructuralContext } from "../src/services/ai/structural-evidence.js";
 import {
   BlueprintExtractionExpenditureGuard,
@@ -1570,6 +1571,147 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     };
   }
 
+  const detailedUsage = {
+    promptTokenCount: 10,
+    cachedContentTokenCount: 4,
+    candidatesTokenCount: 3,
+    thoughtsTokenCount: 2,
+    totalTokenCount: 15,
+    promptTokensDetails: [{ modality: "TEXT", tokenCount: 10 }],
+    cacheTokensDetails: [{ modality: "TEXT", tokenCount: 4 }],
+    candidatesTokensDetails: [{ modality: "TEXT", tokenCount: 3 }],
+  };
+  const overage = { promptTokenCount: 2_000_000, candidatesTokenCount: 1, thoughtsTokenCount: 0 };
+  const partial = { promptTokenCount: 10, totalTokenCount: 10 };
+  const mismatched = { modelVersion: "other-model" };
+  const zeros = { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 };
+  const visible = [{ content: { parts: [{ text: "answer" }] } }];
+  const hidden = [{ content: { parts: [{ text: "hidden", thought: true }] } }];
+  const malformed = { ...detailedUsage, candidatesTokenCount: "3" };
+  const overflow = { ...detailedUsage, totalTokenCount: Infinity };
+  describe.each([
+    ["missing usage", {}, "unknown", null],
+    ["explicit zeros", { usageMetadata: zeros }, "measured", null],
+    ["cache, thinking and modalities", { usageMetadata: detailedUsage }, "measured", null],
+    ["visible partial output", { usageMetadata: partial, candidates: visible }, "unknown", null],
+    ["thought only", { usageMetadata: partial, candidates: hidden }, "measured", null],
+    ["malformed count", { usageMetadata: malformed }, "unknown", null],
+    [
+      "unknown model",
+      { ...mismatched, usageMetadata: detailedUsage },
+      "unknown",
+      "unrecognized-model-version",
+    ],
+    ["overage", { usageMetadata: overage }, "measured", "reservation-overage"],
+    [
+      "partial overage",
+      { usageMetadata: { promptTokenCount: 2_000_000 } },
+      "unknown",
+      "reservation-overage",
+    ],
+    [
+      "overage before model mismatch",
+      { ...mismatched, usageMetadata: overage },
+      "unknown",
+      "reservation-overage",
+    ],
+    [
+      "overflow before model mismatch",
+      { ...mismatched, usageMetadata: overflow },
+      "unknown",
+      "unrepresentable-usage",
+    ],
+  ] as const)("blueprint usage parity for %s", (_name, response, state, exceptional) => {
+    it.each(["normal", "timeout", "cancelled"] as const)("%s settlement", async (timing) => {
+      const store = openLocalPersistence(createWorkspaceRoot());
+      const source = makeRichPastPaper();
+      store.repositories.sources.save(source);
+      const sources = store.repositories.sources;
+      const authorization = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "synthetic-usage-parity",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: source.id }],
+        sources,
+      });
+      const guard = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const isLate = timing !== "normal";
+      const callerCancelled = timing === "cancelled";
+      const settle = vi.spyOn(
+        guard,
+        isLate ? "settleLateCompletionAndCompleteTransport" : "settleAttemptAndCompleteTransport",
+      );
+      const modelId = GEMINI_4_HYDROGEN_MODEL_ID;
+      const rawResponse = { modelVersion: modelId, ...response };
+      let finish!: () => void;
+      const reply = new Promise((resolve) => {
+        finish = () => resolve(rawResponse);
+      });
+      const handle = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization,
+        sources,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        transportOverrideForTest: () => reply,
+        onProviderDiagnostic: vi.fn(),
+      });
+      const controller = new AbortController();
+      const request = buildDirectAuthorizedRequest({ source, sources, signal: controller.signal });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const result = handle.transport(request);
+        if (isLate) {
+          if (callerCancelled) controller.abort();
+          vi.runAllTimers();
+          await expect(result).rejects.toMatchObject({
+            code: callerCancelled ? "CANCELLED" : "PROVIDER_UNAVAILABLE",
+          });
+        }
+        finish();
+        await handle.whenIdle();
+        const attemptId = handle.getLastAttemptId()!;
+        const record = store.usageLedger.get(attemptId)!;
+        const expected = evaluateGeminiResponseAccounting({
+          rawResponse,
+          modelId,
+          pricingSpec: resolveProductionModelPricing(modelId)!,
+          fxRate: 4.5,
+          reservedMicroMyr: record.reservedMicroMyr,
+          isLate,
+          callerCancelled,
+        });
+        if (!isLate) {
+          if (expected.usageUnrepresentable) {
+            await expect(result).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+          } else if (expected.modelVersionUnrecognized) {
+            await expect(result).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+          } else {
+            await expect(result).resolves.toBe(rawResponse);
+          }
+        }
+        expect(settle.mock.calls).toStrictEqual([[{ attemptId, ...expected.settlement }]]);
+        const ordinaryOutcome = callerCancelled
+          ? "cancelled-after-dispatch"
+          : isLate
+            ? "timeout"
+            : "provider-response-received";
+        expect(record).toMatchObject({
+          transportState: "completed",
+          accountingState: state === "measured" ? state : "unknown-potentially-chargeable",
+          outcomeCategory: exceptional ?? ordinaryOutcome,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("PF062B-01 (A): rejects unauthorized thinkingConfig.includeThoughts and unknown generation-affecting config fields before reservation or loopback HTTP dispatch", async () => {
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
@@ -2685,6 +2827,7 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
         structuralReferences: refs,
         sources: store1.repositories.sources,
       });
+      let deletedBeforeClaim = false;
       const runtimeOrder1 = createBlueprintExtractionServiceRuntime({
         env: makeLiveBlueprintEnv(),
         usageLedger: store1.usageLedger,
@@ -2694,12 +2837,13 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
         coordinator: new VisionExecutionCoordinator(),
         now: () => FIXED_NOW,
         beforeDispatchForTest: () => {
-          expect(store2.repositories.sources.delete(source.id)).toBe(true);
+          deletedBeforeClaim = store2.repositories.sources.delete(source.id);
         },
       });
       await expect(
         createExamBlueprintExtraction(store1.repositories.sources, runtimeOrder1.extractor)(refs),
       ).rejects.toThrow(ServiceError);
+      expect(deletedBeforeClaim).toBe(true);
       expect(loopbackOrder1.captured).toHaveLength(0);
       const order1Attempt = store1.usageLedger.get(
         runtimeOrder1.transportHandle!.getLastAttemptId()!,

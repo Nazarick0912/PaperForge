@@ -6,6 +6,7 @@ import {
   AssessmentPreviewRequestSchema,
   AssessmentResponseSchema,
   AssessmentSeedSchema,
+  DOCUMENT_REVISION_HEADER,
   DocumentMetadataResponseSchema,
   DocumentMetadataUpdateSchema,
   MoodleExportRequestSchema,
@@ -28,7 +29,7 @@ import {
 import { createErrorResponse } from "../../middleware/errors.js";
 import { isJsonContentType, readBoundedJsonBody, readJsonRequest } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
-import { parseMetadataQuery } from "../../routes/metadata-query.js";
+import { expectedRevision, parseMetadataQuery } from "../../routes/metadata-query.js";
 import { sampleExam, sampleQuiz } from "./samples.js";
 import { moodleWarnings, moodleXml } from "./moodle.js";
 import { printHtml, renderPdf } from "./pdf.js";
@@ -126,8 +127,10 @@ export function createAssessmentRoutes(
     await next();
   });
   routes.get("/:id", (c) => {
-    const a = repository.get(c.req.param("id"));
-    return a ? c.json(AssessmentResponseSchema.parse(a)) : missing(c);
+    const saved = repository.getWithRevision(c.req.param("id"));
+    if (!saved) return missing(c);
+    c.header(DOCUMENT_REVISION_HEADER, saved.revision);
+    return c.json(AssessmentResponseSchema.parse(saved.value));
   });
   routes.put("/:id", async (c) => {
     const metadata = parseMetadataQuery(c.req.url);
@@ -139,18 +142,21 @@ export function createAssessmentRoutes(
     const id = c.req.param("id");
     if (!result.success || !matches(result.data, id))
       return invalid(c, "The assessment or its ID is invalid.");
+    const expected = expectedRevision(c);
+    if (expected.response) return expected.response;
     const previous = repository.get(id);
     if (previous && previous.kind !== result.data.kind)
       return createErrorResponse(c, 409, "HTTP_ERROR", "Assessment kind cannot change.");
     try {
-      repository.save(result.data, metadata.data);
+      const saved = repository.save(result.data, metadata.data, expected.value);
+      c.header(DOCUMENT_REVISION_HEADER, saved.revision);
+      return c.json(AssessmentResponseSchema.parse(saved.value));
     } catch (error) {
       if (error instanceof AssessmentProvenanceImmutableError) {
         return createErrorResponse(c, 409, "HTTP_ERROR", error.message);
       }
       throw error;
     }
-    return c.json(AssessmentResponseSchema.parse(repository.get(id) ?? result.data));
   });
   routes.patch("/:id", async (c) => {
     const body = await readJsonRequest(
@@ -163,8 +169,10 @@ export function createAssessmentRoutes(
     return metadata ? c.json(DocumentMetadataResponseSchema.parse(metadata)) : missing(c);
   });
   routes.delete("/:id", (c) => {
+    const expected = expectedRevision(c);
+    if (expected.response) return expected.response;
     try {
-      return repository.delete(c.req.param("id")) ? c.body(null, 204) : missing(c);
+      return repository.delete(c.req.param("id"), expected.value) ? c.body(null, 204) : missing(c);
     } catch (error) {
       if (error instanceof AssessmentProtectedDeleteError) {
         return createErrorResponse(c, 409, "HTTP_ERROR", error.message);

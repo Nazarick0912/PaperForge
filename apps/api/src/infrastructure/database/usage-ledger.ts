@@ -935,11 +935,20 @@ function summarizeRecords(records: readonly VisionUsageAttemptRecord[]): UsageAc
   };
 }
 
-function serializeModalityDetails(details: UsageAttemptModalityDetails | null): string | null {
+function serializeModalityDetails(
+  details: UsageAttemptModalityDetails | null,
+  order: "provider" | "canonical" = "provider",
+): string | null {
   if (details === null) {
     return null;
   }
   const parsed = ModalityDetailsJsonSchema.parse(details);
+  if (order === "canonical") {
+    const compare = (a: ModalityTokenDetail, b: ModalityTokenDetail) =>
+      a.modality.localeCompare(b.modality) || a.tokenCount - b.tokenCount;
+    parsed.promptTokensDetails?.sort(compare);
+    parsed.candidatesTokensDetails?.sort(compare);
+  }
   const serialized = JSON.stringify(parsed);
   if (Buffer.byteLength(serialized, "utf8") > MAX_MODALITY_DETAILS_JSON_BYTES * 2) {
     throw new Error("Serialized modality details exceeded maximum allowed byte size.");
@@ -962,13 +971,10 @@ function assertValidPersistedReturnedModelVersion(
   return returnedModelVersion;
 }
 
-function sameNullableValue<T>(a: T | null, b: T | null): boolean {
-  return a === b;
-}
-
 function settlementMatchesExisting(
   existing: VisionUsageAttemptRecord,
   input: SettleUsageAttemptInput,
+  mode: "settlement" | "late-reconciliation" = "settlement",
 ): boolean {
   if (existing.accountingState !== input.accountingState) {
     return false;
@@ -979,28 +985,28 @@ function settlementMatchesExisting(
   if (input.accountingState === "confirmed-not-dispatched") {
     return existing.effectiveMicroMyr === 0;
   }
+  if (
+    existing.returnedModelVersion !== input.returnedModelVersion ||
+    existing.inputTokenCount !== input.inputTokenCount ||
+    existing.cachedInputTokenCount !== input.cachedInputTokenCount ||
+    existing.outputTokenCount !== input.outputTokenCount ||
+    existing.thinkingTokenCount !== input.thinkingTokenCount ||
+    existing.totalTokenCount !== input.totalTokenCount ||
+    serializeModalityDetails(existing.modalityDetails, "canonical") !==
+      serializeModalityDetails(input.modalityDetails, "canonical")
+  ) {
+    return false;
+  }
   if (input.accountingState === "measured") {
     return (
-      sameNullableValue(existing.returnedModelVersion, input.returnedModelVersion) &&
-      existing.inputTokenCount === input.inputTokenCount &&
-      existing.cachedInputTokenCount === input.cachedInputTokenCount &&
-      existing.outputTokenCount === input.outputTokenCount &&
-      existing.thinkingTokenCount === input.thinkingTokenCount &&
-      sameNullableValue(existing.totalTokenCount, input.totalTokenCount) &&
       existing.measuredMicroMyr === input.measuredMicroMyr &&
       existing.effectiveMicroMyr === input.measuredMicroMyr
     );
   }
   const expectedEffective = Math.max(existing.reservedMicroMyr, input.knownLowerBoundMicroMyr);
-  return (
-    sameNullableValue(existing.returnedModelVersion, input.returnedModelVersion) &&
-    sameNullableValue(existing.inputTokenCount, input.inputTokenCount) &&
-    sameNullableValue(existing.cachedInputTokenCount, input.cachedInputTokenCount) &&
-    sameNullableValue(existing.outputTokenCount, input.outputTokenCount) &&
-    sameNullableValue(existing.thinkingTokenCount, input.thinkingTokenCount) &&
-    sameNullableValue(existing.totalTokenCount, input.totalTokenCount) &&
-    existing.effectiveMicroMyr === expectedEffective
-  );
+  return mode === "late-reconciliation"
+    ? existing.effectiveMicroMyr >= expectedEffective
+    : existing.effectiveMicroMyr === expectedEffective;
 }
 
 function inImmediateTransaction<T>(database: DatabaseSync, fn: () => T): T {
@@ -3529,12 +3535,13 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
-        const preservedMicroMyr =
-          existing.accountingState === "reserved"
-            ? existing.reservedMicroMyr
-            : existing.reconciliation !== null
-              ? existing.reconciliation.verifiedMicroMyr
-              : Math.max(existing.reservedMicroMyr, existing.effectiveMicroMyr);
+        const conservativeEffectiveMicroMyr = Math.max(
+          existing.reservedMicroMyr,
+          existing.effectiveMicroMyr,
+        );
+        const preservedMicroMyr = unresolvedDispatchedAccounting
+          ? conservativeEffectiveMicroMyr
+          : (existing.reconciliation?.verifiedMicroMyr ?? existing.effectiveMicroMyr);
 
         const auditRecord: TransportRecoveryAuditRecord = {
           operatorId,
@@ -3550,11 +3557,6 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             : {}),
         };
         const auditJson = JSON.stringify(TransportRecoveryAuditJsonSchema.parse(auditRecord));
-
-        const conservativeEffectiveMicroMyr = Math.max(
-          existing.reservedMicroMyr,
-          existing.effectiveMicroMyr,
-        );
 
         const updateResult =
           unresolvedDispatchedAccounting && unsettledAccountingAction === "retain-exceptional-halt"
@@ -3673,7 +3675,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           existing.accountingState !== "unknown-potentially-chargeable" ||
           existing.outcomeCategory !== "unsettled-after-abort"
         ) {
-          if (!settlementMatchesExisting(existing, input)) {
+          if (!settlementMatchesExisting(existing, input, "late-reconciliation")) {
             throw new UsageLedgerConflictError(
               `Cannot apply late unsettled reconciliation to usage attempt "${attemptId}" (${existing.accountingState}/${existing.outcomeCategory ?? "null"}).`,
             );
@@ -3823,7 +3825,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           existing.accountingState !== "unknown-potentially-chargeable" ||
           existing.outcomeCategory !== "unsettled-after-abort"
         ) {
-          if (settlementMatchesExisting(existing, input)) {
+          if (settlementMatchesExisting(existing, input, "late-reconciliation")) {
             return existing;
           }
           throw new UsageLedgerConflictError(
