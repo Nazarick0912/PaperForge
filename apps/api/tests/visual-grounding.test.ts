@@ -93,25 +93,51 @@ it.each([
   );
 });
 
-it.each([
-  "On 1 June 2024, Launch took place at 09:00, and recovery began immediately after Landing at 11:00.",
-  "On 1 June 2024, Launch took place at 09:00 but recovery began after Landing.",
-  "On 1 June 2024, Launch took place while recovery began following Landing.",
-  "On 1 June 2024, Launch ended and recovery followed Landing.",
-  "On 1 June 2024, Launch ends and recovery follows Landing.",
-  "On 1 June 2024, Launch ended and recovery was preceded by Landing.",
-  "On 1 June 2024, before Launch, crews rehearsed, and Landing took place later.",
-  "On 1 June 2024, Landing was delayed and began after Launch.",
-  "On 1 June 2024, Landing was delayed and then followed Launch.",
-  "On 1 June 2024, Landing and recovery began after Launch.",
-  "On 1 June 2024, Landing, which came after Launch, was delayed.",
-  "On 1 June 2024, Landing, three hours after the Launch.",
-  "Landing on June 1, 2024 followed Launch.",
-])("checks which event the time marker describes in %j", (source) => {
-  const labels = ["June 1, 2024: Launch", "June 1, 2024: Landing"];
-  expect.soft(supported(diagram("timeline", labels, [[0, 1]]), source)).toBe(true);
-  expect(supported(diagram("timeline", [...labels].reverse(), [[0, 1]]), source)).toBe(false);
-});
+it.each<[string, string?, string?]>([
+  [
+    "On 1 June 2024, Launch took place at 09:00, and recovery began immediately after Landing at 11:00.",
+  ],
+  ["On 1 June 2024, Launch took place at 09:00 but recovery began after Landing."],
+  ["On 1 June 2024, Launch took place while recovery began following Landing."],
+  ["On 1 June 2024, Launch ended and recovery followed Landing."],
+  ["On 1 June 2024, Launch ends and recovery follows Landing."],
+  ["On 1 June 2024, Launch ended and recovery was preceded by Landing."],
+  ["On 1 June 2024, Launch ended and this recovery began after Landing."],
+  ["On 1 June 2024, Landing was delayed and began after Launch."],
+  ["On 1 June 2024, Landing was delayed and then followed Launch."],
+  ["On 1 June 2024, Landing was delayed and it began after Launch."],
+  ["On 1 June 2024, Landing was delayed, but this happened after Launch."],
+  ["On 1 June 2024, Landing was delayed and that happened after Launch."],
+  ["On 1 June 2024, Landings were delayed and they began after Launch.", "Launch", "Landings"],
+  ["On 1 June 2024, Landings were delayed and these began after Launch.", "Launch", "Landings"],
+  ["On 1 June 2024, Both landings were delayed and both began after Launch.", "Launch", "Landings"],
+  ["On 1 June 2024, Landing and recovery began after Launch."],
+  ["On 1 June 2024, Landing, which came after Launch, was delayed."],
+  ["On 1 June 2024, Landing, three hours after the Launch."],
+  ["Landing on June 1, 2024 followed Launch."],
+  [
+    "Before lunch, students registered and attended orientation on 1 June 2024.",
+    "orientation",
+    "lunch",
+  ],
+  [
+    "Before lunch, students registered and staff ran orientation on 1 June 2024.",
+    "orientation",
+    "lunch",
+  ],
+  [
+    "On 1 June 2024, Workshop met at 09:00, and recovery began after Landing at 11:00.",
+    "Workshop",
+    "Landing",
+  ],
+])(
+  "checks which event the time marker describes in %j",
+  (source, first = "Launch", second = "Landing") => {
+    const labels = [`June 1, 2024: ${first}`, `June 1, 2024: ${second}`];
+    expect.soft(supported(diagram("timeline", labels, [[0, 1]]), source)).toBe(true);
+    expect(supported(diagram("timeline", [...labels].reverse(), [[0, 1]]), source)).toBe(false);
+  },
+);
 
 it.each([
   ["2024: Workshop", "2024: Conference", true],
@@ -179,6 +205,11 @@ it.each([
   ["S1", "2", "v3", true],
   ["R1", "2", "Router 3", true],
   ["Router 1", "12", "Router 2", true],
+  ["S", "10", "1", true],
+  ["1", "8", "T", true],
+  ["Source", "10", "1", true],
+  ["R1", "12", "1", true],
+  ["1", "2", "3", false],
   ["Router 1", "2", "Router 3", false],
   ["Router 1", "2", "3", false],
   ["1", "12", "3", false],
@@ -190,8 +221,32 @@ it.each([
     expect.soft(check(0, 1), source).toBe(direct);
     expect.soft(check(0, 1, middle), source).toBe(direct);
     expect.soft(check(0, 1, "9"), source).toBe(false);
+    expect.soft(check(1, 0), source).toBe(false);
     expect.soft(check(1, 0, middle), source).toBe(false);
+    if (!direct) {
+      const nodes = [from, middle, to];
+      const adjacent = (a: number, b: number) =>
+        supported(diagram("network", nodes, [[a, b]], true), source);
+      expect.soft(adjacent(0, 1), source).toBe(true);
+      expect.soft(adjacent(1, 2), source).toBe(true);
+      expect.soft(adjacent(1, 0), source).toBe(false);
+      expect.soft(adjacent(2, 1), source).toBe(false);
+    }
   }
+});
+
+it("keeps capacities on links to and from a numbered node", () => {
+  const source = "Edge capacities are written between arrows. S → 10 → 1. 1 → 8 → T.";
+  const check = (inbound?: string, outbound?: string) => {
+    const links: Parameters<typeof diagram>[2] = [
+      [0, 1, inbound],
+      [1, 2, outbound],
+    ];
+    return supported(diagram("network", ["S", "1", "T"], links, true), source);
+  };
+  expect.soft(check()).toBe(true);
+  expect.soft(check("10", "8")).toBe(true);
+  expect(check("8", "10")).toBe(false);
 });
 
 it("checks a link weight against the unit in its own clause", () => {

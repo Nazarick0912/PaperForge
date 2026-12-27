@@ -105,7 +105,7 @@ function eventDates(statement: string, name: RegExp | undefined) {
 }
 
 const eventVerb =
-  /\b(?:\p{L}+ed|began|begins?|came|comes?|took|takes?|is|are|was|were|ends?|follows?|following|starts?|happens?|occurs?)\b/u;
+  /\b(?:\p{L}+ed|began|begins?|came|comes?|took|takes?|met|ran|went|held|had|has|became|left|rose|fell|broke|is|are|was|were|ends?|follows?|following|starts?|happens?|occurs?)\b/u;
 
 /** "And recovery began" has its own subject, unlike "and began" or "and then began". */
 function hasSubject(clause: string) {
@@ -113,8 +113,9 @@ function hasSubject(clause: string) {
   if (!verb) return false;
   const subject = clause
     .slice(0, verb.index)
-    .replace(/\b(?:then|also|later|soon|\p{L}+ly)\b/gu, "");
-  return /\p{L}/u.test(subject);
+    .replace(/\b(?:then|also|later|soon|\p{L}+ly)\b/gu, "")
+    .trim();
+  return /\p{L}/u.test(subject) && !/^(?:it|this|that|they|these|both|which)$/u.test(subject);
 }
 
 /** Undefined when the source does not date every event, so their written order has to decide. */
@@ -163,14 +164,14 @@ function datedOrder({ labels, links }: SlideDiagram, source: string): boolean | 
     const [first, second] = mentionOrder ? [a, b] : [b, a];
     const statement = statements[a.line]!;
     const between = statement.slice(first.mentionEnd, second.position);
-    const after =
-      /\b(?:after|follows?|followed|following|preceded\s+by)\s+(?:(?:the|an?)\s+)?$/u.test(between);
     const before =
       between.includes(",") &&
       /(?:^|,)\s*before\s+(?:(?:the|an?)\s+)?$/u.test(statement.slice(0, first.position));
-    if (!after && !before) return mentionOrder;
+    if (before) return !mentionOrder;
+    const after =
+      /\b(?:after|follows?|followed|following|preceded\s+by)\s+(?:(?:the|an?)\s+)?$/u.test(between);
+    if (!after) return mentionOrder;
     const [opening = "", ...rest] = between.split(/\b(?:and|but|while|whereas)\b/u);
-    if (before && rest.length && hasSubject(opening)) return mentionOrder;
     if (eventVerb.test(opening) && rest.some(hasSubject)) return mentionOrder;
     return !mentionOrder;
   });
@@ -295,9 +296,9 @@ const arrowDirections = [/^(?:[←⇐]|<[-–—=]+)$/u, /^(?:[→⇒⟶]|[-–�
 /** "Router 1 → 2 → Router 3" omits a node prefix. "R1 → 12 → R2" gives a weight. */
 function numberedNode(side: string, ends: readonly [string, string]) {
   if (!/^\s*\p{Nd}+\s*$/u.test(side)) return false;
-  if (ends.some((end) => /^\p{Nd}+$/u.test(end))) return true;
-  const [a, b] = ends.map((end) => /\s(\p{Nd}+)$/u.exec(end)?.[1]);
+  const [a, b] = ends.map((end) => /(?:^|\s)(\p{Nd}+)$/u.exec(end)?.[1]);
   if (!a || !b) return false;
+  if (ends.some((end) => /^\p{Nd}+$/u.test(end))) return true;
   const middle = Number(side);
   return Math.min(Number(a), Number(b)) < middle && middle < Math.max(Number(a), Number(b));
 }
