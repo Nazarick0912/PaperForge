@@ -96,7 +96,9 @@ git diff --check
 
 `pnpm check` runs five sequential fail-fast gates: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build`.
 
-GitHub Actions CI (`.github/workflows/ci.yml`) automatically runs `pnpm install --frozen-lockfile` and `pnpm check` on both `ubuntu-latest` and `windows-latest` (`fail-fast: false`) for pushes and pull requests. To inspect a failed CI run:
+GitHub Actions CI (`.github/workflows/ci.yml`) runs on pushes to `main` and on pull requests targeting any branch. It runs `pnpm install --frozen-lockfile` and `pnpm check` on both `ubuntu-latest` and `windows-latest` (`fail-fast: false`). To run CI on a branch without a pull request, open a draft pull request or run the workflow manually from the **Actions** tab.
+
+To inspect a failed CI run:
 
 1. Open the **Actions** tab (or the failing status check on your pull request) and inspect **both** `Verify (ubuntu-latest)` and `Verify (windows-latest)` jobs so OS-specific issues are not missed.
 2. Expand the **Run quality gate** step to identify which stage failed (`format:check`, `lint`, `typecheck`, `test`, or `build`).

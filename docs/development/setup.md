@@ -173,6 +173,8 @@ For compiled integrated runs (`pnpm start`):
 
 ### Continuous Integration (GitHub Actions)
 
+CI runs on pushes to `main` and on pull requests targeting any branch. To run CI on a branch without a pull request, open a draft pull request or run the workflow manually from the **Actions** tab.
+
 `.github/workflows/ci.yml` defines a cross-platform CI matrix (`ubuntu-latest` and `windows-latest`, `fail-fast: false`, `permissions: { contents: read }`) that installs Node.js `24.22.3` and `pnpm` `11.29.0`, runs `pnpm install --frozen-lockfile`, and runs `pnpm check`. Both `windows-latest` and `ubuntu-latest` passed on the accepted Phase 01 foundation revision `4598b66` ([run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)).
 
 ## 7. Stopping Local Servers Cleanly
