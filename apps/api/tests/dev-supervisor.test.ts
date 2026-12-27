@@ -28,6 +28,7 @@ const API_INDEX_URL = pathToFileURL(API_INDEX_PATH).href;
 const TSX_LOADER_URL = import.meta.resolve("tsx");
 const TEST_DATA_DIR = `.data/dev-supervisor-${randomUUID()}`;
 const TEST_DATA_PATH = path.resolve(API_PACKAGE_DIR, "../..", TEST_DATA_DIR);
+const STARTUP_MS = 20_000;
 
 beforeAll(() => {
   vi.stubEnv("DATA_DIR", TEST_DATA_DIR);
@@ -39,6 +40,14 @@ beforeAll(() => {
 
 const INITIAL_READY_LOG = "[api-dev] PaperForge API is ready. Watching for changes...";
 const REPLACEMENT_READY_LOG = "[api-dev] PaperForge API replacement is ready.";
+
+// These deadline fixtures contain plain JS. Run them directly on Node 24 so
+// loading tsx from disk cannot consume a short readiness deadline.
+const DIRECT_ENTRY = `
+  import { spawn } from "node:child_process";
+  extraOptions.spawnProcess = (command, args, options) =>
+    spawn(command, [args.at(-1)], options);
+`;
 
 interface SpawnedSupervisor {
   proc: ChildProcess;
@@ -56,6 +65,35 @@ interface SpawnedChild {
   waitForExit: (
     timeoutMs?: number,
   ) => Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+}
+
+// Capture exit and drain both log pipes. A parent-initiated IPC disconnect
+// can prevent ChildProcess "close" from arriving even after all three events.
+function observeClose(proc: ChildProcess, getLogs: () => string): SpawnedChild["waitForExit"] {
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    proc.once("exit", (code, signal) => resolve({ code, signal })),
+  );
+  const closed = Promise.all([
+    exited,
+    ...[proc.stdout, proc.stderr].map(
+      (pipe) => pipe && new Promise<void>((resolve) => pipe.once("close", resolve)),
+    ),
+  ]).then(([status]) => status);
+  return async (timeoutMs = STARTUP_MS) => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        closed,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Child did not exit within ${timeoutMs}ms.\nLogs:\n${getLogs()}`));
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -129,7 +167,7 @@ function spawnSupervisor(options: {
       cwd: ${JSON.stringify(options.cwd)},
       entryFile: ${JSON.stringify(options.entryFile)},
       watchDirs: ${JSON.stringify([{ label: options.watchLabel ?? "api", dir: options.watchDir }])},
-      startupTimeoutMs: ${options.startupTimeoutMs ?? 5000},
+      startupTimeoutMs: ${options.startupTimeoutMs ?? STARTUP_MS},
       ${options.gracefulStopTimeoutMs !== undefined ? `gracefulStopTimeoutMs: ${options.gracefulStopTimeoutMs},` : ""}
       ${options.killVerifyTimeoutMs !== undefined ? `killVerifyTimeoutMs: ${options.killVerifyTimeoutMs},` : ""}
       ...extraOptions,
@@ -153,22 +191,7 @@ function spawnSupervisor(options: {
     logs += chunk.toString();
   });
 
-  const waitForExit = (timeoutMs = 10_000) =>
-    new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-      if (proc.exitCode !== null || proc.signalCode !== null) {
-        resolve({ code: proc.exitCode, signal: proc.signalCode });
-        return;
-      }
-
-      const timer = setTimeout(() => {
-        reject(new Error(`Supervisor did not exit within ${timeoutMs}ms.\nLogs:\n${logs}`));
-      }, timeoutMs);
-
-      proc.once("exit", (code, signal) => {
-        clearTimeout(timer);
-        resolve({ code, signal });
-      });
-    });
+  const waitForExit = observeClose(proc, () => logs);
 
   const requestShutdown = (signal: "SIGINT" | "SIGTERM" = "SIGTERM") => {
     if (proc.exitCode === null && proc.signalCode === null && proc.connected) {
@@ -197,22 +220,7 @@ function trackSpawnedChild(proc: ChildProcess): SpawnedChild {
     messages.push(msg);
   });
 
-  const waitForExit = (timeoutMs = 10_000) =>
-    new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-      if (proc.exitCode !== null || proc.signalCode !== null) {
-        resolve({ code: proc.exitCode, signal: proc.signalCode });
-        return;
-      }
-
-      const timer = setTimeout(() => {
-        reject(new Error(`Child process did not exit within ${timeoutMs}ms.\nLogs:\n${logs}`));
-      }, timeoutMs);
-
-      proc.once("exit", (code, signal) => {
-        clearTimeout(timer);
-        resolve({ code, signal });
-      });
-    });
+  const waitForExit = observeClose(proc, () => logs);
 
   return {
     proc,
@@ -224,8 +232,8 @@ function trackSpawnedChild(proc: ChildProcess): SpawnedChild {
 
 async function waitForCondition(
   predicate: () => Promise<boolean> | boolean,
-  timeoutMs = 10_000,
-  intervalMs = 50,
+  timeoutMs = STARTUP_MS,
+  intervalMs = 15,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -916,7 +924,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     await expectWatchRestarts(sup, 1);
     expect(isProcessAlive(pid)).toBe(false);
     expect(sup.getLogs()).toContain("Change detected (api/source.ts)");
-  }, 15_000);
+  });
 
   it("restarts once after readiness when the API entry changes during the first boot", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-boot-edit-");
@@ -925,9 +933,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       entryFile,
       makeCooperativeEntry({ bootLogPrefix: "INITIAL_PID=", readyGateFile }),
     );
-    const sup = trackSupervisor(
-      spawnSupervisor({ cwd: dir, entryFile, watchDir: srcDir, startupTimeoutMs: 10_000 }),
-    );
+    const sup = trackSupervisor(spawnSupervisor({ cwd: dir, entryFile, watchDir: srcDir }));
 
     await waitForCondition(() => sup.getLogs().includes("INITIAL_PID="));
     expect(sup.getLogs()).not.toContain(INITIAL_READY_LOG);
@@ -940,7 +946,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(sup.getLogs().indexOf(INITIAL_READY_LOG)).toBeLessThan(
       sup.getLogs().indexOf("Change detected"),
     );
-  }, 25_000);
+  });
 
   it("ignores identical rewrites through a linked watch root and restarts on a real edit", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-linked-root-");
@@ -958,7 +964,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     await expectWatchRestarts(sup, 1);
     expect(isProcessAlive(pid)).toBe(false);
     expect(sup.getLogs()).toContain("Change detected (api/source.ts)");
-  }, 15_000);
+  });
 
   it("restarts when an API file is created and when it is deleted", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-api-file-");
@@ -970,7 +976,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
 
     rmSync(source);
     await expectWatchRestarts(sup, 2);
-  }, 15_000);
+  });
 
   it("ignores empty API directory creation and restarts when a populated directory is renamed", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-api-dir-");
@@ -985,7 +991,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     renameSync(nested, path.join(srcDir, "renamed"));
     await expectWatchRestarts(sup, 1);
     expect(isProcessAlive(pid)).toBe(false);
-  }, 15_000);
+  });
 
   it("ignores identical shared JavaScript and declaration or map changes, then restarts on changed JavaScript", async () => {
     const { dir, entryFile } = createFixtureWorkspace("pf-dev-sup-shared-dedupe-");
@@ -1009,7 +1015,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     await expectWatchRestarts(sup, 1);
     expect(isProcessAlive(pid)).toBe(false);
     expect(sup.getLogs()).toContain("Change detected (shared/index.js)");
-  }, 15_000);
+  });
 
   it("fails startup with nonzero exit code on an arbitrary import-time exception before readiness", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-import-");
@@ -1059,6 +1065,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       entryFile,
       watchDir: srcDir,
       startupTimeoutMs: 600,
+      customRunnerPreamble: DIRECT_ENTRY,
     });
     trackSupervisor(sup);
 
@@ -1113,7 +1120,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(sup.getLogs()).toContain("GRACEFUL_STOP_V2");
     expect(sup.getLogs().match(/GRACEFUL_STOP_V2/g) ?? []).toHaveLength(1);
     expect(isProcessAlive(v2Pid)).toBe(false);
-  }, 20_000);
+  });
 
   it("enforces replacement readiness deadlines, terminates timed-out replacements (including via SIGKILL escalation), stays recoverable without retry loops, and recovers on next valid edit", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-repl-timeout-");
@@ -1125,6 +1132,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       watchDir: srcDir,
       startupTimeoutMs: 900,
       gracefulStopTimeoutMs: 400,
+      customRunnerPreamble: DIRECT_ENTRY,
     });
     trackSupervisor(sup);
 
@@ -1198,7 +1206,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(sup.getLogs()).toContain("GRACEFUL_STOP_RECOVERED");
     expect(sup.getLogs().match(/GRACEFUL_STOP_RECOVERED/g) ?? []).toHaveLength(1);
     expect(isProcessAlive(recoveredPid)).toBe(false);
-  }, 20_000);
+  });
 
   it("ignores stale ready messages from a stopping child and preserves edits arriving during failed-child cleanup without overlapping children", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-rapid-edit-");
@@ -1209,7 +1217,8 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       entryFile,
       watchDir: srcDir,
       startupTimeoutMs: 900,
-      gracefulStopTimeoutMs: 1_500,
+      gracefulStopTimeoutMs: 5_000,
+      customRunnerPreamble: DIRECT_ENTRY,
     });
     trackSupervisor(sup);
 
@@ -1220,12 +1229,13 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const basePid = Number(sup.getLogs().match(/BOOT_BASE_PID=(\d+)/)?.[1]);
     expect(basePid).toBeGreaterThan(0);
 
-    // Replacement withholds readiness, then delays exit 500ms on shutdown (handling both IPC and
+    // Replacement withholds readiness, then waits for the edit on shutdown (handling both IPC and
     // POSIX SIGTERM/SIGINT idempotently so OS signals do not prematurely kill the delayed window
     // or trigger duplicate shutdown operations) while emitting a late stale ready message.
     writeFileSync(
       entryFile,
       `
+        import { existsSync } from "node:fs";
         const keepAlive = setInterval(() => {}, 10_000);
         let stopping = false;
         const beginSlowShutdown = () => {
@@ -1246,7 +1256,9 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
               // Ignore IPC send errors if channel closed concurrently
             }
           }
-          setTimeout(() => {
+          const gate = setInterval(() => {
+            if (!existsSync("release-stop")) return;
+            clearInterval(gate);
             clearInterval(keepAlive);
             if (process.connected) {
               try {
@@ -1258,7 +1270,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
             const finishExit = () => process.exit(0);
             setTimeout(finishExit, 50).unref();
             process.stdout.write("SLOW_STOP_DONE\\n", finishExit);
-          }, 500);
+          }, 10);
         };
         process.on("SIGTERM", beginSlowShutdown);
         process.on("SIGINT", beginSlowShutdown);
@@ -1277,8 +1289,10 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(slowStopPid).toBeGreaterThan(0);
     expect(isProcessAlive(basePid)).toBe(false);
 
-    // Edit arrives WHILE the timed-out replacement is still shutting down (500ms cleanup window).
+    // Hold cleanup until the watcher has actually queued the edit.
     writeFileSync(entryFile, makeWorkingEntry("AFTER_CLEANUP"), "utf8");
+    await waitForCondition(() => (sup.getLogs().match(/Change detected/g) ?? []).length === 2);
+    writeFileSync(path.join(dir, "release-stop"), "");
 
     await waitForCondition(
       () =>
@@ -1310,7 +1324,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(code).toBe(0);
     expect(sup.getLogs()).toContain("GRACEFUL_STOP_AFTER_CLEANUP");
     expect(isProcessAlive(afterCleanupPid)).toBe(false);
-  }, 20_000);
+  });
 
   it("clears failed child state on a genuine post-readiness spawn error (no process created) and recovers on the next source edit", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-spawn-err-");
@@ -1382,7 +1396,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(code).toBe(0);
     expect(sup.getLogs()).toContain("GRACEFUL_STOP_SPAWN3_OK");
     expect(isProcessAlive(spawn3Pid)).toBe(false);
-  }, 20_000);
+  });
 
   it("shuts down cleanly and clears timers when terminated while a child is awaiting readiness", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-shutdown-pending-");
@@ -1417,7 +1431,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(sup.getLogs()).toContain("PENDING_SHUTDOWN_ACK");
     expect(sup.getLogs().match(/PENDING_SHUTDOWN_ACK/g) ?? []).toHaveLength(1);
     expect(isProcessAlive(pendingPid)).toBe(false);
-  }, 15_000);
+  });
 
   it("handles unexpected post-readiness child IPC disconnect explicitly and recovers on next edit", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-child-ipc-drop-");
@@ -1478,7 +1492,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(code).toBe(0);
     expect(sup.getLogs()).toContain("GRACEFUL_STOP_IPC_RECOVERED");
     expect(isProcessAlive(recoveredPid)).toBe(false);
-  }, 20_000);
+  });
 
   it("R3: retains ownership across async IPC shutdown-send EPIPE on real PaperForge backend, terminates child via escalation, and starts replacement on same port", async () => {
     const port = await allocateEphemeralPort();
@@ -1531,7 +1545,6 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       cwd: API_PACKAGE_DIR,
       entryFile: API_INDEX_PATH,
       watchDir: srcDir,
-      startupTimeoutMs: 10_000,
       gracefulStopTimeoutMs: 500,
       extraEnv: {
         HOST: "127.0.0.1",
@@ -1543,7 +1556,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     trackSupervisor(sup);
 
     // 1. Real backend #1 reaches readiness and serves HTTP 200.
-    await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG), 10_000);
+    await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG));
     const child1Pid = Number(sup.getLogs().match(/R3_REAL_SPAWN_1_PID=(\d+)/)?.[1]);
     expect(child1Pid).toBeGreaterThan(0);
     processRegistry.trackDescendant(child1Pid, "r3-epipe-child-1", sup);
@@ -1559,7 +1572,6 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       () =>
         sup.getLogs().includes("R3_REAL_SPAWN_2_PID=") &&
         sup.getLogs().includes(REPLACEMENT_READY_LOG),
-      10_000,
     );
 
     const logs = sup.getLogs();
@@ -1591,7 +1603,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const { code } = await sup.waitForExit(5_000);
     expect(code).toBe(0);
     await expect(assertPortBindable(port)).resolves.toBeUndefined();
-  }, 25_000);
+  });
 
   it("R3: preserves ownership on generic child 'error' events while alive and ignores stale 'error' events from terminated children", async () => {
     const port = await allocateEphemeralPort();
@@ -1651,7 +1663,6 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       cwd: API_PACKAGE_DIR,
       entryFile: API_INDEX_PATH,
       watchDir: srcDir,
-      startupTimeoutMs: 10_000,
       gracefulStopTimeoutMs: 500,
       extraEnv: {
         HOST: "127.0.0.1",
@@ -1662,7 +1673,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     });
     trackSupervisor(sup);
 
-    await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG), 10_000);
+    await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG));
     const child1Pid = Number(sup.getLogs().match(/GENERIC_ERR_SPAWN_1_PID=(\d+)/)?.[1]);
     processRegistry.trackDescendant(child1Pid, "r3-generic-err-child-1", sup);
 
@@ -1678,7 +1689,6 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       () =>
         sup.getLogs().includes("GENERIC_ERR_SPAWN_2_PID=") &&
         sup.getLogs().includes(REPLACEMENT_READY_LOG),
-      10_000,
     );
     const child2Pid = Number(sup.getLogs().match(/GENERIC_ERR_SPAWN_2_PID=(\d+)/)?.[1]);
     processRegistry.trackDescendant(child2Pid, "r3-generic-err-child-2", sup);
@@ -1699,7 +1709,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const { code } = await sup.waitForExit(5_000);
     expect(code, sup.getLogs()).toBe(0);
     expect(sup.getLogs()).not.toContain("R3_REPLACEMENT_DIRECT_SIGNAL=");
-  }, 25_000);
+  });
 
   async function startKillFailFixture(
     registry: OwnedProcessRegistry,
@@ -1823,6 +1833,9 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
         sup.proc.send({ type: "test:teardown-release" });
         await waitForCondition(() => sup.getLogs().includes(child1ExitMarker), 5_000);
         registry.retireDescendant(child1Pid);
+        // teardown-release already signalled SIGTERM. Drain the supervisor
+        // before generic cleanup can send a second shutdown into a closing pipe.
+        await sup.waitForExit();
         return;
       }
 
@@ -1873,7 +1886,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     expect(code).toBe(0);
     expect(sup.getLogs()).toContain("GRACEFUL_STOP_KILLFAIL_V2");
     expect(isProcessAlive(child2Pid)).toBe(false);
-  }, 20_000);
+  });
 
   describe("OBS-026 / PF-01.7-R2: OwnedProcessRegistry safe cleanup, unresolved-handle reporting, and failed-assertion fixture teardown", () => {
     function createSyntheticHandle(options: {
@@ -2191,7 +2204,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       expect(followUpReport.unresolvedHandles).toEqual([]);
       expect(registry.getUnresolvedHandles()).toEqual([]);
       expect(isProcessAlive(realPid as number)).toBe(false);
-    }, 15_000);
+    });
 
     it("distinguishes attempted, delivered, refused/errored signals and never treats signal delivery as confirmed exit", async () => {
       const recordedSignals: Array<{ pid: number; signal: string }> = [];
@@ -2334,7 +2347,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       expect(sup.proc.signalCode).toBeNull();
       expect(cleanupReport?.attemptedSignals).toBe(0);
       expect(sup.getLogs()).not.toContain("KILLFAIL_SPAWN_2_PID=");
-    }, 20_000);
+    });
   });
 
   it("R3: shuts down real PaperForge backend cleanly through idempotent shutdown path on async and sync readiness-send errors", async () => {
@@ -2379,7 +2392,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const asyncChild = trackSpawnedChild(asyncProc);
     trackChild(asyncChild);
 
-    const asyncExit = await asyncChild.waitForExit(8_000);
+    const asyncExit = await asyncChild.waitForExit();
     expect(asyncExit.code).toBe(0);
     expect(asyncChild.getLogs()).toContain(
       "Failed to report readiness over supervisor IPC (write EPIPE on ready send). Shutting down PaperForge API...",
@@ -2419,14 +2432,14 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const syncChild = trackSpawnedChild(syncProc);
     trackChild(syncChild);
 
-    const syncExit = await syncChild.waitForExit(8_000);
+    const syncExit = await syncChild.waitForExit();
     expect(syncExit.code).toBe(0);
     expect(syncChild.getLogs()).toContain(
       "Failed to report readiness over supervisor IPC (ERR_IPC_CHANNEL_CLOSED). Shutting down PaperForge API...",
     );
     expect(syncChild.getLogs()).toContain("PaperForge API closed.");
     await expect(assertPortBindable(syncPort)).resolves.toBeUndefined();
-  }, 20_000);
+  });
 
   it("R1-02: exits actual PaperForge backend and releases port when parent IPC disconnects after readiness", async () => {
     const port = await allocateEphemeralPort();
@@ -2447,20 +2460,18 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     trackChild(child);
 
     // 1-2. Wait for actual paperforge:ready IPC message from PaperForge backend
-    await waitForCondition(
-      () =>
-        child.messages.some(
-          (m) =>
-            typeof m === "object" &&
-            m !== null &&
-            "type" in m &&
-            m.type === "paperforge:ready" &&
-            "pid" in m &&
-            m.pid === proc.pid &&
-            "token" in m &&
-            m.token === token,
-        ),
-      10_000,
+    await waitForCondition(() =>
+      child.messages.some(
+        (m) =>
+          typeof m === "object" &&
+          m !== null &&
+          "type" in m &&
+          m.type === "paperforge:ready" &&
+          "pid" in m &&
+          m.pid === proc.pid &&
+          "token" in m &&
+          m.token === token,
+      ),
     );
 
     // 3. Verify health endpoint returns HTTP 200
@@ -2480,7 +2491,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
 
     // 6. Former listening port is released and can be rebound immediately
     await expect(assertPortBindable(port)).resolves.toBeUndefined();
-  }, 20_000);
+  });
 
   it("R1-02: aborts actual PaperForge backend startup cleanly when parent IPC disconnects before readiness", async () => {
     const port = await allocateEphemeralPort();
@@ -2492,12 +2503,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
         beforeListen: (signal) =>
           new Promise((resolve) => {
             process.send?.({ type: "test:pre-listen-entered" });
-            const timer = setTimeout(resolve, 5000);
-            timer.unref();
-            signal.addEventListener("abort", () => {
-              clearTimeout(timer);
-              resolve();
-            }, { once: true });
+            signal.addEventListener("abort", resolve, { once: true });
           }),
       });
     `;
@@ -2520,16 +2526,14 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const child = trackSpawnedChild(proc);
     trackChild(child);
 
-    await waitForCondition(
-      () =>
-        child.messages.some(
-          (m) =>
-            typeof m === "object" &&
-            m !== null &&
-            "type" in m &&
-            m.type === "test:pre-listen-entered",
-        ),
-      10_000,
+    await waitForCondition(() =>
+      child.messages.some(
+        (m) =>
+          typeof m === "object" &&
+          m !== null &&
+          "type" in m &&
+          m.type === "test:pre-listen-entered",
+      ),
     );
 
     // Disconnect IPC before listener binds / before readiness is announced
@@ -2544,7 +2548,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     ).toBe(false);
     expect(child.getLogs()).toContain("Parent supervisor IPC disconnected");
     await expect(assertPortBindable(port)).resolves.toBeUndefined();
-  }, 20_000);
+  });
 
   it("R1-02: aborts startup if supervisor IPC channel is already disconnected when startServer initializes", async () => {
     const port = await allocateEphemeralPort();
@@ -2576,16 +2580,14 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const child = trackSpawnedChild(proc);
     trackChild(child);
 
-    await waitForCondition(
-      () =>
-        child.messages.some(
-          (m) =>
-            typeof m === "object" &&
-            m !== null &&
-            "type" in m &&
-            m.type === "test:awaiting-disconnect",
-        ),
-      10_000,
+    await waitForCondition(() =>
+      child.messages.some(
+        (m) =>
+          typeof m === "object" &&
+          m !== null &&
+          "type" in m &&
+          m.type === "test:awaiting-disconnect",
+      ),
     );
 
     proc.disconnect();
@@ -2599,7 +2601,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       ),
     ).toBe(false);
     await expect(assertPortBindable(port)).resolves.toBeUndefined();
-  }, 20_000);
+  });
 
   it("R1-02: handles overlapping IPC shutdown message and parent IPC disconnect idempotently", async () => {
     const port = await allocateEphemeralPort();
@@ -2619,13 +2621,10 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const child = trackSpawnedChild(proc);
     trackChild(child);
 
-    await waitForCondition(
-      () =>
-        child.messages.some(
-          (m) =>
-            typeof m === "object" && m !== null && "type" in m && m.type === "paperforge:ready",
-        ),
-      10_000,
+    await waitForCondition(() =>
+      child.messages.some(
+        (m) => typeof m === "object" && m !== null && "type" in m && m.type === "paperforge:ready",
+      ),
     );
 
     proc.send({ type: "paperforge:shutdown", signal: "SIGTERM" });
@@ -2636,7 +2635,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const shutdownLogMatches = child.getLogs().match(/Shutting down PaperForge API/g) ?? [];
     expect(shutdownLogMatches).toHaveLength(1);
     await expect(assertPortBindable(port)).resolves.toBeUndefined();
-  }, 20_000);
+  });
 
   it("R1-02: preserves standalone PaperForge backend execution without IPC channel or supervision token", async () => {
     const port = await allocateEphemeralPort();
@@ -2657,10 +2656,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const child = trackSpawnedChild(proc);
     trackChild(child);
 
-    await waitForCondition(
-      () => child.getLogs().includes(`listening on http://127.0.0.1:${port}`),
-      10_000,
-    );
+    await waitForCondition(() => child.getLogs().includes(`listening on http://127.0.0.1:${port}`));
 
     const res = await fetch(`http://127.0.0.1:${port}/api/v1/health`);
     expect(res.status).toBe(200);
@@ -2680,5 +2676,5 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     proc.kill("SIGTERM");
     await child.waitForExit(5_000);
     await expect(assertPortBindable(port)).resolves.toBeUndefined();
-  }, 20_000);
+  });
 });

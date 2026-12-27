@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { DEV_ACCOUNT_DEFAULTS, parseEnv } from "../src/config/env.js";
 import {
@@ -648,26 +648,39 @@ it("keeps metadata through saves and cascades case-insensitive course edits only
 it("keeps admitted and terminal jobs private and executes deferred persistence as the admitting owner", async () => {
   const { r, a, b } = setup();
   const source = createServiceFixtures().sources.instructional;
+  let committed!: () => void;
+  const persisted = new Promise<void>((resolve) => {
+    committed = resolve;
+  });
   const jobs = new IngestionJobs({
     extractor: { active: false, extract: async () => source },
-    persist: local.persistSourceImport,
+    persist(...args) {
+      local.persistSourceImport(...args);
+      committed();
+    },
   });
   const admission = a.asOwner(() => jobs.admit());
   if (admission.kind !== "admitted") throw new Error("Expected admission");
-  const { jobId } = b(() =>
-    admission.accept({
-      fileName: "notes.pdf",
-      format: source.format,
-      content: Buffer.from("sample"),
-    }),
-  );
-  expect(b(() => jobs.get(jobId))).toBeUndefined();
-  expect(b(() => jobs.cancel(jobId))).toBeUndefined();
-  await vi.waitFor(() => expect(a.asOwner(() => jobs.get(jobId)?.status)).toBe("completed"));
-  expect(b(() => jobs.get(jobId))).toBeUndefined();
-  expect(a.asOwner(() => r.sources.get(source.id)?.document)).toEqual(source);
-  expect(b(() => r.sources.get(source.id))).toBeUndefined();
-  await jobs.shutdown();
+  try {
+    const { jobId } = b(() =>
+      admission.accept({
+        fileName: "notes.pdf",
+        format: source.format,
+        content: Buffer.from("sample"),
+      }),
+    );
+    expect(a.asOwner(() => jobs.get(jobId)?.status)).toBe("queued");
+    expect(b(() => jobs.get(jobId))).toBeUndefined();
+    expect(b(() => jobs.cancel(jobId))).toBeUndefined();
+    // Preserve the real AsyncLocalStorage boundary across the deferred start.
+    await persisted;
+    expect(a.asOwner(() => jobs.get(jobId)?.status)).toBe("completed");
+    expect(b(() => jobs.get(jobId))).toBeUndefined();
+    expect(a.asOwner(() => r.sources.get(source.id)?.document)).toEqual(source);
+    expect(b(() => r.sources.get(source.id))).toBeUndefined();
+  } finally {
+    await jobs.shutdown();
+  }
 });
 
 function populate() {

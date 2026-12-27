@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { createCompatibleVisionService } from "../src/services/documents/vision/compatible-provider.js";
 import { createCanvas } from "@napi-rs/canvas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -161,9 +162,9 @@ function openLocalPersistence(root: string): ReturnType<typeof openRawLocalPersi
 async function closeTrackedServer(server: http.Server): Promise<void> {
   if (!trackedVisionServers.has(server)) return;
   trackedVisionServers.delete(server);
-  server.closeAllConnections?.();
   await new Promise<void>((resolve) => {
     server.close(() => resolve());
+    server.closeAllConnections();
   });
 }
 
@@ -179,6 +180,31 @@ async function cleanupTrackedVisionResources(): Promise<void> {
       // Already closed.
     }
   }
+}
+
+// execFile resolves after the process closes its pipes, so stdout is complete
+// and the restarted process has released its SQLite handles before teardown.
+async function runChild(args: readonly string[]) {
+  const helper = fileURLToPath(new URL("./helpers/vision-restart-child.ts", import.meta.url));
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ["--import", import.meta.resolve("tsx"), helper, ...args],
+    { timeout: 20_000, windowsHide: true },
+  );
+  return JSON.parse(stdout.trim().split(/\r?\n/).at(-1)!) as {
+    readonly pid: number;
+    readonly status: string;
+    readonly reason: string | null;
+    readonly accountingState: string;
+    readonly hasActiveTransport: boolean;
+    readonly isFaulted: boolean;
+    readonly unresolvedFaultCount: number;
+    readonly recoveryUnresolvedCount: number | null;
+    readonly monthCommittedMicroMyr: number;
+    readonly monthActiveAttempts: number;
+    readonly decCommittedMicroMyr: number;
+    readonly decActiveAttempts: number;
+  };
 }
 
 function removeDirSafe(dir: string): void {
@@ -198,6 +224,7 @@ async function startControlledGeminiServer(
 }> {
   const captured: CapturedRequest[] = [];
   const server = http.createServer((rawReq, res) => {
+    res.setHeader("Connection", "close");
     const chunks: Buffer[] = [];
     rawReq.on("data", (chunk: Buffer) => chunks.push(chunk));
     rawReq.on("end", () => {
@@ -791,7 +818,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       "503" | "429" | "401" | "invalid-json-with-usage" | "valid-missing-usage" | "slow" = "503";
     let onSlowRequestArrived: (() => void) | null = null;
 
-    const server = await startControlledGeminiServer((_req, rawReq, res) => {
+    const server = await startControlledGeminiServer((_req, _rawReq, res) => {
       if (scenario === "503") {
         res.writeHead(503, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { code: 503, message: "Temporary service overload" } }));
@@ -838,13 +865,6 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       }
       // "slow" scenario waits for client abort or close
       onSlowRequestArrived?.();
-      const timer = setTimeout(() => {
-        if (!res.writableEnded) {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify(makeGeminiSuccessBody({ text: "{}" })));
-        }
-      }, 5_000);
-      rawReq.on("close", () => clearTimeout(timer));
     });
 
     try {
@@ -925,10 +945,11 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
 
       // 6. Per-request timeout -> aborts transport, retains conservative reserve!
       scenario = "slow";
-      onSlowRequestArrived = null;
-      const outTimeout = await service.extractVisual(
-        makeVerifiedInput(png, { remainingIngestionDeadlineMs: 300 }),
-      );
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      onSlowRequestArrived = () => vi.advanceTimersByTime(300);
+      const outTimeout = await service
+        .extractVisual(makeVerifiedInput(png, { remainingIngestionDeadlineMs: 300 }))
+        .finally(() => vi.useRealTimers());
       expect(server.captured).toHaveLength(6);
       expect(outTimeout.status).toBe("timeout");
       expect(outTimeout.accounting.recorded).toBe(true);
@@ -986,7 +1007,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       await server.close();
       store.close();
     }
-  }, 20_000);
+  });
 
   it("refuses unauthorized, misconfigured, unpriced, malformed-input, and non-loopback requests before reservation, latches on hung transport, and isolates development mock", async () => {
     const store = openLocalPersistence(root);
@@ -2166,49 +2187,6 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
   });
 
   it("OBS-P044-009-A: durable exceptional accounting halt survives genuine separate Node process restart, omitted startup recovery, month rollover, and new jobs while ordinary unknown errors remain recoverable", async () => {
-    const tsxLoaderUrl = import.meta.resolve("tsx");
-    const helperPath = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "helpers/vision-restart-child.ts",
-    );
-
-    const runChild = (args: readonly string[]) =>
-      new Promise<{
-        readonly pid: number;
-        readonly status: string;
-        readonly reason: string | null;
-        readonly accountingState: string;
-        readonly hasActiveTransport: boolean;
-        readonly isFaulted: boolean;
-        readonly unresolvedFaultCount: number;
-        readonly recoveryUnresolvedCount: number | null;
-        readonly monthCommittedMicroMyr: number;
-        readonly monthActiveAttempts: number;
-        readonly decCommittedMicroMyr: number;
-        readonly decActiveAttempts: number;
-      }>((resolve, reject) => {
-        const child = spawn(process.execPath, ["--import", tsxLoaderUrl, helperPath, ...args], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let stdout = "";
-        let stderr = "";
-        child.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        child.on("error", reject);
-        child.on("exit", (code) => {
-          if (code !== 0) {
-            reject(new Error(`Restart child exited with code ${code}: ${stderr || stdout}`));
-            return;
-          }
-          const lines = stdout.trim().split(/\r?\n/);
-          resolve(JSON.parse(lines[lines.length - 1]!));
-        });
-      });
-
     let serverMode: "max-safe-int" | "http-503" | "valid" = "max-safe-int";
     const server = await startControlledGeminiServer((_req, _raw, res) => {
       if (serverMode === "http-503") {
@@ -2339,50 +2317,9 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       await server.close();
       removeDirSafe(ordinaryRoot);
     }
-  }, 30_000);
+  });
 
   it("OBS-P044-009-B: classifies raw HTTP JSON positive numeric overflow (1e309) in top-level and modality token fields as unrepresentable, halts across separate process restart, and refuses string coercion", async () => {
-    const tsxLoaderUrl = import.meta.resolve("tsx");
-    const helperPath = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "helpers/vision-restart-child.ts",
-    );
-
-    const runChild = (args: readonly string[]) =>
-      new Promise<{
-        readonly pid: number;
-        readonly status: string;
-        readonly reason: string | null;
-        readonly accountingState: string;
-        readonly hasActiveTransport: boolean;
-        readonly isFaulted: boolean;
-        readonly unresolvedFaultCount: number;
-        readonly recoveryUnresolvedCount: number | null;
-        readonly decCommittedMicroMyr: number;
-        readonly decActiveAttempts: number;
-      }>((resolve, reject) => {
-        const child = spawn(process.execPath, ["--import", tsxLoaderUrl, helperPath, ...args], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let stdout = "";
-        let stderr = "";
-        child.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        child.on("error", reject);
-        child.on("exit", (code) => {
-          if (code !== 0) {
-            reject(new Error(`Restart child exited with code ${code}: ${stderr || stdout}`));
-            return;
-          }
-          const lines = stdout.trim().split(/\r?\n/);
-          resolve(JSON.parse(lines[lines.length - 1]!));
-        });
-      });
-
     const png = makeVerifiedPng(48, 36);
     const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
     const encodedObservationText = JSON.stringify(
@@ -2630,7 +2567,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       removeDirSafe(modalityRoot);
       removeDirSafe(stringRoot);
     }
-  }, 30_000);
+  });
 
   it("OBS-P044-009-A (R3): revalidates pending reservations before SDK dispatch against cross-connection faults, reconciled document/monthly overruns, and uncertain DB errors with zero leaked HTTP calls", async () => {
     const png = makeVerifiedPng(48, 36);
@@ -3026,47 +2963,9 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       removeDirSafe(case3Root);
       removeDirSafe(case4Root);
     }
-  }, 30_000);
+  });
 
   it("OBS-P044-009-B (R3): prioritizes exceptional overflow over earlier malformed modality/top-level entries through live SDK raw JSON (1e309), blocks subsequent & post-restart dispatch, and keeps malformed-only responses routine", async () => {
-    const tsxLoaderUrl = import.meta.resolve("tsx");
-    const helperPath = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "helpers/vision-restart-child.ts",
-    );
-
-    const runChild = (args: readonly string[]) =>
-      new Promise<{
-        readonly pid: number;
-        readonly status: string;
-        readonly reason: string | null;
-        readonly accountingState: string;
-        readonly isFaulted: boolean;
-        readonly unresolvedFaultCount: number;
-        readonly decActiveAttempts: number;
-      }>((resolve, reject) => {
-        const child = spawn(process.execPath, ["--import", tsxLoaderUrl, helperPath, ...args], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let stdout = "";
-        let stderr = "";
-        child.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        child.on("error", reject);
-        child.on("exit", (code) => {
-          if (code !== 0) {
-            reject(new Error(`Restart child exited with code ${code}: ${stderr || stdout}`));
-            return;
-          }
-          const lines = stdout.trim().split(/\r?\n/);
-          resolve(JSON.parse(lines[lines.length - 1]!));
-        });
-      });
-
     const png = makeVerifiedPng(48, 36);
     const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
     const encodedObs = JSON.stringify(JSON.stringify(makeValidPayload("p1-r1-diagram")));
@@ -3325,7 +3224,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       removeDirSafe(aggMixRoot);
       removeDirSafe(malformedOnlyRoot);
     }
-  }, 30_000);
+  });
 });
 
 describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SDK)", () => {
@@ -3985,15 +3884,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
       },
       {
         name: "local-timeout",
-        respond: (rawReq, res) => {
-          const t = setTimeout(() => {
-            if (!res.writableEnded) {
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ candidates: [] }));
-            }
-          }, 5_000);
-          rawReq.on("close", () => clearTimeout(t));
-        },
+        respond: () => vi.advanceTimersByTime(180),
         expectedStatus: "timeout",
         expectedCategory: "timeout",
         expectedHttpStatus: null,
@@ -4063,7 +3954,10 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
           ...(caller ? { signal: caller.signal } : {}),
         });
 
-        const outcome = await service.extractVisual(input);
+        if (spec.deadlineMs) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const outcome = await service.extractVisual(input).finally(() => {
+          if (spec.deadlineMs) vi.useRealTimers();
+        });
         expectedDispatches += 1;
 
         expect(server.captured.length, `${spec.name}: single dispatch, zero retries`).toBe(
@@ -4112,7 +4006,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
       abortOnRequest?.abort();
       await server.close();
     }
-  }, 30_000);
+  });
 
   it("strips hostile synthetic error payloads from logs, diagnostics, outcomes, and ledger and survives throwing diagnostic sinks", async () => {
     const fakeApiKey = "AIzaSyFakeSecretCanary9876543210ABCDEF";

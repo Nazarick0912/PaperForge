@@ -677,12 +677,15 @@ const revealed = { heading: "Extracted content", shown: true, options: { block: 
 
 it.each([1, 6])("scrolls to cited page %i once its details load", async (page) => {
   const reveals = trackReveals();
+  const details = holdRequest("/api/v1/sources/" + sourceId);
   open("/sources?open=" + sourceId + "&page=" + page);
   await screen.findByRole("dialog", { name: "Teaching notes" });
+  await details.reached();
   expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
   expect(reveals).toEqual([]);
+  await details.release();
   expect(await screen.findByRole("article", { name: "Page " + page })).toBeVisible();
-  expect(reveals).toEqual([revealed]);
+  await waitFor(() => expect(reveals).toEqual([revealed]));
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
 
   fireEvent.focus(window);
@@ -2802,7 +2805,8 @@ it.each([
     await screen.findByText("Reading text and structure");
     click("Continue in background");
     click("Compose");
-    await screen.findByRole("button", { name: "Remove Seminar slides" });
+    // The first navigation can include loading the studio module.
+    await screen.findByRole("button", { name: "Remove Seminar slides" }, { timeout: 4000 });
     edit("Title", "Previous draft");
     await finish(Response.json({ jobId, status: "completed", sourceId }));
     fireEvent.click(await screen.findByRole("button", { name: "Open" }));

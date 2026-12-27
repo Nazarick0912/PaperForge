@@ -14,6 +14,7 @@ import {
   getPdfExtractionFailureReason,
 } from "../src/services/index.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
+import { renderingExtractor } from "./helpers/pdf-rendering.js";
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -79,7 +80,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     ]);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     // Deterministic safety reaper so failed assertions can never orphan test processes.
     for (const child of trackedChildren) {
       try {
@@ -89,6 +90,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
       } catch {
         // Ignore already-dead child handles
       }
+      await expect.poll(() => child.exitCode !== null || child.signalCode !== null).toBe(true);
     }
     trackedChildren.clear();
 
@@ -99,6 +101,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
         } catch {
           // Ignore ESRCH
         }
+        expect(await waitForProcessExit(pid)).toBe(true);
       }
     }
     trackedPids.clear();
@@ -128,9 +131,9 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
           if (msg && msg.type === "start") {
             const canvas = createCanvas(1800, 1800);
             const ctx = canvas.getContext("2d");
-            for (let y = 0; y < 1800; y += 20) {
+            for (let y = 0; y < canvas.height; y += 20) {
               ctx.fillStyle = "rgb(" + (y % 255) + ", 120, 200)";
-              ctx.fillRect(0, y, 1800, 10);
+              ctx.fillRect(0, y, canvas.width, 10);
             }
             // Execute an actual synchronous Skia PNG encode BEFORE signaling active native stage.
             const initialPng = canvas.toBuffer("image/png");
@@ -162,27 +165,25 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     let canvasStageObserved = false;
     let exitObservedBeforeResolve = false;
 
-    const extractor = createNativePdfDocumentExtractor({
-      lifecycleObserver: {
-        onWorkerSpawned: ({ pid, watchdogPid }) => {
-          observedWorkerPid = pid;
-          observedWatchdogPid = watchdogPid;
-          trackPid(pid);
-          trackPid(watchdogPid);
-          events.push("spawned");
-        },
-        onWorkerReady: () => {
-          events.push("ready");
-        },
-        onWorkerStage: ({ stage }) => {
-          if (stage === "canvas-render-started") {
-            canvasStageObserved = true;
-          }
-        },
-        onWorkerExited: ({ code, signal, forcedKill }) => {
-          exitObservedBeforeResolve = true;
-          events.push(`exited:${String(code)}:${String(signal)}:${String(forcedKill)}`);
-        },
+    const extractor = renderingExtractor(undefined, {
+      onWorkerSpawned: ({ pid, watchdogPid }) => {
+        observedWorkerPid = pid;
+        observedWatchdogPid = watchdogPid;
+        trackPid(pid);
+        trackPid(watchdogPid);
+        events.push("spawned");
+      },
+      onWorkerReady: () => {
+        events.push("ready");
+      },
+      onWorkerStage: ({ stage }) => {
+        if (stage === "canvas-render-started") {
+          canvasStageObserved = true;
+        }
+      },
+      onWorkerExited: ({ code, signal, forcedKill }) => {
+        exitObservedBeforeResolve = true;
+        events.push(`exited:${String(code)}:${String(signal)}:${String(forcedKill)}`);
       },
     });
 
@@ -212,7 +213,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
 
     expect(samplePdf.byteLength).toBe(callerSnapshot.byteLength);
     expect(Buffer.compare(Buffer.from(samplePdf), Buffer.from(callerSnapshot))).toBe(0);
-  }, 15_000);
+  });
 
   it("forcibly terminates a non-cooperative worker after confirmed active native Canvas execution at the hard deadline with typed EXTRACTION_DEADLINE_EXCEEDED reason", async () => {
     const nonCooperativeCmd = createActiveNativeCanvasLoopWorker("non-cooperative-canvas.mjs");
@@ -223,8 +224,11 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     let killedWatchdogPid: number | undefined;
     let exitSignal: NodeJS.Signals | null = null;
 
+    // The watchdog has an independent real backstop. Advance only the parent
+    // deadline after the worker confirms a native PNG encode, never during boot.
+    const deadlineMs = 30_000;
     const timedExtractor = createNativePdfDocumentExtractor({
-      limits: { nativeExtractionDeadlineMs: 1_800 },
+      limits: { nativeExtractionDeadlineMs: deadlineMs },
       workerCommand: nonCooperativeCmd,
       lifecycleObserver: {
         onWorkerSpawned: ({ pid, watchdogPid }) => {
@@ -237,6 +241,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
           if (stage === "canvas-render-started") {
             confirmedActiveCanvasStage = true;
             killedWorkerPid = pid;
+            vi.advanceTimersByTime(deadlineMs);
           }
         },
         onWorkerExited: ({ signal }) => {
@@ -247,12 +252,15 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     });
 
     const startedAt = Date.now();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await expect(
-      timedExtractor.extract({
-        fileName: "stuck-canvas.pdf",
-        format: "pdf",
-        content: samplePdf,
-      }),
+      timedExtractor
+        .extract({
+          fileName: "stuck-canvas.pdf",
+          format: "pdf",
+          content: samplePdf,
+        })
+        .finally(() => vi.useRealTimers()),
     ).rejects.toSatisfy(
       (err: unknown) =>
         err instanceof ServiceError &&
@@ -273,7 +281,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     expect(timedExtractor.active).toBe(false);
 
     // Subsequent real extraction succeeds cleanly after teardown
-    const realExtractor = createNativePdfDocumentExtractor();
+    const realExtractor = renderingExtractor();
     const recoveredDoc = await realExtractor.extract({
       fileName: "recovered-after-deadline.pdf",
       format: "pdf",
@@ -281,7 +289,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     });
     expect(recoveredDoc.status).toBe("ready");
     expect(recoveredDoc.segments[0]?.text).toBe("Supervised Worker Test Document");
-  }, 20_000);
+  });
 
   it("supports AbortSignal cancellation with typed CALLER_CANCELLED reason, rejects late results, confirms worker exit, and prevents overlapping workers (WORKER_BUSY)", async () => {
     const lateResultCmd = writeMockWorkerScript(
@@ -398,7 +406,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
         getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
     );
     expect(spawnedForPreAborted).toBe(false);
-  }, 15_000);
+  });
 
   it("OBS-P043-004: treats worker results strictly as provisional until clean worker and watchdog completion", async () => {
     const validPayloadStr = JSON.stringify(VALID_SYNTHETIC_RESULT_DOC);
@@ -525,7 +533,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
               undefined,
               () => {
                 process.send({ type: "stage", jobId, stage: "pdf-loaded" });
-                setTimeout(() => process.exit(0), 600);
+                // Wait for cancellation. The watchdog owns the hang deadline.
               },
             );
           }
@@ -664,7 +672,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     expect(acceptedDoc.segments[0]?.text).toBe("Valid provisional text");
     expect(cleanExtractor.active).toBe(false);
 
-    const realFollowUp = createNativePdfDocumentExtractor();
+    const realFollowUp = renderingExtractor();
     const realDoc = await realFollowUp.extract({
       fileName: "subsequent-real.pdf",
       format: "pdf",
@@ -672,7 +680,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     });
     expect(realDoc.status).toBe("ready");
     expect(realDoc.segments[0]?.text).toBe("Supervised Worker Test Document");
-  }, 25_000);
+  });
 
   it.each([
     "watchdog error",
@@ -853,7 +861,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
         if (fault === "unconfirmed watchdog exit") {
           await expect.poll(() => existsSync(completionMarker), { timeout: 5_000 }).toBe(true);
         } else if (workerPid !== undefined) {
-          await waitForProcessExit(workerPid, 5_000);
+          expect(await waitForProcessExit(workerPid, 5_000)).toBe(true);
         }
       }
     },
@@ -908,7 +916,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     expect(ipcLossWatchdogPid).toBeTypeOf("number");
     expect(await waitForProcessExit(ipcLossWorkerPid!, 3_000)).toBe(true);
     expect(await waitForProcessExit(ipcLossWatchdogPid!, 3_000)).toBe(true);
-    expect(ipcLossExtractor.active).toBe(false);
+    await expect.poll(() => ipcLossExtractor.active, { timeout: 5_000 }).toBe(false);
 
     // 2. Direct IPC disconnect on `resolveDefaultPdfWorkerCommand()` during active native Canvas execution
     const defaultSupervisedCmd = resolveDefaultPdfWorkerCommand();
@@ -1107,7 +1115,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     }
     expect(startupFailExtractor.active).toBe(false);
     expect(startupWorkerExitReported).toBe(false);
-  }, 30_000);
+  });
 
   it("handles invalid worker protocol/schema outputs cleanly and remains reusable afterward", async () => {
     const invalidDocCmd = writeMockWorkerScript(
@@ -1207,7 +1215,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     );
     expect(oversizedExtractor.active).toBe(false);
 
-    const reusable = createNativePdfDocumentExtractor();
+    const reusable = renderingExtractor();
     await expect(
       reusable.extract({
         fileName: "corrupt-first.pdf",
@@ -1230,7 +1238,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     expect(secondSuccess.status).toBe("ready");
     expect(secondSuccess.segments[0]?.text).toBe("Supervised Worker Test Document");
     expect(reusable.active).toBe(false);
-  }, 20_000);
+  });
 
   it("cancels a real multi-page PDF extraction worker in flight via AbortSignal after canvas rendering begins, confirms OS exit, and runs a subsequent extraction cleanly", async () => {
     const multiPagePdf = buildSyntheticPdf(
@@ -1253,22 +1261,20 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     let canvasStageSeen = false;
     let exitedObserved = false;
 
-    const extractor = createNativePdfDocumentExtractor({
-      lifecycleObserver: {
-        onWorkerSpawned: ({ pid, watchdogPid }) => {
-          spawnedPid = pid;
-          trackPid(pid);
-          trackPid(watchdogPid);
-        },
-        onWorkerStage: ({ stage }) => {
-          if (stage === "canvas-render-started" && !canvasStageSeen) {
-            canvasStageSeen = true;
-            controller.abort();
-          }
-        },
-        onWorkerExited: () => {
-          exitedObserved = true;
-        },
+    const extractor = renderingExtractor(undefined, {
+      onWorkerSpawned: ({ pid, watchdogPid }) => {
+        spawnedPid = pid;
+        trackPid(pid);
+        trackPid(watchdogPid);
+      },
+      onWorkerStage: ({ stage }) => {
+        if (stage === "canvas-render-started" && !canvasStageSeen) {
+          canvasStageSeen = true;
+          controller.abort();
+        }
+      },
+      onWorkerExited: () => {
+        exitedObserved = true;
       },
     });
 
@@ -1301,5 +1307,5 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     });
     expect(doc.status).toBe("ready");
     expect(doc.segments[0]?.text).toBe("Supervised Worker Test Document");
-  }, 20_000);
+  });
 });

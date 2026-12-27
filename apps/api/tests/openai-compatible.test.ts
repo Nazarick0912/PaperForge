@@ -77,6 +77,7 @@ function answer(res: ServerResponse, content: unknown) {
   res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
 }
 const server = createServer(async (req, res) => {
+  res.setHeader("Connection", "close");
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk);
   const call: Call = {
@@ -1746,7 +1747,7 @@ it("sends verified PNGs only with upload consent and records the configured mode
   const admission = await upload(true);
   expect(admission.status).toBe(202);
   const { jobId } = (await admission.json()) as { jobId: string };
-  while (jobs.processing) await delay(20);
+  await vi.waitFor(() => expect(jobs.processing).toBe(false), { timeout: 30_000 });
   const job = asTestOwner(local, () => jobs.get(jobId));
   expect(job?.status).toBe("completed");
   if (job?.status !== "completed") throw new Error();

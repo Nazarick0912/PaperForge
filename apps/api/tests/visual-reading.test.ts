@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { checkOutputs } from "./helpers/reading-outputs.js";
 import { createCanvas } from "@napi-rs/canvas";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -17,10 +17,8 @@ import {
 import { runHybridPdfIngestion } from "../src/services/documents/hybrid-ingestion.js";
 import { resolveNativePdfLimits } from "../src/services/documents/limits.js";
 import { detectDocumentVisualRegions } from "../src/services/documents/pdf/visual-detection.js";
-import {
-  createNativePdfDocumentExtractor,
-  type ExtractedPdfWithVisualAssets,
-} from "../src/services/documents/pdf/supervisor.js";
+import type { ExtractedPdfWithVisualAssets } from "../src/services/documents/pdf/supervisor.js";
+import { renderingExtractor } from "./helpers/pdf-rendering.js";
 import { createCompatibleVisionService } from "../src/services/documents/vision/compatible-provider.js";
 import { isBlankVisual } from "../src/services/documents/visual-triage.js";
 import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
@@ -51,11 +49,11 @@ const authorization = { authorized: true as const, purpose: "Synthetic visual te
 let extracted: ExtractedPdfWithVisualAssets;
 
 beforeAll(async () => {
-  extracted = await createNativePdfDocumentExtractor().extractWithVisualAssets(input, {
+  extracted = await renderingExtractor().extractWithVisualAssets(input, {
     stagingRootDir,
   });
   expect(extracted.visualAssets).toHaveLength(5);
-}, 20000);
+});
 afterAll(() => {
   extracted?.cleanupStaging();
   local.close();
@@ -218,7 +216,7 @@ it("includes nearby labels outside a diagram crop and excludes distant prose", (
 it("only excuses an image-only end page when the rendered page is blank or decorative", async () => {
   const white = { ...scan, images: [makeSolidRgbImage("Diagram", 100, 80, [255, 255, 255])] };
   const body = { width: 180, height: 140, operations: [pdfTextOp("Flowering plants", 10, 80, 12)] };
-  const extractor = createNativePdfDocumentExtractor();
+  const extractor = renderingExtractor();
   const read = async (last: typeof scan) =>
     buildSourceUnderstanding(
       await extractor.extract({
@@ -231,7 +229,7 @@ it("only excuses an image-only end page when the rendered page is blank or decor
     state: "needs-check",
     reasons: [{ code: "unread", location: { numbers: [3] } }],
   });
-}, 20000);
+});
 
 it("budgets across the document before staging and joins fragmented figures", async () => {
   const page = (text: string, full = true) => ({
@@ -252,9 +250,7 @@ it("budgets across the document before staging and joins fragmented figures", as
     page("CamScanner"),
     page("4"),
   ]);
-  const extractor = createNativePdfDocumentExtractor({
-    limits: { maxStagedVisualAssetsPerDocument: 3 },
-  });
+  const extractor = renderingExtractor({ maxStagedVisualAssetsPerDocument: 3 });
   const result = await extractor.extractWithVisualAssets(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
@@ -272,7 +268,7 @@ it("budgets across the document before staging and joins fragmented figures", as
   } finally {
     result.cleanupStaging();
   }
-}, 20000);
+});
 
 it("distinguishes margin scans, opaque covers and digital backgrounds across retries", async () => {
   const page = { width: 600, height: 800, images: [picture] };
@@ -303,7 +299,7 @@ it("distinguishes margin scans, opaque covers and digital backgrounds across ret
       ],
     },
   ]);
-  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+  const pdf = await renderingExtractor().extractWithVisualAssets(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
   );
@@ -350,7 +346,7 @@ it("distinguishes margin scans, opaque covers and digital backgrounds across ret
   } finally {
     pdf.cleanupStaging();
   }
-}, 20000);
+});
 
 it("checks tiled, partial and transformed scans even with faint or tiny OCR", async () => {
   const page = { width: 600, height: 800, images: [picture] };
@@ -386,7 +382,7 @@ it("checks tiled, partial and transformed scans even with faint or tiny OCR", as
     // A smaller image can still cover the text.
     { ...page, operations: [note, pdfImageOp("Diagram", 80, 360, 150, 160)] },
   ]);
-  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+  const pdf = await renderingExtractor().extractWithVisualAssets(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
   );
@@ -416,7 +412,7 @@ it("checks tiled, partial and transformed scans even with faint or tiny OCR", as
   } finally {
     pdf.cleanupStaging();
   }
-}, 20000);
+});
 
 it("keeps print under a transparent ink layer but not text that may come from a scan", async () => {
   const [width, height] = [1200, 1600];
@@ -446,7 +442,7 @@ it("keeps print under a transparent ink layer but not text that may come from a 
     { ...page, operations: [print, full("Diagram"), other] },
     { ...page, operations: [print, other, "q 0 0 600 800 re W n", full("Sheet"), "Q"] },
   ]);
-  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+  const pdf = await renderingExtractor().extractWithVisualAssets(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
   );
@@ -472,7 +468,7 @@ it("keeps print under a transparent ink layer but not text that may come from a 
   } finally {
     pdf.cleanupStaging();
   }
-}, 20000);
+});
 
 it("drops an OCR answer hidden under opaque ink but keeps print under strokes and highlighter", async () => {
   const [width, height] = [600, 800];
@@ -510,7 +506,7 @@ it("drops an OCR answer hidden under opaque ink but keeps print under strokes an
     { ...page, operations: [question, native, full("Left"), full("Right")] },
     { ...page, operations: [question, label, "q 600 60 -60 800 0 0 cm /Marks Do Q"] },
   ]);
-  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+  const pdf = await renderingExtractor().extractWithVisualAssets(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
   );
@@ -538,7 +534,7 @@ it("drops an OCR answer hidden under opaque ink but keeps print under strokes an
   } finally {
     pdf.cleanupStaging();
   }
-}, 20000);
+});
 
 it("retains unmarked print with gradients, banners and failed readings", async () => {
   const content = buildSyntheticPdf([
@@ -571,7 +567,7 @@ it("retains unmarked print with gradients, banners and failed readings", async (
       ],
     },
   ]);
-  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+  const pdf = await renderingExtractor().extractWithVisualAssets(
     { ...input, content },
     { stagingRootDir, combineRegions: true },
   );
@@ -594,18 +590,23 @@ it("retains unmarked print with gradients, banners and failed readings", async (
   } finally {
     pdf.cleanupStaging();
   }
-}, 20000);
+});
 
 it("keeps output in page order despite retries and out-of-order completions", async () => {
   let active = 0,
     peak = 0;
   const calls = new Map<number, number>();
+  let finishSecond!: () => void;
+  const secondFinished = new Promise<void>((resolve) => {
+    finishSecond = resolve;
+  });
   const { result, progress } = run(async (request) => {
     const page = pageOf(request);
     const attempt = (calls.get(page) ?? 0) + 1;
     calls.set(page, attempt);
     peak = Math.max(peak, ++active);
-    await delay(page === 1 ? 15 : 1);
+    if (page === 1 && attempt === 1) await secondFinished;
+    if (page === 2 && attempt === 1) finishSecond();
     active--;
     if (page === 1 && attempt === 1) throw new StructuredModelError("timeout");
     if (page === 2 && attempt === 1) throw new StructuredModelError("http", 503);
@@ -653,7 +654,7 @@ it.each(["auth", "quota"] as const)(
   async (reason) => {
     const generate = vi.fn(async (request: StructuredModelRequest) => {
       if (pageOf(request) === 1) throw new StructuredModelError(reason);
-      await delay(10);
+      await yieldTurn();
       throw new StructuredModelError("timeout");
     });
     const { source, visualProgress } = await run(generate).result;
@@ -681,7 +682,7 @@ it("respects Retry-After, reduces parallelism and requeues a throttled page once
       expect(active).toBe(0);
     }
     active++;
-    await delay(2);
+    await yieldTurn();
     active--;
     return answer(request);
   });
@@ -728,7 +729,7 @@ it.each(["cancel", "deadline"])(
       active = 0;
     const generate = vi.fn(async (request: StructuredModelRequest) => {
       active++;
-      await delay(1);
+      await yieldTurn();
       if (kind === "cancel") controller.abort(new Error("cancel"));
       else left = 0;
       active--;
@@ -780,7 +781,7 @@ it("reads past twenty scans, skips a blank before dispatch and uses the configur
     peak = 0;
   const generate = vi.fn(async (request: StructuredModelRequest) => {
     peak = Math.max(peak, ++active);
-    await delay(2);
+    await yieldTurn();
     active--;
     return answer(request);
   });
@@ -800,7 +801,7 @@ it("reads past twenty scans, skips a blank before dispatch and uses the configur
     const ticket = jobs.admit({ mode: "hybrid", liveInferenceAuthorization: authorization });
     if (ticket.kind !== "admitted") throw new Error(ticket.kind);
     const { jobId } = ticket.accept({ ...input, content });
-    while (jobs.processing) await delay(10);
+    await vi.waitFor(() => expect(jobs.processing).toBe(false), { timeout: 15_000 });
     const job = jobs.get(jobId);
     if (job?.status !== "completed") throw new Error(JSON.stringify(job));
     expect(job.visualProgress).toEqual({ completed: 21, total: 22 });
@@ -818,4 +819,4 @@ it("reads past twenty scans, skips a blank before dispatch and uses the configur
   } finally {
     await jobs.shutdown();
   }
-}, 20000);
+});
