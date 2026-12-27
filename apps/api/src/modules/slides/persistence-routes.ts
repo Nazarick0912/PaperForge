@@ -5,6 +5,7 @@ import {
   MAX_DECK_SLIDES,
   type SlideDeck,
   DeletedResponseSchema,
+  DOCUMENT_REVISION_HEADER,
   DocumentMetadataResponseSchema,
   DocumentMetadataUpdateSchema,
   SlideDeckListResponseSchema,
@@ -18,7 +19,7 @@ import { SlideSourceUnavailableError } from "../../infrastructure/database/repos
 import { createErrorResponse } from "../../middleware/errors.js";
 import { readJsonRequest } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
-import { parseMetadataQuery } from "../../routes/metadata-query.js";
+import { expectedRevision, parseMetadataQuery } from "../../routes/metadata-query.js";
 import {
   exportSlideDeck,
   PPTX_MEDIA_TYPE,
@@ -59,9 +60,10 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
     const id = SlideDeckSchema.shape.id.safeParse(c.req.param("deckId"));
     if (!id.success) return invalidId(c);
 
-    const deck = decks.get(id.data);
-    if (deck === undefined) return missing(c);
-    return c.json(deck, 200);
+    const saved = decks.getWithRevision(id.data);
+    if (!saved) return missing(c);
+    c.header(DOCUMENT_REVISION_HEADER, saved.revision);
+    return c.json(saved.value, 200);
   });
 
   routes.get("/:deckId/export.pptx", async (c) => {
@@ -110,6 +112,8 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
       );
     }
 
+    const expected = expectedRevision(c);
+    if (expected.response) return expected.response;
     const font = slidePresentation.themes[body.data.theme].body.label;
     for (const section of body.data.sections)
       for (const slide of section.slides) {
@@ -143,14 +147,15 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
     }
 
     try {
-      decks.save(body.data, metadata.data);
+      const saved = decks.save(body.data, metadata.data, expected.value);
+      c.header(DOCUMENT_REVISION_HEADER, saved.revision);
+      return c.json(saved.value, 200);
     } catch (error) {
       if (error instanceof SlideSourceUnavailableError) {
         return createErrorResponse(c, 409, "HTTP_ERROR", error.message);
       }
       throw error;
     }
-    return c.json(body.data, 200);
   });
 
   routes.patch("/:deckId", async (c) => {
@@ -165,7 +170,9 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
   routes.delete("/:deckId", (c) => {
     const id = SlideDeckSchema.shape.id.safeParse(c.req.param("deckId"));
     if (!id.success) return invalidId(c);
-    return decks.delete(id.data)
+    const expected = expectedRevision(c);
+    if (expected.response) return expected.response;
+    return decks.delete(id.data, expected.value)
       ? c.json(DeletedResponseSchema.parse({ deleted: true, id: id.data }))
       : missing(c);
   });

@@ -12,7 +12,14 @@ import {
   type SourceReference,
 } from "@paperforge/shared";
 
-import { metadataQuery, apiDownload, apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
+import {
+  metadataQuery,
+  apiDownload,
+  apiRequest,
+  documentRequest,
+  revisionHeaders,
+  COMPATIBLE_MODEL_TIMEOUT_MS,
+} from "./client";
 import { ApiClientError } from "./errors";
 
 // A long outline takes several model calls. The server stops after 600 seconds.
@@ -33,19 +40,20 @@ function deckPath(id: string) {
 
 const SLIDE_AUTHORING_HEADERS = { "X-PaperForge-Intent": "slide-authoring" } as const;
 
-export async function openSlideDeck(id: string, signal?: AbortSignal): Promise<SlideDeck> {
-  return apiRequest({ path: deckPath(id), schema: SlideDeckSchema, signal });
+export function openSlideDeck(id: string, signal?: AbortSignal) {
+  return documentRequest({ path: deckPath(id), schema: SlideDeckSchema, signal });
 }
 
-export async function saveSlideDeck(
+export function saveSlideDeck(
   deck: SlideDeck,
   signal?: AbortSignal,
   meta?: Parameters<typeof metadataQuery>[0],
-): Promise<SlideDeck> {
-  return apiRequest({
+  expected?: string,
+) {
+  return documentRequest({
     path: deckPath(deck.id) + metadataQuery(meta),
     method: "PUT",
-    headers: SLIDE_AUTHORING_HEADERS,
+    headers: { ...SLIDE_AUTHORING_HEADERS, ...revisionHeaders(expected) },
     body: deck,
     schema: SlideDeckSchema,
     signal,

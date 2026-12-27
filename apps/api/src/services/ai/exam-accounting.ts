@@ -6,7 +6,6 @@ import {
   type EducationalRunAdmissionLimits,
   type ReconcileExceptionalFaultInput,
   type ReconcileLateUnsettledAndCompleteTransportInput,
-  type ReconcileLateUnsettledAttemptInput,
   type RecoverAbandonedActiveTransportInput,
   type SettleAndCompleteAttemptTransportInput,
   type SettleUsageAttemptInput,
@@ -878,51 +877,6 @@ export class EducationalExamExpenditureGuard {
       } else {
         this.latchAccountingFault(faultMsg);
       }
-      return {
-        ok: false,
-        reason: "SETTLEMENT_PERSISTENCE_FAILED",
-        message: faultMsg,
-      };
-    }
-  }
-
-  /**
-   * Settles late usage observations arriving after an attempt was already persisted as
-   * `unknown-potentially-chargeable` / `unsettled-after-abort`.
-   */
-  public reconcileLateUnsettledAttempt(
-    input: GuardLateReconcileInput,
-  ): SettleEducationalExamExecutionResult {
-    const settledAt = this.now().toISOString();
-    const payload: ReconcileLateUnsettledAttemptInput = {
-      ...input,
-      ownerProcessId: this.ownerProcessId,
-      expectedOperationKind: this.operationKind,
-      settledAt,
-    };
-
-    try {
-      const record = this.ledger.reconcileLateUnsettledAttempt(payload);
-      return { ok: true, record };
-    } catch (error) {
-      if (error instanceof UsageLedgerOwnershipError) {
-        return {
-          ok: false,
-          reason: "UNAUTHORIZED_OWNER",
-          message:
-            "Foreign guard is not authorized to reconcile this late educational usage attempt.",
-        };
-      }
-      if (error instanceof UsageLedgerConflictError) {
-        return {
-          ok: false,
-          reason: "CONFLICTING_SETTLEMENT",
-          message: error.message,
-        };
-      }
-      const faultMsg =
-        "Failed to persist late educational expenditure settlement in SQLite; accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",

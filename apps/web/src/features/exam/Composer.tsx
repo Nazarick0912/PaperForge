@@ -33,6 +33,8 @@ import {
   createDoc,
   starterText,
   rememberDoc,
+  loadDocument,
+  metadata,
   newExam,
   useLibrary,
   sourceTitle,
@@ -266,8 +268,12 @@ function Generate({
       const exam = attempt.assessment;
       if (courseCode) progress.saving("Saving course");
       const meta = courseCode ? await setAssessmentCourse(exam.id, courseCode, signal) : undefined;
+      const saved = meta
+        ? await loadDocument({ ...meta, kind: "exam", courseCode: meta.courseCode ?? "" }, signal)
+        : undefined;
       return () => {
-        rememberDoc(exam, { ...meta, courseCode: meta?.courseCode ?? "" });
+        if (saved) rememberDoc(saved.value, metadata(saved.doc));
+        else rememberDoc(exam);
         navigate("/exams/" + exam.id, { replace: true, state });
       };
     }

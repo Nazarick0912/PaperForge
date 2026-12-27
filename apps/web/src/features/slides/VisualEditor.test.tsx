@@ -2,6 +2,7 @@ import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { documentResponse } from "../../tests/document-response";
 import {
   SlideDeckSchema,
   SourceRetrievalSchema,
@@ -821,7 +822,7 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
         if (init?.method === "PUT") {
           const parsed = SlideDeckSchema.parse(JSON.parse(String(init.body)));
           saved.push(parsed);
-          return Response.json(parsed);
+          return documentResponse(parsed);
         }
         if (path === "courses") return Response.json({ courses: [] });
         if (path === "assessments") return Response.json([]);
@@ -841,7 +842,7 @@ describe("figure picking, replacement, alt-text editing and citation sync", () =
               },
             ],
           });
-        if (path === "slides/" + deckId) return Response.json(deck);
+        if (path === "slides/" + deckId) return documentResponse(deck);
         if (path === "sources")
           return Response.json({
             sources: [

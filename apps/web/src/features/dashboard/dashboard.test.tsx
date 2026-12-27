@@ -9,6 +9,7 @@ import type {
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { documentResponse } from "../../tests/document-response";
 import { AuthProvider, RequireAuth } from "../auth";
 import {
   clearWorkingCopy,
@@ -23,7 +24,7 @@ import { Toaster, useEditorBack } from "../../components/studio";
 import { DashboardPage } from "./index";
 
 const time = "2026-12-01T00:00:00Z";
-const later = "2026-12-02T00:00:00Z";
+const later = "2026-12-02T00:00:00.000Z";
 const user: AuthUser = {
   id: crypto.randomUUID(),
   email: "lecturer@example.test",
@@ -553,9 +554,9 @@ it("keeps a duplicated deck in the list until Open is selected", async () => {
   };
   const fallback = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (url, init) => {
-    if (url === "/api/v1/slides/" + deck.id) return Response.json(canonical);
+    if (url === "/api/v1/slides/" + deck.id) return documentResponse(canonical, later);
     if (String(url).startsWith("/api/v1/slides/") && init?.method === "PUT") {
-      return Response.json(JSON.parse(String(init.body)));
+      return documentResponse(JSON.parse(String(init.body)));
     }
     return fallback(url, init);
   });

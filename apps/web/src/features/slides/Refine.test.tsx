@@ -1,6 +1,7 @@
 import { MemoryRouter, Route, Routes } from "react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { documentResponse } from "../../tests/document-response";
 import {
   SlideDeckSchema,
   type Slide,
@@ -69,7 +70,7 @@ beforeEach(() => {
       const path = String(url).replace("/api/v1/", "").split("?")[0]!;
       if (init?.method === "PUT") {
         saved.push(SlideDeckSchema.parse(JSON.parse(String(init.body))));
-        return Response.json(saved.at(-1));
+        return documentResponse(saved.at(-1));
       }
       const source = { id: documentId, fileName: "Workflow.pdf", format: "pdf", status: "ready" };
       if (path === "courses") return Response.json({ courses: [] });
@@ -111,7 +112,7 @@ beforeEach(() => {
         requests.push(request);
         return reply(request);
       }
-      return Response.json({
+      return documentResponse({
         id: deckId,
         outlineId: id(),
         title: "Workflow",

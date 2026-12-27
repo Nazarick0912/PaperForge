@@ -107,8 +107,7 @@ function publish(patch: Partial<Workspace>) {
   const ids = unsavedIds(state);
   const dirty = ids.size > 0;
   if (patch.workingCopies || patch.reviews) {
-    // Normally only the server version is needed. PUT omits timestamps,
-    // and a pending rewrite may need its original question after a reload.
+    // A pending rewrite may need its original question after a reload.
     const draftBases: Workspace["draftBases"] = {};
     for (const id of ids) {
       const doc = state.docs[id];
@@ -291,15 +290,17 @@ export function clearDeletedCourse(courseCode: string) {
   }
   publish({ docs, workingCopies });
 }
-export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
+export function acceptDoc(base: Canonical, doc: Doc, outcome?: Doc | "conflict") {
   const id = doc.id;
   const latest = draftDoc(state, id);
+  const rejected = outcome === "conflict";
+  const submitted = rejected ? undefined : outcome;
   // Even an undo back to the previous saved version is a new edit during a PUT.
   const keep = submitted ? latest && !same(latest, submitted) : state.workingCopies[id];
   const previous = state.draftBases[id];
   // A retry can discover our own committed PUT after its response was lost.
   const matches = latest && same(latest, doc);
-  const copy = keep && latest && latest.kind === doc.kind && !matches ? latest : undefined;
+  const copy = latest?.kind === doc.kind && (rejected || (keep && !matches)) ? latest : undefined;
   const previousKey = state.historyKeys[id];
   const resetHistory = !previousKey || (!submitted && !matches);
   if (resetHistory && previousKey) clearNotices(previousKey);
@@ -311,7 +312,7 @@ export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
       : !previous ||
         !same(previous, doc) ||
         (!!previous.updatedAt && previous.updatedAt !== doc.updatedAt);
-  const conflict = !submitted && (copy || pending) && changed;
+  const conflict = rejected || (!submitted && (copy || pending) && changed);
   // A rewrite alone still belongs to the old document, even if the saved
   // version no longer contains the question that was being rewritten.
   const draft =

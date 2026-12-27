@@ -9,6 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { documentResponse } from "../../tests/document-response";
 import {
   SlideDeckSchema,
   SlideOutlineSchema,
@@ -131,7 +132,7 @@ beforeEach(() => {
           failSave = false;
           return error("Could not store this deck.");
         }
-        return Response.json(value);
+        return documentResponse(value);
       }
       switch (path) {
         case "courses":
@@ -181,7 +182,7 @@ beforeEach(() => {
             ],
           });
         case "slides/" + deckId:
-          return Response.json(deck);
+          return documentResponse(deck);
         case "slides/generation/options":
           return Response.json(enabled ? "openai-compatible" : false);
         case "slides/generate-outline":
@@ -919,12 +920,12 @@ it("refreshes the slide count and theme when a save detects a newer deck", async
             courseCode: null,
             status: "draft",
             createdAt: null,
-            updatedAt: changed ? "2026-12-02T00:00:00Z" : "2026-12-01T00:00:00Z",
+            updatedAt: changed ? "2026-12-02T00:00:00.000Z" : null,
           },
         ],
       });
     if (changed && url === "/api/v1/slides/" + deckId && init?.method !== "PUT")
-      return Response.json(newerDeck);
+      return documentResponse(newerDeck, "2026-12-02T00:00:00.000Z");
     return fallback(url, init);
   });
   open();
@@ -1031,7 +1032,7 @@ it("pages through a readable original slide without opening editors", async () =
     body: body("Follow the next edge. ".repeat(115)),
   };
   fetcher.mockImplementation(async (url, init) =>
-    String(url).endsWith("/slides/" + deckId) ? Response.json(long) : fallback(url, init),
+    String(url).endsWith("/slides/" + deckId) ? documentResponse(long) : fallback(url, init),
   );
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Refine" }));
@@ -1169,11 +1170,12 @@ it("stops a clean export when another tab changed the deck", async () => {
   click("Export");
   const fallback = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (url, init) => {
-    if (url === "/api/v1/slides/" + deckId) return Response.json({ ...deck, title: "New deck" });
+    if (url === "/api/v1/slides/" + deckId)
+      return documentResponse({ ...deck, title: "New deck" }, "2026-12-23T00:00:00.000Z");
     const response = await fallback(url, init);
     if (url !== "/api/v1/slides") return response;
     const { decks } = await response.json();
-    return Response.json({ decks: [{ ...decks[0], updatedAt: "2026-12-23T00:00:00Z" }] });
+    return Response.json({ decks: [{ ...decks[0], updatedAt: "2026-12-23T00:00:00.000Z" }] });
   });
   click("Download");
   expect(await screen.findByText(/changed elsewhere/)).toBeVisible();
@@ -1347,7 +1349,7 @@ it("names the slide and disables download when saved maths fails preflight", asy
   const original = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (url, init) => {
     if (String(url).endsWith("slides/" + deckId))
-      return Response.json({
+      return documentResponse({
         ...deck,
         sections: [
           {
@@ -1776,7 +1778,7 @@ it.each([
   const long = writeSlides({ outline: longOutline(length), theme: deck.theme });
   fetcher.mockImplementation(async (url, init) =>
     String(url).endsWith("slides/" + deckId) && !init?.method?.match(/PUT/)
-      ? Response.json(long)
+      ? documentResponse(long)
       : fallback(url, init),
   );
   open();
@@ -1936,7 +1938,7 @@ it("removes stale section and deck references after a visual change", async () =
   const fallback = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (url, init) => {
     if (String(url).endsWith("/" + deckId) && init?.method !== "PUT")
-      return Response.json({
+      return documentResponse({
         ...deck,
         sourceReferences: [...sourceReferences, stale],
         sections: [{ ...deck.sections[0], sourceReferences: [...sourceReferences, stale] }],
@@ -1985,7 +1987,7 @@ function openTable(x: number, y: number) {
   };
   fetcher.mockImplementation(async (url, init) =>
     String(url).endsWith("slides/" + deckId) && !init?.method?.includes("PUT")
-      ? Response.json({
+      ? documentResponse({
           ...deck,
           theme: "academic-clean",
           sections: [{ ...deck.sections[0], slides: [table] }],
@@ -2004,7 +2006,7 @@ it("saves text typed after Enter and Backspace in the empty body of a visual-led
   };
   fetcher.mockImplementation(async (url, init) =>
     String(url).endsWith("slides/" + deckId) && init?.method !== "PUT"
-      ? Response.json({
+      ? documentResponse({
           ...deck,
           sections: [{ ...deck.sections[0], slides: [{ ...slide, body: { blocks: [] }, visual }] }],
         })
@@ -2122,7 +2124,7 @@ it.each(["duplicate", "move", "delete", "delete section", "undo removal", "resto
     const fallback = fetcher.getMockImplementation()!;
     fetcher.mockImplementation(async (url, init) =>
       String(url).endsWith("/" + deckId) && init?.method !== "PUT"
-        ? Response.json(start)
+        ? documentResponse(start)
         : fallback(url, init),
     );
     open();

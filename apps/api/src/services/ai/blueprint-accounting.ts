@@ -6,7 +6,6 @@ import {
   type EducationalRunAdmissionLimits,
   type ReconcileExceptionalFaultInput,
   type ReconcileLateUnsettledAndCompleteTransportInput,
-  type ReconcileLateUnsettledAttemptInput,
   type RecoverAbandonedActiveTransportInput,
   type SettleAndCompleteAttemptTransportInput,
   type SettleUsageAttemptInput,
@@ -812,47 +811,6 @@ export class BlueprintExtractionExpenditureGuard {
       } else {
         this.latchAccountingFault(faultMsg);
       }
-      return {
-        ok: false,
-        reason: "SETTLEMENT_PERSISTENCE_FAILED",
-        message: faultMsg,
-      };
-    }
-  }
-
-  public reconcileLateUnsettledAttempt(
-    input: GuardLateReconcileInput,
-  ): SettleBlueprintExtractionExecutionResult {
-    const settledAt = this.now().toISOString();
-    const payload: ReconcileLateUnsettledAttemptInput = {
-      ...input,
-      ownerProcessId: this.ownerProcessId,
-      expectedOperationKind: "blueprint-extraction",
-      settledAt,
-    };
-
-    try {
-      const record = this.ledger.reconcileLateUnsettledAttempt(payload);
-      return { ok: true, record };
-    } catch (error) {
-      if (error instanceof UsageLedgerOwnershipError) {
-        return {
-          ok: false,
-          reason: "UNAUTHORIZED_OWNER",
-          message:
-            "Foreign guard is not authorized to reconcile this late blueprint extraction usage attempt.",
-        };
-      }
-      if (error instanceof UsageLedgerConflictError) {
-        return {
-          ok: false,
-          reason: "CONFLICTING_SETTLEMENT",
-          message: error.message,
-        };
-      }
-      const faultMsg =
-        "Failed to persist late blueprint extraction expenditure settlement in SQLite; accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",

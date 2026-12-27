@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
+import { documentResponse } from "../../tests/document-response";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { BrowserRouter, MemoryRouter, Routes, Route } from "react-router";
 import {
@@ -72,7 +73,10 @@ const generated = {
   },
 };
 const fetcher = vi.fn<typeof fetch>();
-const json = (data: unknown) => Response.json(data);
+const json = (data: unknown) =>
+  data && typeof data === "object" && "kind" in data && data.kind === "exam"
+    ? documentResponse(data)
+    : Response.json(data);
 const conflict = () =>
   Response.json(
     { error: { code: "HTTP_ERROR", message: "This paper is protected." } },
@@ -2071,19 +2075,25 @@ it("returns to the dashboard after following the editor's pending suggestion lin
 it("cancels a late blank save and hides the new ID even if cleanup fails", async () => {
   const fallback = fetcher.getMockImplementation()!;
   let finish!: () => void;
-  let created: typeof summary | undefined;
+  let created: (Omit<typeof summary, "updatedAt"> & { updatedAt: string }) | undefined;
   let paper: typeof exam | undefined;
   fetcher.mockImplementation(async (url, init) => {
     if (init?.method === "PUT") {
       paper = JSON.parse(String(init.body)) as typeof exam;
-      created = { ...summary, id: paper.id, title: paper.title };
+      created = {
+        ...summary,
+        id: paper.id,
+        title: paper.title,
+        updatedAt: "2026-12-23T00:00:00.000Z",
+      };
       await new Promise<void>((resolve) => {
         finish = resolve;
       });
       return json(paper);
     }
     if (url === "/api/v1/assessments" && created) return json([summary, created]);
-    if (url === "/api/v1/assessments/" + created?.id && init?.method === "GET") return json(paper);
+    if (url === "/api/v1/assessments/" + created?.id && init?.method === "GET")
+      return documentResponse(paper, created?.updatedAt);
     return fallback(url, init);
   });
   open("/exams");
@@ -2487,9 +2497,9 @@ it("stops a clean export when another tab changed the exam", async () => {
   click("Export");
   handle = (path) =>
     path === "/assessments"
-      ? json([{ ...summary, updatedAt: "2026-12-23T00:00:00Z" }])
+      ? json([{ ...summary, updatedAt: "2026-12-23T00:00:00.000Z" }])
       : path === "/assessments/" + id
-        ? json({ ...exam, title: "New exam" })
+        ? documentResponse({ ...exam, title: "New exam" }, "2026-12-23T00:00:00.000Z")
         : undefined;
   click("Download");
   expect(await screen.findByText(/changed elsewhere/)).toBeVisible();

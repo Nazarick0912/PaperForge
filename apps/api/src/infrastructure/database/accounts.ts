@@ -15,6 +15,7 @@ import {
 } from "@paperforge/shared";
 import { PrivateFileKeySchema, type openPrivateStorage } from "../storage/index.js";
 import { contentTables, currentOwnerId, owned } from "./ownership.js";
+import { currentTimestamp, nextRevision } from "./document-revisions.js";
 
 export type RemovalStorage = Pick<
   ReturnType<typeof openPrivateStorage>,
@@ -318,10 +319,13 @@ export function createAccountRepositories(db: DatabaseSync, storage?: RemovalSto
     },
   };
   function cascade(owner: string, oldCode: string, code: string | null) {
-    for (const table of contentTables)
+    for (const table of contentTables) {
+      const stamp =
+        table === "assessments" || table === "slide_decks" ? nextRevision : currentTimestamp;
       db.prepare(
-        `UPDATE ${table} SET course_code=?,updated_at=? WHERE owner_user_id=? AND course_code=? COLLATE NOCASE`,
-      ).run(code, new Date().toISOString(), owner, oldCode);
+        `UPDATE ${table} SET course_code=?,updated_at=${stamp} WHERE owner_user_id=? AND course_code=? COLLATE NOCASE`,
+      ).run(code, owner, oldCode);
+    }
   }
   function courseWrite<T>(fn: () => T) {
     try {

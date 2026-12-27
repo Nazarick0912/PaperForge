@@ -510,9 +510,9 @@ export function SlidesComposer() {
             const meta = { courseCode: course, status: "draft" as const };
             const withFooter = { ...generated, footer: course || undefined };
             const result = await saveSlideDeck(withFooter, signal, meta);
-            if (result.id !== generated.id)
+            if (result.value.id !== generated.id)
               throw new Error("The saved deck could not be confirmed.");
-            return { saved: result, meta };
+            return { saved: result.value, meta: { ...meta, updatedAt: result.revision } };
           }}
           onCancel={close}
           onComplete={({ saved, meta }) => {

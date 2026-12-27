@@ -60,11 +60,9 @@ export const PRODUCTION_SYSTEM_INSTRUCTION_V2 = systemInstruction(false);
 export const COMPATIBLE_SYSTEM_INSTRUCTION_V2 = systemInstruction(true);
 
 export function getProductionSystemInstruction(
-  promptVersion: typeof VISION_PROMPT_VERSION_V2 = VISION_PROMPT_VERSION_V2,
+  _promptVersion: typeof VISION_PROMPT_VERSION_V2 = VISION_PROMPT_VERSION_V2,
 ): string {
-  return promptVersion === VISION_PROMPT_VERSION_V2
-    ? PRODUCTION_SYSTEM_INSTRUCTION_V2
-    : PRODUCTION_SYSTEM_INSTRUCTION_V2;
+  return PRODUCTION_SYSTEM_INSTRUCTION_V2;
 }
 
 export interface ProductionUserPromptInput {
