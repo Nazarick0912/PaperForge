@@ -7,6 +7,8 @@ export interface PdfRgbImageSpec {
   readonly height: number;
   /** Raw RGB bytes (length === width * height * 3) */
   readonly rgbData: Uint8Array;
+  /** Soft mask bytes (length === width * height), 0 for clear and 255 for opaque */
+  readonly alphaData?: Uint8Array;
 }
 
 export interface PdfShadingSpec {
@@ -390,13 +392,19 @@ export function buildSyntheticPdf(
 
     const xObjectEntries: string[] = [];
     for (const img of page.images ?? []) {
-      const compressed = deflateSync(img.rgbData);
-      const imgHeader = Buffer.from(
-        `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${compressed.byteLength} >>\nstream\n`,
-        "latin1",
-      );
-      const imgFooter = Buffer.from("\nendstream", "latin1");
-      const imgObjId = addObject(Buffer.concat([imgHeader, compressed, imgFooter]));
+      const addImage = (samples: Uint8Array, attributes: string) => {
+        const compressed = deflateSync(samples);
+        const imgHeader = Buffer.from(
+          `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} ${attributes} /BitsPerComponent 8 /Filter /FlateDecode /Length ${compressed.byteLength} >>\nstream\n`,
+          "latin1",
+        );
+        const imgFooter = Buffer.from("\nendstream", "latin1");
+        return addObject(Buffer.concat([imgHeader, compressed, imgFooter]));
+      };
+      const softMask = img.alphaData
+        ? ` /SMask ${addImage(img.alphaData, "/ColorSpace /DeviceGray")} 0 R`
+        : "";
+      const imgObjId = addImage(img.rgbData, `/ColorSpace /DeviceRGB${softMask}`);
       xObjectEntries.push(`/${img.name} ${imgObjId} 0 R`);
     }
 

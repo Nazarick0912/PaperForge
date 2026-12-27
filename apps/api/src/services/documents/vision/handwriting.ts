@@ -1,4 +1,5 @@
 import { HANDWRITING_OVERLAP, HANDWRITING_REMOVED } from "../source-markers.js";
+import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
 import type { VisualExtractionPayloadV2 } from "./response-v2.js";
 
 function key(value: string) {
@@ -66,6 +67,91 @@ export function handwritingFilter(handwrittenText: readonly string[]) {
       return removed ? HANDWRITING_REMOVED : ambiguous ? HANDWRITING_OVERLAP : undefined;
     },
   };
+}
+
+// Where each text starts once joined, with the total length last.
+function startsOf(texts: readonly string[]) {
+  let at = 0;
+  return [0, ...texts.map((text) => (at += text.length))];
+}
+
+// Finds the lines that copy whole handwritten entries, even when they wrap elsewhere.
+// A line that matches part of an entry, or joins several entries, may be print.
+function copiedLines(lines: readonly string[], handwrittenText: readonly string[]) {
+  const unlabelled = (line: string) => key(line.replace(HANDWRITING_LABEL, ""));
+  const native = lines
+    .map((line, index) => ({
+      index,
+      text: unlabelled(line),
+      labelled: HANDWRITING_LABEL.test(line),
+    }))
+    .filter(({ text }) => text);
+  const entries = handwrittenText
+    .flatMap((s) => s.split(/\r?\n/))
+    .map(unlabelled)
+    .filter(Boolean);
+
+  const lineText = native.map(({ text }) => text).join("");
+  const entryText = entries.join("");
+  const lineStarts = startsOf(native.map(({ text }) => text));
+  const entryStarts = startsOf(entries);
+
+  // A line start and an entry start can only match again at the same distance apart. Each distance
+  // keeps its last pair, so the text between two pairs is compared once.
+  const matches = new Map<
+    number,
+    { line: number; entry: number; length: number; words: boolean; copies: [number, number][] }
+  >();
+  // Counts the copies that open and close at each line. A line inside any open copy is handwriting.
+  const opened = new Int32Array(native.length + 1);
+  for (const [line, lineStart] of lineStarts.entries()) {
+    for (const [entry, entryStart] of entryStarts.entries()) {
+      const match = matches.get(lineStart - entryStart);
+      if (
+        !match ||
+        lineText.slice(lineStarts[match.line], lineStart) !==
+          entryText.slice(entryStarts[match.entry], entryStart)
+      ) {
+        const start = { line, entry, length: 0, words: false, copies: [] };
+        matches.set(lineStart - entryStart, start);
+        continue;
+      }
+      const joinsEntries = line - match.line === 1 && entry - match.entry > 1;
+      if (!joinsEntries || native[match.line]!.labelled) {
+        match.copies.push([match.line, line]);
+        match.length += lineStart - lineStarts[match.line]!;
+      }
+      match.words ||= entries.slice(match.entry, entry).some((s) => !/^\d{1,4}$/.test(s));
+      match.line = line;
+      match.entry = entry;
+      if (match.length < 5 || !match.words) continue;
+      for (const [first, end] of match.copies.splice(0)) {
+        opened[first]! += 1;
+        opened[end]! -= 1;
+      }
+    }
+  }
+  let open = 0;
+  const copied = native.filter((_, line) => (open += opened[line]!) > 0);
+  return new Set(copied.map(({ index }) => index));
+}
+
+// Returns the text of each native segment on a marked page, with "" where none survives.
+export function survivingNativeText(
+  segments: readonly string[],
+  handwrittenText: readonly string[],
+  layer: WorkerPlannedPageGeometry["textLayer"],
+): readonly string[] {
+  if (layer === "digital" || layer === "annotated") return segments;
+  if (layer === "scan") return segments.map(() => "");
+  const parts = segments.map((text) => text.split(/\r?\n/));
+  const copied = copiedLines(parts.flat(), handwrittenText);
+  let offset = 0;
+  return parts.map((lines, i) => {
+    const kept = lines.filter(() => !copied.has(offset++));
+    if (kept.length === lines.length) return segments[i]!;
+    return kept.join("").trim() ? kept.join("\n") : "";
+  });
 }
 
 // A visual answer covers one page or crop. Other crops retain their own print.
