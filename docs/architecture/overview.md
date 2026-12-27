@@ -45,7 +45,7 @@ Canonical schemas retain stable IDs across edits. Provider responses are validat
 
 Mock generation and native-only ingestion run by default. OpenAI-compatible servers support exam, quiz, blueprint, and slide generation. Compatible visual reading has its own configuration. Selected content leaves the app when you enable a provider and use it for a request. [OpenAI-compatible setup](../development/openai-compatible-models.md)
 
-Gemini supports separately gated exam and blueprint pilots, slide generation and refinement, and visual extraction. Configuration and authorization depend on the workflow. Quiz generation uses the mock or an OpenAI-compatible server. [Educational generation guide](../development/educational-generation.md) · [Gemini exam pilot](../development/educational-gemini-pilot.md) · [Gemini blueprint pilot](../development/blueprint-gemini-pilot.md)
+Gemini supports separately gated exam generation and blueprint extraction pilots, plus visual extraction. The API keeps Gemini slide generation and refinement disabled at startup even when the slide flags are set. Live slide generation and refinement use an OpenAI-compatible server. Quiz generation uses the mock or an OpenAI-compatible server. [Educational generation guide](../development/educational-generation.md) · [Gemini exam pilot](../development/educational-gemini-pilot.md) · [Gemini blueprint pilot](../development/blueprint-gemini-pilot.md)
 
 ## 5. Run modes and verification
 

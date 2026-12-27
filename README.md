@@ -13,7 +13,7 @@ PaperForge is a local, AI-assisted authoring platform for educators. The four-me
 | [Assessment editing and export](./docs/modules/03-assessment-editor.md) | Edit in Exam or Quiz Studio. Preview printable assessments, export exams and quizzes to PDF, and export supported quizzes to Moodle XML.                                 |
 | [Slide Studio](./docs/modules/04-slide-generator.md) (`/slides`)        | Generate outlines and decks, edit and preview slides, refine slides or sections, and export PPTX.                                                                        |
 
-The API uses SQLite v16 and private storage under the gitignored `.data/` directory. Mock educational generation and native-only ingestion are the defaults. Gemini is available for selected workflows with separate configuration and authorization. An OpenAI-compatible model server can generate exams, quizzes, blueprints, and slides. Visual reading is configured separately. [Model server setup](./docs/development/openai-compatible-models.md)
+The API uses SQLite v16 and private storage under the gitignored `.data/` directory. Mock educational generation and native-only ingestion are the defaults. Gemini is available for the exam generation and blueprint extraction pilots and for visual reading. An OpenAI-compatible model server can generate exams, quizzes, blueprints, and slides. Configure visual reading separately. [Model server setup](./docs/development/openai-compatible-models.md)
 
 Review AI-generated drafts before using them. DOCX export is deferred. See the roadmap for the scope of live Gemini acceptance and the outstanding owner reviews. [Roadmap and backlog](./docs/roadmap.md)
 

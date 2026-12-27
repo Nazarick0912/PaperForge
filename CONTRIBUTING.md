@@ -5,12 +5,10 @@ This guide defines a lightweight collaboration workflow for our four-member CAT3
 ## 1. Prerequisites & First-Time Setup
 
 1. Install **Node.js `24.22.3`** (engine range `>=24.22.3 <25`, see `.node-version`) and **`pnpm` `11.29.0`**.
-2. Clone the repository and check out the coordinated foundation branch (`Naz`) before creating your task branch:
+2. Clone the repository on `main` before creating your task branch.
    ```bash
-   git clone <repository-url>
+   git clone --branch main https://github.com/Nazarick0912/PaperForge.git
    cd PaperForge
-   git checkout Naz
-   git pull --ff-only
    ```
 3. Install dependencies using the frozen root lockfile:
    ```bash
@@ -49,8 +47,8 @@ PaperForge keeps canonical AI instructions in [AGENTS.md](./AGENTS.md).
 
 ## 4. Branching & Task Scope
 
-- `Naz` is the current foundation development branch.
-- Create a **separate task or feature branch** from the latest coordinated foundation revision on `Naz` rather than committing experimental work directly on shared branches (for example: `feat/exam-blueprint-ui`, `feat/quiz-mock-generation`, `docs/module-3-notes`).
+- Fetch `origin` and create a **separate task or feature branch** from `origin/main`. For example, run `git switch -c feat/exam-blueprint-ui origin/main` after `git fetch origin`.
+- Target `main` when you open a pull request.
 - Keep each branch focused on **one assigned task** within your module boundary. Avoid bundling unrelated refactoring or speculative later-phase code.
 - Never install, upgrade, or remove dependencies without checking existing packages first and coordinating architectural additions with the team. Preserve exact pins in `pnpm-lock.yaml` and `allowBuilds: { esbuild: false }` in `pnpm-workspace.yaml`.
 
@@ -59,7 +57,7 @@ PaperForge keeps canonical AI instructions in [AGENTS.md](./AGENTS.md).
 PaperForge uses a lightweight two-tier review rule:
 
 - **Routine module-local changes** (strictly inside your own `apps/web/src/features/<module>/` and `apps/api/src/modules/<module>/` directories and module tests): Can be developed independently on your feature branch and integrated once local checks pass and a teammate has reviewed the diff.
-- **Shared foundation & cross-module changes** (`packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes,services}/` — where backend service contracts, `ServiceError`, `resolveSourceContext`, and fixture factories exist while operational parser/AI adapters and `infrastructure/` remain future — and root manifests/configs):
+- **Shared foundation & cross-module changes** (`packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes,services,infrastructure}`, and root manifests and configuration). Shared backend services include operational document parsers and AI adapters. Shared infrastructure includes SQLite and private file storage.
   1. Propose the contract or interface change to the **foundation coordinator (Module 1 developer)** and any **affected module developers** before modifying shared code.
   2. Document any new or changed shared schema in `@paperforge/shared` via its single public entry point (`packages/shared/src/index.ts`).
   3. Verify all workspaces (`pnpm check`) before requesting review.
@@ -111,7 +109,7 @@ Report actual command outcomes honestly in your pull request description — dis
 
 ## 8. Reviewing & Resolving Merge Conflicts Safely
 
-1. Sync your feature branch regularly with the latest coordinated foundation branch (`Naz` or the agreed integration branch) to keep diffs small.
+1. Fetch `origin` and sync your feature branch regularly with `origin/main` to keep diffs small.
 2. When a merge or rebase conflict occurs:
    - Inspect both sides of every conflicting hunk carefully.
    - **Never silently overwrite or discard another developer's changes** (especially in `packages/shared`, `apps/api/src/app.ts`, `apps/web/src/app/router.tsx`, or `pnpm-lock.yaml`).

@@ -60,13 +60,15 @@ Development seeds these accounts and offers them as sign-in quick fills.
 
 For a fresh production database, set `PAPERFORGE_ADMIN_EMAIL` and `PAPERFORGE_ADMIN_PASSWORD` before `pnpm start`. Use an 8 to 128 character password. A database with an active administrator can start without those settings on subsequent runs.
 
+In production, changing `PAPERFORGE_ADMIN_PASSWORD` leaves an existing administrator's password in place unless the account is locked or still uses a published development password.
+
 Keep separate data directories for development and production. Production startup checks administrator accounts and the default development account addresses for published development passwords. It replaces a matching password with the configured password for that account, or locks the account if no replacement was supplied. Either change ends existing sessions. Explicitly configuring the matching published password skips that cleanup. [Accounts and ownership](../architecture/decisions/0011-local-accounts-and-ownership.md)
 
 ### Provider settings
 
 The defaults are `AI_PROVIDER=mock` and `PAPERFORGE_VISION_MODE=native-only`. They require no provider credentials. Set `AI_PROVIDER=openai-compatible` and configure the model server for exam, quiz, blueprint, or slide generation. Set `PAPERFORGE_VISION_MODE=openai-compatible` separately if you want visual reading. [OpenAI-compatible models](./openai-compatible-models.md)
 
-Gemini visual extraction, exam and blueprint pilots, and slide generation have separate settings and authorization requirements. The exam and blueprint pilots have their own live controls. Slides can use a configured funded mode or a billing-disabled Free Tier project. [PDF ingestion](./pdf-ingestion.md) · [Exam pilot](./educational-gemini-pilot.md) · [Blueprint pilot](./blueprint-gemini-pilot.md) · [Slide provider settings](../modules/04-slide-generator.md#provider-selection-and-diagnostics)
+Gemini visual extraction and the Gemini pilots for exam generation and blueprint extraction have separate settings and authorization requirements. The API keeps Gemini slide generation and refinement disabled at startup even when the funded or Free Tier slide flag is set. Use an OpenAI-compatible model server for live slide generation and refinement. [PDF ingestion](./pdf-ingestion.md) · [Exam pilot](./educational-gemini-pilot.md) · [Blueprint pilot](./blueprint-gemini-pilot.md) · [Slide provider settings](../modules/04-slide-generator.md#provider-selection-and-diagnostics)
 
 ## 6. Verification commands
 
