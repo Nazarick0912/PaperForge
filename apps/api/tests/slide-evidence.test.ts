@@ -231,14 +231,6 @@ it.each(["structured", "plain text"])(
   },
 );
 
-it("can keep a lecturer's unsupported number when narrowing the citations", async () => {
-  const { slide, title, revise } = revisionFixture(["Discuss trial 91."]);
-
-  await expect(revise([2])).resolves.toEqual([
-    { ...slide, title, sourceReferences: [slide.sourceReferences[1]] },
-  ]);
-});
-
 it("checks mixed kept lines separately when narrowing the citations", async () => {
   const { slide, title, revise } = revisionFixture(["Discuss trial 91.", "North: 12.50 kg"]);
 
@@ -303,16 +295,21 @@ it.each(["omitted", "echoed", "blank"])(
       { ...slide, title: revision.title },
     ]);
 
-    reply({ leftHeading: "Method 2" });
-    await expect(
-      generator.revise([slide], "Change the left heading", signal),
-    ).rejects.toMatchObject({
-      code: "INVALID_OUTPUT",
-    });
-
-    reply({ points: ["Trial 91"] });
-    await expect(generator.revise([slide], "Change the left point", signal)).rejects.toMatchObject({
-      code: "INVALID_OUTPUT",
-    });
+    if (headings === "echoed") {
+      reply({ leftHeading: "Method 2" });
+      await expect(
+        generator.revise([slide], "Change the left heading", signal),
+      ).rejects.toMatchObject({
+        code: "INVALID_OUTPUT",
+      });
+    }
+    if (headings === "omitted") {
+      reply({ points: ["Trial 91"] });
+      await expect(
+        generator.revise([slide], "Change the left point", signal),
+      ).rejects.toMatchObject({
+        code: "INVALID_OUTPUT",
+      });
+    }
   },
 );

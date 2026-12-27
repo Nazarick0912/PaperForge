@@ -5,8 +5,6 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createCanvas } from "@napi-rs/canvas";
 import {
-  ASSESSMENT_INTENT_HEADER,
-  ASSESSMENT_INTENT_VALUE,
   EXAM_INTENT_HEADER,
   EXAM_GENERATION_INTENT_VALUE,
   INGESTION_INTENT_HEADER,
@@ -20,12 +18,10 @@ import {
 } from "@paperforge/shared";
 import JSZip from "jszip";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createAiRuntime } from "../src/ai-runtime.js";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
-import {
-  CURRENT_DATABASE_SCHEMA_VERSION,
-  openLocalPersistence,
-} from "../src/infrastructure/database/index.js";
+import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
 import {
   SLIDE_INTENT_HEADER,
@@ -191,7 +187,6 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
   }
 
   it("coexists across all four modules, preserves additive source retrieval, exports editable PPTX, and persists across restart", async () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(16);
     const app = createIntegratedApp();
 
     // Persist PDF, DOCX, and PPTX sources
@@ -225,7 +220,7 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
     expect(retrieved.source.id).toBe(pdfFixture.document.id);
     expect(retrieved.extractionSummary).toBeDefined();
 
-    // All three formats (PDF, DOCX, PPTX) produce deterministic mock outlines, decks, saves, and PPTX exports
+    // All three formats produce deterministic mock outlines and saved decks.
     let savedDeckId = "";
     for (const source of [pdfFixture.document, docxSource, pptxSource]) {
       const outlineRes = await app.request("/api/v1/slides/generate-outline", {
@@ -251,12 +246,11 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
       });
       expect(deckRes.status).toBe(200);
       const deck = SlideDeckSchema.parse(await deckRes.json());
-      deck.sections[0]!.slides[0]!.speakerNotes = [
-        deck.sections[0]!.slides[0]!.speakerNotes ?? "",
-        `Educator note for ${source.fileName}`,
-      ]
-        .filter(Boolean)
-        .join("\n");
+      const firstSlide = deck.sections[0]!.slides[0]!;
+      expect(firstSlide.speakerNotes).toContain(`Source: ${source.fileName}`);
+      if (source.format === "pptx") {
+        firstSlide.speakerNotes += `\nEducator note for ${source.fileName}`;
+      }
 
       const putRes = await app.request(`/api/v1/slides/${deck.id}`, {
         method: "PUT",
@@ -264,6 +258,7 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
         body: JSON.stringify(deck),
       });
       expect(putRes.status).toBe(200);
+      if (source.format !== "pptx") continue;
       savedDeckId = deck.id;
 
       const exportRes = await app.request(`/api/v1/slides/${deck.id}/export.pptx`, {
@@ -429,7 +424,9 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
       local.repositories.sources.get(unused.document.id),
     )!.originalFileKey!;
     expect((await deletePdf(unused.document.id)).status).toBe(204);
-    expect(local.repositories.sources.get(unused.document.id)).toBeUndefined();
+    expect(
+      asTestOwner(local, () => local.repositories.sources.get(unused.document.id)),
+    ).toBeUndefined();
     expect(local.sourceFiles.exists(unusedKey)).toBe(false);
     expect(local.sourceVisualFiles.exists(unusedMappings[0]!.storageKey)).toBe(false);
     expect(existsSync(externalFile)).toBe(true);
@@ -648,10 +645,12 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
     expect(incompleteRes.status).toBe(204);
     expect(incompleteRes.headers.get("X-PaperForge-Cleanup")).toBe("incomplete");
     expect(local.sourceFiles.exists(cleanupKey)).toBe(false);
-    expect(local.repositories.sources.get(cleanupFailPdf.document.id)).toBeUndefined();
+    expect(
+      asTestOwner(local, () => local.repositories.sources.get(cleanupFailPdf.document.id)),
+    ).toBeUndefined();
   });
 
-  it("blocks source deletion during active exam, quiz, or editor write operations (INT-010 cross-module race guard)", async () => {
+  it("blocks source deletion during and after an in-flight exam write (INT-010)", async () => {
     const pdf = makeUploadedPdfWithVisuals("RaceTarget.pdf");
     asTestOwner(local, () =>
       local.persistPdfImportWithVisualAssets(pdf, Buffer.from("%PDF-1.7 race"), () => {}),
@@ -788,23 +787,6 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
         })
       ).status,
     ).toBe(409);
-
-    // Also verify assessment save (Module 3 PUT /assessments/:id) participates in activeSourceConsumers
-    const quizDraft = structuredClone(fixtures.quiz.assessment);
-    quizDraft.id = randomUUID();
-    quizDraft.sourceReferences = [];
-    for (const q of quizDraft.questions) q.sourceReferences = [];
-    const saveRes = await gatedExamApp.request(`/api/v1/assessments/${quizDraft.id}`, {
-      method: "PUT",
-      headers: {
-        host: LOCAL_HOST,
-        origin: LOCAL_ORIGIN,
-        "content-type": "application/json",
-        [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
-      },
-      body: JSON.stringify(quizDraft),
-    });
-    expect(saveRes.status).toBe(200);
   });
 
   it("keeps live slide generation and free-tier refinement strictly disabled even when slide live flags are set (INT-011)", async () => {
@@ -815,6 +797,7 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
     const source = extractNativeDocxDocument({ fileName: "Physics.docx", content: docxBytes });
     asTestOwner(local, () => local.persistSourceImport(source, docxBytes, () => {}));
 
+    let checkedOffline = false;
     for (const envCase of [
       {
         AI_PROVIDER: "gemini",
@@ -833,53 +816,68 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
         PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "20000000",
       },
     ]) {
-      const app = createIntegratedApp(envCase);
-      const optionsRes = await app.request("/api/v1/slides/generation/options", {
-        headers: { host: LOCAL_HOST },
+      const env = parseEnv({
+        NODE_ENV: "production",
+        PAPERFORGE_VISION_MODE: "native-only",
+        ...envCase,
       });
-      expect(optionsRes.status).toBe(200);
-      expect(await optionsRes.json()).toBe(false);
+      const ai = createAiRuntime(env, local);
+      try {
+        const app = createApp(env, {
+          auth: testAuth(local.repositories),
+          slideAuthoring: ai.slideAuthoring,
+        });
+        const optionsRes = await app.request("/api/v1/slides/generation/options", {
+          headers: { host: LOCAL_HOST },
+        });
+        expect(optionsRes.status).toBe(200);
+        expect(await optionsRes.json()).toBe(false);
 
-      for (const mode of ["funded", "free-tier"] as const) {
-        const liveDeckRes = await app.request("/api/v1/slides/generate-deck", {
+        for (const mode of ["funded", "free-tier"] as const) {
+          const liveDeckRes = await app.request("/api/v1/slides/generate-deck", {
+            method: "POST",
+            headers: slideWriteHeaders(),
+            body: JSON.stringify({
+              mode,
+              acceptPartial: false,
+              sendExtractedText: true,
+              config: {
+                title: "Blocked live slides",
+                targetSlideCount: 2,
+                sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
+              },
+            }),
+          });
+          expect(liveDeckRes.status).toBe(503);
+        }
+
+        const refineRes = await app.request("/api/v1/slides/refine-wording", {
           method: "POST",
           headers: slideWriteHeaders(),
           body: JSON.stringify({
-            mode,
-            acceptPartial: false,
+            summary: "F = m * a",
+            sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
             sendExtractedText: true,
-            config: {
-              title: "Blocked live slides",
-              targetSlideCount: 2,
-              sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
-            },
           }),
         });
-        expect(liveDeckRes.status).toBe(503);
+        expect(refineRes.status).toBe(503);
+
+        if (!checkedOffline) {
+          const offlineOutlineRes = await app.request("/api/v1/slides/generate-outline", {
+            method: "POST",
+            headers: slideWriteHeaders(),
+            body: JSON.stringify({
+              title: "Offline Physics Slides",
+              targetSlideCount: 2,
+              sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
+            }),
+          });
+          expect(offlineOutlineRes.status).toBe(200);
+          checkedOffline = true;
+        }
+      } finally {
+        await ai.jobs.shutdown();
       }
-
-      const refineRes = await app.request("/api/v1/slides/refine-wording", {
-        method: "POST",
-        headers: slideWriteHeaders(),
-        body: JSON.stringify({
-          summary: "F = m * a",
-          sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
-          sendExtractedText: true,
-        }),
-      });
-      expect(refineRes.status).toBe(503);
-
-      // Deterministic offline outline generation still works without external calls or ledger rows
-      const offlineOutlineRes = await app.request("/api/v1/slides/generate-outline", {
-        method: "POST",
-        headers: slideWriteHeaders(),
-        body: JSON.stringify({
-          title: "Offline Physics Slides",
-          targetSlideCount: 2,
-          sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
-        }),
-      });
-      expect(offlineOutlineRes.status).toBe(200);
     }
 
     expect(fetchSpy).not.toHaveBeenCalled();

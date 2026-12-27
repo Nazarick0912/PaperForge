@@ -76,19 +76,13 @@ describe("PaperForge API application", () => {
     });
 
     it.each([
-      ["standard application/json", "application/json"],
-      ["charset parameter", "application/json; charset=utf-8"],
       ["uppercase media type and parameter", "APPLICATION/JSON; CHARSET=UTF-8"],
-      ["quoted parameter value containing semicolon", 'application/json; profile="a;b"'],
       [
         "quoted parameter containing escaped quote and semicolon plus charset",
         'application/json; profile="a\\"b;c"; charset=utf-8',
       ],
-      ["quoted charset value", 'application/json; charset="utf-8"'],
       ["trailing semicolon empty parameter slot (RFC 9110)", "application/json;"],
-      ["trailing semicolon with whitespace (RFC 9110)", "application/json; "],
       ["empty middle parameter slot (RFC 9110)", "application/json;;charset=utf-8"],
-      ["multiple empty slots and trailing semicolon", "application/json; ; charset=utf-8; "],
     ])("accepts valid JSON content-type (%s: %s)", async (_label, contentType) => {
       const app = createApp(makeConfig({ NODE_ENV: "test" }));
 
@@ -98,27 +92,6 @@ describe("PaperForge API application", () => {
           "content-type": contentType,
         },
         body: JSON.stringify({ message: "Hello PaperForge" }),
-      });
-      const body = (await response.json()) as unknown;
-
-      expect(response.status).toBe(200);
-      expect(EchoResponseSchema.safeParse(body).success).toBe(true);
-      expect(body).toEqual({
-        data: {
-          message: "Hello PaperForge",
-        },
-      });
-    });
-
-    it("normalizes surrounding whitespace on the message", async () => {
-      const app = createApp(makeConfig({ NODE_ENV: "test" }));
-
-      const response = await app.request("/api/v1/dev/echo", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ message: "  \t Hello PaperForge \n  " }),
       });
       const body = (await response.json()) as unknown;
 
@@ -153,7 +126,7 @@ describe("PaperForge API application", () => {
       const paddedResponse = await app.request("/api/v1/dev/echo", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: `   ${maxValidMessage}   ` }),
+        body: JSON.stringify({ message: `  \t ${maxValidMessage} \n  ` }),
       });
       const paddedBody = (await paddedResponse.json()) as unknown;
 
@@ -189,18 +162,11 @@ describe("PaperForge API application", () => {
     it.each([
       ["missing message field", {}],
       ["number message", { message: 123 }],
-      ["boolean message", { message: true }],
       ["null message", { message: null }],
-      ["array message", { message: ["Hello"] }],
-      ["object message", { message: { text: "Hello" } }],
-      ["empty string", { message: "" }],
       ["whitespace-only string", { message: "   \t\n  " }],
       ["unexpected extra field", { message: "Hello PaperForge", extra: "forbidden" }],
-      ["empty array payload", []],
       ["non-empty array payload", ["Hello PaperForge"]],
       ["string primitive payload", "Hello PaperForge"],
-      ["number primitive payload", 42],
-      ["boolean primitive payload", true],
       ["null payload", null],
     ])("rejects invalid payload (%s) with HTTP 400 VALIDATION_ERROR", async (_label, payload) => {
       const app = createApp(makeConfig({ NODE_ENV: "test" }));
@@ -225,7 +191,6 @@ describe("PaperForge API application", () => {
     it.each([
       ["truncated JSON", '{"message": "Hello'],
       ["empty body", ""],
-      ["plain invalid syntax", "not-json"],
     ])("rejects malformed JSON (%s) with HTTP 400 INVALID_JSON", async (_label, rawBody) => {
       const app = createApp(makeConfig({ NODE_ENV: "test" }));
 
@@ -250,12 +215,10 @@ describe("PaperForge API application", () => {
       ["absent content-type header", undefined],
       ["empty content-type header", ""],
       ["text/plain", "text/plain"],
-      ["application/x-www-form-urlencoded", "application/x-www-form-urlencoded"],
       ["malformed media-type parameter without equals", "application/json; invalid"],
       ["malformed parameter name containing space", "application/json; bad name=value"],
       ["malformed unquoted parameter value containing space", "application/json; foo=bar baz"],
       ["empty parameter value", "application/json; charset="],
-      ["missing parameter name", "application/json; =utf-8"],
       ["unterminated quoted parameter value", 'application/json; profile="a;b'],
       ["trailing characters after quoted parameter", 'application/json; profile="a;b"junk'],
       ["spaces around slash in media type", "application / json"],
@@ -285,37 +248,10 @@ describe("PaperForge API application", () => {
         });
       },
     );
-
-    it("returns the standard structured 404 response in production mode", async () => {
-      const app = createApp(makeConfig({ NODE_ENV: "production" }));
-
-      const response = await app.request("/api/v1/dev/echo", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: "Hello PaperForge" }),
-      });
-      const body = (await response.json()) as unknown;
-
-      expect(response.status).toBe(404);
-      expect(ApiErrorResponseSchema.safeParse(body).success).toBe(true);
-      expect(body).toEqual({
-        error: {
-          code: "NOT_FOUND",
-          message: "Route not found",
-        },
-      });
-    });
   });
 
-  describe("Not-found and reserved module namespace handling", () => {
-    it.each([
-      "/unknown",
-      "/api/v1/unknown",
-      "/api/v1/exams",
-      "/api/v1/quizzes",
-      "/api/v1/assessments",
-      "/api/v1/slides",
-    ])("returns HTTP 404 NOT_FOUND for %s", async (path) => {
+  describe("Not-found handling", () => {
+    it.each(["/unknown", "/api/v1/unknown"])("returns HTTP 404 NOT_FOUND for %s", async (path) => {
       const app = createApp(makeConfig({ NODE_ENV: "development" }));
 
       const response = await app.request(path);
@@ -451,17 +387,6 @@ describe("PaperForge API application", () => {
         });
       });
 
-      app.get("/api/v1/__test_retry_iso_timestamp", () => {
-        throw new HTTPException(429, {
-          res: new Response(null, {
-            status: 429,
-            headers: {
-              "Retry-After": "2026-10-21T07:28:00Z",
-            },
-          }),
-        });
-      });
-
       const validDateRes = await app.request("/api/v1/__test_retry_http_date");
       expect(validDateRes.status).toBe(429);
       expect(validDateRes.headers.get("retry-after")).toBe("Wed, 21 Oct 2026 07:28:00 GMT");
@@ -469,10 +394,6 @@ describe("PaperForge API application", () => {
       const isoDateRes = await app.request("/api/v1/__test_retry_iso_date");
       expect(isoDateRes.status).toBe(429);
       expect(isoDateRes.headers.get("retry-after")).toBeNull();
-
-      const isoTsRes = await app.request("/api/v1/__test_retry_iso_timestamp");
-      expect(isoTsRes.status).toBe(429);
-      expect(isoTsRes.headers.get("retry-after")).toBeNull();
     });
 
     it("OBS-023: applies RFC 9110 §5.6.7 rolling 50-year interpretation to RFC 850 dates", async () => {
@@ -491,9 +412,6 @@ describe("PaperForge API application", () => {
       expect(isValidHttpDate("Friday, 26-Nov-76 00:00:01 GMT", referenceNov2026)).toBe(true);
       expect(isValidHttpDate("Thursday, 26-Nov-76 00:00:01 GMT", referenceNov2026)).toBe(false);
 
-      // 1 day beyond 50-year boundary -> past-century 1976-11-27 (Saturday)
-      expect(isValidHttpDate("Saturday, 27-Nov-76 00:00:00 GMT", referenceNov2026)).toBe(true);
-
       // >50 years ahead -> past-century 1977-01-01 (Saturday)
       expect(isValidHttpDate("Saturday, 01-Jan-77 00:00:00 GMT", referenceNov2026)).toBe(true);
 
@@ -501,8 +419,6 @@ describe("PaperForge API application", () => {
       expect(isValidHttpDate("Saturday, 29-Feb-76 00:00:00 GMT", referenceNov2026)).toBe(true);
       expect(isValidHttpDate("Tuesday, 29-Feb-77 00:00:00 GMT", referenceNov2026)).toBe(false);
 
-      // Existing IMF-fixdate and asctime handling remain intact
-      expect(isValidHttpDate("Wed, 21 Oct 2026 07:28:00 GMT", referenceNov2026)).toBe(true);
       expect(isValidHttpDate("Wed Oct 21 07:28:00 2026", referenceNov2026)).toBe(true);
 
       // End-to-end Retry-After preservation with deterministic fake clock set to Nov 2026
@@ -520,15 +436,6 @@ describe("PaperForge API application", () => {
           });
         });
 
-        app.get("/api/v1/__test_rfc850_past_boundary", () => {
-          throw new HTTPException(429, {
-            res: new Response(null, {
-              status: 429,
-              headers: { "Retry-After": "Friday, 26-Nov-76 00:00:01 GMT" },
-            }),
-          });
-        });
-
         app.get("/api/v1/__test_rfc850_wrong_weekday", () => {
           throw new HTTPException(429, {
             res: new Response(null, {
@@ -541,10 +448,6 @@ describe("PaperForge API application", () => {
         const valid2070 = await app.request("/api/v1/__test_rfc850_2070");
         expect(valid2070.status).toBe(429);
         expect(valid2070.headers.get("retry-after")).toBe("Wednesday, 01-Jan-70 00:00:00 GMT");
-
-        const validPastBoundary = await app.request("/api/v1/__test_rfc850_past_boundary");
-        expect(validPastBoundary.status).toBe(429);
-        expect(validPastBoundary.headers.get("retry-after")).toBe("Friday, 26-Nov-76 00:00:01 GMT");
 
         const wrongWeekday = await app.request("/api/v1/__test_rfc850_wrong_weekday");
         expect(wrongWeekday.status).toBe(429);

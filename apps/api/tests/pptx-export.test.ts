@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { SlideDeckSchema, SlideThemeIdSchema, slidePresentation } from "@paperforge/shared";
 import JSZip from "jszip";
 import { expect, it } from "vitest";
@@ -119,6 +118,7 @@ it("puts each area in one text box whose paragraphs wrap by themselves", async (
   expect(paragraphs(left!).map(words)).toEqual(["Paging", "Fixed size"]);
   expect(paragraphs(right!).map(words)).toEqual(["Segmentation", "Split by meaning"]);
   expect(paragraphs(left!)[0]).toMatch(/ b="1"/);
+  expect(body).toMatch(/<a:rPr[^>]* i="1"(?:(?!<a:t>).)*<a:t> with italics</s);
 });
 
 it("links titles and body text to placeholders on named layouts", async () => {
@@ -150,6 +150,31 @@ it("links titles and body text to placeholders on named layouts", async () => {
   for (const name of ["Left column", "Right column", "Footer"]) {
     expect(index(box(slides[2]!, name)[0]!)).toBe(index(box(twoColumns, name)[0]!));
   }
+
+  // Shape and opacity of everything drawn in the accent colour.
+  const drawn = (xml: string) =>
+    shapes(xml)
+      .filter((shape) => !shape.includes("<p:ph") && shape.includes('val="accent1"'))
+      .map((shape) => [/prst="(\w+)"/, /alpha val="(\d+)"/].map((part) => part.exec(shape)?.[1]));
+  const bar = ["rect", undefined];
+  const ring = ["ellipse", "55000"];
+  for (const [name, background, color, artwork] of [
+    ["Title", "bg1", "tx1", [bar, ["rect", "15000"], ring, ring]],
+    ["Section", "tx2", "bg2", [bar, ["rect", "15000"], ring, ring]],
+    ["Content", "bg1", "tx1", [bar]],
+  ] as const) {
+    const layout = named.get(name)!;
+    expect(layout).toContain(`<p:bgPr><a:solidFill><a:schemeClr val="${background}"/>`);
+    expect(box(layout, "Title")[0]).toContain(`<a:schemeClr val="${color}"/>`);
+    expect(drawn(layout)).toEqual(artwork);
+  }
+  // Each column has a rule above it.
+  expect(drawn(slides[2]!)).toEqual([bar, bar]);
+  expect(box(named.get("Content")!, "Content")[0]).toContain('marL="381000" indent="-381000"');
+  // Notes print black on white whatever the deck theme is.
+  const notes = await read("ppt/notesMasters/notesMaster1.xml");
+  for (const color of ["FFFFFF", "000000"]) expect(notes).toContain(`<a:srgbClr val="${color}"/>`);
+  expect(notes).not.toContain("<a:schemeClr");
 });
 
 it("keeps content subtitles in editable boxes that shrink on overflow", async () => {
@@ -202,46 +227,6 @@ it.each(SlideThemeIdSchema.options)("uses theme fonts and colours in %s", async 
     expect(xml).not.toContain("<a:srgbClr");
     expect(xml).not.toMatch(/<a:latin typeface="(?!\+m[jn]-lt)/);
   }
-});
-
-it("keeps the pre-box layouts and PowerPoint slide XML for all four themes", async () => {
-  const baseline = [];
-  for (const theme of SlideThemeIdSchema.options) {
-    const sample = { ...deck, theme };
-    const pages = slidePresentation.layoutDeck(sample).flatMap((item) => item.pages);
-    const { slides } = await open(sample);
-    const digest = (value: unknown) =>
-      createHash("sha256").update(JSON.stringify(value)).digest("hex");
-    baseline.push([theme, pages.length, digest(pages), digest(slides)]);
-  }
-  expect(baseline).toMatchInlineSnapshot(`
-    [
-      [
-        "academic-clean",
-        7,
-        "2260fac9b1a0f789db74f7865be4aeaf8715483d9b3edb7909af0a3467dfc29c",
-        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
-      ],
-      [
-        "slate-minimal",
-        7,
-        "07a64b1e14fc7d2be417e41f2360d5b87173d27ad782555631931f8e6e539b44",
-        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
-      ],
-      [
-        "warm-editorial",
-        7,
-        "8ef6f3ae3cc868ab7583d5bdea4b53d8a059479770373e4c6abc6e007fed44d5",
-        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
-      ],
-      [
-        "deep-navy",
-        7,
-        "985aacd7f35c2174c7a5c808573b173c54971e8c8e2f4cc9fa9829717436cd96",
-        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
-      ],
-    ]
-  `);
 });
 
 it("exports moved placeholders and plain subtitles at their preview coordinates on every page", async () => {

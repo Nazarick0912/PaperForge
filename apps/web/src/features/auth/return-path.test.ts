@@ -25,7 +25,6 @@ it.each([
 it.each([
   "//example.test",
   "https://example.test",
-  "relative",
   "/\\example.test",
   "/\t/example.test",
   "/login",

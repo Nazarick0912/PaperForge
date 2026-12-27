@@ -500,13 +500,20 @@ describe("PDF ingestion over HTTP and private persistence", () => {
   });
 
   it("ages out terminal jobs while their snapshots remain retrievable", async () => {
-    await listen({ retentionMs: 500 });
-    const job = await terminal(await accept());
-    if (job.status !== "completed") throw new Error("Ingestion did not complete.");
-    await expect
-      .poll(async () => (await fetch(origin + "/api/v1/ingestion-jobs/" + job.jobId)).status)
-      .toBe(404);
-    expect((await fetch(origin + "/api/v1/sources/" + job.sourceId)).status).toBe(200);
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      await listen({ retentionMs: 500 });
+      const job = await terminal(await accept());
+      if (job.status !== "completed") throw new Error("Ingestion did not complete.");
+      const url = origin + "/api/v1/ingestion-jobs/" + job.jobId;
+      vi.advanceTimersByTime(499);
+      expect((await fetch(url)).status).toBe(200);
+      vi.advanceTimersByTime(1);
+      expect((await fetch(url)).status).toBe(404);
+      expect((await fetch(origin + "/api/v1/sources/" + job.sourceId)).status).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stops admission and aborts body receipt and extraction during shutdown", async () => {

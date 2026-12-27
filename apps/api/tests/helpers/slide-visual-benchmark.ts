@@ -13,11 +13,7 @@ import { exportSlideDeck } from "../../src/modules/slides/pptx-export.js";
 import { resolveInstructionalContext } from "../../src/services/ai/evidence.js";
 import { createSlideGeneration } from "../../src/services/ai/slide-generation.js";
 
-/**
- * Five invented sources and a scripted author, so two versions of the generator can be compared
- * without a live model. For each topic the author picks the first visual that the version offers.
- * It makes the same mistakes for both, and repeats them when asked for a correction.
- */
+/** Invented sources and a scripted author that repeats its first mistakes during correction. */
 type Link = [from: number, to: number, label?: string];
 interface Way {
   kind: "chart" | "table" | "diagram" | "code" | "maths";
@@ -504,13 +500,11 @@ function offered(request: { jsonSchema: unknown }) {
 
 function author({ topics }: BenchmarkSource) {
   const chosen = new Map<string, Way>();
-  let calls = 0;
   const generate = async (request: {
     schemaName: string;
     userText: string;
     jsonSchema: unknown;
   }) => {
-    calls += 1;
     const input = JSON.parse(request.userText);
     const row = (slide: { title: string }) => topics.find((t) => t.title === slide.title)!;
     if (request.schemaName === "slide_outline") {
@@ -575,14 +569,14 @@ function author({ topics }: BenchmarkSource) {
     );
     return { text: JSON.stringify({ slides }) };
   };
-  return { generate, chosen, calls: () => calls };
+  return generate;
 }
 
 type VisualLike = { kind: string; [key: string]: unknown };
 export const visualOf = (slide: Slide) => (slide as { visual?: VisualLike }).visual;
 
 /** Every value and link has to be one that the fixture lists as true for the topic. */
-function groundedIn(visual: VisualLike, topic: Topic) {
+export function groundedIn(visual: VisualLike, topic: Topic) {
   const truths = (topic.ways ?? []).filter((way) => way.kind === visual.kind).map((w) => w.draft);
   if (visual.kind === "chart") {
     const points = (value: Record<string, unknown>) =>
@@ -629,7 +623,7 @@ function tableSegment(
   return { text: projectSourceSegmentText(evidence), evidence };
 }
 
-export async function runBenchmark(source: BenchmarkSource) {
+export async function runBenchmark(source: BenchmarkSource, options = { export: true }) {
   const segmentEvidence = source.topics.flatMap(({ text, grid }, i) => {
     const common = {
       origin: "native" as const,
@@ -659,10 +653,10 @@ export async function runBenchmark(source: BenchmarkSource) {
   const references = document.segments.map((s) => ({ documentId: document.id, segmentId: s.id }));
   const sources = { get: () => ({ document, originalFileKey: null }) };
   const instructionalSources = resolveInstructionalContext(references, sources);
-  const model = author(source);
+  const generate = author(source);
   const service = createSlideGeneration(
     createCompatibleSlideGeneration(
-      { provider: "openai-compatible", modelId: "scripted", generate: model.generate },
+      { provider: "openai-compatible", modelId: "scripted", generate },
       sources,
     ),
   );
@@ -679,8 +673,7 @@ export async function runBenchmark(source: BenchmarkSource) {
     instructionalSources,
     theme: "academic-clean",
   });
-  const slides = deck.sections.flatMap((s) => s.slides).filter((s) => s.layout !== "title");
-  const topicOf = (slide: Slide) => source.topics.find((t) => t.title === slide.title)!;
+  if (!options.export) return { deck };
 
   const zip = await JSZip.loadAsync(
     await exportSlideDeck(deck, {
@@ -694,40 +687,13 @@ export async function runBenchmark(source: BenchmarkSource) {
       .filter((name) => /^ppt\/slides\/slide\d+\.xml$/u.test(name))
       .map((name) => zip.file(name)!.async("string")),
   );
-  let run = 0;
-  let longestTextRun = 0;
-  for (const slide of slides) {
-    run = visualOf(slide) || (slide.layout as string) === "callout" ? 0 : run + 1;
-    longestTextRun = Math.max(longestTextRun, run);
-  }
   return {
     deck,
-    zip,
-    calls: model.calls(),
-    slides: slides.length,
-    requested: model.chosen.size,
-    /** Topics whose scripted first answer and correction are both wrong. */
-    mistaken: slides.filter((s) => model.chosen.get(s.title)?.mistake).length,
-    recovered: slides.filter((s) => model.chosen.get(s.title)?.mistake && visualOf(s)).length,
-    withVisual: slides.filter(visualOf).length,
-    kinds: slides.flatMap((slide) => {
-      const visual = visualOf(slide);
-      return [
-        ...((slide.layout as string) === "callout" ? ["callout"] : []),
-        ...(visual ? [String(visual.structure ?? visual.chartType ?? visual.kind)] : []),
-      ];
-    }),
-    points: slides.flatMap((slide) => {
-      const visual = visualOf(slide);
-      return visual?.kind === "chart" ? groundedIn(visual, topicOf(slide)) : [];
-    }),
-    links: slides.flatMap((slide) => {
-      const visual = visualOf(slide);
-      return visual?.kind === "diagram" ? groundedIn(visual, topicOf(slide)) : [];
-    }),
-    longestTextRun,
-    chartParts: count(/^ppt\/charts\/chart\d+\.xml$/u),
-    connectors: xml.join("").match(/<p:cxnSp>/gu)?.length ?? 0,
-    linkLabels: xml.join("").match(/name="Link label /gu)?.length ?? 0,
+    pptx: {
+      zip,
+      chartParts: count(/^ppt\/charts\/chart\d+\.xml$/u),
+      connectors: xml.join("").match(/<p:cxnSp>/gu)?.length ?? 0,
+      linkLabels: xml.join("").match(/name="Link label /gu)?.length ?? 0,
+    },
   };
 }

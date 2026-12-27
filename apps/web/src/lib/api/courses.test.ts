@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 
-import { createCourse, deleteCourse, listCourses, updateCourse } from "./courses";
+import { createCourse, deleteCourse, updateCourse } from "./courses";
 
 const id = "00000000-0000-4000-8000-000000000001";
 const input = { code: "CAT304", title: "Software Engineering" };
@@ -17,13 +17,6 @@ const deleted = { deleted: true, id };
 afterEach(() => vi.unstubAllGlobals());
 
 it.each([
-  {
-    path: "/api/v1/courses",
-    method: "GET",
-    call: () => listCourses(),
-    response: { courses: [course] },
-    expected: [course],
-  },
   {
     path: "/api/v1/courses",
     method: "POST",

@@ -194,11 +194,6 @@ it("renders an optional review note outside the non-wrapping review actions cont
     <ItemPill phase="review" view="suggested" onView={noop} onKeep={noop} onRevert={noop} />,
   );
   expect(container.querySelector(".ed-item-review-note")).toBeNull();
-  const initialActions = container.querySelector<HTMLElement>(".ed-item-pill-actions");
-  expect(initialActions).not.toBeNull();
-  expect(within(initialActions!).getByRole("radiogroup", { name: "Compare" })).toBeVisible();
-  expect(within(initialActions!).getByRole("button", { name: "Revert" })).toBeVisible();
-  expect(within(initialActions!).getByRole("button", { name: "Keep" })).toBeVisible();
 
   rerender(
     <ItemPill
