@@ -5334,6 +5334,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     it("detects persisted instructional evidence mutation atomically inside claimDispatch without latching a permanent fault or dispatching HTTP", async () => {
       const blueprint = makeFourLeafBlueprint();
       const auth = issuePilotAuth({ blueprint });
+      const tamperedNotes = structuredClone(notes);
+      tamperedNotes.segments[0]!.text += " [MUTATED_BEFORE_DISPATCH]";
       const loopback = await startLoopbackGeminiServer((_req, res) => {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(makeValidWireResponse()));
@@ -5356,22 +5358,23 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           authorization: auth,
           testEndpointBaseUrl: loopback.baseUrl,
           beforeDispatchForTest: () => {
-            // Mutate the persisted instructional document in SQLite AFTER reservation, BEFORE claimDispatch!
-            const tamperedNotes = {
-              ...notes,
-              segments: notes.segments.map((seg, idx) =>
-                idx === 0 ? { ...seg, text: `${seg.text} [MUTATED_BEFORE_DISPATCH]` } : seg,
-              ),
-            };
-            local.repositories.sources.save(tamperedNotes);
+            using db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
+            db.prepare("UPDATE source_documents SET payload = ? WHERE id = ?").run(
+              JSON.stringify(tamperedNotes),
+              notes.id,
+            );
           },
         });
 
         const req = buildAuthorizedOutboundRequest(blueprint, new AbortController().signal);
         await expect(handle.transport(req)).rejects.toMatchObject({
           code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining(
+            "Authoritative persisted instructional evidence has changed",
+          ),
         });
 
+        expect(local.repositories.sources.get(notes.id)?.document).toEqual(tamperedNotes);
         expect(loopback.requests).toHaveLength(0);
         expect(guard.isFaulted()).toBe(false);
         expect(local.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);

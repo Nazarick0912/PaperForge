@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import * as SharedExports from "../src/index.js";
 import {
   ExamAssessmentSchema,
   ExamBlueprintCandidateSchema,
@@ -857,89 +856,6 @@ describe("replaceExamLeafQuestion — safe selective leaf regeneration", () => {
 });
 
 describe("Public @paperforge/shared runtime export surface and Zod 4.6.7 JSON Schema probe", () => {
-  it("preserves all 66 accepted PF-02.4 and prior runtime exports (35 prior + 27 exam schemas + 4 utilities)", () => {
-    const expectedPriorRuntimeExports = [
-      // Infrastructure (5)
-      "ApiErrorCodeSchema",
-      "ApiErrorResponseSchema",
-      "EchoRequestSchema",
-      "EchoResponseSchema",
-      "HealthResponseSchema",
-      // SourceDocument PF-02.2 (9)
-      "ExtractionStatusSchema",
-      "ExtractionWarningCodeSchema",
-      "ExtractionWarningSchema",
-      "SourceDocumentFormatSchema",
-      "SourceDocumentSchema",
-      "SourceLocatorSchema",
-      "SourceReferenceSchema",
-      "SourceSegmentSchema",
-      "sourceReferenceResolves",
-      // PortableContent PF-02.3 (11)
-      "BlockMathSchema",
-      "ContentBlockSchema",
-      "InlineMathNodeSchema",
-      "InlineNodeSchema",
-      "ListItemSchema",
-      "OrderedListBlockSchema",
-      "ParagraphBlockSchema",
-      "PortableContentSchema",
-      "TextInlineNodeSchema",
-      "TextMarkSchema",
-      "UnorderedListBlockSchema",
-      // Assessment foundation & mark utilities PF-02.3 (10)
-      "AssessmentBaseSchema",
-      "CognitiveLevelSchema",
-      "DifficultyLevelSchema",
-      "GradedQuestionBaseSchema",
-      "MARK_UNITS_PER_MARK",
-      "MarkUnitsSchema",
-      "QuestionBaseSchema",
-      "SourceReferenceListSchema",
-      "formatMarkUnits",
-      "parseMarkUnits",
-      // Examination common schemas PF-02.4 (3)
-      "ExamAnsweringPolicySchema",
-      "ExamMarkingCriterionSchema",
-      "ExamMarkingGuidanceSchema",
-      // Examination validated blueprint schemas PF-02.4 (7)
-      "ExamBlueprintLeafSlotSchema",
-      "ExamBlueprintSubGroupSlotSchema",
-      "ExamBlueprintSubItemSchema",
-      "ExamBlueprintGroupSlotSchema",
-      "ExamBlueprintItemSchema",
-      "ExamBlueprintSectionSchema",
-      "ExamBlueprintSchema",
-      // Examination candidate evidence schemas PF-02.4 (3)
-      "StatedMarkTotalSchema",
-      "ExamBlueprintExtractionIssueCodeSchema",
-      "ExamBlueprintExtractionIssueSchema",
-      // Examination candidate blueprint schemas PF-02.4 (7)
-      "ExamBlueprintCandidateLeafSlotSchema",
-      "ExamBlueprintCandidateSubGroupSlotSchema",
-      "ExamBlueprintCandidateSubItemSchema",
-      "ExamBlueprintCandidateGroupSlotSchema",
-      "ExamBlueprintCandidateItemSchema",
-      "ExamBlueprintCandidateSectionSchema",
-      "ExamBlueprintCandidateSchema",
-      // Examination actual assessment schemas PF-02.4 (7)
-      "ExamLeafQuestionSchema",
-      "ExamSubquestionGroupSchema",
-      "ExamSubquestionItemSchema",
-      "ExamQuestionGroupSchema",
-      "ExamQuestionItemSchema",
-      "ExamSectionSchema",
-      "ExamAssessmentSchema",
-      // Examination public utilities PF-02.4 (4)
-      "calculateExamBlueprintMarks",
-      "calculateExamAssessmentMarks",
-      "checkExamBlueprintConformity",
-      "replaceExamLeafQuestion",
-    ];
-
-    expect(Object.keys(SharedExports)).toEqual(expect.arrayContaining(expectedPriorRuntimeExports));
-  });
-
   it("emits acyclic JSON Schema via z.toJSONSchema() for implemented fixed-depth examination schemas", () => {
     // Note: JSON Schema conversion proves acyclic structural exportability only;
     // it does NOT encode custom BigInt/uniqueness/conformity refinements and does NOT

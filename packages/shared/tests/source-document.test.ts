@@ -1,13 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  ApiErrorCodeSchema,
-  ApiErrorResponseSchema,
-  EchoRequestSchema,
-  EchoResponseSchema,
   ExtractionStatusSchema,
   ExtractionWarningCodeSchema,
   ExtractionWarningSchema,
-  HealthResponseSchema,
   SourceDocumentFormatSchema,
   SourceDocumentSchema,
   SourceLocatorSchema,
@@ -1154,25 +1149,5 @@ describe("SourceReferenceSchema and sourceReferenceResolves", () => {
     });
 
     expect(sourceReferenceResolves(parsed, readablePdfFixture)).toBe(true);
-  });
-});
-
-describe("Public @paperforge/shared entry-point compatibility", () => {
-  it("exports all SourceDocument contracts alongside preserved infrastructure schemas", () => {
-    expect(HealthResponseSchema).toBeDefined();
-    expect(EchoRequestSchema).toBeDefined();
-    expect(EchoResponseSchema).toBeDefined();
-    expect(ApiErrorCodeSchema).toBeDefined();
-    expect(ApiErrorResponseSchema).toBeDefined();
-
-    expect(SourceDocumentFormatSchema).toBeDefined();
-    expect(ExtractionStatusSchema).toBeDefined();
-    expect(SourceLocatorSchema).toBeDefined();
-    expect(SourceSegmentSchema).toBeDefined();
-    expect(ExtractionWarningCodeSchema).toBeDefined();
-    expect(ExtractionWarningSchema).toBeDefined();
-    expect(SourceDocumentSchema).toBeDefined();
-    expect(SourceReferenceSchema).toBeDefined();
-    expect(typeof sourceReferenceResolves).toBe("function");
   });
 });

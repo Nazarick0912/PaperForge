@@ -90,6 +90,23 @@ import {
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 
+function sectionADefaults(): Omit<GeminiBlueprintResponsePayload["sections"][number], "items"> {
+  return {
+    title: "Section A",
+    instructions: "Answer all questions.",
+    answeringPolicy: {
+      mode: "all",
+      requiredCount: null,
+      offeredCount: null,
+      note: null,
+      evidenceAlias: "e2",
+      excerpt: "Answer all questions.",
+    },
+    statedTotals: [],
+    evidenceAliases: ["e1", "e2"],
+  };
+}
+
 function readerFor(source: SourceDocument) {
   return {
     get: (id: string) =>
@@ -949,18 +966,7 @@ describe("source-to-candidate association and intentional provider errors", () =
     const suppressedTotals = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [subLeaf("(a)", "3", ["e4"]), subLeaf("(b)", "4", ["e5"])]),
           ],
@@ -1007,18 +1013,7 @@ describe("source-to-candidate association and intentional provider errors", () =
     const payload = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "r1", "Q1", [subLeaf("(a)", "3", ["e4"]), subLeaf("(b)", "4", ["e5"])], {
               evidenceAliases: ["r1"],
@@ -1049,18 +1044,7 @@ describe("source-to-candidate association and intentional provider errors", () =
     const subtleMarkError = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [topLeaf("Q1", "6", "e3", "Q1")], // Source says 5; no printed total exists.
         },
       ],
@@ -1107,18 +1091,7 @@ describe("source-to-candidate association and intentional provider errors", () =
       ],
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [topLeaf("Q1", "2", "e3", "Q1"), topLeaf("Q2", "3", "e4", "Q2")],
         },
       ],
@@ -2490,6 +2463,12 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
 
     // Mutate copies retrieved via prepareSupplementalStructuralEvidence (recovered text AND nested table cells).
     const suppCopy = prepareSupplementalStructuralEvidence(context);
+    const expectedSupplemental = [
+      { segmentId: fixtureId(601), kind: "recovered-text" },
+      { segmentId: fixtureId(602), kind: "structured-table" },
+      { segmentId: fixtureId(603), kind: "structured-table" },
+    ];
+    expect(suppCopy).toMatchObject(expectedSupplemental);
     if (suppCopy[0]?.kind === "recovered-text") {
       suppCopy[0].recoveredText += " FABRICATED_RECOVERED_EXCERPT";
     }
@@ -2510,6 +2489,12 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
       { structuralSources: context },
       { admitSupplementalEvidence: true },
     );
+    expect(
+      Array.from(plan.admittedSupplementalBySegmentId, ([segmentId, entry]) => ({
+        segmentId,
+        kind: entry.kind,
+      })),
+    ).toEqual(expectedSupplemental);
     const planRecovered = plan.admittedSupplementalBySegmentId.get(fixtureId(601));
     if (planRecovered?.kind === "recovered-text") {
       expect(() => {
@@ -2525,6 +2510,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
 
     // Fresh retrieval must be completely unaffected by earlier mutations.
     const freshSupp = prepareSupplementalStructuralEvidence(context);
+    expect(freshSupp).toMatchObject(expectedSupplemental);
     expect(JSON.stringify(freshSupp)).not.toMatch(/FABRICATED_|MUTATED/);
 
     // Fabricated excerpts on BOTH recovered text and nested table cells must be rejected.
@@ -2682,18 +2668,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     const swapped = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [subLeaf("(a)", "2", ["e3"]), subLeaf("(b)", "5", ["e3"])], {
               evidenceAliases: ["e3", "e4"],
@@ -2764,18 +2739,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     const transferredToSubgroup = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup(
@@ -2814,18 +2778,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     const validSeparate = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup(
               "Q1",
@@ -3037,18 +2990,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     const groupOnLeaf = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [subLeaf("(a)", "2", ["e3"]), subLeaf("(b)", "3", ["e3"])]),
           ],
@@ -3078,18 +3020,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     const unverifiedNoTotal = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", null, null, [subLeaf("(a)", "2", ["e4"]), subLeaf("(b)", "3", ["e5"])], {
               evidenceAliases: ["e3"],
@@ -3124,18 +3055,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     const inventedSubgroup = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "1", ["e4"]), leaf3("(ii)", "1", ["e4"])]),
@@ -3166,18 +3086,7 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     const supplementalGroupPayload = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topLeaf("Q1", "4", "e3", "Q1"),
             topGroup("Q2", "r1", "Q2", [subLeaf("(a)", "3", ["r1"]), subLeaf("(b)", "3", ["r1"])], {
@@ -3241,18 +3150,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const nativeOnlyPayload = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [topLeaf("Q1", "4", "e3", "Q1")],
         },
       ],
@@ -3628,18 +3526,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const transferredToSibling = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
@@ -3705,18 +3592,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const stolenSharedHeader = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e4"]), leaf3("(ii)", "5", ["e4"])]),
@@ -3762,18 +3638,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const validBothEqual = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup(
@@ -3911,18 +3776,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const inventedSiblingSubgroup = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
@@ -3996,18 +3850,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const unlabeledSubgroup = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup(null, ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
@@ -4035,18 +3878,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const validMixed = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
@@ -4082,18 +3914,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const validTwoNoTotals = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
@@ -4157,18 +3978,7 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     const suppSubgroupPayload = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topLeaf("Q1", "4", "e3", "Q1"),
             topGroup("Q2", "r1", "Q2", [
@@ -4217,18 +4027,7 @@ describe("PF-06.2A-R3 regression suite (final workflow validation integrity)", (
     const validPayload = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup(
@@ -4361,18 +4160,7 @@ describe("PF-06.2A-R3 regression suite (final workflow validation integrity)", (
     const inventedSubgroupPayload = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "4", ["e6"])]),
@@ -4494,18 +4282,7 @@ describe("PF-06.2A-R3 regression suite (final workflow validation integrity)", (
     const validPayload = makePayload({
       sections: [
         {
-          title: "Section A",
-          instructions: "Answer all questions.",
-          answeringPolicy: {
-            mode: "all",
-            requiredCount: null,
-            offeredCount: null,
-            note: null,
-            evidenceAlias: "e2",
-            excerpt: "Answer all questions.",
-          },
-          statedTotals: [],
-          evidenceAliases: ["e1", "e2"],
+          ...sectionADefaults(),
           items: [
             topGroup("Q1", "e3", "Q1", [
               subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "4", ["e6"])]),
@@ -4612,18 +4389,7 @@ describe("PF-06.2A-R3 regression suite (final workflow validation integrity)", (
           makePayload({
             sections: [
               {
-                title: "Section A",
-                instructions: "Answer all questions.",
-                answeringPolicy: {
-                  mode: "all",
-                  requiredCount: null,
-                  offeredCount: null,
-                  note: null,
-                  evidenceAlias: "e2",
-                  excerpt: "Answer all questions.",
-                },
-                statedTotals: [],
-                evidenceAliases: ["e1", "e2"],
+                ...sectionADefaults(),
                 items: [topLeaf("Q1", "5", "e3", "Q1")],
               },
             ],

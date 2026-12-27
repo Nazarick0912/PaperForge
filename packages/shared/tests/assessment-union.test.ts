@@ -754,6 +754,8 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
       expect(Object.keys(SharedExports)).toHaveLength(319);
       expect("Assessment" in SharedExports).toBe(false);
+      expect("QuizQuestionBaseSchema" in SharedExports).toBe(false);
+      expect("SlideBaseSchema" in SharedExports).toBe(false);
     });
 
     it("converts AssessmentSchema via z.toJSONSchema() into a serializable two-branch union schema", () => {

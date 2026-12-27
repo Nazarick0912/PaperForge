@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import * as SharedExports from "../src/index.js";
 import {
   AssessmentBaseSchema,
   CognitiveLevelSchema,
@@ -664,53 +663,5 @@ describe("Future PF-02.4 / PF-02.5 schema composition compatibility (test-local 
         unexpectedFlag: true,
       }).success,
     ).toBe(false);
-  });
-});
-
-describe("Public @paperforge/shared export surface", () => {
-  it("preserves all 35 accepted PF-02.3 and prior runtime exports", () => {
-    const expectedPriorRuntimeExports = [
-      // Infrastructure (5)
-      "ApiErrorCodeSchema",
-      "ApiErrorResponseSchema",
-      "EchoRequestSchema",
-      "EchoResponseSchema",
-      "HealthResponseSchema",
-      // SourceDocument PF-02.2 (9)
-      "ExtractionStatusSchema",
-      "ExtractionWarningCodeSchema",
-      "ExtractionWarningSchema",
-      "SourceDocumentFormatSchema",
-      "SourceDocumentSchema",
-      "SourceLocatorSchema",
-      "SourceReferenceSchema",
-      "SourceSegmentSchema",
-      "sourceReferenceResolves",
-      // PortableContent PF-02.3 (11)
-      "BlockMathSchema",
-      "ContentBlockSchema",
-      "InlineMathNodeSchema",
-      "InlineNodeSchema",
-      "ListItemSchema",
-      "OrderedListBlockSchema",
-      "ParagraphBlockSchema",
-      "PortableContentSchema",
-      "TextInlineNodeSchema",
-      "TextMarkSchema",
-      "UnorderedListBlockSchema",
-      // Assessment foundation & mark utilities PF-02.3 (10)
-      "AssessmentBaseSchema",
-      "CognitiveLevelSchema",
-      "DifficultyLevelSchema",
-      "GradedQuestionBaseSchema",
-      "MARK_UNITS_PER_MARK",
-      "MarkUnitsSchema",
-      "QuestionBaseSchema",
-      "SourceReferenceListSchema",
-      "formatMarkUnits",
-      "parseMarkUnits",
-    ];
-
-    expect(Object.keys(SharedExports)).toEqual(expect.arrayContaining(expectedPriorRuntimeExports));
   });
 });

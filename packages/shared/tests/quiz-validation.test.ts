@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import * as SharedExports from "../src/index.js";
 import {
   QuizAssessmentSchema,
   QuizGenerationConfigSchema,
@@ -635,107 +634,7 @@ describe("replaceQuizQuestion — safe immutable selective replacement", () => {
   });
 });
 
-describe("Public @paperforge/shared runtime export surface (prior 81 exports) and Zod 4.6.7 JSON Schema probe", () => {
-  it("preserves all 81 runtime exports through PF-02.5 (66 prior + 12 quiz schemas + 3 utilities)", () => {
-    const expectedPrior81RuntimeExports = [
-      // Infrastructure (5)
-      "ApiErrorCodeSchema",
-      "ApiErrorResponseSchema",
-      "EchoRequestSchema",
-      "EchoResponseSchema",
-      "HealthResponseSchema",
-      // SourceDocument PF-02.2 (9)
-      "ExtractionStatusSchema",
-      "ExtractionWarningCodeSchema",
-      "ExtractionWarningSchema",
-      "SourceDocumentFormatSchema",
-      "SourceDocumentSchema",
-      "SourceLocatorSchema",
-      "SourceReferenceSchema",
-      "SourceSegmentSchema",
-      "sourceReferenceResolves",
-      // PortableContent PF-02.3 (11)
-      "BlockMathSchema",
-      "ContentBlockSchema",
-      "InlineMathNodeSchema",
-      "InlineNodeSchema",
-      "ListItemSchema",
-      "OrderedListBlockSchema",
-      "ParagraphBlockSchema",
-      "PortableContentSchema",
-      "TextInlineNodeSchema",
-      "TextMarkSchema",
-      "UnorderedListBlockSchema",
-      // Assessment foundation & mark utilities PF-02.3 (10)
-      "AssessmentBaseSchema",
-      "CognitiveLevelSchema",
-      "DifficultyLevelSchema",
-      "GradedQuestionBaseSchema",
-      "MARK_UNITS_PER_MARK",
-      "MarkUnitsSchema",
-      "QuestionBaseSchema",
-      "SourceReferenceListSchema",
-      "formatMarkUnits",
-      "parseMarkUnits",
-      // Examination contracts & utilities PF-02.4 (31)
-      "ExamAnsweringPolicySchema",
-      "ExamAssessmentSchema",
-      "ExamBlueprintCandidateGroupSlotSchema",
-      "ExamBlueprintCandidateItemSchema",
-      "ExamBlueprintCandidateLeafSlotSchema",
-      "ExamBlueprintCandidateSchema",
-      "ExamBlueprintCandidateSectionSchema",
-      "ExamBlueprintCandidateSubGroupSlotSchema",
-      "ExamBlueprintCandidateSubItemSchema",
-      "ExamBlueprintExtractionIssueCodeSchema",
-      "ExamBlueprintExtractionIssueSchema",
-      "ExamBlueprintGroupSlotSchema",
-      "ExamBlueprintItemSchema",
-      "ExamBlueprintLeafSlotSchema",
-      "ExamBlueprintSchema",
-      "ExamBlueprintSectionSchema",
-      "ExamBlueprintSubGroupSlotSchema",
-      "ExamBlueprintSubItemSchema",
-      "ExamLeafQuestionSchema",
-      "ExamMarkingCriterionSchema",
-      "ExamMarkingGuidanceSchema",
-      "ExamQuestionGroupSchema",
-      "ExamQuestionItemSchema",
-      "ExamSectionSchema",
-      "ExamSubquestionGroupSchema",
-      "ExamSubquestionItemSchema",
-      "StatedMarkTotalSchema",
-      "calculateExamAssessmentMarks",
-      "calculateExamBlueprintMarks",
-      "checkExamBlueprintConformity",
-      "replaceExamLeafQuestion",
-      // Quiz schemas PF-02.5 (12)
-      "QuizQuestionKindSchema",
-      "QuizGenerationConfigSchema",
-      "QuizTextMatchingPolicySchema",
-      "QuizMcqOptionSchema",
-      "QuizMcqQuestionSchema",
-      "QuizTrueFalseQuestionSchema",
-      "QuizFillInBlankPromptSchema",
-      "QuizFillInBlankQuestionSchema",
-      "QuizShortAnswerResponseSchema",
-      "QuizShortAnswerQuestionSchema",
-      "QuizQuestionSchema",
-      "QuizAssessmentSchema",
-      // Quiz utilities PF-02.5 (3)
-      "calculateQuizAssessmentMarks",
-      "checkQuizGenerationConformity",
-      "replaceQuizQuestion",
-    ].sort();
-
-    expect(Object.keys(SharedExports)).toEqual(
-      expect.arrayContaining(expectedPrior81RuntimeExports),
-    );
-    expect(expectedPrior81RuntimeExports).toHaveLength(81);
-    // Explicitly confirm internal helpers are NOT exported
-    expect("QuizQuestionBaseSchema" in SharedExports).toBe(false);
-  });
-
+describe("Quiz JSON Schema conversion", () => {
   it("emits acyclic JSON Schema via z.toJSONSchema() for QuizGenerationConfigSchema, QuizQuestionSchema, and QuizAssessmentSchema", () => {
     // Note: Acyclic JSON Schema proves structural serializability only; it does NOT encode custom
     // BigInt, identity, or exact-text duplicate refinements and does NOT prove live Gemini compatibility.

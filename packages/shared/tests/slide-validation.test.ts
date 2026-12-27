@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import * as SharedExports from "../src/index.js";
 import {
   SlideDeckSchema,
   SlideGenerationConfigSchema,
@@ -916,130 +915,7 @@ describe("replaceSlideSection — complete section regeneration", () => {
   });
 });
 
-describe("Public @paperforge/shared runtime export surface (105 prior exports preserved) and Zod 4.6.7 JSON Schema probe", () => {
-  it("preserves all 105 approved PF-02.6 baseline runtime exports (81 prior + 21 slide schemas + 3 utilities) and excludes internal helpers", () => {
-    const expectedPrior105RuntimeExports = [
-      // Infrastructure (5)
-      "ApiErrorCodeSchema",
-      "ApiErrorResponseSchema",
-      "EchoRequestSchema",
-      "EchoResponseSchema",
-      "HealthResponseSchema",
-      // SourceDocument PF-02.2 (9)
-      "ExtractionStatusSchema",
-      "ExtractionWarningCodeSchema",
-      "ExtractionWarningSchema",
-      "SourceDocumentFormatSchema",
-      "SourceDocumentSchema",
-      "SourceLocatorSchema",
-      "SourceReferenceSchema",
-      "SourceSegmentSchema",
-      "sourceReferenceResolves",
-      // PortableContent PF-02.3 (11)
-      "BlockMathSchema",
-      "ContentBlockSchema",
-      "InlineMathNodeSchema",
-      "InlineNodeSchema",
-      "ListItemSchema",
-      "OrderedListBlockSchema",
-      "ParagraphBlockSchema",
-      "PortableContentSchema",
-      "TextInlineNodeSchema",
-      "TextMarkSchema",
-      "UnorderedListBlockSchema",
-      // Assessment foundation & mark utilities PF-02.3 (10)
-      "AssessmentBaseSchema",
-      "CognitiveLevelSchema",
-      "DifficultyLevelSchema",
-      "GradedQuestionBaseSchema",
-      "MARK_UNITS_PER_MARK",
-      "MarkUnitsSchema",
-      "QuestionBaseSchema",
-      "SourceReferenceListSchema",
-      "formatMarkUnits",
-      "parseMarkUnits",
-      // Examination contracts & utilities PF-02.4 (31)
-      "ExamAnsweringPolicySchema",
-      "ExamAssessmentSchema",
-      "ExamBlueprintCandidateGroupSlotSchema",
-      "ExamBlueprintCandidateItemSchema",
-      "ExamBlueprintCandidateLeafSlotSchema",
-      "ExamBlueprintCandidateSchema",
-      "ExamBlueprintCandidateSectionSchema",
-      "ExamBlueprintCandidateSubGroupSlotSchema",
-      "ExamBlueprintCandidateSubItemSchema",
-      "ExamBlueprintExtractionIssueCodeSchema",
-      "ExamBlueprintExtractionIssueSchema",
-      "ExamBlueprintGroupSlotSchema",
-      "ExamBlueprintItemSchema",
-      "ExamBlueprintLeafSlotSchema",
-      "ExamBlueprintSchema",
-      "ExamBlueprintSectionSchema",
-      "ExamBlueprintSubGroupSlotSchema",
-      "ExamBlueprintSubItemSchema",
-      "ExamLeafQuestionSchema",
-      "ExamMarkingCriterionSchema",
-      "ExamMarkingGuidanceSchema",
-      "ExamQuestionGroupSchema",
-      "ExamQuestionItemSchema",
-      "ExamSectionSchema",
-      "ExamSubquestionGroupSchema",
-      "ExamSubquestionItemSchema",
-      "StatedMarkTotalSchema",
-      "calculateExamAssessmentMarks",
-      "calculateExamBlueprintMarks",
-      "checkExamBlueprintConformity",
-      "replaceExamLeafQuestion",
-      // Quiz contracts & utilities PF-02.5 (15)
-      "QuizAssessmentSchema",
-      "QuizFillInBlankPromptSchema",
-      "QuizFillInBlankQuestionSchema",
-      "QuizGenerationConfigSchema",
-      "QuizMcqOptionSchema",
-      "QuizMcqQuestionSchema",
-      "QuizQuestionKindSchema",
-      "QuizQuestionSchema",
-      "QuizShortAnswerQuestionSchema",
-      "QuizShortAnswerResponseSchema",
-      "QuizTextMatchingPolicySchema",
-      "QuizTrueFalseQuestionSchema",
-      "calculateQuizAssessmentMarks",
-      "checkQuizGenerationConformity",
-      "replaceQuizQuestion",
-      // Slide contracts & utilities PF-02.6 (24)
-      "SectionDividerSlideSchema",
-      "SlideAspectRatioSchema",
-      "SlideColumnSchema",
-      "SlideContentBlockSchema",
-      "SlideContentSchema",
-      "SlideDeckSchema",
-      "SlideGenerationConfigSchema",
-      "SlideLayoutKindSchema",
-      "SlideListItemSchema",
-      "SlideOrderedListBlockSchema",
-      "SlideOutlineSchema",
-      "SlideOutlineSectionSchema",
-      "SlideOutlineSlideSchema",
-      "SlideParagraphBlockSchema",
-      "SlideSchema",
-      "SlideSectionSchema",
-      "SlideThemeIdSchema",
-      "SlideUnorderedListBlockSchema",
-      "TitleAndContentSlideSchema",
-      "TitleSlideSchema",
-      "TwoColumnSlideSchema",
-      "checkSlideOutlineConformity",
-      "replaceSlide",
-      "replaceSlideSection",
-    ].sort();
-
-    expect(Object.keys(SharedExports)).toEqual(
-      expect.arrayContaining(expectedPrior105RuntimeExports),
-    );
-    expect(expectedPrior105RuntimeExports).toHaveLength(105);
-    expect("SlideBaseSchema" in SharedExports).toBe(false);
-  });
-
+describe("Slide JSON Schema conversion", () => {
   it("converts SlideGenerationConfigSchema, SlideOutlineSchema, SlideSchema, and SlideDeckSchema via z.toJSONSchema()", () => {
     // Structural serializability probe only — does not encode custom identity/association refinements
     // and does not claim live Gemini structured-output compatibility.

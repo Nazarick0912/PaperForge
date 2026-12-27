@@ -180,6 +180,11 @@ describe("INT-008 & INT-009: SQLite v16 migration reconciliation matrix", () => 
       const dir = createTempRoot(`v${startVersion}`);
       const { databasePath } = openPrivateStorage(dir);
       const fixtures = createServiceFixtures();
+      const draftId = randomUUID();
+      const confirmedBpId = randomUUID();
+      const provExamId = randomUUID();
+      const extractionMode = startVersion >= 11 ? "live-gemini" : "offline";
+      const generationMode = startVersion === 13 ? "live-gemini" : "mock";
       const seedDb = new DatabaseSync(databasePath);
       try {
         applyCanonicalUpTo(seedDb, startVersion);
@@ -200,8 +205,6 @@ describe("INT-008 & INT-009: SQLite v16 migration reconciliation matrix", () => 
           .run(fixtures.slides.deck.id, JSON.stringify(fixtures.slides.deck));
 
         if (startVersion >= 8) {
-          const draftId = randomUUID();
-          const confirmedBpId = randomUUID();
           const confirmedBp = { ...fixtures.exam.blueprint, id: confirmedBpId };
           seedDb
             .prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)")
@@ -216,7 +219,7 @@ describe("INT-008 & INT-009: SQLite v16 migration reconciliation matrix", () => 
             .run(
               draftId,
               fixtures.sources.instructional.id,
-              startVersion >= 11 ? "live-gemini" : "offline",
+              extractionMode,
               JSON.stringify(fixtures.exam.candidate),
               JSON.stringify({
                 id: draftId,
@@ -240,7 +243,6 @@ describe("INT-008 & INT-009: SQLite v16 migration reconciliation matrix", () => 
             );
 
           if (startVersion >= 9) {
-            const provExamId = randomUUID();
             const provExam = {
               ...fixtures.exam.assessment,
               id: provExamId,
@@ -255,7 +257,7 @@ describe("INT-008 & INT-009: SQLite v16 migration reconciliation matrix", () => 
                   assessment_id, generation_mode, confirmed_blueprint_id, created_at
                 ) VALUES (?, ?, ?, '2026-12-20T00:02:00.000Z')`,
               )
-              .run(provExamId, startVersion === 13 ? "live-gemini" : "mock", confirmedBpId);
+              .run(provExamId, generationMode, confirmedBpId);
           }
 
           if (startVersion >= 10) {
@@ -353,23 +355,33 @@ describe("INT-008 & INT-009: SQLite v16 migration reconciliation matrix", () => 
 
       expect(captureCanonicalSchemaSignature(databasePath)).toStrictEqual(canonicalBaseline);
 
-      if (startVersion >= 12) {
+      if (startVersion >= 8) {
         using db = new DatabaseSync(databasePath);
         expect(
           db
             .prepare(
-              "SELECT d.extraction_mode,p.generation_mode FROM exam_blueprint_drafts d JOIN exam_blueprint_confirmations c ON c.draft_id=d.id JOIN exam_assessment_provenance p ON p.confirmed_blueprint_id=c.blueprint_id",
+              `SELECT d.extraction_mode, c.blueprint_id, c.source_document_id,
+                      p.assessment_id, p.generation_mode
+                 FROM exam_blueprint_drafts d
+                 JOIN exam_blueprint_confirmations c ON c.draft_id = d.id
+                 LEFT JOIN exam_assessment_provenance p ON p.confirmed_blueprint_id = c.blueprint_id
+                WHERE d.id = ?`,
             )
-            .all(),
+            .all(draftId),
         ).toEqual([
           {
-            extraction_mode: "live-gemini",
-            generation_mode: startVersion === 13 ? "live-gemini" : "mock",
+            extraction_mode: extractionMode,
+            blueprint_id: confirmedBpId,
+            source_document_id: fixtures.sources.instructional.id,
+            assessment_id: startVersion >= 9 ? provExamId : null,
+            generation_mode: startVersion >= 9 ? generationMode : null,
           },
         ]);
-        expect(() =>
-          db.exec("UPDATE exam_assessment_provenance SET generation_mode='openai-compatible'"),
-        ).toThrow(/immutable/i);
+        if (startVersion >= 12) {
+          expect(() =>
+            db.exec("UPDATE exam_assessment_provenance SET generation_mode='openai-compatible'"),
+          ).toThrow(/immutable/i);
+        }
       }
       // Idempotent reopen of already-upgraded v16 database
       const reopened = openLocalPersistence(dir);
