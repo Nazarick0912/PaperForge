@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import {
   DocumentMetadataResponseSchema,
   DocumentMetadataUpdateSchema,
+  DocumentRevisionSchema,
+  LEGACY_DOCUMENT_REVISION,
   SourceMetadataUpdateSchema,
   SourceMetadataSchema,
   SlideDeckSummarySchema,
@@ -41,6 +43,12 @@ import {
   RecordOwnershipConflictError,
 } from "./ownership.js";
 import { createAccountRepositories, type RemovalStorage } from "./accounts.js";
+import {
+  currentTimestamp as timestamps,
+  nextRevision,
+  RevisionConflictError,
+  storedRevision,
+} from "./document-revisions.js";
 
 import { indexSource, sourceUnderstandingRepository } from "./source-understanding.js";
 import { DEC002_NATIVE_PDF_LIMITS } from "../../services/documents/limits.js";
@@ -98,11 +106,25 @@ function parseDocument<T extends { id: string }>(
   return document;
 }
 
-const metadataFields =
-  "course_code AS courseCode, draft_status AS status, created_at AS createdAt, updated_at AS updatedAt";
+const metadataFields = "course_code AS courseCode, draft_status AS status, created_at AS createdAt";
+const documentMetadataFields = `${metadataFields}, CASE WHEN updated_at IS NOT NULL THEN ${storedRevision} END AS updatedAt`;
 const sourceFields =
   "title, category, course_code AS courseCode, draft_status AS draftStatus, created_at AS createdAt, updated_at AS updatedAt";
-const timestamps = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+function checkRevision(
+  database: DatabaseSync,
+  table: "assessments" | "slide_decks",
+  id: string,
+  expected: string | undefined,
+  operation: "save" | "delete",
+) {
+  if (expected === undefined) return;
+  const row = database
+    .prepare(`SELECT ${storedRevision} AS revision FROM ${table} WHERE id=? AND ${owned}`)
+    .get(id);
+  if (!row && operation === "delete") return;
+  if (row?.revision !== expected) throw new RevisionConflictError();
+}
 
 function metadataValues(metadata?: DocumentMetadataUpdate) {
   const parsed = metadata && DocumentMetadataUpdateSchema.parse(metadata);
@@ -114,24 +136,41 @@ function documentRepository<T extends { id: string }>(
   table: DocumentTable,
   schema: z.ZodType<T>,
 ) {
-  const select = database.prepare(`SELECT payload FROM ${table} WHERE id = ? AND ${owned}`);
+  const blueprint = table === "exam_blueprints";
+  const revision = blueprint
+    ? `coalesce(updated_at,'${LEGACY_DOCUMENT_REVISION}')`
+    : storedRevision;
+  const fields = blueprint ? `${metadataFields}, updated_at AS updatedAt` : documentMetadataFields;
+  const select = database.prepare(
+    `SELECT payload, ${revision} AS revision FROM ${table} WHERE id = ? AND ${owned}`,
+  );
+  function getWithRevision(id: string) {
+    const row = select.get(id);
+    if (!row) return;
+    return {
+      value: parseDocument(schema, payloadRow.parse(row).payload, id),
+      revision: DocumentRevisionSchema.parse(row.revision),
+    };
+  }
+  const stamp = blueprint ? timestamps : nextRevision;
   const sameKind =
     table === "assessments"
       ? "AND json_extract(assessments.payload, '$.kind') = json_extract(excluded.payload, '$.kind')"
       : "";
   const upsert = database.prepare(`
     INSERT INTO ${table} (id, payload,owner_user_id,created_at,updated_at,course_code,draft_status) VALUES (?, ?,pf_owner(),${timestamps},${timestamps},?,?)
-    ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,updated_at=excluded.updated_at,
+    ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,updated_at=${stamp},
     course_code=CASE WHEN ? THEN excluded.course_code ELSE course_code END,
     draft_status=CASE WHEN ? THEN excluded.draft_status ELSE draft_status END
     WHERE ${owned} ${sameKind}
+    RETURNING updated_at
   `);
   return {
     updateMetadata(id: string, metadata: DocumentMetadataUpdate) {
       const patch = DocumentMetadataUpdateSchema.parse(metadata);
       const row = database
         .prepare(
-          `UPDATE ${table} SET course_code=CASE WHEN ? THEN ? ELSE course_code END,draft_status=coalesce(?,draft_status),updated_at=${timestamps} WHERE id=? AND ${owned} RETURNING id,${metadataFields}`,
+          `UPDATE ${table} SET course_code=CASE WHEN ? THEN ? ELSE course_code END,draft_status=coalesce(?,draft_status),updated_at=${stamp} WHERE id=? AND ${owned} RETURNING id,${fields}`,
         )
         .get(
           Number(patch.courseCode !== undefined),
@@ -141,27 +180,25 @@ function documentRepository<T extends { id: string }>(
         );
       return row && DocumentMetadataResponseSchema.parse(row);
     },
+    getWithRevision,
     get(id: string): T | undefined {
-      const row = select.get(id);
-      return row === undefined
-        ? undefined
-        : parseDocument(schema, payloadRow.parse(row).payload, id);
+      return getWithRevision(id)?.value;
     },
-    save(value: T, metadata?: DocumentMetadataUpdate): void {
+    save(value: T, metadata?: DocumentMetadataUpdate) {
       const document = schema.parse(value);
       try {
-        if (
-          upsert.run(
-            document.id,
-            JSON.stringify(document),
-            ...metadataValues(metadata),
-            Number(metadata?.courseCode !== undefined),
-            Number(metadata?.status !== undefined),
-          ).changes === 0
-        ) {
+        const row = upsert.get(
+          document.id,
+          JSON.stringify(document),
+          ...metadataValues(metadata),
+          Number(metadata?.courseCode !== undefined),
+          Number(metadata?.status !== undefined),
+        );
+        if (!row) {
           rejectForeignId(database, table, document.id);
           throw new Error("An existing assessment cannot change kind.");
         }
+        return { value: document, revision: DocumentRevisionSchema.parse(row.updated_at) };
       } catch (error) {
         if (
           table === "exam_blueprints" &&
@@ -415,18 +452,27 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
   }
   return {
     get: decks.get,
+    getWithRevision: decks.getWithRevision,
     readFigure,
     readSource: (id: string) => sources.get(id.toLowerCase())?.document,
     updateMetadata: decks.updateMetadata,
-    delete(id: string) {
-      return (
-        database.prepare(`DELETE FROM slide_decks WHERE id=? AND ${owned}`).run(id).changes === 1
-      );
+    delete(id: string, expectedRevision?: string) {
+      const ownsTransaction = expectedRevision !== undefined && !database.isTransaction;
+      if (ownsTransaction) database.exec("BEGIN IMMEDIATE");
+      try {
+        checkRevision(database, "slide_decks", id, expectedRevision, "delete");
+        const deleted =
+          database.prepare(`DELETE FROM slide_decks WHERE id=? AND ${owned}`).run(id).changes === 1;
+        if (ownsTransaction) database.exec("COMMIT");
+        return deleted;
+      } finally {
+        if (ownsTransaction && database.isTransaction) database.exec("ROLLBACK");
+      }
     },
     listSummaries() {
       return database
         .prepare(
-          `SELECT id,payload,${metadataFields} FROM slide_decks WHERE ${owned} ORDER BY updated_at DESC,id`,
+          `SELECT id,payload,${documentMetadataFields} FROM slide_decks WHERE ${owned} ORDER BY updated_at DESC,id`,
         )
         .all()
         .map(({ payload, ...row }) => {
@@ -443,7 +489,7 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
           });
         });
     },
-    save(value: SlideDeck, metadata?: DocumentMetadataUpdate): void {
+    save(value: SlideDeck, metadata?: DocumentMetadataUpdate, expectedRevision?: string) {
       const deck = SlideDeckSchema.parse(value);
       const documents = new Map<string, SourceDocument>();
       function validate(
@@ -464,6 +510,7 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
       // Share the write lock used by source deletion from validation through persistence.
       database.exec("BEGIN IMMEDIATE");
       try {
+        checkRevision(database, "slide_decks", deck.id, expectedRevision, "save");
         rejectForeignId(database, "slide_decks", deck.id);
         validate(deck.sourceReferences, "deck");
         for (const section of deck.sections) {
@@ -475,8 +522,9 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
               throw new SlideSourceUnavailableError("slide", "figure");
           }
         }
-        decks.save(deck, metadata);
+        const saved = decks.save(deck, metadata);
         database.exec("COMMIT");
+        return saved;
       } finally {
         if (database.isTransaction) database.exec("ROLLBACK");
       }
@@ -592,13 +640,10 @@ function assessmentRepository(database: DatabaseSync) {
   `);
   const base = documentRepository(database, "assessments", AssessmentSchema);
   const selectAllAssessments = database.prepare(
-    `SELECT id, payload,${metadataFields} FROM assessments WHERE ${owned} ORDER BY id`,
+    `SELECT id, payload,${documentMetadataFields} FROM assessments WHERE ${owned} ORDER BY id`,
   );
   const selectCourseCode = database.prepare(
     `SELECT course_code AS courseCode FROM assessments WHERE id = ? AND ${owned}`,
-  );
-  const selectExistingAssessment = database.prepare(
-    `SELECT id, payload FROM assessments WHERE id = ? AND ${owned}`,
   );
   const selectProvenanceByAssessment = database.prepare(`
     SELECT
@@ -625,20 +670,19 @@ function assessmentRepository(database: DatabaseSync) {
   };
   return {
     get: base.get,
+    getWithRevision: base.getWithRevision,
     updateMetadata: base.updateMetadata,
-    save(value: Assessment, metadata?: DocumentMetadataUpdate): void {
+    save(value: Assessment, metadata?: DocumentMetadataUpdate, expectedRevision?: string) {
       const assessment = AssessmentSchema.parse(value);
       const ownsTransaction = !database.isTransaction;
       if (ownsTransaction) {
         database.exec("BEGIN IMMEDIATE");
       }
       try {
-        const existingRow = selectExistingAssessment.get(assessment.id) as
-          { readonly id: string; readonly payload: string } | undefined;
-        const existing =
-          existingRow !== undefined
-            ? parseDocument(AssessmentSchema, existingRow.payload, existingRow.id)
-            : undefined;
+        const current = base.getWithRevision(assessment.id);
+        if (expectedRevision !== undefined && current?.revision !== expectedRevision)
+          throw new RevisionConflictError();
+        const existing = current?.value;
         if (existing !== undefined && existing.kind !== assessment.kind) {
           throw new Error("An existing assessment cannot change kind.");
         }
@@ -715,10 +759,11 @@ function assessmentRepository(database: DatabaseSync) {
           }
         }
 
-        base.save(assessmentToSave, metadata);
+        const saved = base.save(assessmentToSave, metadata);
         if (ownsTransaction) {
           database.exec("COMMIT");
         }
+        return saved;
       } catch (error) {
         if (ownsTransaction && database.isTransaction) {
           database.exec("ROLLBACK");
@@ -746,13 +791,14 @@ function assessmentRepository(database: DatabaseSync) {
         return parseDocument(AssessmentSchema, payload, id);
       });
     },
-    delete(id: string): boolean {
+    delete(id: string, expectedRevision?: string): boolean {
       const parsedId = UuidV4Schema.parse(id);
       const ownsTransaction = !database.isTransaction;
       if (ownsTransaction) {
         database.exec("BEGIN IMMEDIATE");
       }
       try {
+        checkRevision(database, "assessments", parsedId, expectedRevision, "delete");
         const provRow = selectProvenanceByAssessment.get(parsedId) as
           | {
               readonly assessment_id?: unknown;

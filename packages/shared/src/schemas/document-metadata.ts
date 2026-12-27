@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { CourseCodeSchema } from "./courses.js";
 
+export const DOCUMENT_REVISION_HEADER = "X-PaperForge-Revision";
+export const EXPECTED_REVISION_HEADER = "X-PaperForge-Expected-Revision";
+export const LEGACY_DOCUMENT_REVISION = "1970-01-01T00:00:00.000Z";
+export const DocumentRevisionSchema = z.iso.datetime({ precision: 3 });
+
 export const DocumentStatusSchema = z.enum(["draft", "ready"]);
 
 const documentMetadataUpdateShape = {

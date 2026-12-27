@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import {
   assessmentMarks,
+  LEGACY_DOCUMENT_REVISION,
   type Course,
   type SourceList,
   type SourceMetadataUpdate,
@@ -12,6 +13,7 @@ import {
   saveAssessment,
 } from "../api/assessments";
 import { openSlideDeck, saveSlideDeck } from "../api/slides";
+import { isApiClientError } from "../api/errors";
 import { deleteSlideDeck, listSlideDecks, updateSourceMetadata } from "../api/slides-library";
 import {
   listCourses,
@@ -31,6 +33,7 @@ import {
   draftDoc,
   saveState,
   same,
+  sameValue,
   switchWorkspace,
 } from "./workspace";
 
@@ -267,7 +270,11 @@ export async function deleteDoc(id: string) {
 export function metadata({ courseCode, status, createdAt, updatedAt }: DocMeta): DocMeta {
   return { courseCode, status, createdAt, updatedAt };
 }
-export function rememberDoc(value: Canonical, meta: Partial<DocMeta> = {}, submitted?: Doc) {
+export function rememberDoc(
+  value: Canonical,
+  meta: Partial<DocMeta> = {},
+  outcome?: Doc | "conflict",
+) {
   const now = new Date().toISOString();
   const doc = toDoc(value, {
     courseCode: meta.courseCode ?? "",
@@ -295,30 +302,37 @@ export function rememberDoc(value: Canonical, meta: Partial<DocMeta> = {}, submi
           slideCount: value.sections.reduce((n, s) => n + s.slides.length, 0),
         }),
   };
-  acceptDoc(value, doc, submitted);
+  acceptDoc(value, doc, outcome);
   mutate({ docs: [entry, ...state.docs.filter((d) => d.id !== entry.id)] });
   return doc;
 }
-export async function loadCanonical(kind: Doc["kind"], id: string, signal?: AbortSignal) {
-  const value =
+async function loadCanonical(kind: Doc["kind"], id: string, signal?: AbortSignal) {
+  const saved =
     kind === "slides" ? await openSlideDeck(id, signal) : await getAssessment(id, signal);
+  const { value } = saved;
   if (
     value.id.toLowerCase() !== id.toLowerCase() ||
     ("kind" in value ? value.kind : "slides") !== kind
   )
     throw new Error("Document not found.");
-  return value;
+  return saved;
 }
-async function put(value: Canonical, meta: DocMeta, submitted?: Doc, signal?: AbortSignal) {
+async function put(
+  value: Canonical,
+  meta: DocMeta,
+  submitted?: Doc,
+  signal?: AbortSignal,
+  expected?: string,
+) {
   const epoch = revision;
   const saved =
     "kind" in value
-      ? await saveAssessment(value, meta, signal)
-      : await saveSlideDeck(value, signal, meta);
+      ? await saveAssessment(value, meta, signal, expected)
+      : await saveSlideDeck(value, signal, meta, expected);
   signal?.throwIfAborted();
   check(epoch);
-  if (saved.id !== value.id) throw new Error("The server returned a different document.");
-  return rememberDoc(saved, { ...meta, updatedAt: null }, submitted);
+  if (saved.value.id !== value.id) throw new Error("The server returned a different document.");
+  return rememberDoc(saved.value, { ...meta, updatedAt: saved.revision }, submitted);
 }
 export async function createDoc(doc: Doc, signal?: AbortSignal) {
   signal?.throwIfAborted();
@@ -346,12 +360,16 @@ export async function createDoc(doc: Doc, signal?: AbortSignal) {
     if (epoch !== revision) return;
     const { userId } = getWorkspace();
     markCancelled(userId, true);
+    function keep() {
+      if (epoch !== revision) return;
+      markCancelled(userId, false);
+      void reload();
+    }
     try {
-      const saved = await loadCanonical(doc.kind, doc.id);
+      const { value: saved, revision: expected } = await loadCanonical(doc.kind, doc.id);
       if (epoch !== revision) return;
       if (JSON.stringify(saved) !== JSON.stringify(submitted)) {
-        markCancelled(userId, false);
-        return;
+        return keep();
       }
       // Course and status are submitted separately from the document body.
       const entries = doc.kind === "slides" ? await listSlideDecks() : await listAssessments();
@@ -359,17 +377,19 @@ export async function createDoc(doc: Doc, signal?: AbortSignal) {
       if (epoch !== revision || !entry) return;
       const course = entry.courseCode ?? ("course" in entry ? entry.course : null) ?? "";
       if (
+        entry.updatedAt !== expected ||
         entry.title !== saved.title ||
         course !== doc.courseCode ||
         (entry.status ?? "draft") !== doc.status
       ) {
-        markCancelled(userId, false);
+        keep();
       } else if (doc.kind === "slides") {
-        await deleteSlideDeck(doc.id);
+        await deleteSlideDeck(doc.id, undefined, expected);
       } else {
-        await deleteAssessment(doc.id);
+        await deleteAssessment(doc.id, expected);
       }
-    } catch {
+    } catch (error) {
+      if (isApiClientError(error) && error.apiCode === "REVISION_CONFLICT") keep();
       // Keep the ID hidden if cleanup cannot verify or delete the submitted draft.
     }
   }
@@ -400,16 +420,9 @@ export async function duplicateDoc(id: string, savedOnly = false) {
           (local.title.trim() || original.title) +
           "\u201d before copying your latest edits.",
       );
-    const source = local ?? (await loadCanonical(original.kind, id));
+    const doc = local ?? (await loadDocument(original)).doc;
     check(epoch);
-    const doc = "updatedAt" in source ? source : toDoc(source, metadata(original));
-    const sourceKey = JSON.stringify({
-      ...source,
-      courseCode: doc.courseCode,
-      status: doc.status,
-      createdAt: null,
-      updatedAt: null,
-    });
+    const sourceKey = JSON.stringify({ ...doc, createdAt: null, updatedAt: null });
     if (!attempt.draft || attempt.sourceKey !== sourceKey) {
       const copy = withFreshIds(doc);
       attempt.sourceKey = sourceKey;
@@ -422,38 +435,61 @@ export async function duplicateDoc(id: string, savedOnly = false) {
     attempt.busy = false;
   }
 }
-// The existing API has no conditional write. Check its list timestamp just
-// before PUT, fetching the full record only when the versions differ.
-async function changedSinceLoad(saved: Doc, epoch: number, signal?: AbortSignal) {
+const deletedMessage = "This document was deleted elsewhere. Your draft is still here.";
+
+async function currentEntry(kind: Doc["kind"], id: string, signal?: AbortSignal) {
   const entry =
-    saved.kind === "slides"
-      ? (await listSlideDecks(signal)).find((d) => d.id === saved.id)
-      : (await listAssessments(signal)).find((d) => d.id === saved.id);
-  check(epoch);
-  if (!entry) throw new Error("Document not found.");
-  if (!entry.updatedAt || entry.updatedAt === saved.updatedAt) return false;
-  const value = await loadCanonical(saved.kind, saved.id, signal);
-  check(epoch);
-  const doc = toDoc(value, {
-    createdAt: entry.createdAt,
-    updatedAt: entry.updatedAt,
+    kind === "slides"
+      ? (await listSlideDecks(signal)).find((d) => d.id === id)
+      : (await listAssessments(signal)).find((d) => d.id === id);
+  if (!entry) throw new Error(deletedMessage);
+  return {
+    ...entry,
+    kind,
     status: entry.status ?? "draft",
     courseCode: entry.courseCode ?? ("course" in entry ? entry.course : null) ?? "",
-  });
-  if (!saved.updatedAt && same(saved, doc)) return false;
-  acceptDoc(value, doc);
-  mutate({
-    docs: state.docs.map((item) =>
-      item.id === doc.id ? { ...entry, ...metadata(doc), kind: doc.kind } : item,
-    ),
-  });
-  return true;
+  };
+}
+
+export async function loadDocument(
+  entry: (DocMeta & Pick<Doc, "id" | "kind">) | Pick<Doc, "id" | "kind">,
+  signal?: AbortSignal,
+) {
+  const { kind, id } = entry;
+  const { value, revision: updatedAt } = await loadCanonical(kind, id, signal);
+  // Course and status come from the list. Never combine snapshots across an edit.
+  const current =
+    "updatedAt" in entry && (entry.updatedAt ?? LEGACY_DOCUMENT_REVISION) === updatedAt
+      ? entry
+      : await currentEntry(kind, id, signal);
+  if ((current.updatedAt ?? LEGACY_DOCUMENT_REVISION) !== updatedAt)
+    throw new Error("The document changed while opening. Please try again.");
+  return { value, doc: toDoc(value, { ...metadata(current), updatedAt }), revision: updatedAt };
+}
+
+// The list can reveal a conflict early. Only the revision from the body can authorize a save.
+async function unchangedRevision(saved: Doc, epoch: number, signal?: AbortSignal, force = false) {
+  const entry = await currentEntry(saved.kind, saved.id, signal);
+  check(epoch);
+  if (!force && (entry.updatedAt ?? LEGACY_DOCUMENT_REVISION) === saved.updatedAt)
+    return saved.updatedAt;
+  const { value, doc } = await loadDocument(entry, signal);
+  check(epoch);
+  if (
+    !force &&
+    !saved.updatedAt &&
+    same(saved, doc) &&
+    sameValue(getWorkspace().bases[saved.id], value)
+  )
+    return doc.updatedAt;
+  rememberDoc(value, metadata(doc), force ? "conflict" : undefined);
+  return undefined;
 }
 export async function refreshForExport(doc: Doc, signal: AbortSignal) {
-  const changed = await changedSinceLoad(doc, revision, signal);
+  const unchanged = await unchangedRevision(doc, revision, signal);
   signal.throwIfAborted();
   const current = getWorkspace();
-  return changed || current.docs[doc.id] !== doc || !!current.workingCopies[doc.id];
+  return !unchanged || current.docs[doc.id] !== doc || !!current.workingCopies[doc.id];
 }
 
 export async function saveDoc(id: string, signal?: AbortSignal): Promise<boolean> {
@@ -469,7 +505,8 @@ export async function saveDoc(id: string, signal?: AbortSignal): Promise<boolean
       saveState(id, false, first?.text ?? "Check your document.", first);
       return false;
     }
-    if (await changedSinceLoad(snapshot.docs[id], epoch, signal)) {
+    const expected = await unchangedRevision(snapshot.docs[id], epoch, signal);
+    if (!expected) {
       saveState(id, false);
       return false;
     }
@@ -477,12 +514,23 @@ export async function saveDoc(id: string, signal?: AbortSignal): Promise<boolean
     signal?.throwIfAborted();
     // A dispatched PUT may already have committed. Record its outcome even if export closes.
     signal = undefined;
-    await put(result.value, metadata(doc), doc);
+    try {
+      await put(result.value, metadata(doc), doc, undefined, expected);
+    } catch (error) {
+      if (!isApiClientError(error) || error.apiCode !== "REVISION_CONFLICT") throw error;
+      check(epoch);
+      await unchangedRevision(snapshot.docs[id], epoch, undefined, true);
+      check(epoch);
+      saveState(id, false);
+      return false;
+    }
     if (epoch !== revision) return false;
     saveState(id, false);
     return true;
   } catch (error) {
-    if (epoch === revision) saveState(id, false, signal?.aborted ? undefined : errorMessage(error));
+    const message =
+      isApiClientError(error) && error.status === 404 ? deletedMessage : errorMessage(error);
+    if (epoch === revision) saveState(id, false, signal?.aborted ? undefined : message);
     return false;
   }
 }

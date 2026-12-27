@@ -1,4 +1,9 @@
-import { ApiErrorResponseSchema } from "@paperforge/shared";
+import {
+  ApiErrorResponseSchema,
+  DOCUMENT_REVISION_HEADER,
+  DocumentRevisionSchema,
+  EXPECTED_REVISION_HEADER,
+} from "@paperforge/shared";
 
 import { ApiClientError } from "./errors";
 
@@ -305,27 +310,46 @@ export async function apiRequestWithReader<T>(
 }
 
 export function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
-  return apiRequestWithReader(options, async (response) => {
-    const rawText = await response.text();
-    const parsedJson = parseJsonSafely(rawText);
-    if (!parsedJson.ok) {
-      throw new ApiClientError({
-        kind: "invalid_json",
-        status: response.status,
-        message: "The backend returned an invalid JSON response.",
-      });
-    }
+  return apiRequestWithReader(options, (response) => readJson(response, options.schema));
+}
 
-    const validated = options.schema.safeParse(parsedJson.data);
-    if (!validated.success) {
+async function readJson<T>(response: Response, schema: ResponseSchema<T>) {
+  const parsedJson = parseJsonSafely(await response.text());
+  if (!parsedJson.ok) {
+    throw new ApiClientError({
+      kind: "invalid_json",
+      status: response.status,
+      message: "The backend returned an invalid JSON response.",
+    });
+  }
+
+  const validated = schema.safeParse(parsedJson.data);
+  if (!validated.success) {
+    throw new ApiClientError({
+      kind: "validation",
+      status: response.status,
+      message: "The backend response did not match the expected contract.",
+    });
+  }
+  return validated.data;
+}
+
+export function revisionHeaders(expected?: string): Record<string, string> {
+  return expected === undefined ? {} : { [EXPECTED_REVISION_HEADER]: expected };
+}
+
+export function documentRequest<T>(options: ApiRequestOptions<T>) {
+  return apiRequestWithReader(options, async (response) => {
+    const value = await readJson(response, options.schema);
+    const revision = DocumentRevisionSchema.safeParse(
+      response.headers.get(DOCUMENT_REVISION_HEADER),
+    );
+    if (!revision.success)
       throw new ApiClientError({
         kind: "validation",
-        status: response.status,
-        message: "The backend response did not match the expected contract.",
+        message: "The server did not return a valid document revision.",
       });
-    }
-
-    return validated.data;
+    return { value, revision: revision.data };
   });
 }
 
