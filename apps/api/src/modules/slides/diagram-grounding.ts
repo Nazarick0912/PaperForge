@@ -602,7 +602,7 @@ function structuredLinks(diagram: SlideDiagram, link: Link, text: string, eviden
       const value = plain[0] === from ? cells[column] : undefined;
       const mirrored = plain[0] === to ? cells[back] : undefined;
       if (column > 0 && value && !/^(?:0|[-–—∞]|no|x)$/iu.test(value.trim()))
-        found.push({ directed: true, weights: [writtenWeight(value, units[column])] });
+        found.push({ directed: true, weights: [writtenWeight(value, captionUnit)] });
       if (
         back > 0 &&
         diagram.directed === false &&
@@ -610,7 +610,7 @@ function structuredLinks(diagram: SlideDiagram, link: Link, text: string, eviden
         !/^(?:0|[-–—∞]|no|x)$/iu.test(mirrored.trim())
       )
         // prettier-ignore
-        found.push({ directed: false, weights: [writtenWeight(mirrored, units[back])] });
+        found.push({ directed: false, weights: [writtenWeight(mirrored, captionUnit)] });
     }
   }
   return found;

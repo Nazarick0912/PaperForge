@@ -168,6 +168,19 @@ it.each([
 });
 
 it.each([
+  ["A to B", ["A", "B"], true, "Node | A | B\nA | 0 | 12\nB | 0 | 0", "12 ms", true],
+  ["A to W", ["A", "W"], true, "Node | A | W\nA | 0 | 12\nW | 0 | 0", "12 ms", true],
+  ["A to N", ["A", "N"], true, "Node | A | N\nA | 0 | 12\nN | 0 | 0", "12 ms", true],
+  ["B to A, mirrored", ["B", "A"], false, "Node | B | A\nB | 0 | 0\nA | 12 | 0", "12 ms", true],
+  ["A to C", ["A", "C"], true, "Node | A | C\nA | 0 | 12\nC | 0 | 0", "12 km", false],
+])("uses the matrix caption for %s", (_link, labels, directed, matrix, label, accepted) => {
+  const source = `Latency in ms\n${matrix}`;
+  const d = diagram("network", labels, [[0, 1, label]], directed);
+  expect(linksSupported(d, source, [], () => false)).toBe(accepted);
+  expect(!!inspected(d, source).visual).toBe(accepted);
+});
+
+it.each([
   ["12 ms.", true],
   ["12 kg.", false],
   ["12 (kg).", false],
