@@ -112,7 +112,7 @@ function hasSubject(clause: string) {
   const verb = eventVerb.exec(clause);
   if (!verb) return false;
   const opening = clause.slice(0, verb.index);
-  const baseVerb = /^(?:begin|come|take|end|follow|start|happen|occur)$/u;
+  const baseVerb = /^(?:begin|come|take|end|follow|start|happen|occur|proceed|succeed|need)$/u;
   // "Will left" and "May ended" name a subject. "Will start" shares one.
   if (/^\s*(?:will|may)\s*$/u.test(opening) && !baseVerb.test(verb[0])) return true;
   const subject = opening
