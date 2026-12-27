@@ -69,6 +69,12 @@ export function handwritingFilter(handwrittenText: readonly string[]) {
   };
 }
 
+// Where each text starts once joined, with the total length last.
+function startsOf(texts: readonly string[]) {
+  let at = 0;
+  return [0, ...texts.map((text) => (at += text.length))];
+}
+
 // Finds the lines that copy whole handwritten entries, even when they wrap elsewhere.
 // A line that matches part of an entry, or joins several entries, may be print.
 function copiedLines(lines: readonly string[], handwrittenText: readonly string[]) {
@@ -85,40 +91,49 @@ function copiedLines(lines: readonly string[], handwrittenText: readonly string[
     .map(unlabelled)
     .filter(Boolean);
 
-  // The shortest run of lines that equals a run of entries.
-  function matchEnd(line: number, entry: number) {
-    let left = "";
-    let right = "";
-    do {
-      const next = left.length <= right.length ? native[line++]?.text : entries[entry++];
-      if (next === undefined) return undefined;
-      if (left.length <= right.length) left += next;
-      else right += next;
-      if (!left.startsWith(right) && !right.startsWith(left)) return undefined;
-    } while (left !== right);
-    return { line, entry };
-  }
+  const lineText = native.map(({ text }) => text).join("");
+  const entryText = entries.join("");
+  const lineStarts = startsOf(native.map(({ text }) => text));
+  const entryStarts = startsOf(entries);
 
-  const copied = new Set<number>();
-  const visited = new Set<string>();
-  for (let firstLine = 0; firstLine < native.length; firstLine++) {
-    for (let firstEntry = 0; firstEntry < entries.length; firstEntry++) {
-      if (visited.has(firstLine + ":" + firstEntry)) continue;
-      const copies: typeof native = [];
-      let line = firstLine;
-      let entry = firstEntry;
-      for (let end = matchEnd(line, entry); end; end = matchEnd(line, entry)) {
-        visited.add(line + ":" + entry);
-        const run = native.slice(line, end.line);
-        if (run.length > 1 || end.entry - entry === 1 || run[0]!.labelled) copies.push(...run);
-        ({ line, entry } = end);
+  // A line start and an entry start can only match again at the same distance apart. Each distance
+  // keeps its last pair, so the text between two pairs is compared once.
+  const matches = new Map<
+    number,
+    { line: number; entry: number; length: number; words: boolean; copies: [number, number][] }
+  >();
+  // Counts the copies that open and close at each line. A line inside any open copy is handwriting.
+  const opened = new Int32Array(native.length + 1);
+  for (const [line, lineStart] of lineStarts.entries()) {
+    for (const [entry, entryStart] of entryStarts.entries()) {
+      const match = matches.get(lineStart - entryStart);
+      if (
+        !match ||
+        lineText.slice(lineStarts[match.line], lineStart) !==
+          entryText.slice(entryStarts[match.entry], entryStart)
+      ) {
+        const start = { line, entry, length: 0, words: false, copies: [] };
+        matches.set(lineStart - entryStart, start);
+        continue;
       }
-      const length = copies.reduce((sum, { text }) => sum + text.length, 0);
-      const shortNumbers = entries.slice(firstEntry, entry).every((s) => /^\d{1,4}$/.test(s));
-      if (length >= 5 && !shortNumbers) for (const { index } of copies) copied.add(index);
+      const joinsEntries = line - match.line === 1 && entry - match.entry > 1;
+      if (!joinsEntries || native[match.line]!.labelled) {
+        match.copies.push([match.line, line]);
+        match.length += lineStart - lineStarts[match.line]!;
+      }
+      match.words ||= entries.slice(match.entry, entry).some((s) => !/^\d{1,4}$/.test(s));
+      match.line = line;
+      match.entry = entry;
+      if (match.length < 5 || !match.words) continue;
+      for (const [first, end] of match.copies.splice(0)) {
+        opened[first]! += 1;
+        opened[end]! -= 1;
+      }
     }
   }
-  return copied;
+  let open = 0;
+  const copied = native.filter((_, line) => (open += opened[line]!) > 0);
+  return new Set(copied.map(({ index }) => index));
 }
 
 // Returns the text of each native segment on a marked page, with "" where none survives.

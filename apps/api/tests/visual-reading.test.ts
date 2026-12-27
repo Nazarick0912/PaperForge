@@ -474,6 +474,72 @@ it("keeps print under a transparent ink layer but not text that may come from a 
   }
 }, 20000);
 
+it("drops an OCR answer hidden under opaque ink but keeps print under strokes and highlighter", async () => {
+  const [width, height] = [600, 800];
+  const overlay = (name: string, alpha: (x: number, y: number) => number, rows = height) => ({
+    ...makeSolidRgbImage(name, width, rows, [240, 220, 40]),
+    alphaData: Uint8Array.from({ length: width * rows }, (_, i) =>
+      alpha(i % width, Math.floor(i / width)),
+    ),
+  });
+  const between = (value: number, from: number, to: number) => value >= from && value < to;
+  const page = {
+    width,
+    height,
+    images: [
+      overlay("Strip", (_, y) => (between(y, 600, 750) ? 255 : 0)),
+      overlay("Banner", (_, y) => (y < 30 ? 255 : 0), 67),
+      overlay("Left", (x, y) => (x < 116 && between(y, 600, 750) ? 255 : 0)),
+      overlay("Right", (x, y) => (x >= 126 && between(y, 600, 750) ? 255 : 0)),
+      overlay("Marks", (x, y) => {
+        const strike = between(y, 295, 297);
+        const tick = between(x, 110, 116) && between(y, 280, 310);
+        const highlighter = between(y, 385, 405);
+        return strike || tick ? 255 : highlighter ? 110 : 0;
+      }),
+    ],
+  };
+  const full = (name: string) => pdfImageOp(name, 0, 0, width, height);
+  const question = pdfTextOp("Name the largest planet.", 100, 500, 12);
+  const label = pdfTextOp("Rocky worlds", 100, 400, 12);
+  const native = pdfTextOp("Jupiter", 100, 100, 12);
+  const content = buildSyntheticPdf([
+    { ...page, operations: [question, label, full("Marks")] },
+    { ...page, operations: [question, native, full("Strip")] },
+    { ...page, operations: [question, native, pdfImageOp("Banner", 0, 58, 600, 67), label] },
+    { ...page, operations: [question, native, full("Left"), full("Right")] },
+    { ...page, operations: [question, label, "q 600 60 -60 800 0 0 cm /Marks Do Q"] },
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    expect(pdf.pages!.map((p) => p.textLayer)).toEqual([
+      "annotated",
+      ...Array<string>(4).fill("mixed"),
+    ]);
+    const { source } = await run(
+      async (request) =>
+        answer(request, {
+          newlyRecoveredText: [],
+          handwrittenText: [pageOf(request) === 1 ? "Rocky worlds" : "Jupiter"],
+        }),
+      { pdf },
+    ).result;
+    checkOutputs(
+      {
+        ...source,
+        ingestion: { ...source.ingestion!, auxiliaryContent: [] },
+      },
+      "Rocky",
+      ["Jupiter"],
+    );
+  } finally {
+    pdf.cleanupStaging();
+  }
+}, 20000);
+
 it("retains unmarked print with gradients, banners and failed readings", async () => {
   const content = buildSyntheticPdf([
     {

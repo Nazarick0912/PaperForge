@@ -37,6 +37,7 @@ import type {
   EmbeddedImageCandidate,
   Matrix6,
   MutableMatrix6,
+  NativePdfTextBlock,
   PageVisualInputs,
   PdfExtractionDiagnostics,
   RawVectorPrimitive,
@@ -51,6 +52,10 @@ const OPS = pdfjsLib.OPS;
 // A scan inset by 10% on each edge still occupies 64% of the page.
 const LARGE_RASTER_SHARE = 0.6;
 const MIXED_RASTER_SHARE = 0.1;
+const TEXT_SAMPLE_COLUMNS = 32;
+const TEXT_SAMPLE_ROWS = 8;
+// Text under a highlighter keeps far more light than this. Under solid paint it keeps none.
+const MIN_VISIBLE_LIGHT = 0.1;
 
 // Verified pdfjs-dist 6.5.438 internal DrawOPS paint operator classification
 const PAINT_OPS = new Set<number>([
@@ -690,13 +695,50 @@ function loadImage(
   });
 }
 
-function isMostlyClear({ kind, data }: PdfJsImage): boolean {
-  if (kind !== pdfjsLib.ImageKind.RGBA_32BPP || !ArrayBuffer.isView(data)) return false;
+interface AlphaImage {
+  readonly width: number;
+  readonly height: number;
+  readonly rgba: Uint8Array;
+}
+
+// Returns an image only when at least half of its pixels are fully clear.
+function readClearImage({ width, height, kind, data }: PdfJsImage): AlphaImage | undefined {
+  if (kind !== pdfjsLib.ImageKind.RGBA_32BPP || !ArrayBuffer.isView(data)) return undefined;
+  if (typeof width !== "number" || typeof height !== "number") return undefined;
   const rgba = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  const pixels = width * height;
+  if (!pixels || rgba.length !== pixels * 4) return undefined;
   let clear = 0;
   for (let i = 3; i < rgba.length; i += 4) if (rgba[i] === 0) clear += 1;
-  const pixels = rgba.length / 4;
-  return clear >= pixels / 2;
+  return clear >= pixels / 2 ? { width, height, rgba } : undefined;
+}
+
+// Dims a fixed grid of points across one text block, so the cost does not grow with image size.
+// `light` keeps the share of the text that shows through every image checked so far.
+function dimTextUnderImage(
+  light: Float32Array,
+  bounds: SourceNormalizedBoundingBox,
+  { width, height, rgba }: AlphaImage,
+  [a, b, c, d, e, f]: Matrix6,
+  pageWidth: number,
+  pageHeight: number,
+): void {
+  const determinant = a * d - b * c;
+  for (let i = 0; i < light.length; i += 1) {
+    const column = ((i % TEXT_SAMPLE_COLUMNS) + 0.5) / TEXT_SAMPLE_COLUMNS;
+    const row = (Math.floor(i / TEXT_SAMPLE_COLUMNS) + 0.5) / TEXT_SAMPLE_ROWS;
+    const x = (bounds.x0 + column * (bounds.x1 - bounds.x0)) * pageWidth - e;
+    const y = (bounds.y0 + row * (bounds.y1 - bounds.y0)) * pageHeight - f;
+    // PDF images fill a unit square with their first row at the top, where y is 1.
+    const px = Math.floor(((d * x - c * y) / determinant) * width);
+    const py = Math.floor((1 - (a * y - b * x) / determinant) * height);
+    if (px < 0 || py < 0 || px >= width || py >= height) continue;
+    light[i]! *= 1 - rgba[(py * width + px) * 4 + 3]! / 255;
+  }
+}
+
+function isMostlyHidden(light: Float32Array): boolean {
+  return light.filter((share) => share < MIN_VISIBLE_LIGHT).length >= light.length / 2;
 }
 
 function classifyPdfJsError(error: unknown, aborted: boolean): ServiceError {
@@ -1062,9 +1104,10 @@ export async function extractNativePdfDocument(
         const coverage = unionArea(opInspection.imagePlacements.map((p) => p.bbox));
         const opaqueCovers: SourceNormalizedBoundingBox[] = [];
         const solidImages: SourceNormalizedBoundingBox[] = [];
-        const transparent = new Map<string, boolean>();
+        const clearImages = new Map<string, AlphaImage | undefined>();
+        const textLight = new Map<NativePdfTextBlock, Float32Array>();
         let possiblyCovered = false;
-        let solidOverText = false;
+        let hiddenText = false;
         for (const placement of opInspection.imagePlacements) {
           const { objectKey } = placement;
           let kind = placement.inlineKind;
@@ -1085,7 +1128,7 @@ export async function extractNativePdfDocument(
               if (typeof obj.height === "number" && obj.height > 0) {
                 pixelHeight = obj.height;
               }
-              if (!transparent.has(objectKey)) transparent.set(objectKey, isMostlyClear(obj));
+              if (!clearImages.has(objectKey)) clearImages.set(objectKey, readClearImage(obj));
             }
           }
 
@@ -1110,16 +1153,25 @@ export async function extractNativePdfDocument(
             absB > 0.01 && absC > 0.01 && absA <= absB * 1e-3 && absD <= absC * 1e-3;
           const isAxisAligned = isNormalAxisAligned || isQuarterTurnAxisAligned;
 
-          const clear = objectKey !== undefined && transparent.get(objectKey) === true;
+          const clear = objectKey ? clearImages.get(objectKey) : undefined;
           if (!clear || placement.paintIndex < opInspection.lastVisibleText)
             solidImages.push(placement.bbox);
           if (placement.paintIndex > opInspection.firstVisibleText) {
             const box = placement.bbox;
-            const overText = assembledText.blocks.some(
-              ({ bounds }) => !bounds || intersectBBox(bounds, box),
-            );
-            possiblyCovered ||= overText;
-            solidOverText ||= overText && !clear;
+            for (const block of assembledText.blocks) {
+              const { bounds } = block;
+              if (bounds && !intersectBBox(bounds, box)) continue;
+              possiblyCovered = true;
+              if (hiddenText || !bounds || !clear || !isAxisAligned) {
+                hiddenText = true;
+                break;
+              }
+              const light =
+                textLight.get(block) ??
+                new Float32Array(TEXT_SAMPLE_COLUMNS * TEXT_SAMPLE_ROWS).fill(1);
+              textLight.set(block, light);
+              dimTextUnderImage(light, bounds, clear, placement.displayedTransform, dispW, dispH);
+            }
             const opaque =
               kind === pdfjsLib.ImageKind.RGB_24BPP || kind === pdfjsLib.ImageKind.GRAYSCALE_1BPP;
             if (
@@ -1210,13 +1262,14 @@ export async function extractNativePdfDocument(
           !visualInspectionIncomplete &&
           !oversizedDetectedInObjs;
         const digital = inspected && coverage < MIXED_RASTER_SHARE - 1e-9 && !possiblyCovered;
+        hiddenText ||= [...textLight.values()].some(isMostlyHidden);
         // Print under a transparent ink layer. Any other large image could be a scan
         // that the text was read from.
         const annotated =
           inspected &&
           !currentPageOversizedImageWarnings &&
           unionArea(solidImages) < MIXED_RASTER_SHARE - 1e-9 &&
-          !solidOverText;
+          !hiddenText;
         const textLayer = scan ? "scan" : digital ? "digital" : annotated ? "annotated" : "mixed";
         pageInputs.push({
           textLayer,
