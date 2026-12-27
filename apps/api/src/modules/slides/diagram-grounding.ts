@@ -104,6 +104,19 @@ function eventDates(statement: string, name: RegExp | undefined) {
   return dated.length ? dated.flat() : (nearest(statement, 0) ?? []);
 }
 
+const eventVerb =
+  /\b(?:\p{L}+ed|began|begins?|came|comes?|took|takes?|is|are|was|were|ends?|follows?|following|starts?|happens?|occurs?)\b/u;
+
+/** "And recovery began" has its own subject, unlike "and began" or "and then began". */
+function hasSubject(clause: string) {
+  const verb = eventVerb.exec(clause);
+  if (!verb) return false;
+  const subject = clause
+    .slice(0, verb.index)
+    .replace(/\b(?:then|also|later|soon|\p{L}+ly)\b/gu, "");
+  return /\p{L}/u.test(subject);
+}
+
 /** Undefined when the source does not date every event, so their written order has to decide. */
 function datedOrder({ labels, links }: SlideDiagram, source: string): boolean | undefined {
   // The full stop of "Jan. 2001" does not end a sentence.
@@ -150,13 +163,16 @@ function datedOrder({ labels, links }: SlideDiagram, source: string): boolean | 
     const [first, second] = mentionOrder ? [a, b] : [b, a];
     const statement = statements[a.line]!;
     const between = statement.slice(first.mentionEnd, second.position);
-    const reverse =
-      /\b(?:after|follows?|followed|following|preceded\s+by)\s+(?:(?:the|an?)\s+)?$/u.test(
-        between,
-      ) ||
-      (between.includes(",") &&
-        /(?:^|,)\s*before\s+(?:(?:the|an?)\s+)?$/u.test(statement.slice(0, first.position)));
-    return reverse ? !mentionOrder : mentionOrder;
+    const after =
+      /\b(?:after|follows?|followed|following|preceded\s+by)\s+(?:(?:the|an?)\s+)?$/u.test(between);
+    const before =
+      between.includes(",") &&
+      /(?:^|,)\s*before\s+(?:(?:the|an?)\s+)?$/u.test(statement.slice(0, first.position));
+    if (!after && !before) return mentionOrder;
+    const [opening = "", ...rest] = between.split(/\b(?:and|but|while|whereas)\b/u);
+    if (before && rest.length && hasSubject(opening)) return mentionOrder;
+    if (eventVerb.test(opening) && rest.some(hasSubject)) return mentionOrder;
+    return !mentionOrder;
   });
 }
 
@@ -276,16 +292,26 @@ const listBreak = /,|\b(?:and|or)\b/iu;
 const arrows = /[→⇒⟶↔⇄←⇐]|<?[-–—=]+>|<[-–—=]+/gu;
 const arrowDirections = [/^(?:[←⇐]|<[-–—=]+)$/u, /^(?:[→⇒⟶]|[-–—=]+>)$/u];
 
+/** "Router 1 → 2 → Router 3" omits a node prefix. "R1 → 12 → R2" gives a weight. */
+function numberedNode(side: string, ends: readonly [string, string]) {
+  if (!/^\s*\p{Nd}+\s*$/u.test(side)) return false;
+  if (ends.some((end) => /^\p{Nd}+$/u.test(end))) return true;
+  const [a, b] = ends.map((end) => /\s(\p{Nd}+)$/u.exec(end)?.[1]);
+  if (!a || !b) return false;
+  const middle = Number(side);
+  return Math.min(Number(a), Number(b)) < middle && middle < Math.max(Number(a), Number(b));
+}
+
 /**
  * Whether the words between two labels link the first straight to the second. "connects to Gamma
  * and Gamma connects to" does not, whether or not the diagram also shows Gamma.
  */
-function linksDirectly(part: string, lead: string, numberedEnds: boolean): boolean {
+function linksDirectly(part: string, lead: string, ends: readonly [string, string]): boolean {
   if (/^\s*:/u.test(part)) {
     const list = part.replace(/^\s*:/u, "");
     // "A: B(4), C(2)" lists what A is linked to.
     return hasVerb.test(list)
-      ? linksDirectly(list, "", numberedEnds)
+      ? linksDirectly(list, "", ends)
       : isDeterminer(list.split(listBreak).at(-1)!) || !/\p{L}/u.test(list);
   }
   const marks = part.match(arrows);
@@ -293,16 +319,13 @@ function linksDirectly(part: string, lead: string, numberedEnds: boolean): boole
     const sides = part.split(arrows);
     const [before, after] = [sides[0]!, sides.at(-1)!];
     const middle = sides.slice(1, -1);
-    // In "1 → 2 → 3", the number between the arrows names another node.
-    const numberedChain =
-      numberedEnds &&
-      middle.some(
-        (side, i) =>
-          /^\s*\p{Nd}+\s*$/u.test(side) &&
-          arrowDirections.some(
-            (direction) => direction.test(marks[i]!) && direction.test(marks[i + 1]!),
-          ),
-      );
+    const numberedChain = middle.some(
+      (side, i) =>
+        numberedNode(side, ends) &&
+        arrowDirections.some(
+          (direction) => direction.test(marks[i]!) && direction.test(marks[i + 1]!),
+        ),
+    );
     return (
       !numberedChain &&
       middle.every((side) => !/\p{L}/u.test(side)) &&
@@ -409,7 +432,7 @@ const newTarget = /(?:,|\b(?:and|or)\b)\s+(?!(?:and|or|then|the|an?)\b)\p{L}/iu;
 function statedLink(text: string, labels: string[], from: number, to: number): Found[] {
   const at = nodeMentions(text, labels);
   const found: Found[] = [];
-  const numberedEnds = [from, to].every((index) => /\p{Nd}\s*$/u.test(labels[index]!));
+  const ends = [labels[from]!.trim(), labels[to]!.trim()] as const;
   const numbersIn = (part: string) =>
     readings(part).map((r): Weight => ({
       text: r.next ? r.text + " " + r.next : r.text,
@@ -442,7 +465,7 @@ function statedLink(text: string, labels: string[], from: number, to: number): F
         parts.every((part) => part === linking[0] || separator.test(part))
       ) {
         const part = linking[0]!;
-        if (!linksDirectly(part, lead, numberedEnds)) continue;
+        if (!linksDirectly(part, lead, ends)) continue;
         // "Alpha and Gamma connect to" has two subjects, unless an earlier verb already took them.
         if (part !== parts[0] && hasVerb.test(lead)) continue;
         const both = /[↔⇄]|<[-–—=]+>/u.test(part);
