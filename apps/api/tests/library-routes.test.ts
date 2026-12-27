@@ -13,6 +13,8 @@ import {
   DocumentMetadataResponseSchema,
   IngestionJobSchema,
   SlideDeckListResponseSchema,
+  SOURCE_ASSIGNMENT_LIMIT,
+  SourceAssignmentResponseSchema,
   SourceListSchema,
   SourceMetadataResponseSchema,
 } from "@paperforge/shared";
@@ -197,6 +199,7 @@ const newRoutes = [
   ["DELETE", "/slides/" + placeholder],
   ["PATCH", "/assessments/" + placeholder, { status: "ready" }],
   ["PATCH", "/sources/" + placeholder, { title: "Lesson" }],
+  ["PATCH", "/sources", { ids: [placeholder], courseCode: null }],
 ] as const;
 
 it("requires a session, admin role where applicable, and local same-origin requests", async () => {
@@ -220,6 +223,47 @@ it("requires a session, admin role where applicable, and local same-origin reque
   expect(
     (await send("GET", "/courses", alice.cookie, undefined, { host: "other.test" })).status,
   ).toBe(403);
+});
+
+it("assigns only owned sources and bounds the whole request", async () => {
+  const { sources } = local.repositories;
+  const second = { ...source, id: randomUUID() };
+  const foreign = { ...source, id: randomUUID() };
+  runAsOwner(alice.user.id, () => {
+    sources.save(source);
+    sources.save(second);
+  });
+  runAsOwner(bob.user.id, () => sources.save(foreign));
+  const assign = (body: unknown) => send("PATCH", "/sources", alice.cookie, body, ingestionIntent);
+  const ids = [source.id.toUpperCase(), second.id, foreign.id, randomUUID()];
+  const body = { ids, courseCode: "CS101" };
+  expect((await send("PATCH", "/sources", alice.cookie, body)).status).toBe(403);
+  const limit = Array.from({ length: SOURCE_ASSIGNMENT_LIMIT }, () => randomUUID());
+  for (const invalid of [
+    { ids },
+    { ...body, ids: [] },
+    { ...body, ids: ["bad"] },
+    { ...body, ids: [...ids, source.id] },
+    { ...body, title: "Unexpected" },
+    { ...body, ids: [...limit, source.id] },
+    { ...body, courseCode: "" },
+  ])
+    expect((await assign(invalid)).status).toBe(400);
+  expect((await assign({ ids: limit, courseCode: "\u0001".repeat(32) })).status).toBe(200);
+  expect((await assign({ ...body, extra: "x".repeat(16 * 1024) })).status).toBe(413);
+  const response = await assign(body);
+  expect(response.status).toBe(200);
+  const result = SourceAssignmentResponseSchema.parse(await response.json());
+  expect(result.sources.map((row) => row.id).sort()).toEqual([source.id, second.id].sort());
+  expect(result.sources.every((row) => row.courseCode === "CS101")).toBe(true);
+  expect(runAsOwner(bob.user.id, () => sources.list().sources[0]?.courseCode)).toBeNull();
+  expect(
+    await (await assign({ ids: [foreign.id, randomUUID()], courseCode: null })).json(),
+  ).toEqual({ sources: [] });
+  expect((await assign({ ids, courseCode: null })).status).toBe(200);
+  expect(
+    runAsOwner(alice.user.id, () => sources.list().sources.map((row) => row.courseCode)),
+  ).toEqual([null, null]);
 });
 
 it("keeps another user's library records private across all item routes and lists", async () => {
@@ -247,7 +291,7 @@ it("keeps another user's library records private across all item routes and list
     ["PATCH", assessmentPath, { status: "ready" }],
     ["DELETE", assessmentPath, undefined, assessmentIntent],
     ["GET", sourcePath],
-    ["PATCH", sourcePath, { status: "ready" }],
+    ["PATCH", sourcePath, { status: "ready" }, ingestionIntent],
     ["DELETE", sourcePath, undefined, ingestionIntent],
   ] as const) {
     expect(
@@ -336,12 +380,18 @@ it("saves and patches metadata, retains omitted values and cascades course renam
       status: "ready",
     });
   }
-  const sourcePatch = await send("PATCH", "/sources/" + source.id, alice.cookie, {
-    title: " Lesson notes ",
-    category: "Notes",
-    courseCode: "cs101",
-    status: "ready",
-  });
+  const sourcePatch = await send(
+    "PATCH",
+    "/sources/" + source.id,
+    alice.cookie,
+    {
+      title: " Lesson notes ",
+      category: "Notes",
+      courseCode: "cs101",
+      status: "ready",
+    },
+    ingestionIntent,
+  );
   expect(sourcePatch.status).toBe(200);
   expect(SourceMetadataResponseSchema.parse(await sourcePatch.json()).source).toMatchObject({
     id: source.id,
@@ -462,7 +512,9 @@ it("rejects invalid metadata queries before saving or admitting an upload and bo
   expect((await send("POST", "/courses", alice.cookie, { ...newCourse, extra: true })).status).toBe(
     400,
   );
-  expect((await send("PATCH", "/sources/" + source.id, alice.cookie, {})).status).toBe(400);
+  expect(
+    (await send("PATCH", "/sources/" + source.id, alice.cookie, {}, ingestionIntent)).status,
+  ).toBe(400);
   for (const route of ["/courses/not-a-uuid", "/slides/not-a-uuid", "/admin/users/not-a-uuid"]) {
     expect((await send("DELETE", route, admin.cookie)).status).toBe(400);
   }

@@ -1,7 +1,15 @@
 import { useId, useRef, useState, type FormEvent } from "react";
 import { BookOpen, ChevronDown, X } from "lucide-react";
-import type { Course } from "@paperforge/shared";
-import { Button, Checkbox, IconButton, Popover, Select, TextField } from "../../components/studio";
+import { SOURCE_ASSIGNMENT_LIMIT, type Course } from "@paperforge/shared";
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  IconButton,
+  Popover,
+  Select,
+  TextField,
+} from "../../components/studio";
 import { CourseFields, courseCodeError } from "../../components/studio/AddCourse";
 import { count } from "../../components/studio/documents";
 import {
@@ -10,6 +18,7 @@ import {
   getWorkspace,
   sourceTitle,
   updateSource,
+  updateSources,
   type Source,
 } from "../../lib/workspace";
 
@@ -66,7 +75,7 @@ export function CourseOnboarding({
       >
         {notice}
       </p>
-      {assignment ? (
+      {assignment && (
         <AssignmentForm
           assignment={assignment}
           sources={unassigned}
@@ -78,7 +87,8 @@ export function CourseOnboarding({
             requestAnimationFrame(() => noticeRef.current?.focus({ preventScroll: true }));
           }}
         />
-      ) : show ? (
+      )}
+      {show && (
         <section className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-ed-panel border border-ed-line bg-ed-surface px-3 py-3 max-sm:flex-col max-sm:items-start sm:px-4">
           <div className="flex min-w-0 flex-1 items-start gap-3">
             <BookOpen size={18} aria-hidden className="mt-0.5 shrink-0 text-ed-accent" />
@@ -104,7 +114,7 @@ export function CourseOnboarding({
             </IconButton>
           </div>
         </section>
-      ) : null}
+      )}
     </>
   );
 }
@@ -122,7 +132,7 @@ function AssignmentForm({
   close: () => void;
   complete: (message: string) => void;
 }) {
-  const heading = useId();
+  const formId = useId();
   const codeInput = useRef<HTMLInputElement>(null);
   const [code, setCode] = useState("");
   const [title, setTitle] = useState("");
@@ -143,9 +153,9 @@ function AssignmentForm({
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
   );
-  const canSubmit = creating
-    ? !!code.trim() && !!title.trim()
-    : !!courseCode && selected.length > 0;
+  const tooMany = selected.length > SOURCE_ASSIGNMENT_LIMIT;
+  const canSubmit =
+    !tooMany && (creating ? !!code.trim() && !!title.trim() : !!courseCode && selected.length > 0);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -164,19 +174,11 @@ function AssignmentForm({
       } else if (!target) {
         throw new Error("This course is no longer available. Choose another course.");
       }
-      if (!target) return;
-      const missed: string[] = [];
-      let saved = assigned;
-      for (const source of selected) {
-        if (getWorkspace().userId !== owner || !form.isConnected) return;
-        try {
-          await updateSource(source.id, { courseCode: target.code });
-          saved++;
-        } catch {
-          missed.push(source.id);
-        }
-      }
-      if (getWorkspace().userId !== owner) return;
+      if (getWorkspace().userId !== owner || !form.isConnected) return;
+      const ids = selected.map((source) => source.id);
+      const missed = ids.length ? await updateSources(ids, target.code).catch(() => ids) : [];
+      if (getWorkspace().userId !== owner || !form.isConnected) return;
+      const saved = assigned + ids.length - missed.length;
       if (missed.length) {
         setQuery("");
         setAssigned(saved);
@@ -199,119 +201,129 @@ function AssignmentForm({
   }
 
   return (
-    <form
-      aria-labelledby={heading}
-      className="mt-5 grid gap-4 rounded-ed-panel border border-ed-line bg-ed-surface p-4 sm:p-5"
-      onSubmit={(event) => void submit(event)}
+    <Dialog
+      open
+      title={creating ? "Create a course" : "Assign sources to a course"}
+      onClose={close}
+      dismissible={!busy}
+      footer={
+        <>
+          <Button onClick={close} disabled={busy}>
+            {failures.length ? "Close" : "Cancel"}
+          </Button>
+          <Button variant="primary" type="submit" form={formId} disabled={busy || !canSubmit}>
+            {busy
+              ? "Saving…"
+              : failures.length
+                ? "Retry assignment"
+                : creating
+                  ? "Create course"
+                  : "Assign sources"}
+          </Button>
+        </>
+      }
     >
-      <h2 id={heading} className="font-semibold">
-        {creating ? "Create a course" : "Assign sources to a course"}
-      </h2>
-      {creating ? (
-        <CourseFields
-          codeInput={codeInput}
-          code={code}
-          title={title}
-          busy={busy}
-          codeError={codeError}
-          onCode={(value) => {
-            setCode(value);
-            setCodeError(undefined);
-          }}
-          onTitle={setTitle}
-        />
-      ) : created && courses.some((course) => course.id === created.id) ? (
-        <p className="text-sm text-ed-ink-2">
-          {created.code} · {created.title}
-        </p>
-      ) : (
-        <div className="max-w-sm">
-          <Select
-            label="Course"
-            value={courseCode}
-            onChange={(event) => {
-              setCourseCode(event.target.value);
-              setAssigned(0);
-              setFailures([]);
+      <form id={formId} className="grid gap-4" onSubmit={(event) => void submit(event)}>
+        {creating ? (
+          <CourseFields
+            codeInput={codeInput}
+            code={code}
+            title={title}
+            busy={busy}
+            codeError={codeError}
+            onCode={(value) => {
+              setCode(value);
+              setCodeError(undefined);
             }}
-            disabled={busy}
-            autoFocus
-            required
-          >
-            <option value="">Choose a course</option>
-            {courses.map((course) => (
-              <option value={course.code} key={course.id}>
-                {course.code} · {course.title}
-              </option>
-            ))}
-          </Select>
-        </div>
-      )}
-      {sources.length > 0 && (
-        <fieldset disabled={busy} className="min-w-0">
-          <legend className="mb-2 text-sm font-medium">
-            Sources to include ({selected.length} selected)
-          </legend>
-          {sources.length > 6 && (
-            <TextField
-              type="search"
-              aria-label="Find unassigned sources"
-              placeholder="Find unassigned sources"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          )}
-          <div className="mt-1 max-h-36 divide-y divide-ed-line overflow-y-auto sm:max-h-52">
-            {visible.map((source) => (
-              <div key={source.id}>
-                <Checkbox
-                  className="py-1 text-sm wrap-anywhere"
-                  label={sourceTitle(source)}
-                  checked={checked.has(source.id)}
-                  onChange={(event) => {
-                    const next = new Set(checked);
-                    if (event.target.checked) next.add(source.id);
-                    else next.delete(source.id);
-                    setChecked(next);
-                  }}
-                />
-                {failures.includes(source.id) && (
-                  <p className="pb-1 pl-6 text-[13px] text-ed-danger">
-                    Could not assign this source.
-                  </p>
-                )}
-              </div>
-            ))}
-            {!visible.length && <p className="py-2 text-sm text-ed-ink-2">No matching sources.</p>}
+            onTitle={setTitle}
+          />
+        ) : created && courses.some((course) => course.id === created.id) ? (
+          <p className="text-sm text-ed-ink-2">
+            {created.code} · {created.title}
+          </p>
+        ) : (
+          <div className="max-w-sm">
+            <Select
+              label="Course"
+              value={courseCode}
+              onChange={(event) => {
+                setCourseCode(event.target.value);
+                setAssigned(0);
+                setFailures([]);
+              }}
+              disabled={busy}
+              autoFocus
+              required
+            >
+              <option value="">Choose a course</option>
+              {courses.map((course) => (
+                <option value={course.code} key={course.id}>
+                  {course.code} · {course.title}
+                </option>
+              ))}
+            </Select>
           </div>
-        </fieldset>
-      )}
-      {failures.length > 0 && (
-        <p role="alert" className="text-sm text-ed-danger">
-          {created ? `${created.code} was created. ` : ""}
-          {assigned} assigned, {failures.length} could not be assigned. Retry the remaining sources.
-        </p>
-      )}
-      {error && (
-        <p role="alert" className="text-sm text-ed-danger">
-          {error}
-        </p>
-      )}
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button compact onClick={close} disabled={busy}>
-          {failures.length ? "Close" : "Cancel"}
-        </Button>
-        <Button compact variant="primary" type="submit" disabled={busy || !canSubmit}>
-          {busy
-            ? "Saving…"
-            : failures.length
-              ? "Retry assignment"
-              : creating
-                ? "Create course"
-                : "Assign sources"}
-        </Button>
-      </div>
-    </form>
+        )}
+        {sources.length > 0 && (
+          <fieldset disabled={busy} className="min-w-0">
+            <legend className="mb-2 text-sm font-medium">
+              Sources to include ({selected.length} selected)
+            </legend>
+            {sources.length > 6 && (
+              <TextField
+                type="search"
+                aria-label="Find unassigned sources"
+                placeholder="Find unassigned sources"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            )}
+            <div className="mt-1 max-h-36 divide-y divide-ed-line overflow-y-auto sm:max-h-52">
+              {visible.map((source) => (
+                <div key={source.id}>
+                  <Checkbox
+                    className="py-1 text-sm wrap-anywhere"
+                    label={sourceTitle(source)}
+                    checked={checked.has(source.id)}
+                    onChange={(event) => {
+                      const next = new Set(checked);
+                      if (event.target.checked) next.add(source.id);
+                      else next.delete(source.id);
+                      setChecked(next);
+                    }}
+                  />
+                  {failures.includes(source.id) && (
+                    <p className="pb-1 pl-6 text-[13px] text-ed-danger">
+                      Could not assign this source.
+                    </p>
+                  )}
+                </div>
+              ))}
+              {!visible.length && (
+                <p className="py-2 text-sm text-ed-ink-2">No matching sources.</p>
+              )}
+            </div>
+          </fieldset>
+        )}
+        {tooMany && (
+          <p role="alert" className="text-sm text-ed-danger">
+            Select up to {SOURCE_ASSIGNMENT_LIMIT} sources at a time.
+          </p>
+        )}
+        {failures.length > 0 && (
+          <p role="alert" className="text-sm text-ed-danger">
+            {created ? `${created.code} was created. ` : ""}
+            {assigned} assigned, {failures.length} could not be assigned. Retry the remaining
+            sources.
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="text-sm text-ed-danger">
+            {error}
+          </p>
+        )}
+      </form>
+    </Dialog>
   );
 }
 

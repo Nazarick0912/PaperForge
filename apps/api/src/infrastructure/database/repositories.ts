@@ -4,6 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
   DocumentMetadataResponseSchema,
   DocumentMetadataUpdateSchema,
+  SourceAssignmentSchema,
+  SourceAssignmentResponseSchema,
+  type SourceAssignment,
   SourceMetadataUpdateSchema,
   SourceMetadataSchema,
   SlideDeckSummarySchema,
@@ -1394,6 +1397,25 @@ function sourceRepository(
           usageAttemptCount: 0,
         };
       return countReferences(id);
+    },
+    assignCourse(input: SourceAssignment) {
+      const { ids, courseCode } = SourceAssignmentSchema.parse(input);
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const sources = database
+          .prepare(
+            `UPDATE source_documents SET course_code=?,updated_at=${timestamps}
+             WHERE id IN (SELECT value FROM json_each(?)) AND ${owned}
+             RETURNING id,${sourceFields}`,
+          )
+          .all(courseCode, JSON.stringify(ids));
+        const result = SourceAssignmentResponseSchema.parse({ sources });
+        database.exec("COMMIT");
+        return result;
+      } catch (error) {
+        if (database.isTransaction) database.exec("ROLLBACK");
+        throw error;
+      }
     },
     updateMetadata(id: string, metadata: SourceMetadataUpdate) {
       const patch = SourceMetadataUpdateSchema.parse(metadata);

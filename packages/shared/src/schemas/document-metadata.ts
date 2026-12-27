@@ -46,6 +46,23 @@ export const SourceMetadataSchema = DocumentMetadataResponseSchema.omit({ status
 
 export const SourceMetadataResponseSchema = z.strictObject({ source: SourceMetadataSchema });
 
+export const SOURCE_ASSIGNMENT_LIMIT = 400;
+
+export const SourceAssignmentSchema = z.strictObject({
+  ids: z
+    .array(z.uuidv4().toLowerCase())
+    .min(1)
+    .max(SOURCE_ASSIGNMENT_LIMIT)
+    .refine((ids) => new Set(ids).size === ids.length),
+  courseCode: CourseCodeSchema.nullable(),
+});
+
+export const SourceAssignmentResponseSchema = z.strictObject({
+  sources: z.array(SourceMetadataSchema).max(SOURCE_ASSIGNMENT_LIMIT),
+});
+
+export type SourceAssignment = z.infer<typeof SourceAssignmentSchema>;
+
 export type DocumentStatus = z.infer<typeof DocumentStatusSchema>;
 export type DocumentMetadataUpdate = z.infer<typeof DocumentMetadataUpdateSchema>;
 export type DocumentMetadataResponse = z.infer<typeof DocumentMetadataResponseSchema>;

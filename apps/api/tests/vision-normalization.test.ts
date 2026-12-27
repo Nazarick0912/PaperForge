@@ -537,9 +537,9 @@ it.each([
   const { document, understanding } = readPage(native, { newlyRecoveredText: reading });
   expect(checkOutputs(document, term).split("\n")).toEqual(expected);
   expect(understanding.readiness).toMatchObject({
-    state: "needs-check",
+    state: "ready",
     reasons: [
-      { code: "order", severity: "gap", message: expect.stringContaining("reading order") },
+      { code: "order", severity: "note", message: expect.stringContaining("reading order") },
     ],
   });
 });
@@ -582,8 +582,8 @@ it("keeps a recovered line after skipped choices and before the repeated footer"
   const footer = document.segments.findIndex((s) => s.id === doc.segments[3]!.id);
   expect(document.ingestion!.segmentEvidence[footer - 1]).toMatchObject({ recoveredText: "C" });
   expect(understanding.readiness).toMatchObject({
-    state: "needs-check",
-    reasons: [{ code: "order" }],
+    state: "ready",
+    reasons: [{ code: "order", severity: "note" }],
   });
 });
 
@@ -612,9 +612,9 @@ it("puts a recovered choice after skipped native choices and flags the gap", () 
     next,
   ]);
   expect(understanding.readiness).toMatchObject({
-    state: "needs-check",
+    state: "ready",
     reasons: [
-      { code: "order", severity: "gap", message: expect.stringContaining("reading order") },
+      { code: "order", severity: "note", message: expect.stringContaining("reading order") },
     ],
   });
 });
@@ -1033,7 +1033,7 @@ it.each([
   const native = ["Measure the", "distance.", "Add fuel", "Start motor"];
   const { document, understanding } = readPage(native, { newlyRecoveredText }, "digital");
   expect(checkOutputs(document, "Measure").split("\n")).toEqual(native);
-  expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "gap" }]);
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "note" }]);
 });
 
 it("still flags a page when the reading puts a wrapped paragraph elsewhere", () => {
@@ -1044,11 +1044,11 @@ it("still flags a page when the reading puts a wrapped paragraph elsewhere", () 
   );
   expect(checkOutputs(document, "boat").split("\n")).toEqual(notes);
   expect(understanding.readiness).toEqual({
-    state: "needs-check",
+    state: "ready",
     reasons: [
       {
         code: "order",
-        severity: "gap",
+        severity: "note",
         message: "Some text may be out of order. Check the reading order.",
         location: { unit: "page", numbers: [1] },
       },
@@ -1063,7 +1063,7 @@ it("flags a real reversal on a two-column page with repeated words", () => {
     { newlyRecoveredText: ["Step 1", "Open gate", "Step 1", "Check valve"] },
     "digital",
   );
-  expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "gap" }]);
+  expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "note" }]);
 });
 
 it.each([
@@ -1082,7 +1082,7 @@ it.each([
   "flags a real reading-order reversal even when only punctuation differs (%s)",
   (_, native, ai) => {
     const { understanding } = readPage(native, { newlyRecoveredText: ai }, "digital");
-    expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "gap" }]);
+    expect(understanding.readiness.reasons).toMatchObject([{ code: "order", severity: "note" }]);
   },
 );
 
@@ -1211,7 +1211,7 @@ it.each(["", "\t\n"])("ignores blank entry %j when placing and ordering lines", 
   );
   expect(reversed.text.split("\n")).toEqual(["Pass Fail", "Closing line"]);
   expect(reversed.understanding.readiness.reasons).toMatchObject([
-    { code: "order", severity: "gap" },
+    { code: "order", severity: "note" },
   ]);
 });
 
@@ -1223,7 +1223,7 @@ it("flags a reversal when only digit grouping differs and never drops the varian
     "digital",
   );
   expect(reversed.understanding.readiness.reasons).toMatchObject([
-    { code: "order", severity: "gap" },
+    { code: "order", severity: "note" },
   ]);
 
   const strict = readPage(
@@ -1329,7 +1329,7 @@ it("keeps order checks accurate on a page too repetitive to compare exhaustively
     "digital",
   );
   expect(reversed.understanding.readiness.reasons).toMatchObject([
-    { code: "order", severity: "gap" },
+    { code: "order", severity: "note" },
   ]);
 });
 
@@ -1355,11 +1355,11 @@ it("asks for the order of a page to be checked when recovered text has no clear 
     newlyRecoveredText: [notes[0]!, "Boats queue by size.", notes[4]!],
   });
   expect(understanding.readiness).toEqual({
-    state: "needs-check",
+    state: "ready",
     reasons: [
       {
         code: "order",
-        severity: "gap",
+        severity: "note",
         message: "Some text may be out of order. Check the reading order.",
         location: { unit: "page", numbers: [1] },
       },
@@ -1403,8 +1403,8 @@ it("only repairs interleaved choices with complete, rising visual evidence", () 
     const { document, understanding } = readPage(rows, { newlyRecoveredText: reading });
     expect(checkOutputs(document, "colour").split("\n")).toEqual(rows);
     expect(understanding.readiness).toMatchObject({
-      state: "needs-check",
-      reasons: [{ code: "order", severity: "gap" }],
+      state: "ready",
+      reasons: [{ code: "order", severity: "note" }],
     });
   }
   const repaired = readPage(rows, { newlyRecoveredText: [...left, ...right] });
@@ -2317,7 +2317,7 @@ it("shows at most one order warning on a page whose order is still in doubt", as
   expect(doubtfulPages).toEqual([2, 3, 4, 5]);
   expect(buildSourceUnderstanding(document).readiness.reasons).toContainEqual({
     code: "order",
-    severity: "gap",
+    severity: "note",
     message: orderCheck,
     location: { unit: "page", numbers: [2] },
   });

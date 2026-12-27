@@ -768,47 +768,80 @@ it("scopes ranking to selected owned sources on claim and keeps FTS in sync on e
   }
 });
 
-it("preserves already-saved builder_version 8 overviews and passage citations across startup migration", () => {
+it.each([false, true])("refreshes v8 listings in place with a second gap: %s", (withGap) => {
   using db = new DatabaseSync(":memory:");
   applyCanonicalUpTo(db, 16);
   const saved = pdf(["Harbour pilots", "The boat sends its length to the", "pilot, who checks."]);
+  saved.status = "partial";
+  saved.warnings.push({
+    code: "LAYOUT_UNCERTAIN",
+    message: "The questions may be mixed up. Check their reading order.",
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  });
+  if (withGap) visual(saved, 2, "PROVIDER_UNAVAILABLE");
+  db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(
+    saved.id,
+    JSON.stringify(SourceDocumentSchema.parse(saved)),
+  );
+  migrate(db);
+  const built = build(saved);
+  const overview = JSON.stringify({
+    ...built.overview,
+    origin: "ai",
+    summary: "Custom saved AI overview.",
+  });
+  const old = {
+    state: "needs-check",
+    reasons: built.readiness.reasons.map((reason) => ({ ...reason, severity: "gap" })),
+  };
+  db.prepare(
+    `UPDATE source_understanding SET builder_version=8, overview=?,
+     listing=json_set(listing,'$.readiness',json(?))`,
+  ).run(overview, JSON.stringify(old));
+  db.exec("UPDATE source_passages SET heading='AI heading',topics='pilotage'");
+  const passages = () => db.prepare("SELECT * FROM source_passages ORDER BY id").all();
+  const before = passages();
+  expect(before.length).toBeGreaterThan(0);
+  const read = () => db.prepare("SELECT * FROM source_understanding").get()!;
+  migrate(db);
+  const row = read();
+  expect(row).toMatchObject({ overview, builder_version: 9 });
+  const readiness = JSON.parse(String(row.listing)).readiness;
+  expect(readiness.state).toBe(withGap ? "needs-check" : "ready");
+  expect(readiness.reasons).toContainEqual(
+    expect.objectContaining({ code: "order", severity: "note" }),
+  );
+  if (withGap)
+    expect(readiness.reasons).toContainEqual(
+      expect.objectContaining({ code: "unread", severity: "gap" }),
+    );
+  expect(passages()).toEqual(before);
+  migrate(db);
+  expect(read()).toEqual(row);
+  expect(passages()).toEqual(before);
+});
+
+it("rebuilds the overview and passages from a v7 snapshot", () => {
+  using db = new DatabaseSync(":memory:");
+  applyCanonicalUpTo(db, 16);
+  const saved = pdf(["Harbour pilots"]);
   db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(
     saved.id,
     JSON.stringify(saved),
   );
   migrate(db);
-  const customOverview = JSON.stringify({
-    origin: "ai",
-    summary: "Custom saved AI overview that must stay intact.",
-    sections: [
-      {
-        title: "Harbour pilots",
-        characterCount: 60,
-        keyConcepts: ["harbour", "pilots"],
-        segmentIds: saved.segments.map((s) => s.id),
-        location: { unit: "page", from: 1, to: 1 },
-      },
-    ],
-  });
-  db.prepare("UPDATE source_understanding SET overview=? WHERE source_id=?").run(
-    customOverview,
-    saved.id,
-  );
-  const beforePassages = db
-    .prepare("SELECT ordinal, body, provenance FROM source_passages WHERE source_id=?")
-    .all(saved.id);
+  db.exec(`UPDATE source_understanding SET builder_version=7,
+    overview=json_set(overview,'$.origin','ai');
+    UPDATE source_passages SET body='Outdated'`);
   migrate(db);
   expect(
     db
-      .prepare("SELECT builder_version, overview FROM source_understanding WHERE source_id=?")
-      .get(saved.id),
-  ).toEqual({
-    builder_version: 8,
-    overview: customOverview,
-  });
-  expect(
-    db
-      .prepare("SELECT ordinal, body, provenance FROM source_passages WHERE source_id=?")
-      .all(saved.id),
-  ).toEqual(beforePassages);
+      .prepare(
+        "SELECT builder_version,json_extract(overview,'$.origin') AS origin FROM source_understanding",
+      )
+      .get(),
+  ).toEqual({ builder_version: 9, origin: "structural" });
+  expect(db.prepare("SELECT body FROM source_passages").all()).toEqual([
+    { body: "Harbour pilots" },
+  ]);
 });

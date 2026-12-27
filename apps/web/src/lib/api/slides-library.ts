@@ -3,6 +3,8 @@ import {
   INGESTION_INTENT_HEADER,
   INGESTION_INTENT_VALUE,
   SlideDeckListResponseSchema,
+  SourceAssignmentResponseSchema,
+  type SourceAssignment,
   SourceMetadataResponseSchema,
   type SourceMetadataUpdate,
 } from "@paperforge/shared";
@@ -26,6 +28,17 @@ export function deleteSlideDeck(id: string, signal?: AbortSignal) {
     schema: DeletedResponseSchema.refine((result) => result.id.toLowerCase() === id.toLowerCase()),
     signal,
   });
+}
+
+export async function assignSourceCourse(body: SourceAssignment) {
+  const { sources } = await apiRequest({
+    path: "/api/v1/sources",
+    method: "PATCH",
+    headers: { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE },
+    body,
+    schema: SourceAssignmentResponseSchema,
+  });
+  return sources;
 }
 
 export async function updateSourceMetadata(

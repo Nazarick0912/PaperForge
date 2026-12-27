@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight } from "lucide-react";
 import type { Course, SourceOverview, SourceRetrieval } from "@paperforge/shared";
 import { canCreateFrom, CreateFromSources } from "../../components/studio/CreateFromSources";
 import { EducatorEvidence } from "./EducatorEvidence";
+import { sourcePosition } from "../../components/studio/scope";
 import {
   Button,
   Chip,
@@ -100,6 +101,52 @@ function Overview({ overview }: { overview: SourceOverview }) {
 }
 
 type EditMode = "metadata" | "delete" | null;
+function ExtractedContent({
+  detail: { source, overview },
+  page,
+  suppressReveal,
+}: {
+  detail: SourceRetrieval;
+  page: number;
+  suppressReveal: boolean;
+}) {
+  const id = useId();
+  const [expanded, setExpanded] = useState(
+    () =>
+      Number.isInteger(page) &&
+      page > 0 &&
+      source.segments.some((_, index) => sourcePosition(source, index) === page),
+  );
+  const [manual, setManual] = useState(false);
+  return (
+    <div className="grid min-w-0 gap-3">
+      <Button
+        compact
+        variant="ghost"
+        className="justify-self-start"
+        aria-controls={id}
+        aria-expanded={expanded}
+        onClick={() => {
+          setManual(true);
+          setExpanded(!expanded);
+        }}
+      >
+        {expanded ? "Hide extracted content" : "Show extracted content"}
+      </Button>
+      <div id={id} hidden={!expanded} className="space-y-4">
+        {expanded && (
+          <EducatorEvidence
+            source={source}
+            overview={overview}
+            location={page}
+            suppressReveal={suppressReveal || manual}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function SourceDetails({
   source,
   visualAvailable,
@@ -402,11 +449,10 @@ export function SourceDetails({
             )}
             {(detail.source.segments.length > 0 ||
               !!detail.source.ingestion?.visualAssets.length) && (
-              <EducatorEvidence
+              <ExtractedContent
                 key={page}
-                source={detail.source}
-                overview={detail.overview}
-                location={page}
+                detail={detail}
+                page={page}
                 suppressReveal={mode !== null}
               />
             )}

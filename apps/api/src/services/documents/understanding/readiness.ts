@@ -60,7 +60,13 @@ const messages = {
   partial: "Small details may be missing or uncertain.",
   handwriting: "Handwritten notes were found and left out.",
 };
-const notes = new Set<keyof typeof messages>(["disabled", "partial", "handwriting", "legacyCells"]);
+const notes = new Set<keyof typeof messages>([
+  "disabled",
+  "partial",
+  "handwriting",
+  "legacyCells",
+  "order",
+]);
 
 function visualIssue(visual: UnresolvedSourceVisual, usable: boolean, documentHasContent: boolean) {
   const { reasonCode, explanation } = visual;

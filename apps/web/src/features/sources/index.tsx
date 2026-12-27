@@ -364,7 +364,7 @@ export function SourcesPage() {
       )}
       {filtered.length > 0 ? (
         <div className="rounded-ed-panel border border-ed-line bg-ed-surface">
-          {courses.length > 0 && !assignment && unassignedIds.length > 0 && (
+          {courses.length > 0 && unassignedIds.length > 0 && (
             <div className="flex items-center justify-between gap-2 border-b border-ed-line px-3 py-1.5 text-[13px] text-ed-ink-2 sm:px-5">
               <span>
                 {unassignedIds.length === 1
@@ -408,7 +408,7 @@ export function SourcesPage() {
                 visualAvailable={visualAvailable}
                 courses={courses}
                 createCourse={
-                  !assignment && !source.courseCode && !library.loading && !library.errors.courses
+                  !source.courseCode && !library.loading && !library.errors.courses
                     ? () => startAssignment({ create: true, ids: [source.id] })
                     : undefined
                 }

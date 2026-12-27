@@ -12,7 +12,12 @@ import {
   saveAssessment,
 } from "../api/assessments";
 import { openSlideDeck, saveSlideDeck } from "../api/slides";
-import { deleteSlideDeck, listSlideDecks, updateSourceMetadata } from "../api/slides-library";
+import {
+  assignSourceCourse,
+  deleteSlideDeck,
+  listSlideDecks,
+  updateSourceMetadata,
+} from "../api/slides-library";
 import {
   listCourses,
   createCourse as postCourse,
@@ -240,6 +245,19 @@ export async function updateSource(id: string, patch: SourceMetadataUpdate, sign
   check(epoch);
   mutate({ sources: state.sources.map((s) => (s.id === id ? { ...s, ...source } : s)) });
   return source;
+}
+export async function updateSources(ids: string[], courseCode: string | null) {
+  const epoch = revision;
+  const sources = await assignSourceCourse({ ids, courseCode });
+  check(epoch);
+  const updated = new Map(sources.map((source) => [source.id.toLowerCase(), source]));
+  mutate({
+    sources: state.sources.map((source) => {
+      const metadata = updated.get(source.id.toLowerCase());
+      return metadata ? { ...source, ...metadata } : source;
+    }),
+  });
+  return ids.filter((id) => !updated.has(id.toLowerCase()));
 }
 export async function deleteSource(id: string, confirmation?: string) {
   const epoch = revision;
