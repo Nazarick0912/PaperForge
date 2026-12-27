@@ -2102,6 +2102,13 @@ it("keeps the origin across preview navigation and remounting the browser router
   }
 });
 
+it("focuses the section title from the paper outline", async () => {
+  open();
+  const outline = await screen.findByRole("navigation", { name: "Paper outline" });
+  fireEvent.click(within(outline).getByRole("button", { name: /Short answers/ }));
+  await waitFor(() => expect(screen.getByLabelText(/^Section .+ title$/)).toHaveFocus());
+});
+
 it("keeps the wrapping exam title to one line of text", async () => {
   open();
   const title = await screen.findByRole("textbox", { name: "Exam title" });

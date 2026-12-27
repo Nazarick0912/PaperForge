@@ -311,12 +311,14 @@ export function addDiagramNode(
 }
 
 /** Labels that this one is not linked to yet. */
-export function unlinkedLabels({ labels, links }: SlideDiagram, index: number): number[] {
+export function unlinkedLabels({ labels, links, directed }: SlideDiagram, index: number): number[] {
   return [...labels.keys()].filter(
     (other) =>
       other !== index &&
       !links.some(
-        ({ from, to }) => (from === index && to === other) || (from === other && to === index),
+        ({ from, to }) =>
+          (from === index && to === other) ||
+          (directed === false && from === other && to === index),
       ),
   );
 }

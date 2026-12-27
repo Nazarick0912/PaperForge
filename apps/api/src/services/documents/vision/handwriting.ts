@@ -18,10 +18,22 @@ export function handwritingFilter(handwrittenText: readonly string[]) {
     .map(key)
     .filter(Boolean);
   const joined = notes.join("");
+  const starts = startsOf(notes);
+  const words = notes.flatMap((note, i) =>
+    /^\d{1,4}$/.test(note) ? [] : [{ start: starts[i]!, end: starts[i + 1]! }],
+  );
   const phrases = new Set(notes);
-  if (!notes.every((note) => /^\d{1,4}$/.test(note))) phrases.add(joined);
+  if (words.length) phrases.add(joined);
   let removed = false;
   let ambiguous = false;
+
+  function matchesNote(value: string) {
+    if (!value || !words.length) return false;
+    for (let at = joined.indexOf(value); at >= 0; at = joined.indexOf(value, at + 1)) {
+      if (words.some(({ start, end }) => start < at + value.length && end > at)) return true;
+    }
+    return false;
+  }
 
   function keepLines(lines: readonly string[]) {
     const keys = lines.map(key);
@@ -42,7 +54,7 @@ export function handwritingFilter(handwrittenText: readonly string[]) {
         const label = HANDWRITING_LABEL.exec(lines[first]!)?.[0];
         if (label && at === start + key(label).length) start = at;
         // The match may cover part of a line. Every line it touches must be handwriting.
-        const handwritten = joined.includes(text.slice(start, ends[last]));
+        const handwritten = matchesNote(text.slice(start, ends[last]));
         if (!handwritten && first === last) continue;
         for (let line = first; line <= last; line++)
           (handwritten ? copied : wrappedPrint).add(line);
@@ -52,7 +64,7 @@ export function handwritingFilter(handwrittenText: readonly string[]) {
       if (!value) return true;
       if (
         copied.has(line) ||
-        (value.length >= 5 && joined.includes(value) && !wrappedPrint.has(line))
+        (value.length >= 5 && matchesNote(value) && !wrappedPrint.has(line))
       ) {
         removed = true;
         return false;

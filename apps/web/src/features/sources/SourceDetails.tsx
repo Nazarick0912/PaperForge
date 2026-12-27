@@ -123,6 +123,7 @@ export function SourceDetails({
   const [mode, setMode] = useState<EditMode>(null);
   const [title, setTitle] = useState(sourceTitle(source));
   const [course, setCourse] = useState(source.courseCode ?? "");
+  const [initialCourse, setInitialCourse] = useState(source.courseCode ?? "");
   const [category, setCategory] = useState(source.category ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -141,7 +142,7 @@ export function SourceDetails({
   const dirty =
     mode === "metadata" &&
     (title.trim() !== sourceTitle(source) ||
-      course !== (source.courseCode ?? "") ||
+      course !== initialCourse ||
       category.trim() !== (source.category ?? ""));
 
   function confirmNavigation(action: () => void) {
@@ -188,6 +189,7 @@ export function SourceDetails({
     if (next === "metadata") {
       setTitle(sourceTitle(source));
       setCourse(source.courseCode ?? "");
+      setInitialCourse(source.courseCode ?? "");
       setCategory(source.category ?? "");
     }
   }
@@ -209,7 +211,7 @@ export function SourceDetails({
       } else {
         await updateSource(source.id, {
           ...(title.trim() !== sourceTitle(source) ? { title: title.trim() } : {}),
-          courseCode: course || null,
+          ...(course !== initialCourse ? { courseCode: course || null } : {}),
           ...(category.trim() !== (source.category ?? "")
             ? { category: category.trim() || null }
             : {}),

@@ -181,14 +181,16 @@ function cellRuns(text: string) {
   const runs: { rows: string[][]; caption: string }[] = [];
   const lines = text.split("\n");
   let run: string[][] = [];
+  let caption = "";
   lines.concat("").forEach((line, i) => {
     const cells = split(line);
-    if (cells.length > 1 && (!run.length || cells.length === run[0]!.length)) {
-      if (!cells.every((cell) => /^:?-+:?$/u.test(cell))) run.push(cells);
-      return;
+    if (cells.length < 2 || (run.length && cells.length !== run[0]!.length)) {
+      if (run.length > 1) runs.push({ rows: run, caption });
+      run = [];
     }
-    if (run.length > 1) runs.push({ rows: run, caption: lines[i - run.length - 1] ?? "" });
-    run = cells.length > 1 ? [cells] : [];
+    if (cells.length < 2 || cells.every((cell) => /^:?-+:?$/u.test(cell))) return;
+    if (!run.length) caption = lines[i - 1] ?? "";
+    run.push(cells);
   });
   return runs;
 }
@@ -377,17 +379,22 @@ export function mentions(text: string, labels: string[]): Mention[] {
   const order = labels.map((label, index) => ({ label, index }));
   order.sort((a, b) => b.label.length - a.label.length);
   for (const { label, index } of order) {
-    const numeric = readings(label);
+    const numeric = readings(label.trim());
     if (numeric.length === 1 && /^[-+−]?[\d.,]+/u.test(label.trim())) {
       // A year or an input size may be written with other separators.
+      const tail = label.trim().slice(numeric[0]!.end).trimStart();
       for (const r of readings(text)) {
         const unit = numeric[0]!.unit;
         if (r.value !== numeric[0]!.value || (unit && r.unit && unit !== r.unit)) continue;
-        const tail = label.trim().replace(/^[-+−]?[\d.,]+\s*/u, "");
-        if (tail && !text.slice(r.end).trimStart().toLowerCase().startsWith(tail.toLowerCase()))
-          continue;
-        if (!taken.some((m) => r.start < m.end && m.start < r.end))
-          taken.push({ start: r.start, end: r.end, index });
+        let end = r.end;
+        if (tail) {
+          const rest = text.slice(end).trimStart();
+          if (rest.slice(0, tail.length).toLowerCase() !== tail.toLowerCase()) continue;
+          end = text.length - rest.length + tail.length;
+        }
+        if (/^[\p{L}\p{N}]/u.test(text.slice(end))) continue;
+        if (!taken.some((m) => r.start < m.end && m.start < end))
+          taken.push({ start: r.start, end, index });
       }
       continue;
     }
@@ -671,7 +678,7 @@ function equationText(equation: Item["data"]["equation"]) {
   return [...new Set(lines)].join("\n");
 }
 
-function sameUnit(a: string, b: string) {
+export function sameUnit(a: string, b: string) {
   return a === b || (!!unitName(a) && unitName(a) === unitName(b));
 }
 

@@ -1,6 +1,7 @@
 import type { SlideChart, SlideDiagram } from "@paperforge/shared";
 import { expect, it } from "vitest";
-import { checkChart } from "../src/modules/slides/chart-grounding.js";
+import { checkChart, mentions, textGrids } from "../src/modules/slides/chart-grounding.js";
+import { linksSupported } from "../src/modules/slides/diagram-grounding.js";
 import { draftVisual, settleVisual } from "../src/modules/slides/generated-visual.js";
 import { relationshipsSupported } from "../src/modules/slides/visual-grounding.js";
 
@@ -28,6 +29,57 @@ const diagram = (
   ...(directed === undefined ? {} : { directed }),
 });
 const supported = (d: SlideDiagram, t: string) => relationshipsSupported(d, passages(t), [], []);
+
+it("keeps the grid caption above the header across a separator", () => {
+  const header = "Group | Time\n";
+  for (const separator of ["", "--- | ---\n"]) {
+    const grid = header + separator + "A | 7";
+    expect(textGrids(grid)[0]?.caption).toBe("");
+    expect(textGrids("Latency in ms\n" + grid)[0]?.caption).toBe("Latency in ms");
+  }
+});
+
+it("matches and reserves a whole numeric label including its unit", () => {
+  expect(mentions("10 mss", ["10 ms"])).toEqual([]);
+  expect(mentions("10  ms.", ["10 ms", "ms"])).toEqual([{ start: 0, end: 6, index: 0 }]);
+});
+
+it("orders events on the same date by their names in the source", () => {
+  const source = "Alpha in 2024 followed by Beta in 2024.";
+  const check = (labels: string[]) =>
+    linksSupported(diagram("timeline", labels, [[0, 1]]), source, [], () => false);
+  expect(check(["2024: Alpha", "2024: Beta"])).toBe(true);
+  expect(check(["2024: Beta", "2024: Alpha"])).toBe(false);
+});
+
+it("reads the direction of left and right arrows", () => {
+  const link = diagram("network", ["Alpha", "Beta"], [[0, 1]], true);
+  for (const [right, left] of [
+    ["→", "←"],
+    ["⇒", "⇐"],
+    ["->", "<-"],
+    ["=>", "<="],
+  ]) {
+    expect(supported(link, "Alpha " + right + " Beta")).toBe(true);
+    expect(supported(link, "Beta " + left + " Alpha")).toBe(true);
+    expect(supported(link, "Alpha " + left + " Beta")).toBe(false);
+  }
+});
+
+it("checks a link weight against the unit in its own clause", () => {
+  const check = (label: string, source = "Alpha → Beta at 5 ms. An unrelated mass of 5 kg.") =>
+    linksSupported(
+      diagram("network", ["Alpha", "Beta"], [[0, 1, label]], true),
+      source,
+      [],
+      () => false,
+    );
+  expect(check("5 ms")).toBe(true);
+  expect(check("5 milliseconds")).toBe(true);
+  expect(check("5", "Alpha → Beta at 5.")).toBe(true);
+  expect(check("5 kg")).toBe(false);
+  expect(check("6 kg")).toBe(false);
+});
 
 it("draws a network link only when the source states that relation, weight and direction", () => {
   const t =

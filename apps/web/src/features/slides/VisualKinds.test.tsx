@@ -11,6 +11,7 @@ import { SlidePreview } from "../../components/studio/SlidePreview";
 import type { SlideDoc } from "../../lib/workspace";
 import { Canvas } from "./Canvas";
 import { changeLayout, editableSlide, previewSlide } from "./deck";
+import { unlinkedLabels } from "./visualHelpers";
 
 const base = { id: crypto.randomUUID(), title: "Growth", sourceReferences: [] };
 const withVisual = (visual: SlideVisual): SlideDoc => ({
@@ -211,6 +212,13 @@ describe("charts", () => {
 });
 
 describe("diagram links", () => {
+  it("offers the reverse link only in a directed network", () => {
+    expect(unlinkedLabels(network, 1)).toEqual([]);
+    const directed = { ...network, directed: true };
+    expect(unlinkedLabels(directed, 1)).toEqual([0]);
+    expect(unlinkedLabels(directed, 0)).toEqual([2]);
+  });
+
   it("adds, labels, points and removes network links", () => {
     const visual = open(withVisual(network));
     act(() => field("Label 1").focus());

@@ -248,20 +248,14 @@ export function formatValidatedSegmentEvidenceText(
   const lines = formatEvidenceHeader(evidence);
   switch (evidence.kind) {
     case "table":
-      lines.push(...formatTableBodyLines(evidence.table));
-      break;
+      return lines.concat(formatTableBodyLines(evidence.table)).join("\n");
     case "equation":
-      lines.push(...formatEquationBodyLines(evidence.equation));
-      break;
+      return lines.concat(formatEquationBodyLines(evidence.equation)).join("\n");
     case "figure":
-      lines.push(...formatFigureBodyLines(evidence.figure));
-      break;
+      return lines.concat(formatFigureBodyLines(evidence.figure)).join("\n");
     case "chart":
-      lines.push(...formatChartBodyLines(evidence.chart));
-      break;
+      return lines.concat(formatChartBodyLines(evidence.chart)).join("\n");
   }
-
-  return lines.join("\n");
 }
 
 /**

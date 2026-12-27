@@ -39,6 +39,28 @@ it("edits a chip with Enter, guards invalid LaTeX, removes it and reflects exter
   rerender(field("Find $y$."));
   expect(screen.getByRole("button", { name: "Edit equation y" })).toBeInTheDocument();
 });
+it.each([true, false])(
+  "keeps the selection and value on an image-only paste (equations %s)",
+  (equations) => {
+    const onChange = vi.fn();
+    render(
+      <RichTextField
+        label="Question"
+        value="Keep this"
+        equations={equations}
+        onChange={onChange}
+      />,
+    );
+    const field = screen.getByRole("textbox");
+    field.focus();
+    window.getSelection()!.selectAllChildren(field);
+    fireEvent.paste(field, { clipboardData: { types: ["image/png"], getData: () => "" } });
+    expect(field).toHaveTextContent("Keep this");
+    expect(window.getSelection()!.toString()).toBe("Keep this");
+    expect(onChange).not.toHaveBeenCalled();
+  },
+);
+
 it("pastes literal text without interpreting markup or dollars", () => {
   const onChange = vi.fn();
   render(<RichTextField label="Question" value="" onChange={onChange} />);

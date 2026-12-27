@@ -1,5 +1,12 @@
 import type { SlideDiagram } from "@paperforge/shared";
-import { mentions, readings, sourceGrids, textGrids, type Mention } from "./chart-grounding.js";
+import {
+  mentions,
+  readings,
+  sameUnit,
+  sourceGrids,
+  textGrids,
+  type Mention,
+} from "./chart-grounding.js";
 import type { Evidence } from "./slide-evidence.js";
 import { aside, negative, normalize, phrase, words } from "./source-text.js";
 
@@ -95,14 +102,15 @@ function datedOrder({ labels, links }: SlideDiagram, source: string): boolean | 
     const name = own
       ? (label.slice(0, own.start) + " " + label.slice(own.end)).replace(/^[\s:–—-]+/u, "").trim()
       : label;
-    const found = statements.flatMap((statement) => eventDates(statement, name));
-    if (own) {
-      const match = found.find((d) => sameDate(own, d));
-      return match ? { ...match, stated: true } : { ...own, stated: false };
+    for (const [line, statement] of statements.entries()) {
+      const match = eventDates(statement, name).find((d) => !own || sameDate(own, d));
+      if (match) {
+        const position = name ? phrase(statement).indexOf(phrase(name)) : match.start;
+        return { ...match, line, position };
+      }
     }
-    return found[0] && { ...found[0], stated: true };
+    return undefined;
   });
-  if (events.some((event) => event && !event.stated)) return false;
   if (events.some((event) => !event))
     return events.some((_, i) => dates(labels[i]!).length) ? false : undefined;
   return links.every(({ from, to }) => {
@@ -117,8 +125,7 @@ function datedOrder({ labels, links }: SlideDiagram, source: string): boolean | 
     ])
       if (x !== undefined && y !== undefined && x !== y) return x < y;
       else if (x === undefined || y === undefined) break;
-    if (a.month !== undefined && a.month === b.month && a.day === b.day) return true;
-    return text.toLowerCase().indexOf(labels[from]!.toLowerCase()) <= text.toLowerCase().indexOf(labels[to]!.toLowerCase()); // prettier-ignore
+    return a.line === b.line ? a.position <= b.position : a.line < b.line;
   });
 }
 
@@ -216,14 +223,14 @@ function comparisonSupported({ labels, links }: SlideDiagram, text: string, evid
 
 // Verbs and nouns that state a link between two things. Naming two things together does not.
 const relation =
-  /[→⇒⟶↔⇄]|[-–—=]+>|<[-–—=]+|(?<=\s|^)[-–—]+(?=\s|$)|\b(?:connect|link|join|edge|path|road|route|rout|cable|adjacen|neighbo|send|sent|forward|pass|flow|call|quer|request|ask|return|respon|repl(?:y|ies)|depend|use|using|feed|fed|read|write|store|publish|subscrib|import|inherit|extend|lead|led|cause|trigger|start|produc|convert|eat|prey|consum|transfer|transmit|deliver|talk|communicat|access|reach|point|refer|map|influenc|affect|regulat|activat|inhibit|bind|absorb|releas|emit|suppl|provid|control|drive|cost|distance|leads?\s+to|goes|go|travel|run|from|between)\w*\b/iu;
+  /[→⇒⟶↔⇄←⇐]|[-–—=]+>|<[-–—=]+|(?<=\s|^)[-–—]+(?=\s|$)|\b(?:connect|link|join|edge|path|road|route|rout|cable|adjacen|neighbo|send|sent|forward|pass|flow|call|quer|request|ask|return|respon|repl(?:y|ies)|depend|use|using|feed|fed|read|write|store|publish|subscrib|import|inherit|extend|lead|led|cause|trigger|start|produc|convert|eat|prey|consum|transfer|transmit|deliver|talk|communicat|access|reach|point|refer|map|influenc|affect|regulat|activat|inhibit|bind|absorb|releas|emit|suppl|provid|control|drive|cost|distance|leads?\s+to|goes|go|travel|run|from|between)\w*\b/iu;
 const reversed = /\b(?:by|from)\s+(?:the\s+|an?\s+)?$/iu;
 /** Says that its subject does something, so a noun in front of it starts a new statement. */
 const verb =
   "(?:connect|link|join|send|sent|forward|pass|flow|call|quer|request|ask|return|respon|repl(?:y|ies)|depend|use|using|feed|fed|read|write|store|publish|subscrib|import|inherit|extend|lead|led|cause|trigger|start|produc|convert|eat|prey|consum|transfer|transmit|deliver|talk|communicat|access|reach|point|refer|map|influenc|affect|regulat|activat|inhibit|bind|absorb|releas|emit|suppl|provid|control|drive|goe?s?\\b|travel|run|is\\b|are\\b|was\\b|were\\b|has\\b|have\\b)\\p{L}*";
 const hasVerb = new RegExp("\\b" + verb, "iu");
 const startsVerb = new RegExp(
-  `^\\s*(?:(?:then|also|in turn|only|both|\\p{Ll}+ly)\\s+)*(?:${verb}|[→⇒⟶↔⇄]|[-–—=]+>|<[-–—=]+)`,
+  `^\\s*(?:(?:then|also|in turn|only|both|\\p{Ll}+ly)\\s+)*(?:${verb}|[→⇒⟶↔⇄←⇐]|[-–—=]+>|<[-–—=]+)`,
   "iu",
 );
 const preposition = "to|into|onto|from|on|by|with|through|via|over";
@@ -322,7 +329,8 @@ const newTarget = /(?:,|\b(?:and|or)\b)\s+(?!(?:and|or|then|the|an?)\b)\p{L}/iu;
 function statedLink(text: string, labels: string[], from: number, to: number): Found[] {
   const at = nodeMentions(text, labels);
   const found: Found[] = [];
-  const numbersIn = (part: string) => readings(part).map((r) => r.text);
+  const numbersIn = (part: string) =>
+    readings(part).map((r) => (r.next ? r.text + " " + r.next : r.text));
   for (const [i, a] of at.entries())
     for (const [j, b] of at.entries()) {
       if (i >= j) continue;
@@ -354,7 +362,7 @@ function statedLink(text: string, labels: string[], from: number, to: number): F
         // "Alpha and Gamma connect to" has two subjects, unless an earlier verb already took them.
         if (part !== parts[0] && hasVerb.test(lead)) continue;
         const both = /[↔⇄]|<[-–—=]+>/u.test(part);
-        const back = !both && (/<[-–—=]+|←/u.test(part) || reversed.test(part));
+        const back = !both && (/<[-–—=]+|[←⇐]/u.test(part) || reversed.test(part));
         // "from A to B" has the word before the first label.
         const plain = /^\s*[-–—]+\s*$/u.test(part);
         if (both || plain) directed = false;
@@ -402,8 +410,8 @@ function statedLink(text: string, labels: string[], from: number, to: number): F
           : opening;
       const inside = numbersIn(linking[0] === parts.at(-1) ? own : "");
       const after = numbersIn(following);
-      const all = numbersIn(text).filter(
-        (n) => !at.some((m) => readings(labels[m.index]!).some((r) => r.text === n)),
+      const all = readings(text).filter(
+        (n) => !at.some((m) => readings(labels[m.index]!).some((r) => r.text === n.text)),
       );
       const others = new Set(at.map((m) => m.index)).size > 2;
       const objects = at.slice(i + 1);
@@ -556,6 +564,7 @@ function weightMatches(found: Found, label: string) {
       return (
         all.length === 1 &&
         all[0]!.value === value.value &&
+        (!value.next || sameUnit(value.next, all[0]!.next ?? "")) &&
         (!all[0]!.approximate || value.approximate)
       );
     });

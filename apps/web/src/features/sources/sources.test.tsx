@@ -773,6 +773,18 @@ function delaySourceDetails() {
   return sendDetails;
 }
 
+it("preserves a course assigned in another tab on a title-only save", async () => {
+  items = [{ ...source, courseCode: null }];
+  open("/sources?open=" + sourceId);
+  await screen.findByRole("dialog", { name: "Teaching notes" });
+  click("Edit title and course");
+  edit("Title", "Revised notes");
+  items = [source];
+  click("Save changes");
+  await screen.findByRole("dialog", { name: "Revised notes" });
+  expect(items[0]?.courseCode).toBe(course.code);
+});
+
 it("does not pull focus from an edit started before the cited page loads", async () => {
   const reveals = trackReveals();
   const sendDetails = delaySourceDetails();

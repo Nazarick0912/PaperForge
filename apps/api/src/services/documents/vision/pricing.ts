@@ -105,7 +105,7 @@ export const PRODUCTION_MODEL_PRICING_REGISTRY: Readonly<
 
 export function resolveProductionModelPricing(modelId: string): ProductionModelPricingSpec | null {
   const normalized = modelId.replace(/^models\//, "").trim();
-  if (normalized.length === 0) {
+  if (!Object.hasOwn(PRODUCTION_MODEL_PRICING_REGISTRY, normalized)) {
     return null;
   }
   return PRODUCTION_MODEL_PRICING_REGISTRY[normalized] ?? null;

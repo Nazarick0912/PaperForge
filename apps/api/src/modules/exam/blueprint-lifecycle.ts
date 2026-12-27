@@ -1183,6 +1183,11 @@ export function createExamBlueprintLifecycleService(
       return dependencies.lifecycle.listConfirmations(100).map(toConfirmationSummary);
     },
 
+    getConfirmationSummary(blueprintId: string): ConfirmedExamBlueprintSummary | undefined {
+      const record = dependencies.lifecycle.getConfirmation(blueprintId);
+      return record ? toConfirmationSummary(record) : undefined;
+    },
+
     getConfirmedBlueprint(blueprintId: string): ConfirmedExamBlueprintRecord | undefined {
       const record = dependencies.lifecycle.getConfirmation(blueprintId);
       return record ? toConfirmationRecord(record) : undefined;
