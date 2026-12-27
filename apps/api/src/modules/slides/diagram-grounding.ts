@@ -337,16 +337,29 @@ const weightSuffix = new RegExp(
   `^\\s*(?:\\(\\s*(?<parenthesized>${unitToken})\\s*\\)|\\[\\s*(?<bracketed>${unitToken})\\s*\\]|(?<bare>${unitToken})(?![\\p{L}\\p{M}\\p{N}%°/²³]))`,
   "u",
 );
+const contextUnitSuffix = new RegExp(
+  `(?:\\(|\\[|\\bin\\s+|/\\s+)\\s*(${unitToken})\\s*[)\\]]?\\s*$`,
+  "u",
+);
+
+function weightUnitName(unit: string | undefined) {
+  const name = unitName(unit?.replaceAll("μ", "µ").replace(/\s*\/\s*/gu, "/"));
+  return typeof name === "string" ? name : undefined;
+}
 
 function weightUnit(suffix: string, whole = false) {
   const match = weightSuffix.exec(suffix);
-  if (!match || (whole && suffix.slice(match[0].length).trim())) return;
+  if (!match || (whole && !/^[.!?;。！？；]*$/u.test(suffix.slice(match[0].length).trim()))) return;
   const { parenthesized, bracketed, bare } = match.groups!;
-  return unitName(parenthesized ?? bracketed ?? bare);
+  return weightUnitName(parenthesized ?? bracketed ?? bare);
+}
+
+function contextUnit(text: string) {
+  return weightUnitName(contextUnitSuffix.exec(text)?.[1] ?? unitOf(text));
 }
 
 function readingUnit(text: string, { start, end }: { start: number; end: number }) {
-  return weightUnit(text.slice(end)) ?? unitName(unitOf(text.slice(0, start)));
+  return weightUnit(text.slice(end)) ?? contextUnit(text.slice(0, start));
 }
 
 function writtenWeight(text: string, inherited?: string): Weight {
@@ -570,7 +583,10 @@ function structuredLinks(diagram: SlideDiagram, link: Link, text: string, eviden
     }
   }
   for (const { header, rows, caption } of [...sourceGrids(evidence), ...textGrids(text)]) {
-    const units = header.map((heading) => unitName(unitOf(heading)) ?? unitName(unitOf(caption)));
+    const captionUnit = contextUnit(caption);
+    const units = header.map(
+      (heading) => weightUnit(heading, true) ?? contextUnit(heading) ?? captionUnit,
+    );
     const column = header.findIndex((cell) => normalize(cell) === to);
     const back = header.findIndex((cell) => normalize(cell) === from);
     for (const cells of rows) {

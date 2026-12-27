@@ -33,7 +33,7 @@ const diagram = (
   ...(directed === undefined ? {} : { directed }),
 });
 const supported = (d: SlideDiagram, t: string) => relationshipsSupported(d, passages(t), [], []);
-const inspected = (d: SlideDiagram, text: string) =>
+const inspected = (visual: SlideDiagram | SlideChart, text: string) =>
   inspectVisual(
     {
       id: crypto.randomUUID(),
@@ -42,8 +42,8 @@ const inspected = (d: SlideDiagram, text: string) =>
       body: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Compare" }] }] },
       sourceReferences: [],
     },
-    { kind: "diagram", description: "Compare results" },
-    d,
+    { kind: visual.kind, description: "Compare results" },
+    visual,
     passages(text),
     "academic-clean",
   );
@@ -136,6 +136,46 @@ it.each([
   const d = diagram("network", ["Alpha", "Beta"], [[0, 1, label]], true);
   const text = source + "\nAn unrelated sample weighed 5 kg with readings of 5 ms and 6 ms.";
   expect(!!inspected(d, text).visual).toBe(accepted);
+});
+
+it.each([
+  ["μs", "12 µs", true],
+  ["μs", "12 kg", false],
+  ["μs", "12 [kg]", false],
+  ["µs", "12 µs", true],
+  ["µs", "12 kg", false],
+  ["µs", "12 [kg]", false],
+  ["Milliseconds", "12 ms", true],
+  ["Milliseconds", "12 kg", false],
+  ["Milliseconds", "12 [kg]", false],
+])("uses the unit-only heading %s to check %s", (heading, label, accepted) => {
+  const source = `Start | End | ${heading}\nOak | Elm | 12\nAn unrelated sample weighed 12 kg.`;
+  const d = diagram("network", ["Oak", "Elm"], [[0, 1, label]], true);
+  expect(linksSupported(d, source, [], () => false)).toBe(accepted);
+  expect(!!inspected(d, source + "\nThe worksheet abbreviates milliseconds as ms.").visual).toBe(
+    accepted,
+  );
+});
+
+it.each([
+  ["12 µs", true],
+  ["12 ms", false],
+])("uses the column's unit over the caption's when checking %s", (label, accepted) => {
+  const source =
+    "Durations in ms\nStart | End | μs\nOak | Elm | 12\nAn unrelated sample weighed 12 kg.";
+  const d = diagram("network", ["Oak", "Elm"], [[0, 1, label]], true);
+  expect(!!inspected(d, source).visual).toBe(accepted);
+});
+
+it.each([
+  ["12 ms.", true],
+  ["12 kg.", false],
+  ["12 (kg).", false],
+  ["12 [kg].", false],
+])("checks the unit before the punctuation in %s", (label, accepted) => {
+  const source = "Oak → Elm at 12 ms. A sample weighed 12 kg.";
+  const d = diagram("network", ["Oak", "Elm"], [[0, 1, label]], true);
+  expect(!!inspected(d, source).visual).toBe(accepted);
 });
 
 it("draws a network link only when the source states that relation, weight and direction", () => {
@@ -395,6 +435,18 @@ const chart = (o: Partial<SlideChart>): SlideChart => ({
   ...o,
 });
 const problem = (c: SlideChart, t: string) => checkChart(c, passages(t), [], []).problem;
+
+it("plots response counts with a spaced slash in the caption", () => {
+  const source = "Responses (yes / no)\nSite | Yes | No\nOak | 12 | 8\nElm | 14 | 6";
+  const c = chart({
+    categories: ["Oak", "Elm"],
+    series: [
+      { name: "Yes", values: [12, 14] },
+      { name: "No", values: [8, 6] },
+    ],
+  });
+  expect(inspected(c, source).visual).toEqual(c);
+});
 
 it("plots a value only against the category, series, unit and precision the source gives it", () => {
   const t =
