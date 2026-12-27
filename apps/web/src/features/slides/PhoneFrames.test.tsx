@@ -2,6 +2,7 @@ import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { documentResponse } from "../../tests/document-response";
 import {
   SlideDeckSchema,
   chartLayout,
@@ -499,7 +500,7 @@ it("saves a touch move and shows it again after a reload", async () => {
       const path = String(url).replace("/api/v1/", "");
       if (init?.method === "PUT")
         stored = SlideDeckSchema.parse(JSON.parse(String(init.body as string)));
-      if (path.startsWith("slides/" + id)) return Response.json(stored);
+      if (path.startsWith("slides/" + id)) return documentResponse(stored);
       if (path === "courses") return Response.json({ courses: [] });
       if (path === "assessments") return Response.json([]);
       if (path === "slides/generation/options") return Response.json(false);

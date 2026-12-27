@@ -412,7 +412,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
   describe("G. Public @paperforge/shared runtime exports and JSON Schema conversion", () => {
     it("preserves the approved runtime export surface across all four integrated modules", () => {
       const expectedRuntimeExports = [
-        // Educator overhaul contracts and password limits (37)
+        // Educator overhaul contracts, document revisions and password limits (41)
         "AdminDiagnosticsSchema",
         "AdminUserCountsSchema",
         "AdminUserListResponseSchema",
@@ -431,6 +431,10 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "DeletedResponseSchema",
         "DisplayNameSchema",
         "DocumentMetadataResponseSchema",
+        "DOCUMENT_REVISION_HEADER",
+        "EXPECTED_REVISION_HEADER",
+        "LEGACY_DOCUMENT_REVISION",
+        "DocumentRevisionSchema",
         "DocumentMetadataUpdateSchema",
         "DocumentStatusSchema",
         "EmailAddressSchema",
@@ -752,7 +756,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(319);
+      expect(Object.keys(SharedExports)).toHaveLength(323);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

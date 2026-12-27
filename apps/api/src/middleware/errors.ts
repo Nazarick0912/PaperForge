@@ -1,4 +1,5 @@
 import { RecordOwnershipConflictError } from "../infrastructure/database/ownership.js";
+import { RevisionConflictError } from "../infrastructure/database/document-revisions.js";
 import type { ApiErrorCode, ApiErrorResponse } from "@paperforge/shared";
 import { isTokenValid } from "content-type";
 import type { Context, ErrorHandler, NotFoundHandler } from "hono";
@@ -370,6 +371,8 @@ export const notFoundHandler: NotFoundHandler = (c) => {
 };
 
 export const errorHandler: ErrorHandler = (err, c) => {
+  if (err instanceof RevisionConflictError)
+    return createErrorResponse(c, 409, "REVISION_CONFLICT", err.message);
   if (err instanceof RecordOwnershipConflictError)
     return createErrorResponse(c, 404, "NOT_FOUND", "Record not found.");
   if (err instanceof HTTPException) {

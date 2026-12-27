@@ -31,7 +31,7 @@ import {
   useGenerationTask,
 } from "../../components/studio";
 import { count } from "../../components/studio/documents";
-import { saveAssessment } from "../../lib/api/assessments";
+import { getAssessment, saveAssessment } from "../../lib/api/assessments";
 import { requestQuizGeneration, setGeneratedQuizCourse } from "../../lib/api/quizzes";
 import { useGenerationProvider } from "../../lib/api/use-generation-provider";
 import {
@@ -43,6 +43,9 @@ import {
   newQuiz,
   newQuizQuestion,
   rememberDoc,
+  loadDocument,
+  metadata,
+  sameValue,
   useLibrary,
   type QuizDoc,
 } from "../../lib/workspace";
@@ -162,20 +165,29 @@ export function QuizComposer() {
     generated.current = quiz;
     if (quiz.title !== action.config.title) {
       saving("Saving quiz details");
-      const saved = await saveAssessment(
+      const current = await getAssessment(quiz.id, signal);
+      checkSession();
+      if (!sameValue(current.value, quiz))
+        throw new Error("This quiz changed elsewhere. Open it from Quizzes to review the changes.");
+      const { value: saved, revision } = await saveAssessment(
         { ...quiz, title: action.config.title },
         { courseCode: action.course, status: "draft" },
         signal,
+        current.revision,
       );
       checkSession();
       if (saved.kind !== "quiz" || saved.id !== quiz.id || saved.title !== action.config.title)
         throw new Error("PaperForge returned a different quiz.");
-      rememberDoc(saved, { courseCode: action.course });
+      rememberDoc(saved, { courseCode: action.course, updatedAt: revision });
     } else if (action.course) {
       saving("Saving course");
       const meta = await setGeneratedQuizCourse(quiz.id, action.course, signal);
+      const saved = await loadDocument(
+        { ...meta, kind: "quiz", courseCode: meta.courseCode ?? "" },
+        signal,
+      );
       checkSession();
-      rememberDoc(quiz, { ...meta, courseCode: meta.courseCode ?? "" });
+      rememberDoc(saved.value, metadata(saved.doc));
     }
     return quiz.id;
   }

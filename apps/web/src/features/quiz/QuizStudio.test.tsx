@@ -10,6 +10,7 @@ import {
   useNavigationType,
 } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { documentResponse } from "../../tests/document-response";
 import {
   QuizAssessmentSchema,
   QuizGenerationConfigSchema,
@@ -124,7 +125,7 @@ beforeEach(() => {
       if (init?.method === "PUT") {
         if (failPut) return failure("The draft could not be saved.");
         draft = QuizAssessmentSchema.parse(JSON.parse(String(init.body)));
-        return Response.json(draft);
+        return documentResponse(draft);
       }
       switch (path) {
         case "/api/v1/courses":
@@ -192,7 +193,7 @@ beforeEach(() => {
             },
           ]);
         case assessmentUrl:
-          if (init?.method !== "PATCH") return Response.json(draft);
+          if (init?.method !== "PATCH") return documentResponse(draft);
           if (failPatch) return failure("The course could not be assigned.");
           courseCode = JSON.parse(String(init.body)).courseCode;
           return Response.json({
@@ -1221,7 +1222,10 @@ it.each(["before", "during"])(
     let committed = false;
     fetcher.mockImplementation(async (url, init) => {
       const response = await fallback(url, init);
-      if (init?.method === "PUT") committed = true;
+      if (init?.method === "PUT") {
+        committed = true;
+        response.headers.set("X-PaperForge-Revision", "2026-12-23T10:00:00.000Z");
+      }
       if (!pending && (stage === "before" ? url === list : init?.method === "PUT")) {
         pending = true;
         await delayed;
@@ -1309,7 +1313,7 @@ it("prevents a download when the saved paper format differs from the preview", a
   const fallback = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (url, init) =>
     init?.method === "PUT"
-      ? Response.json({
+      ? documentResponse({
           ...draft,
           presentationProfile: AssessmentPresentationProfileSchema.parse({
             paperStyle: "mixed-test",
@@ -1444,6 +1448,7 @@ it.each(["Use saved version", "Keep my draft"])(
       sessionStorage.setItem(key, JSON.stringify(legacy));
     }
     draft.title = "Other tab";
+    otherTabUpdate();
     setWorkspaceUser(user);
     mount("/quizzes/" + id);
     await screen.findByText("This quiz changed since your draft.");
@@ -1576,7 +1581,7 @@ it.each(["unchanged", "edited", "reassigned", "missing", "unavailable"] as const
         expect(init?.signal?.aborted).toBe(false);
         if (state === "missing") return new Response(null, { status: 404 });
         if (state === "unavailable") throw new Error("Lost response");
-        return Response.json(created);
+        return documentResponse(created, "2026-12-23T10:00:00.000Z");
       }
       if (created && url === "/api/v1/assessments") {
         const [original] = await (await fallback(url, init)).json();
@@ -1586,6 +1591,7 @@ it.each(["unchanged", "edited", "reassigned", "missing", "unavailable"] as const
             ...original,
             id: created.id,
             title: created.title,
+            updatedAt: "2026-12-23T10:00:00.000Z",
             courseCode: state === "reassigned" ? "CAT 304" : null,
           },
         ]);
@@ -2137,11 +2143,41 @@ function otherTabUpdate() {
   const fallback = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (url, init) => {
     const response = await fallback(url, init);
+    if (url === assessmentUrl)
+      response.headers.set("X-PaperForge-Revision", "2026-12-23T00:00:00.000Z");
     if (url !== "/api/v1/assessments") return response;
     const [entry] = await response.json();
-    return Response.json([{ ...entry, updatedAt: "2026-12-23T00:00:00Z" }]);
+    return Response.json([{ ...entry, updatedAt: "2026-12-23T00:00:00.000Z" }]);
   });
 }
+
+it("shows both versions after a stale PUT even if the educator undoes the edit in flight", async () => {
+  await editor();
+  const fallback = fetcher.getMockImplementation()!;
+  let finish!: () => void;
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method !== "PUT") return fallback(url, init);
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    draft.title = "Other tab";
+    otherTabUpdate();
+    return Response.json(
+      { error: { code: "REVISION_CONFLICT", message: "Document changed." } },
+      { status: 409 },
+    );
+  });
+  input("Document title", "In flight");
+  click("Save");
+  await waitFor(() => expect(requests("PUT", assessmentUrl)).toHaveLength(1));
+  fireEvent.keyDown(window, { ctrlKey: true, key: "z" });
+  expect(screen.getByLabelText("Document title")).toHaveValue("Transport quiz");
+  await act(async () => finish());
+  expect(await screen.findByText("This quiz changed since your draft.")).toBeVisible();
+  expect(screen.getByText("Saved version / Other tab")).toBeVisible();
+  expect(screen.getByText("Your draft / Transport quiz")).toBeVisible();
+  expect(requests("PUT", assessmentUrl)).toHaveLength(1);
+});
 
 it("refreshes a clean export and preview before retrying without a PUT", async () => {
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});

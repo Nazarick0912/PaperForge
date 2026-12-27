@@ -63,7 +63,7 @@ function ResolveAssessment({ id }: { id: string }) {
     if (!valid) return;
     const controller = new AbortController();
     void getAssessment(id, controller.signal).then(
-      (a) => {
+      ({ value: a }) => {
         if (!controller.signal.aborted)
           setPath((a.kind === "exam" ? "/exams/" : "/quizzes/") + a.id);
       },

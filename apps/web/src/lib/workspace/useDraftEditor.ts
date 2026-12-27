@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useLibrary, loadCanonical, metadata, saveDoc, errorMessage } from "./library";
-import { toDoc } from "./codecs";
+import { useLibrary, loadDocument, saveDoc, errorMessage } from "./library";
 import { ApiClientError } from "../api/errors";
 import { dismiss, toast, useNotices } from "./notifications";
 import type { Doc } from "./types";
@@ -94,9 +93,9 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
       !controller.signal.aborted &&
       getWorkspace().userId === state.userId &&
       !getWorkspace().docs[id];
-    void loadCanonical(kind, id, controller.signal)
-      .then((value) => {
-        if (current()) acceptDoc(value, toDoc(value, metadata(entry)));
+    void loadDocument(entry, controller.signal)
+      .then(({ value, doc }) => {
+        if (current()) acceptDoc(value, doc);
       })
       .catch((error) => {
         if (current())

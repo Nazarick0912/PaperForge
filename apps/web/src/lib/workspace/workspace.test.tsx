@@ -3,7 +3,7 @@ import { QuizEditor } from "../../features/quiz";
 import { StudioHub, Toaster } from "../../components/studio";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AssessmentPresentationProfileSchema } from "@paperforge/shared";
+import { AssessmentPresentationProfileSchema, LEGACY_DOCUMENT_REVISION } from "@paperforge/shared";
 import {
   getWorkspace,
   removeCourse,
@@ -39,6 +39,12 @@ let put: (body: string) => Promise<Response>;
 let load: (id: string) => Promise<Response>;
 const cursor = crypto.randomUUID();
 const writes = () => fetcher.mock.calls.filter(([, init]) => init?.method === "PUT");
+async function versioned(request: Promise<Response>) {
+  const response = await request;
+  if (response.ok)
+    response.headers.set("X-PaperForge-Revision", updatedAt ?? LEGACY_DOCUMENT_REVISION);
+  return response;
+}
 beforeEach(() => {
   setWorkspaceUser(crypto.randomUUID());
   updatedAt = null;
@@ -54,7 +60,7 @@ beforeEach(() => {
           { error: { code: "HTTP_ERROR", message: "This exam is protected." } },
           { status: 409 },
         );
-      if (init?.method === "PUT") return put(String(init.body));
+      if (init?.method === "PUT") return versioned(put(String(init.body)));
       switch (url) {
         case "/api/v1/courses":
           return Response.json({ courses: [] });
@@ -94,7 +100,7 @@ beforeEach(() => {
             })),
           );
         default:
-          return load(String(url).split("/").at(-1)!);
+          return versioned(load(String(url).split("/").at(-1)!));
       }
     }),
   );
@@ -418,7 +424,7 @@ it("copies the latest saved revision after a failed saved copy", async () => {
 it.each(["delete", "rename"])(
   "can save a dirty document after a local course %s",
   async (action) => {
-    updatedAt = "2026-12-01T00:00:00Z";
+    updatedAt = "2026-12-01T00:00:00.000Z";
     let course = {
       id: crypto.randomUUID(),
       code: courseCode,
@@ -435,7 +441,7 @@ it.each(["delete", "rename"])(
         if (init?.method === "DELETE") {
           deleted = true;
           courseCode = "";
-          updatedAt = "2026-12-02T00:00:00Z";
+          updatedAt = "2026-12-02T00:00:00.000Z";
           return Response.json({ id: course.id, deleted: true });
         }
         course = { ...course, title: "Renamed" };
@@ -461,12 +467,12 @@ it.each(["delete", "rename"])(
 );
 
 it("refreshes dashboard counts when a save detects a newer document", async () => {
-  updatedAt = "2026-12-01T00:00:00Z";
+  updatedAt = "2026-12-01T00:00:00.000Z";
   render(<Editor />);
   await screen.findByText("1 questions");
   await screen.findByLabelText("Title");
   type("Local draft");
-  updatedAt = "2026-12-02T00:00:00Z";
+  updatedAt = "2026-12-02T00:00:00.000Z";
   questionCount = 2;
   load = async () =>
     Response.json({
@@ -549,11 +555,11 @@ it("restores after session expiry, isolates another account and discards on expl
 it.each(["reload", "save"])(
   "blocks a newer record on %s until the draft is chosen",
   async (mode) => {
-    updatedAt = "2026-12-01T00:00:00Z";
+    updatedAt = "2026-12-01T00:00:00.000Z";
     const view = render(<Editor />);
     await screen.findByDisplayValue("First");
     type("My draft");
-    updatedAt = "2026-12-02T00:00:00Z";
+    updatedAt = "2026-12-02T00:00:00.000Z";
     load = async (id) => Response.json(quiz(id, "Other tab"));
     if (mode === "reload") {
       view.unmount();
@@ -572,7 +578,7 @@ it.each(["reload", "save"])(
 );
 
 it("retains the original document for a rewrite-only draft after a conflicting reload", async () => {
-  updatedAt = "2026-12-01T00:00:00Z";
+  updatedAt = "2026-12-01T00:00:00.000Z";
   const view = render(<Editor />);
   await screen.findByDisplayValue("First");
   click("Suggest");
@@ -580,7 +586,7 @@ it("retains the original document for a rewrite-only draft after a conflicting r
   view.unmount();
   const user = getWorkspace().userId;
   setWorkspaceUser(null);
-  updatedAt = "2026-12-02T00:00:00Z";
+  updatedAt = "2026-12-02T00:00:00.000Z";
   load = async (id) => Response.json(quiz(id, "Other tab"));
   setWorkspaceUser(user);
   render(<Editor />);
@@ -591,7 +597,11 @@ it("retains the original document for a rewrite-only draft after a conflicting r
   expect(writes()).toHaveLength(0);
 });
 
-it("compares the PUT result when the server timestamp was unavailable", async () => {
+it("retains the PUT revision across a reload with a new draft", async () => {
+  put = async (body) => {
+    updatedAt = "2026-12-01T00:00:00.000Z";
+    return Response.json(JSON.parse(body));
+  };
   const view = render(<Editor />);
   await screen.findByDisplayValue("First");
   type("Saved once");
@@ -601,7 +611,6 @@ it("compares the PUT result when the server timestamp was unavailable", async ()
   view.unmount();
   const user = getWorkspace().userId;
   setWorkspaceUser(null);
-  updatedAt = "2026-12-01T00:00:00Z";
   load = async (id) => Response.json(quiz(id, "Saved once"));
   setWorkspaceUser(user);
   render(<Editor />);
