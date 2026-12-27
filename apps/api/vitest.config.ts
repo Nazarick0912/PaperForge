@@ -1,15 +1,43 @@
+import { availableParallelism } from "node:os";
 import { defineConfig } from "vitest/config";
+
+// These suites do real NTFS/SQLite, loopback HTTP or process work. Keep short
+// defaults for other local tests and leave the deadlines being tested intact.
+const integration = [
+  "accounts",
+  "dev-supervisor",
+  "hybrid-ingestion",
+  "hydrogen-exam-integration",
+  "local-persistence",
+  "migration-reconciliation",
+  "openai-compatible",
+  "pdf-visual-assets",
+  "pdf-worker-supervision",
+  "slide-generation-routes",
+  "source-library",
+  "vision-accounting",
+  "vision-provider",
+  "visual-reading",
+].map((suite) => `tests/${suite}.test.ts`);
+const include = ["tests/**/*.test.ts"];
+const ioBudget = { testTimeout: 60_000, hookTimeout: 60_000 };
 
 export default defineConfig({
   test: {
     environment: "node",
-    include: ["tests/**/*.test.ts"],
-    // Give SQLite + loopback HTTP integration tests justified headroom on hosted CI runners
-    // without changing local defaults or any production/behavioral deadlines.
-    ...(process.env.CI === "true" ? { testTimeout: 60_000, hookTimeout: 60_000 } : {}),
-    // Bound worker concurrency on Windows (both local high-core workstations and hosted CI)
-    // to prevent NTFS/SQLite handle contention, child-process spawn storms, and CPU starvation
-    // across parallel database/PDF/subprocess test files without altering timeouts or Linux/macOS.
-    ...(process.platform === "win32" ? { maxWorkers: 2 } : {}),
+    ...(process.env.CI === "true"
+      ? { include, ...ioBudget }
+      : {
+          projects: [
+            { test: { name: "integration", include: integration, ...ioBudget } },
+            { test: { name: "other", include, exclude: integration } },
+          ],
+        }),
+    // Many files here open SQLite on NTFS or start PDF workers, servers and Chrome, so on
+    // Windows one worker per four threads, from 2 to 4. Hosted runners have 4 vCPUs and get 2.
+    // They failed with 4.
+    ...(process.platform === "win32"
+      ? { maxWorkers: Math.max(2, Math.min(4, Math.floor(availableParallelism() / 4))) }
+      : {}),
   },
 });

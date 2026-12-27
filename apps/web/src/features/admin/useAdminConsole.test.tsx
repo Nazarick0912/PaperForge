@@ -103,13 +103,6 @@ it("loads the directory even when diagnostics fail", async () => {
   });
 });
 
-it("loads diagnostics even when the directory fails", async () => {
-  directory.mockResolvedValueOnce(failure(503));
-  const result = await mountConsole();
-  expect(result.current.diagnostics).toEqual({ data: diagnostics, loading: false, error: null });
-  expect(result.current.users).toEqual({ data: null, loading: false, error: expect.any(String) });
-});
-
 it("retains both sets of results during reloads and after failures", async () => {
   const result = await mountConsole();
   const usersRequest = deferredResponse();

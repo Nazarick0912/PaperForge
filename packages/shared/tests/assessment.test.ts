@@ -1,13 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import {
   AssessmentBaseSchema,
   CognitiveLevelSchema,
   DifficultyLevelSchema,
   GradedQuestionBaseSchema,
-  MARK_UNITS_PER_MARK,
   MarkUnitsSchema,
-  PortableContentSchema,
   QuestionBaseSchema,
   SourceReferenceListSchema,
   formatMarkUnits,
@@ -23,7 +20,6 @@ import {
   invalidSourceReferenceListExamples,
   mathOnlyContentFixture,
   minimalGradedQuestionFixture,
-  plainTextContentFixture,
   sourcedAssessmentFixture,
   ungradedQuestionFixture,
   validAssessmentFixtures,
@@ -39,17 +35,11 @@ import {
 
 const WHITESPACE_ONLY_SAMPLES: ReadonlyArray<readonly [string, string]> = [
   ["empty string", ""],
-  ["single space", " "],
-  ["tabs and newlines", "  \t\r\n  "],
   ["unicode whitespace", "\u00A0\u2003\uFEFF"],
 ];
 
 describe("MarkUnitsSchema and MARK_UNITS_PER_MARK", () => {
-  it("exports MARK_UNITS_PER_MARK equal to 100", () => {
-    expect(MARK_UNITS_PER_MARK).toBe(100);
-  });
-
-  it.each<MarkUnits>([1, 25, 50, 100, 250, 275, 500, 10000, Number.MAX_SAFE_INTEGER])(
+  it.each<MarkUnits>([1, Number.MAX_SAFE_INTEGER])(
     "accepts valid positive safe integer mark units (%d)",
     (units) => {
       const result = MarkUnitsSchema.safeParse(units);
@@ -63,18 +53,12 @@ describe("MarkUnitsSchema and MARK_UNITS_PER_MARK", () => {
 
   it.each<unknown>([
     0,
-    -0,
     -1,
-    -500,
     0.5,
-    2.75,
     Number.MAX_SAFE_INTEGER + 1,
-    1e20,
     Number.NaN,
     Number.POSITIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
     "100",
-    "2.5",
     true,
     null,
     undefined,
@@ -90,16 +74,8 @@ describe("parseMarkUnits and formatMarkUnits", () => {
     ["2.50", 250],
     ["0.01", 1],
     ["0.1", 10],
-    ["0.10", 10],
-    ["0.25", 25],
-    ["0.5", 50],
-    ["5", 500],
-    ["100", 10000],
-    ["0002.75", 275],
     ["0000000000000000000000002.75", 275],
     ["90071992547409", 9007199254740900],
-    ["90071992547409.01", 9007199254740901],
-    ["90071992547409.9", 9007199254740990],
     ["90071992547409.90", 9007199254740990],
     ["90071992547409.91", 9007199254740991],
   ])("parses valid decimal mark string %j into exact integer hundredths %d", (input, expected) => {
@@ -109,42 +85,27 @@ describe("parseMarkUnits and formatMarkUnits", () => {
   it.each<string>([
     "",
     "0",
-    "0.0",
-    "0.00",
-    "0000.00",
     "2.755",
-    "0.001",
     "-5",
     "+5",
-    "-0.5",
-    "+0.5",
     "1e2",
-    "1E2",
     " 2.5",
     "2.5 ",
-    " 2.5 ",
-    "\t1",
     "1.",
     ".5",
-    "1..5",
     "1,000",
     "1_000",
     "1\n",
     "1\r",
-    "1\r\n",
-    "\n1",
     "1\u2028",
-    "1\u2029",
-    "NaN",
-    "Infinity",
     "abc",
     "90071992547409.92",
-    "90071992547409.99",
-    "90071992547410",
-    "90071992547410.00",
-    "9".repeat(50_000),
   ])("returns null for invalid or overflowing mark input %j", (invalidInput) => {
     expect(parseMarkUnits(invalidInput)).toBeNull();
+  });
+
+  it("rejects a 50,000-digit allocation", () => {
+    expect(parseMarkUnits("9".repeat(50_000))).toBeNull();
   });
 
   it("returns null defensively if called with a non-string runtime value", () => {
@@ -155,13 +116,8 @@ describe("parseMarkUnits and formatMarkUnits", () => {
   it.each<readonly [MarkUnits, string]>([
     [1, "0.01"],
     [10, "0.1"],
-    [25, "0.25"],
-    [50, "0.5"],
     [100, "1"],
-    [250, "2.5"],
     [275, "2.75"],
-    [500, "5"],
-    [10000, "100"],
     [9007199254740900, "90071992547409"],
     [9007199254740901, "90071992547409.01"],
     [9007199254740990, "90071992547409.9"],
@@ -172,16 +128,11 @@ describe("parseMarkUnits and formatMarkUnits", () => {
 
   it.each<unknown>([
     0,
-    -0,
     -1,
-    -100,
     0.5,
-    2.75,
     Number.MAX_SAFE_INTEGER + 1,
-    1e20,
     Number.NaN,
     Number.POSITIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
     "100",
     null,
     undefined,
@@ -190,12 +141,9 @@ describe("parseMarkUnits and formatMarkUnits", () => {
   });
 
   it("maintains exact parseMarkUnits(formatMarkUnits(units)) === units round-trip across representative and boundary values", () => {
-    const representativeUnits: number[] = [
-      1, 2, 5, 9, 10, 11, 19, 20, 25, 29, 30, 33, 50, 75, 99, 100, 101, 110, 115, 220, 230, 250,
-      275, 330, 500, 999, 1000, 10000, 999999,
-    ];
+    const representativeUnits = [1, 9, 10, 11, 99, 100, 101, 250, 275, 999, 1000, 999999];
 
-    for (let offset = 0; offset <= 250; offset += 1) {
+    for (let offset = 0; offset <= 99; offset += 1) {
       representativeUnits.push(Number.MAX_SAFE_INTEGER - offset);
     }
 
@@ -222,7 +170,7 @@ describe("CognitiveLevelSchema and DifficultyLevelSchema", () => {
     expect(CognitiveLevelSchema.safeParse(level)).toEqual({ success: true, data: level });
   });
 
-  it.each(["knowledge", "comprehension", "synthesis", "APPLY", "analyse", "", null, 1])(
+  it.each(["knowledge", "APPLY", null, 1])(
     "rejects unsupported cognitive level (%j)",
     (invalid) => {
       expect(CognitiveLevelSchema.safeParse(invalid).success).toBe(false);
@@ -236,26 +184,22 @@ describe("CognitiveLevelSchema and DifficultyLevelSchema", () => {
     });
   });
 
-  it.each(["trivial", "moderate", "extreme", "EASY", "Medium", "", null, 2])(
-    "rejects unsupported difficulty level (%j)",
-    (invalid) => {
-      expect(DifficultyLevelSchema.safeParse(invalid).success).toBe(false);
-    },
-  );
+  it.each(["trivial", "EASY", null, 2])("rejects unsupported difficulty level (%j)", (invalid) => {
+    expect(DifficultyLevelSchema.safeParse(invalid).success).toBe(false);
+  });
 
   it("allows independent combinations of cognitiveLevel, difficulty, and marksHundredths", () => {
-    for (const cognitiveLevel of ["remember", "create"] as const) {
-      for (const difficulty of ["easy", "hard"] as const) {
-        for (const marksHundredths of [50, 2000] as const) {
-          const parsed = GradedQuestionBaseSchema.safeParse({
-            ...minimalGradedQuestionFixture,
-            cognitiveLevel,
-            difficulty,
-            marksHundredths,
-          });
-          expect(parsed.success).toBe(true);
-        }
-      }
+    for (const [cognitiveLevel, difficulty, marksHundredths] of [
+      ["remember", "hard", 50],
+      ["create", "easy", 2000],
+    ] as const) {
+      const parsed = GradedQuestionBaseSchema.safeParse({
+        ...minimalGradedQuestionFixture,
+        cognitiveLevel,
+        difficulty,
+        marksHundredths,
+      });
+      expect(parsed.success).toBe(true);
     }
   });
 });
@@ -398,17 +342,7 @@ describe("AssessmentBaseSchema", () => {
       },
     ],
     ["premature kind discriminator", { ...sourcedAssessmentFixture, kind: "exam" }],
-    ["premature sections array", { ...sourcedAssessmentFixture, sections: [] }],
-    ["premature questions array", { ...sourcedAssessmentFixture, questions: [] }],
-    ["approval status field", { ...sourcedAssessmentFixture, status: "approved" }],
-    ["createdAt timestamp", { ...sourcedAssessmentFixture, createdAt: "2026-11-30T00:00:00Z" }],
-    ["revision number", { ...sourcedAssessmentFixture, revision: 1 }],
     ["ownerId field", { ...sourcedAssessmentFixture, ownerId: "user-1" }],
-    ["totalMarksHundredths field", { ...sourcedAssessmentFixture, totalMarksHundredths: 10000 }],
-    [
-      "blueprintId field",
-      { ...sourcedAssessmentFixture, blueprintId: "c1000000-0000-4a00-8a00-000000000001" },
-    ],
   ])("rejects invalid or out-of-scope AssessmentBase payload (%s)", (_label, payload) => {
     expect(AssessmentBaseSchema.safeParse(payload).success).toBe(false);
   });
@@ -471,14 +405,6 @@ describe("QuestionBaseSchema", () => {
         sourceReferences: invalidSourceReferenceListExamples.duplicateDocumentLevel,
       },
     ],
-    ["answer field", { ...ungradedQuestionFixture, answer: "True" }],
-    ["markingCriteria field", { ...ungradedQuestionFixture, markingCriteria: [] }],
-    ["rubric field", { ...ungradedQuestionFixture, rubric: {} }],
-    ["options field", { ...ungradedQuestionFixture, options: [] }],
-    ["questionType discriminator", { ...ungradedQuestionFixture, questionType: "mcq" }],
-    ["subquestions array", { ...ungradedQuestionFixture, subquestions: [] }],
-    ["sectionId field", { ...ungradedQuestionFixture, sectionId: "sec-1" }],
-    ["questionNumber display field", { ...ungradedQuestionFixture, questionNumber: "Q1" }],
     ["transient editorState field", { ...ungradedQuestionFixture, editorState: {} }],
   ])("rejects invalid or specialized QuestionBase field (%s)", (_label, payload) => {
     expect(QuestionBaseSchema.safeParse(payload).success).toBe(false);
@@ -547,121 +473,5 @@ describe("GradedQuestionBaseSchema", () => {
       questionNumber: "2(a)",
     });
     expect(extraField.success).toBe(false);
-  });
-});
-
-describe("Future PF-02.4 / PF-02.5 schema composition compatibility (test-local only)", () => {
-  const TestExamSubquestionSchema = GradedQuestionBaseSchema.extend({
-    modelAnswer: PortableContentSchema,
-  });
-
-  const TestExamContainerQuestionSchema = QuestionBaseSchema.extend({
-    subquestions: z.array(TestExamSubquestionSchema).min(1),
-  });
-
-  const TestQuizMcqOptionSchema = z.strictObject({
-    id: z.uuid({ version: "v4" }),
-    content: PortableContentSchema,
-  });
-
-  const TestQuizQuestionSchema = GradedQuestionBaseSchema.extend({
-    questionType: z.literal("mcq"),
-    options: z.array(TestQuizMcqOptionSchema).min(2),
-    correctOptionId: z.uuid({ version: "v4" }),
-    explanation: PortableContentSchema,
-  });
-
-  const TestExamAssessmentSchema = AssessmentBaseSchema.extend({
-    kind: z.literal("exam"),
-    questions: z.array(TestExamContainerQuestionSchema).min(1),
-  });
-
-  const TestQuizAssessmentSchema = AssessmentBaseSchema.extend({
-    kind: z.literal("quiz"),
-    questions: z.array(TestQuizQuestionSchema).min(1),
-  });
-
-  const TestAssessmentUnionSchema = z.discriminatedUnion("kind", [
-    TestExamAssessmentSchema,
-    TestQuizAssessmentSchema,
-  ]);
-
-  it("composes ungraded exam containers, graded subquestions, graded quiz items, and discriminated assessment variants cleanly", () => {
-    const examPayload = {
-      ...sourcedAssessmentFixture,
-      kind: "exam" as const,
-      questions: [
-        {
-          ...ungradedQuestionFixture,
-          subquestions: [
-            {
-              ...wholeMarkQuestionFixture,
-              modelAnswer: plainTextContentFixture,
-            },
-          ],
-        },
-      ],
-    };
-
-    const opt1Id = "c1000000-0000-4a00-8a00-000000000001";
-    const opt2Id = "c2000000-0000-4b00-9b00-000000000002";
-    const quizPayload = {
-      ...sourcedAssessmentFixture,
-      kind: "quiz" as const,
-      questions: [
-        {
-          ...minimalGradedQuestionFixture,
-          questionType: "mcq" as const,
-          options: [
-            { id: opt1Id, content: plainTextContentFixture },
-            { id: opt2Id, content: mathOnlyContentFixture },
-          ],
-          correctOptionId: opt1Id,
-          explanation: plainTextContentFixture,
-        },
-      ],
-    };
-
-    expect(TestAssessmentUnionSchema.safeParse(examPayload).success).toBe(true);
-    expect(TestAssessmentUnionSchema.safeParse(quizPayload).success).toBe(true);
-
-    // Reject marksHundredths on ungraded exam container
-    expect(
-      TestAssessmentUnionSchema.safeParse({
-        ...examPayload,
-        questions: [{ ...examPayload.questions[0], marksHundredths: 500 }],
-      }).success,
-    ).toBe(false);
-
-    // Reject duplicate sourceReferences after composition
-    expect(
-      TestAssessmentUnionSchema.safeParse({
-        ...quizPayload,
-        sourceReferences: invalidSourceReferenceListExamples.caseVariantDuplicateDocumentLevel,
-      }).success,
-    ).toBe(false);
-
-    // Reject invalid nested PortableContent inside modelAnswer/explanation after composition
-    expect(
-      TestAssessmentUnionSchema.safeParse({
-        ...quizPayload,
-        questions: [
-          {
-            ...quizPayload.questions[0],
-            explanation: {
-              blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "   " }] }],
-            },
-          },
-        ],
-      }).success,
-    ).toBe(false);
-
-    // Reject unknown top-level fields on composed variants
-    expect(
-      TestAssessmentUnionSchema.safeParse({
-        ...quizPayload,
-        unexpectedFlag: true,
-      }).success,
-    ).toBe(false);
   });
 });

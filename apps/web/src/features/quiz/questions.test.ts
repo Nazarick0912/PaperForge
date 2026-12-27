@@ -22,10 +22,15 @@ describe("asType", () => {
     expect(asType({ ...question, prompt }, "fillInBlank").prompt).toBe(prompt);
   });
 
-  it.each(["mcq", "trueFalse", "shortAnswer"] as const)(
-    "keeps the starter prompt for %s",
-    (kind) => {
-      expect(asType(question, kind).prompt).toBe(starterText.prompt);
-    },
-  );
+  it("keeps the starter prompt for mcq", () => {
+    expect(asType(question, "mcq").prompt).toBe(starterText.prompt);
+  });
+
+  it("keeps the starter prompt for trueFalse", () => {
+    expect(asType({ ...question, correctAnswer: false }, "trueFalse")).toMatchObject({
+      kind: "trueFalse",
+      correctAnswer: false,
+      prompt: starterText.prompt,
+    });
+  });
 });

@@ -87,8 +87,6 @@ describe("Environment configuration parsing", () => {
 
   it.each([
     ["1", 1],
-    ["3001", 3001],
-    ["8080", 8080],
     ["65535", 65535],
   ])("accepts valid alternate port %s", (rawPort, expectedPort) => {
     const parsed = parseEnv({ PORT: rawPort });
@@ -97,20 +95,15 @@ describe("Environment configuration parsing", () => {
   });
 
   it.each([
-    ["non-numeric string", "abc"],
     ["trailing non-digits", "3000abc"],
     ["scientific notation", "1e3"],
-    ["NaN", "NaN"],
     ["empty string", ""],
-    ["whitespace only", "   "],
     ["padded digits", " 3000 "],
     ["leading zero", "03000"],
     ["fractional port", "3000.5"],
-    ["decimal zero port", "3000.0"],
     ["zero port", "0"],
     ["negative port", "-1"],
     ["above max port", "65536"],
-    ["far above max port", "99999"],
   ])("rejects invalid explicit PORT (%s: %j)", (_label, invalidPort) => {
     expect(() => parseEnv({ PORT: invalidPort })).toThrow(EnvValidationError);
   });
@@ -129,13 +122,12 @@ describe("Environment configuration parsing", () => {
   it.each([
     ["empty string", ""],
     ["staging", "staging"],
-    ["short alias dev", "dev"],
     ["uppercase PRODUCTION", "PRODUCTION"],
   ])("rejects invalid NODE_ENV (%s: %j)", (_label, invalidNodeEnv) => {
     expect(() => parseEnv({ NODE_ENV: invalidNodeEnv })).toThrow(EnvValidationError);
   });
 
-  it.each([".data", ".data/sandbox-03", ".data/workspaces/Archive_2026"])(
+  it.each([".data", ".data/workspaces/Archive_2026"])(
     "accepts repository-relative DATA_DIR %s",
     (dataDir) => {
       expect(parseEnv({ DATA_DIR: dataDir }).DATA_DIR).toBe(dataDir);

@@ -5,13 +5,13 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync as RawDatabaseSync } from "node:sqlite";
+import { setTimeout as realDelay } from "node:timers/promises";
 import {
   ApiErrorResponseSchema,
   EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
   EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
-  ExamBlueprintCandidateSchema,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
   ExamBlueprintExtractionResponseSchema,
@@ -22,11 +22,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
-import {
-  CURRENT_DATABASE_SCHEMA_VERSION,
-  openLocalPersistence as openRawLocalPersistence,
-} from "../src/infrastructure/database/index.js";
-import { migrate } from "../src/infrastructure/database/migrations.js";
+import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
 import {
   createLiveBlueprintExtractionController,
   loadOperatorBlueprintAuthorizationsFromFile,
@@ -301,17 +297,19 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const host = `${env.HOST}:${env.PORT}`;
       const doc = saveSource(local, examples.find((e) => e.key === "S4")!.source);
 
-      // Capabilities report disabled by default
-      const capRes = await app.request(
-        `/api/v1/exams/blueprint-extraction/capabilities?documentId=${doc.id}`,
-        { headers: { host } },
-      );
-      expect(capRes.status).toBe(200);
-      const cap = ExamBlueprintExtractionCapabilitiesResponseSchema.parse(await capRes.json());
-      expect(cap.defaultMode).toBe("offline");
-      expect(cap.aiAssistEnabled).toBe(false);
-      expect(cap.aiAssistAvailable).toBe(false);
-      expect(cap.unavailableCode).toBe("disabled");
+      // Capabilities report disabled by default, with or without a chosen document
+      for (const query of ["", `?documentId=${doc.id}`]) {
+        const capRes = await app.request(
+          `/api/v1/exams/blueprint-extraction/capabilities${query}`,
+          { headers: { host } },
+        );
+        expect(capRes.status).toBe(200);
+        const cap = ExamBlueprintExtractionCapabilitiesResponseSchema.parse(await capRes.json());
+        expect(cap.defaultMode).toBe("offline");
+        expect(cap.aiAssistEnabled).toBe(false);
+        expect(cap.aiAssistAvailable).toBe(false);
+        expect(cap.unavailableCode).toBe("disabled");
+      }
 
       // Default extraction omits mode -> deterministic offline
       const offlineRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
@@ -546,7 +544,6 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(extracted.stagedCandidateId).toBe(extracted.candidate.id);
       expect(extracted.candidate.sections).toHaveLength(2);
       expect(extracted.candidate.extractionIssues).toEqual([]);
-      expect(ExamBlueprintCandidateSchema.parse(extracted.candidate)).toEqual(extracted.candidate);
       expect(loopback.captured).toHaveLength(1);
       expect(loopback.captured[0]!.url).toContain(
         "/v1beta/models/gemini-4-hydrogen:generateContent",
@@ -612,28 +609,6 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(draftDetail.draft.extractionMode).toBe("live-gemini");
       expect(draftDetail.eligibility.eligible).toBe(true);
       expect(loopback.captured).toHaveLength(1); // saving staged draft NEVER re-calls Gemini
-
-      // Replaying an already-saved stagedCandidateId idempotently returns the existing draft (200) without duplicates
-      const replaySaveRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId: extracted.stagedCandidateId,
-        }),
-      });
-      expect(replaySaveRes.status).toBe(200);
-      const replayedDraft = ExamBlueprintDraftDetailResponseSchema.parse(
-        await replaySaveRes.json(),
-      );
-      expect(replayedDraft.draft.id).toBe(draftDetail.draft.id);
-      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
 
       // 3. Explicit confirmation persists immutable snapshot, and mock exam generation remains unaffected
       const confirmRes = await app.request(
@@ -988,6 +963,8 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           liveBlueprintExtraction: ctrl2,
         },
       });
+      const arrivalWatchdog = new AbortController();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         const timeoutPromise = app2.request("/api/v1/exams/blueprint-candidates/extract", {
           method: "POST",
@@ -999,7 +976,12 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           }),
         });
         // Explicitly wait for the loopback request to arrive so the durable transport is active.
-        await slowServer.waitForRequest(1, 5_000);
+        const watchdog = realDelay(5_000, undefined, { signal: arrivalWatchdog.signal }).then(
+          () => {
+            throw new Error("The loopback request did not arrive and time out as expected.");
+          },
+        );
+        await Promise.race([slowServer.waitForRequest(), watchdog]);
 
         // While slow transport is still active, competing request is blocked (409) with zero extra provider calls
         const capBusy = ctrl2.getCapabilities(e9Doc.id);
@@ -1044,10 +1026,14 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         expect(competingRes.status).toBe(409);
         expect(slowServer.captured).toHaveLength(1);
 
-        const timeoutRes = await timeoutPromise;
+        await vi.advanceTimersByTimeAsync(1_500);
+        await vi.advanceTimersByTimeAsync(150);
+        const timeoutRes = await Promise.race([timeoutPromise, watchdog]);
         expect(timeoutRes.status).toBe(408);
         expect(slowServer.captured).toHaveLength(1);
       } finally {
+        arrivalWatchdog.abort();
+        vi.useRealTimers();
         releaseSlowResponse?.();
         await ctrl2.whenIdle();
         await slowServer.close();
@@ -1161,22 +1147,6 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       local.close();
     }
   }, 20_000);
-
-  it("upgrades populated SQLite v10 databases to v11 preserving existing drafts/confirmations and enabling live-gemini draft provenance", () => {
-    const db = openTrackedDatabaseSync(":memory:");
-    try {
-      db.exec("PRAGMA foreign_keys = ON;");
-      migrate(db);
-      expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(
-        CURRENT_DATABASE_SCHEMA_VERSION,
-      );
-      expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(16);
-      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-      expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
-    } finally {
-      db.close();
-    }
-  });
 
   it("PF063C-01: preserves staged candidate across SQLite insert failure, prevents concurrent duplicate saves, and replays committed draft without redispatching Gemini", async () => {
     const root = createWorkspaceRoot();
@@ -2430,23 +2400,23 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       },
     ];
 
-    for (const testCase of rejectedCases) {
-      const root = createWorkspaceRoot();
-      const local = openLocalPersistence(root);
-      const capturedLogs: string[] = [];
-      const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
-        capturedLogs.push(args.map(String).join(" "));
-      });
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
-        capturedLogs.push(args.map(String).join(" "));
-      });
-      try {
+    const local = openLocalPersistence(createWorkspaceRoot());
+    let wirePayload: unknown;
+    const loopback = await startLoopbackGeminiServer(() => makeWireSuccessResponse(wirePayload));
+    const env = buildLiveEnv();
+    const capturedLogs: string[] = [];
+    const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      capturedLogs.push(args.map(String).join(" "));
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      capturedLogs.push(args.map(String).join(" "));
+    });
+    try {
+      for (const testCase of rejectedCases) {
+        capturedLogs.length = 0;
+        const requestStart = loopback.captured.length;
         const e9Doc = saveSource(local, irregularInterpretablePaper);
-        const rawWireJson = testCase.buildRawJson(structuredClone(e9Expected.response));
-        const loopback = await startLoopbackGeminiServer(() =>
-          makeWireSuccessResponse(rawWireJson),
-        );
-        const env = buildLiveEnv();
+        wirePayload = testCase.buildRawJson(structuredClone(e9Expected.response));
         const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
           purpose: `PF063C-03 R3 Unicode echo test: ${testCase.label}`,
           syntheticStructuralMaterialConfirmed: true,
@@ -2498,8 +2468,8 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           expect(combinedLogs, `${testCase.label} log leak`).not.toContain(forbidden);
         }
         // Exactly one SDK dispatch carrying the exact unaltered operator guidance
-        expect(loopback.captured, testCase.label).toHaveLength(1);
-        expect(JSON.stringify(loopback.captured[0]!.body), testCase.label).toContain(
+        expect(loopback.captured.slice(requestStart), testCase.label).toHaveLength(1);
+        expect(JSON.stringify(loopback.captured[requestStart]!.body), testCase.label).toContain(
           testCase.guidance,
         );
 
@@ -2519,46 +2489,38 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           }),
         });
         expect(recoverRes.status, testCase.label).toBe(404);
-        expect(loopback.captured, testCase.label).toHaveLength(1);
-        await loopback.close();
-      } finally {
-        errSpy.mockRestore();
-        warnSpy.mockRestore();
-        local.close();
+        expect(loopback.captured.slice(requestStart), testCase.label).toHaveLength(1);
+        await controller.whenIdle();
       }
-    }
+      errSpy.mockRestore();
+      warnSpy.mockRestore();
 
-    // Positive control: ordinary non-contaminated provider output with German private guidance succeeds
-    const cleanRoot = createWorkspaceRoot();
-    const cleanLocal = openLocalPersistence(cleanRoot);
-    try {
-      const cleanDoc = saveSource(cleanLocal, irregularInterpretablePaper);
-      const loopback = await startLoopbackGeminiServer(() =>
-        makeWireSuccessResponse(e9Expected.response),
-      );
-      const env = buildLiveEnv();
+      // Positive control: non-contaminated output succeeds with the same private guidance.
+      const requestStart = loopback.captured.length;
+      const cleanDoc = saveSource(local, irregularInterpretablePaper);
+      wirePayload = e9Expected.response;
       const guidance = "Prüfhinweis Straße 508819";
       const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
         purpose: "PF063C-03 R3 non-contaminated positive control",
         syntheticStructuralMaterialConfirmed: true,
         structuralReferences: [{ documentId: cleanDoc.id }],
-        sources: cleanLocal.repositories.sources,
+        sources: local.repositories.sources,
         admitSupplementalEvidence: false,
         guidance,
       });
       const controller = createLiveBlueprintExtractionController({
         env,
-        usageLedger: cleanLocal.usageLedger,
-        sources: cleanLocal.repositories.sources,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
         authorizations: [auth],
         testEndpointBaseUrl: loopback.baseUrl,
         now: () => FIXED_NOW,
       });
       const app = createApp(env, {
-        auth: testAuth(cleanLocal.repositories),
+        auth: testAuth(local.repositories),
         exam: {
-          sources: cleanLocal.repositories.sources,
-          blueprintLifecycle: cleanLocal.repositories.examBlueprintLifecycle,
+          sources: local.repositories.sources,
+          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
           liveBlueprintExtraction: controller,
         },
       });
@@ -2584,15 +2546,18 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const okText = await okRes.text();
       expect(okText).not.toContain(guidance);
       expect(okText).not.toContain("PRÜFHINWEIS STRASSE 508819");
-      expect(loopback.captured).toHaveLength(1);
-      expect(JSON.stringify(loopback.captured[0]!.body)).toContain(guidance);
-      const attempts = cleanLocal.usageLedger.listForAuthorization(auth.authorizationId);
+      expect(loopback.captured.slice(requestStart)).toHaveLength(1);
+      expect(JSON.stringify(loopback.captured[requestStart]!.body)).toContain(guidance);
+      const attempts = local.usageLedger.listForAuthorization(auth.authorizationId);
       expect(attempts).toHaveLength(1);
       expect(attempts[0]?.accountingState).toBe("measured");
       expect(attempts[0]?.transportState).toBe("completed");
-      await loopback.close();
+      await controller.whenIdle();
     } finally {
-      cleanLocal.close();
+      errSpy.mockRestore();
+      warnSpy.mockRestore();
+      await loopback.close();
+      local.close();
     }
   }, 30_000);
 

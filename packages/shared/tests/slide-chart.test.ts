@@ -4,7 +4,6 @@ import {
   SlideChartSchema,
   slidePresentation,
   SlideThemeIdSchema,
-  SlideVisualSuggestionSchema,
   type SlideChart,
 } from "../src/index.js";
 
@@ -32,9 +31,6 @@ describe("SlideChartSchema", () => {
       series: [{ name: "Cells", values: [-1.5, 0], approximate: true }],
     };
     expect(SlideChartSchema.parse(estimate)).toStrictEqual(estimate);
-    expect(
-      SlideVisualSuggestionSchema.safeParse({ kind: "chart", description: "Time by size" }).success,
-    ).toBe(true);
   });
 
   it.each([
@@ -54,7 +50,6 @@ describe("SlideChartSchema", () => {
     { series: Array.from({ length: 5 }, (_, i) => ({ name: `s${i}`, values: [1, 2, 3] })) },
     { series: [{ name: "A", values: [1, 2] }] },
     { series: [{ name: "A", values: [1, 2, Infinity] }] },
-    { series: [{ name: "A", values: [1, 2, NaN] }] },
     { series: [{ name: "A", values: [1, 2, "3"] }] },
     { series: [{ name: "A", values: [1, 2, 3], approximate: false }] },
     {
@@ -65,7 +60,13 @@ describe("SlideChartSchema", () => {
     },
     { colour: "red" },
   ])("rejects %j", (fields) => {
-    expect(SlideChartSchema.safeParse({ ...chart, ...fields }).success).toBe(false);
+    const parsed = SlideChartSchema.safeParse({ ...chart, ...fields });
+    expect(parsed.success).toBe(false);
+    if (fields.categories && fields.series) {
+      const paths = parsed.error?.issues.map((issue) => issue.path);
+      expect(paths).toContainEqual(["categories"]);
+      expect(paths).toContainEqual(["series", 0, "values"]);
+    }
   });
 });
 

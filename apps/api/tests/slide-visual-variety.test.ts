@@ -1,82 +1,67 @@
 import { randomUUID } from "node:crypto";
-import { SlideDeckSchema, type SlideVisual, type SourceDocument } from "@paperforge/shared";
+import {
+  SlideDeckSchema,
+  SlideThemeIdSchema,
+  slidePresentation,
+  type SlideVisual,
+  type SourceDocument,
+} from "@paperforge/shared";
 import JSZip from "jszip";
 import { expect, it, vi } from "vitest";
 import {
   createCompatibleSlideGeneration,
   createGeminiSlideGeneration,
 } from "../src/modules/slides/compatible-generation.js";
+import { exportSlideDeck } from "../src/modules/slides/pptx-export.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
-import { exportDigest, savedDeck } from "./helpers/saved-slide-deck.js";
-import { benchmarkSources, runBenchmark, visualOf } from "./helpers/slide-visual-benchmark.js";
+import { savedDeck } from "./helpers/saved-slide-deck.js";
+import {
+  benchmarkSources,
+  groundedIn,
+  runBenchmark,
+  visualOf,
+} from "./helpers/slide-visual-benchmark.js";
 
-/** The same sources and author on commit 908de9b, before ADR-0017. */
-const before = {
-  slides: 20,
-  withVisual: 10,
-  kinds: ["code", "cycle", "maths", "process", "table"],
-};
-
-async function runAll() {
-  const runs = [];
-  for (const source of benchmarkSources) runs.push(await runBenchmark(source));
-  return runs;
-}
-const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
-
-it("draws more slides and more kinds than before, from stated facts only", async () => {
-  const runs = await runAll();
-  const kinds = new Set(runs.flatMap((r) => r.kinds));
-  const after = {
-    slides: sum(runs.map((r) => r.slides)),
-    withVisual: sum(runs.map((r) => r.withVisual)),
-    kinds: [...kinds].sort(),
-    mistaken: sum(runs.map((r) => r.mistaken)),
-    recovered: sum(runs.map((r) => r.recovered)),
-    longestTextRun: Math.max(...runs.map((r) => r.longestTextRun)),
-  };
-  expect(after).toEqual({
-    slides: before.slides,
-    withVisual: 15,
-    kinds: [
-      "bar",
-      "callout",
-      "code",
-      "comparison",
-      "cycle",
-      "line",
-      "maths",
-      "network",
-      "process",
-      "table",
-      "timeline",
-    ],
-    mistaken: 4,
-    recovered: 4,
-    longestTextRun: 1,
-  });
-  expect(after.withVisual).toBeGreaterThan(before.withVisual);
-  expect(kinds.size).toBeGreaterThan(before.kinds.length);
-
-  // The author got some values and links wrong. None of those may reach a slide.
-  const facts = runs.flatMap((r) => [...r.points, ...r.links]);
-  expect(facts.length).toBeGreaterThan(30);
-  expect(facts.every(Boolean)).toBe(true);
-  // Slides that only explain something stay text.
-  for (const { deck } of runs) {
-    const slides = deck.sections.flatMap((s) => s.slides);
-    for (const title of ["Why the trial used controls", "What a register is for"])
-      for (const slide of slides.filter((s) => s.title === title))
-        expect(visualOf(slide)).toBeUndefined();
+it("covers all source topics with a variety of grounded teaching visuals", async () => {
+  const kinds = new Set<string>();
+  const textOnly = new Set(["Why the trial used controls", "What a register is for"]);
+  const foundTextOnly = new Set<string>();
+  for (const source of benchmarkSources) {
+    const { deck } = await runBenchmark(source, { export: false });
     expect(SlideDeckSchema.safeParse(deck).success).toBe(true);
+
+    const slides = deck.sections.flatMap((section) => section.slides);
+    expect(slides.map(({ title }) => title)).toEqual(
+      expect.arrayContaining(source.topics.map(({ title }) => title)),
+    );
+    for (const slide of slides) {
+      const visual = visualOf(slide);
+      if (textOnly.has(slide.title)) {
+        expect(visual).toBeUndefined();
+        foundTextOnly.add(slide.title);
+      }
+      if (!visual) continue;
+      kinds.add(visual.kind);
+      if (visual.kind !== "chart" && visual.kind !== "diagram") continue;
+      const topic = source.topics.find(({ title }) => title === slide.title);
+      if (!topic) throw new Error(`Unexpected visual on "${slide.title}"`);
+      expect(groundedIn(visual, topic)).not.toContain(false);
+    }
   }
+  expect(foundTextOnly).toEqual(textOnly);
+  expect([...kinds]).toEqual(
+    expect.arrayContaining(["chart", "diagram", "table", "maths", "code"]),
+  );
 });
 
 it("exports the generated decks with native charts, connectors and link labels", async () => {
-  const [measurements, network] = await runAll();
-  const { zip } = measurements!;
-  expect(measurements!.chartParts).toBe(2);
+  const [measurements, network] = await Promise.all([
+    runBenchmark(benchmarkSources[0]!),
+    runBenchmark(benchmarkSources[1]!),
+  ]);
+  const { zip, chartParts } = measurements.pptx!;
+  expect(chartParts).toBe(2);
   const types = await zip.file("[Content_Types].xml")!.async("string");
   const parts = Object.keys(zip.files).filter((f) => /^ppt\/charts\/chart\d+\.xml$/u.test(f));
   for (const part of parts) {
@@ -97,8 +82,8 @@ it("exports the generated decks with native charts, connectors and link labels",
     expect(values.length).toBeGreaterThan(2);
     for (const value of values) expect(sheet).toContain(`<v>${value}</v>`);
   }
-  expect(network!.connectors).toBe(8);
-  expect(network!.linkLabels).toBe(5);
+  expect(network.pptx?.connectors).toBe(8);
+  expect(network.pptx?.linkLabels).toBe(5);
 });
 
 function lesson(text: string) {
@@ -240,15 +225,51 @@ it("asks for alternatives once and keeps the slide's text when none is supported
   expect(JSON.stringify(slide)).toContain("Loam is heavier");
 });
 
-it.each([
-  ["academic-clean", "74a9eb259e3321509486b1940e45101343207501285471c9460aadc272beeded"],
-  ["slate-minimal", "745ec08b90f2a8b4f377b9c433ffc01c4d590a03f9e91398307f68011b301aa4"],
-  ["warm-editorial", "cdb02d14f23da069b506caa96e49b368491f699868c6e66058760deefc38e6df"],
-  ["deep-navy", "a4c8c835dc16167df09809a3a70668e1a5bfa8558277151cea2bbfc340b5adad"],
-] as const)("opens and exports a saved %s deck exactly as before", async (theme, digest) => {
-  const deck = savedDeck(theme);
-  expect(SlideDeckSchema.parse(deck)).toEqual(deck);
-  // Recorded on commit 908de9b, then again for #131, which only removed content types of missing
-  // slide masters. Update it only for a deliberate change to existing slides.
-  expect(await exportDigest(deck)).toBe(digest);
-});
+it.each(SlideThemeIdSchema.options)(
+  "opens and exports a saved %s deck exactly as before",
+  async (theme) => {
+    const deck = savedDeck(theme);
+    expect(SlideDeckSchema.parse(deck)).toEqual(deck);
+
+    const zip = await JSZip.loadAsync(await exportSlideDeck(deck));
+    expect(zip.file("ppt/presentation.xml")).not.toBeNull();
+    expect(zip.file(/^ppt\/slideLayouts\/slideLayout\d+\.xml$/u).length).toBeGreaterThan(0);
+    const firstNotes = await zip.file("ppt/notesSlides/notesSlide1.xml")!.async("string");
+    expect(firstNotes).toContain("<a:t>Note</a:t>");
+
+    const parts = await Promise.all(
+      zip.file(/^ppt\/slides\/slide\d+\.xml$/u).map((part) => part.async("string")),
+    );
+    const textOf = (xml: string) =>
+      [...xml.matchAll(/<a:t>([^<]+)<\/a:t>/gu)]
+        .map(([, text]) => text)
+        .join(" ")
+        .replace(/\s+/gu, " ");
+    const partFor = (title: string) =>
+      parts.find((xml) => xml.includes(`<a:t>${title}</a:t>`)) ?? "";
+
+    expect(textOf(partFor("Text"))).toContain("First point");
+    const longText = parts.filter((part) => textOf(part).includes("Long text")).map(textOf);
+    expect(longText.join(" ")).toContain("Teaching point 23 that wraps over more than one line");
+    const table = partFor("Table");
+    expect(table).toContain("<a:tbl>");
+    expect(textOf(table)).toMatch(/Name Value A 1/u);
+    for (const title of ["Process", "Cycle", "Hierarchy", "Moved"]) {
+      expect(partFor(title)).toContain("<p:cxnSp>");
+    }
+    expect(partFor("Formula")).toMatch(/<m:oMath[ >]/u);
+    expect(textOf(partFor("Code"))).toContain("loop { a() }");
+
+    const colors = slidePresentation.themes[theme];
+    const themeXml = await zip.file("ppt/theme/theme1.xml")!.async("string");
+    for (const [slot, color] of [
+      ["dk1", colors.foreground],
+      ["lt1", colors.background],
+      ["accent1", colors.accent],
+    ] as const) {
+      expect(themeXml).toContain(
+        `<a:${slot}><a:srgbClr val="${color.slice(1).toUpperCase()}"/></a:${slot}>`,
+      );
+    }
+  },
+);

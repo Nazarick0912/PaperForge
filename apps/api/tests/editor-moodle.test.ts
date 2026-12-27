@@ -1,6 +1,6 @@
 import { DOMParser } from "@xmldom/xmldom";
 import { expect, it } from "vitest";
-import { moodleXml } from "../src/modules/editor/moodle.js";
+import { moodleWarnings, moodleXml } from "../src/modules/editor/moodle.js";
 import { sampleQuiz } from "../src/modules/editor/samples.js";
 
 it("round trips literal code through Moodle XML and escaped question and grader HTML", () => {
@@ -13,8 +13,14 @@ it("round trips literal code through Moodle XML and escaped question and grader 
   short.answer = { mode: "modelAnswer", modelAnswer: content, guidance: content };
   short.explanation = content;
   quiz.questions = [short];
+  expect(moodleWarnings(quiz)).toContainEqual({
+    questionId: short.id,
+    blocking: false,
+    message: expect.stringContaining("manually graded essay"),
+  });
   const parser = new DOMParser();
   const xml = parser.parseFromString(moodleXml(quiz), "application/xml");
+  expect(xml.getElementsByTagName("question").item(0)!.getAttribute("type")).toBe("essay");
   for (const tag of ["questiontext", "graderinfo", "generalfeedback"]) {
     const html = xml.getElementsByTagName(tag).item(0)!.textContent!;
     const fragment = parser.parseFromString("<div>" + html + "</div>", "application/xml");

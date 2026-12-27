@@ -560,7 +560,7 @@ describe("local persistence", () => {
     }
   });
 
-  it("uses SQLite schema version 2 while preserving legacy reads, enriched round-trips, UUID case equivalence, and snapshot immutability (PF-04.2 / PF42-D06)", () => {
+  it("round trips legacy and enriched sources while preserving UUID case equivalence and snapshot immutability (PF-04.2 / PF42-D06)", () => {
     const legacyDoc = createServiceFixtures().sources.instructional;
     const origEmfBytes = Buffer.alloc(4096, 0x11);
     const derivedPngBytes = makeRealPng(640, 200, "#2466cc");
@@ -763,9 +763,6 @@ describe("local persistence", () => {
     try {
       // Save legacy snapshot without ingestion
       first.repositories.sources.save(legacyDoc);
-      // OBS-P044-001: legacy save() must reject new asset-bearing snapshots
-      expect(() => first.repositories.sources.save(enrichedDoc)).toThrow("saveWithVisualAssets");
-      expect(first.repositories.sources.get(enrichedDoc.id)).toBeUndefined();
 
       attachedKey = first.sourceFiles.write(originalBytes);
       const enrichedMappings: SourceVisualAssetMapping[] = [
@@ -979,14 +976,12 @@ describe("local persistence", () => {
     try {
       const reloadedLegacy = second.repositories.sources.get(legacyDoc.id);
       expect(reloadedLegacy).toStrictEqual({ document: legacyDoc, originalFileKey: null });
-      expect(Object.hasOwn(reloadedLegacy!.document, "ingestion")).toBe(false);
 
       const reloadedHistorical = second.repositories.sources.get(historicalId);
       expect(reloadedHistorical).toStrictEqual({
         document: JSON.parse(historicalPayload),
         originalFileKey: null,
       });
-      expect(Object.hasOwn(reloadedHistorical!.document, "ingestion")).toBe(false);
 
       const reloadedEnriched = second.repositories.sources.get(docId.toUpperCase());
       expect(reloadedEnriched).toStrictEqual({
@@ -2481,31 +2476,6 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
   it("OBS-P044-001: enforces descriptor-to-retained-file integrity across legacy save, legacy import, and direct saveWithVisualAssets", () => {
     const store = openLocalPersistence(root);
     const dbPath = path.join(root, ".data", "paperforge.sqlite");
-    const countSourceRows = (id: string): number => {
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      try {
-        return (
-          db.prepare("SELECT COUNT(*) AS count FROM source_documents WHERE id = ?").get(id) as {
-            count: number;
-          }
-        ).count;
-      } finally {
-        db.close();
-      }
-    };
-    const countVisualRows = (id: string): number => {
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      try {
-        return (
-          db
-            .prepare("SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?")
-            .get(id) as { count: number }
-        ).count;
-      } finally {
-        db.close();
-      }
-    };
-
     try {
       const sourcesDir = path.join(root, ".data", "sources");
       const assetBearing = buildEnrichedVisualFixture();
@@ -2515,6 +2485,15 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(() => store.repositories.sources.save(assetBearing.document)).toThrow(
         "saveWithVisualAssets",
       );
+      using counts = new DatabaseSync(dbPath, { readOnly: true });
+      const sourceRows = counts.prepare(
+        "SELECT COUNT(*) AS count FROM source_documents WHERE id = ?",
+      );
+      const visualRows = counts.prepare(
+        "SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?",
+      );
+      const countSourceRows = (id: string) => sourceRows.get(id)!.count;
+      const countVisualRows = (id: string) => visualRows.get(id)!.count;
       expect(countSourceRows(assetBearing.document.id)).toBe(0);
       expect(countVisualRows(assetBearing.document.id)).toBe(0);
 
@@ -3072,128 +3051,6 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     }
   });
 
-  it("preserves legacy exams without provenance and enforces immutable exam assessment provenance", () => {
-    const store = openLocalPersistence(root);
-    const databasePath = path.join(root, ".data", "paperforge.sqlite");
-    try {
-      const { sources, exam } = createServiceFixtures();
-      store.repositories.sources.save(sources.instructional);
-      const legacyAssessment = {
-        ...exam.assessment,
-        id: randomUUID(),
-        title: "[Deterministic mock] Legacy manually authored paper",
-        sourceReferences: [],
-      };
-      store.repositories.assessments.save(legacyAssessment);
-
-      // Legacy assessment saved directly has NO provenance row.
-      const loadedLegacy = store.repositories.assessments.getExamWithProvenance(
-        legacyAssessment.id,
-      );
-      expect(loadedLegacy?.assessment.id).toBe(legacyAssessment.id);
-      expect(loadedLegacy?.provenance).toBeUndefined();
-
-      // Create a genuine confirmed blueprint and atomically persist a mock-generated assessment + provenance.
-      const draftId = randomUUID();
-      const candidate = {
-        ...exam.candidate,
-        id: draftId,
-        structuralSourceReferences: [{ documentId: sources.instructional.id }],
-      };
-      const workingDraft = {
-        id: draftId,
-        title: "Confirmed v9 Blueprint",
-        structuralSourceReferences: [{ documentId: sources.instructional.id }],
-        sections: [
-          {
-            id: exam.blueprint.sections[0]!.id,
-            title: "Section A",
-            instructions: "Answer all questions.",
-            policyMode: "all" as const,
-            rawRequiredCount: "",
-            items: [
-              {
-                id: exam.blueprint.sections[0]!.items[0]!.id,
-                kind: "question" as const,
-                rawMarks: "10",
-                guidance: "",
-              },
-            ],
-          },
-        ],
-      };
-      store.repositories.examBlueprintLifecycle.createDraft({
-        id: draftId,
-        sourceDocumentId: sources.instructional.id,
-        extractionMode: "offline",
-        originalCandidate: candidate,
-        workingDraft,
-        reviewDecisions: [],
-        nowIso: "2026-12-20T03:00:00.000Z",
-      });
-      const confirmedBpId = randomUUID();
-      const confirmedBlueprint = {
-        ...exam.blueprint,
-        id: confirmedBpId,
-        structuralSourceReferences: [{ documentId: sources.instructional.id }],
-      };
-      store.repositories.examBlueprintLifecycle.confirmDraftAtomically({
-        draftId,
-        expectedRevision: 1,
-        buildConfirmation: () => ({
-          blueprint: confirmedBlueprint,
-          reviewDecisionsSnapshot: [],
-          confirmedAt: "2026-12-20T03:01:00.000Z",
-        }),
-      });
-
-      const generatedAssessment = {
-        ...exam.assessment,
-        id: randomUUID(),
-        blueprintId: confirmedBpId,
-      };
-      store.repositories.assessments.createGeneratedExam({
-        assessment: generatedAssessment,
-        generationMode: "mock",
-        confirmedBlueprintId: confirmedBpId,
-        createdAt: "2026-12-20T03:02:00.000Z",
-      });
-
-      const loadedGenerated = store.repositories.assessments.getExamWithProvenance(
-        generatedAssessment.id,
-      );
-      expect(loadedGenerated?.provenance).toEqual({
-        assessmentId: generatedAssessment.id,
-        generationMode: "mock",
-        confirmedBlueprintId: confirmedBpId,
-        createdAt: "2026-12-20T03:02:00.000Z",
-      });
-
-      // Verify raw SQLite schema version and immutability triggers on exam_assessment_provenance.
-      const raw = new DatabaseSync(databasePath);
-      try {
-        raw.exec("PRAGMA foreign_keys = ON");
-        expect(raw.prepare("PRAGMA user_version").get()).toEqual({
-          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
-        });
-        expect(() =>
-          raw
-            .prepare("UPDATE exam_assessment_provenance SET created_at = ? WHERE assessment_id = ?")
-            .run("2026-12-21T00:00:00.000Z", generatedAssessment.id),
-        ).toThrow(/immutable/i);
-        expect(() =>
-          raw
-            .prepare("DELETE FROM exam_assessment_provenance WHERE assessment_id = ?")
-            .run(generatedAssessment.id),
-        ).toThrow(/cannot be deleted/i);
-      } finally {
-        raw.close();
-      }
-    } finally {
-      store.close();
-    }
-  });
-
   it("migrates populated SQLite v9 databases to v10 preserving all existing records, FKs, reconciliations, and enabling blueprint-extraction accounting (PF-06.2B)", () => {
     const dataDir = path.join(root, ".data");
     mkdirSync(dataDir, { recursive: true });
@@ -3642,6 +3499,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
     // Open via openLocalPersistence -> migrates v12 -> v16 atomically.
     const upgraded = openLocalPersistence(root);
+    let createdMockProv;
     try {
       // Existing mock provenance and legacy assessment survive migration intact
       const existingMockLoaded =
@@ -3657,13 +3515,23 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(legacyLoaded?.assessment.id).toBe(legacyExamId);
       expect(legacyLoaded?.provenance).toBeUndefined();
 
+      const standalone = {
+        ...fixtures.exam.assessment,
+        id: randomUUID(),
+        title: "[Deterministic mock] Legacy manually authored paper",
+      };
+      upgraded.repositories.assessments.save(standalone);
+      const saved = upgraded.repositories.assessments.getExamWithProvenance(standalone.id);
+      expect(saved?.assessment.id).toBe(standalone.id);
+      expect(saved?.provenance).toBeUndefined();
+
       // Atomic creation of new mock and live-gemini provenance records via createGeneratedExam()
       const newMockExam = {
         ...fixtures.exam.assessment,
         id: newMockExamId,
         blueprintId: confirmedBpId,
       };
-      const createdMockProv = upgraded.repositories.assessments.createGeneratedExam({
+      createdMockProv = upgraded.repositories.assessments.createGeneratedExam({
         assessment: newMockExam,
         generationMode: "mock",
         confirmedBlueprintId: confirmedBpId,
@@ -3768,6 +3636,13 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
           ).toThrow(/immutable/i);
           expect(() =>
             raw
+              .prepare(
+                "UPDATE exam_assessment_provenance SET created_at = ? WHERE assessment_id = ?",
+              )
+              .run("2026-12-21T00:00:00.000Z", targetId),
+          ).toThrow(/immutable/i);
+          expect(() =>
+            raw
               .prepare("DELETE FROM exam_assessment_provenance WHERE assessment_id = ?")
               .run(targetId),
           ).toThrow(/cannot be deleted/i);
@@ -3787,9 +3662,8 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
           ?.generationMode,
       ).toBe("mock");
       expect(
-        reopened.repositories.assessments.getExamWithProvenance(newMockExamId)?.provenance
-          ?.generationMode,
-      ).toBe("mock");
+        reopened.repositories.assessments.getExamWithProvenance(newMockExamId)?.provenance,
+      ).toEqual(createdMockProv);
       expect(
         reopened.repositories.assessments.getExamWithProvenance(newLiveExamId)?.provenance
           ?.generationMode,

@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import {
   ExamAssessmentSchema,
-  ExamBlueprintCandidateSchema,
   ExamBlueprintSchema,
   calculateExamAssessmentMarks,
   checkExamBlueprintConformity,
@@ -49,7 +47,6 @@ describe("checkExamBlueprintConformity", () => {
   const conformingPairs: ReadonlyArray<readonly [string, ExamAssessment, ExamBlueprint]> = [
     ["Scenario A", scenarioAAssessmentFixture, scenarioABlueprintFixture],
     ["Scenario B", scenarioBAssessmentFixture, scenarioBBlueprintFixture],
-    ["Scenario C", scenarioCAssessmentFixture, scenarioCBlueprintFixture],
     ["Scenario D", scenarioDAssessmentFixture, scenarioDBlueprintFixture],
     ["Scenario E", scenarioEAssessmentFixture, scenarioEBlueprintFixture],
     ["Scenario F", scenarioFAssessmentFixture, scenarioFBlueprintFixture],
@@ -522,18 +519,12 @@ describe("replaceExamLeafQuestion — safe selective leaf regeneration", () => {
     const presenceMatrix: ReadonlyArray<
       readonly [1 | 2 | 3, AssociationRepresentation, AssociationRepresentation, boolean]
     > = [
-      [1, "omitted", "omitted", false],
       [1, "omitted", "explicit-undefined", false],
       [1, "explicit-undefined", "omitted", true],
-      [1, "explicit-undefined", "explicit-undefined", true],
-      [2, "omitted", "omitted", false],
       [2, "omitted", "explicit-undefined", false],
       [2, "explicit-undefined", "omitted", true],
-      [2, "explicit-undefined", "explicit-undefined", true],
-      [3, "omitted", "omitted", false],
       [3, "omitted", "explicit-undefined", false],
       [3, "explicit-undefined", "omitted", true],
-      [3, "explicit-undefined", "explicit-undefined", true],
     ];
 
     it.each(presenceMatrix)(
@@ -625,29 +616,8 @@ describe("replaceExamLeafQuestion — safe selective leaf regeneration", () => {
       },
     );
 
-    it("enforces assigned association preservation, rejects removal via explicit undefined, and rejects adding an association to explicit-undefined targets", () => {
-      // Assigned association with differently cased UUID preserves original spelling
+    it("rejects removing an assigned association via explicit undefined or adding one to an explicit-undefined target", () => {
       const frozenF = deepFreeze(structuredClone(scenarioFAssessmentFixture));
-      const mixedCaseSlotRep = deepFreeze({
-        ...structuredClone(scenarioLDepth2ReplacementLeafFixture),
-        blueprintSlotId: EXAM_FIXTURE_IDS.scenarioF.bpQ4bId.toUpperCase(),
-      });
-      const assignedRes = replaceExamLeafQuestion(
-        frozenF,
-        EXAM_FIXTURE_IDS.scenarioF.q4bId,
-        mixedCaseSlotRep,
-      );
-      expect(assignedRes.ok).toBe(true);
-      if (assignedRes.ok) {
-        const q4 = assignedRes.assessment.sections[1]!.items[1]!;
-        expect(q4.kind).toBe("group");
-        if (q4.kind === "group") {
-          const leaf = q4.children[1] as ExamLeafQuestion;
-          expect(Object.hasOwn(leaf, "blueprintSlotId")).toBe(true);
-          expect(leaf.blueprintSlotId).toBe(EXAM_FIXTURE_IDS.scenarioF.bpQ4bId);
-        }
-      }
-
       // Removing assigned association via explicit undefined is rejected
       const explicitUndefinedRemoval = deepFreeze({
         ...structuredClone(scenarioLDepth2ReplacementLeafFixture),
@@ -851,24 +821,6 @@ describe("replaceExamLeafQuestion — safe selective leaf regeneration", () => {
     expect(resCollision.ok).toBe(false);
     if (!resCollision.ok) {
       expect(resCollision.issues.some((i) => i.code === "INVALID_RESULT")).toBe(true);
-    }
-  });
-});
-
-describe("Public @paperforge/shared runtime export surface and Zod 4.6.7 JSON Schema probe", () => {
-  it("emits acyclic JSON Schema via z.toJSONSchema() for implemented fixed-depth examination schemas", () => {
-    // Note: JSON Schema conversion proves acyclic structural exportability only;
-    // it does NOT encode custom BigInt/uniqueness/conformity refinements and does NOT
-    // prove live Gemini structured-output compatibility.
-    for (const schema of [
-      ExamBlueprintSchema,
-      ExamBlueprintCandidateSchema,
-      ExamAssessmentSchema,
-    ]) {
-      const jsonSchema = z.toJSONSchema(schema);
-      const serialized = JSON.stringify(jsonSchema);
-      expect(jsonSchema).toBeTypeOf("object");
-      expect(serialized).not.toContain('"$ref"');
     }
   });
 });

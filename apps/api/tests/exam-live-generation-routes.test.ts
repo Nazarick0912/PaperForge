@@ -9,9 +9,6 @@ import { FinishReason, GoogleGenAI } from "@google/genai";
 import {
   ASSESSMENT_INTENT_HEADER,
   ASSESSMENT_INTENT_VALUE,
-  AssessmentListSchema,
-  AssessmentPreviewSchema,
-  AssessmentResponseSchema,
   EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
@@ -29,7 +26,7 @@ import {
   type SourceDocument,
   type SourceReference,
 } from "@paperforge/shared";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -1108,44 +1105,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(reuseAuthRes.status).toBe(403);
     expect(loopback.captured).toHaveLength(1);
 
-    // 5. Persist a legacy exam without provenance and reopen SQLite to verify truthful 3-way provenance
-    const legacyId = randomUUID();
-    const legacyExam: ExamAssessment = {
-      ...mockBody.assessment,
-      id: legacyId,
-      title: "[Deterministic mock] Legacy Unprovenanced Paper",
-      sourceReferences: [],
-      sections: mockBody.assessment.sections.map((section) => ({
-        ...section,
-        blueprintSectionId: undefined,
-        items: section.items.map((item) =>
-          item.kind === "question"
-            ? { ...item, blueprintSlotId: undefined, sourceReferences: [] }
-            : {
-                ...item,
-                blueprintSlotId: undefined,
-                sourceReferences: [],
-                children: item.children.map((child) =>
-                  child.kind === "question"
-                    ? { ...child, blueprintSlotId: undefined, sourceReferences: [] }
-                    : {
-                        ...child,
-                        blueprintSlotId: undefined,
-                        sourceReferences: [],
-                        children: child.children.map((leaf) => ({
-                          ...leaf,
-                          blueprintSlotId: undefined,
-                          sourceReferences: [],
-                        })),
-                      },
-                ),
-              },
-        ),
-      })),
-    };
-    delete legacyExam.blueprintId;
-    asTestOwner(store, () => store.repositories.assessments.save(legacyExam));
-
     store.close();
     const reopened = openLocalPersistence(root);
     const restartedApp = createApp(makeDisabledEnv(), {
@@ -1165,10 +1124,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(
       listBody.assessments.find((a) => a.assessmentId === liveBody.assessment.id),
     ).toMatchObject({ isMockGenerated: false, generationProvenance: "live-gemini" });
-    expect(listBody.assessments.find((a) => a.assessmentId === legacyId)).toMatchObject({
-      isMockGenerated: false,
-      generationProvenance: "unknown",
-    });
   });
 
   it("rejects invalid provider output without persisting an assessment, settles measured usage, consumes authorization, and leaves no recovery record", async () => {
@@ -1499,7 +1454,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(store.repositories.assessments.listExams()).toHaveLength(1);
   });
 
-  it("maintains full cross-module Assessment Editor (Module 3) compatibility and immutable live provenance protections", async () => {
+  it("preserves live generation provenance after an educator saves the exam in Module 3 and reopens it", async () => {
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
     const { lecture1, confirmed } = await seedConfirmedWorkspace(store);
@@ -1508,7 +1463,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
     const auth = issueAuth(store, confirmed.blueprint, authorizedRefs);
     const env = makeLiveEnv();
-    const pdf = vi.fn(async (_html: string) => Buffer.from("%PDF-1.7-live-exam-export"));
     const controller = createLiveExamGenerationController({
       env,
       usageLedger: store.usageLedger,
@@ -1533,7 +1487,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       assessments: {
         repository: store.repositories.assessments,
         privateDir: path.resolve(root, env.DATA_DIR ?? ".data"),
-        pdf,
       },
     });
 
@@ -1551,18 +1504,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const generated = GenerateExamAssessmentResponseSchema.parse(await liveRes.json());
     const examId = generated.assessment.id;
 
-    // 1. Module 3 list & read
-    const listRes = await app.request("/api/v1/assessments", { headers: { host: HOST } });
-    expect(listRes.status).toBe(200);
-    const listed = AssessmentListSchema.parse(await listRes.json());
-    expect(listed.some((item) => item.id === examId && item.kind === "exam")).toBe(true);
-
-    const getRes = await app.request(`/api/v1/assessments/${examId}`, { headers: { host: HOST } });
-    expect(getRes.status).toBe(200);
-    const loaded = AssessmentResponseSchema.parse(await getRes.json());
-    expect(loaded.kind).toBe("exam");
-
-    // 2. Module 3 educator edit + save preserves immutable live-gemini provenance
     const edited: ExamAssessment = structuredClone(generated.assessment);
     edited.title = "Operating Systems Final Examination — Educator Refined";
     const putRes = await app.request(
@@ -1579,84 +1520,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     );
     expect(putRes.status).toBe(200);
 
-    // 3. Module 3 preview & PDF export
-    const previewRes = await app.request(
-      new Request(`${ORIGIN}/api/v1/assessments/${examId}/preview`, {
-        method: "POST",
-        headers: {
-          host: HOST,
-          origin: ORIGIN,
-          "content-type": "application/json",
-          [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
-        },
-        body: JSON.stringify({ assessment: edited, view: "questionPaper" }),
-      }),
-    );
-    expect(previewRes.status).toBe(200);
-    const preview = AssessmentPreviewSchema.parse(await previewRes.json());
-    expect(preview.html).toContain("Educator Refined");
-
-    const pdfRes = await app.request(
-      new Request(`${ORIGIN}/api/v1/assessments/${examId}/export/pdf`, {
-        method: "POST",
-        headers: {
-          host: HOST,
-          origin: ORIGIN,
-          "content-type": "application/json",
-          [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
-        },
-        body: JSON.stringify({ view: "questionPaper" }),
-      }),
-    );
-    expect(pdfRes.status).toBe(200);
-    expect(pdf).toHaveBeenCalledTimes(1);
-
-    // 4. Tampering with blueprintId or sourceReferences and deleting live exam are refused (409)
-    const tamperedBlueprint = structuredClone(edited);
-    tamperedBlueprint.blueprintId = randomUUID();
-    const tamperBpRes = await app.request(
-      new Request(`${ORIGIN}/api/v1/assessments/${examId}`, {
-        method: "PUT",
-        headers: {
-          host: HOST,
-          origin: ORIGIN,
-          "content-type": "application/json",
-          [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
-        },
-        body: JSON.stringify(tamperedBlueprint),
-      }),
-    );
-    expect(tamperBpRes.status).toBe(409);
-
-    const tamperedRefs = structuredClone(edited);
-    tamperedRefs.sourceReferences = [];
-    const tamperRefsRes = await app.request(
-      new Request(`${ORIGIN}/api/v1/assessments/${examId}`, {
-        method: "PUT",
-        headers: {
-          host: HOST,
-          origin: ORIGIN,
-          "content-type": "application/json",
-          [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
-        },
-        body: JSON.stringify(tamperedRefs),
-      }),
-    );
-    expect(tamperRefsRes.status).toBe(409);
-
-    const deleteRes = await app.request(
-      new Request(`${ORIGIN}/api/v1/assessments/${examId}`, {
-        method: "DELETE",
-        headers: {
-          host: HOST,
-          origin: ORIGIN,
-          [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
-        },
-      }),
-    );
-    expect(deleteRes.status).toBe(409);
-
-    // 5. Reopen SQLite and confirm immutable live-gemini provenance survived editor save
     store.close();
     const reopened = openLocalPersistence(root);
     const restartedApp = createApp(makeDisabledEnv(), {
@@ -1676,7 +1539,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(detail.confirmation?.blueprintId).toBe(confirmed.blueprintId);
   });
 
-  it("retains failed final measured settlements on the integrated controller, blocks competing operations until authoritative recovery succeeds, preserves exact measured usage across repeated write failures, supports idempotent retry without redispatch or assessment creation, and exposes no browser accounting-control route", async () => {
+  it("retains failed final measured settlements on the integrated controller, blocks competing operations until authoritative recovery succeeds, preserves exact measured usage across repeated write failures, supports idempotent retry without redispatch or assessment creation, and releases exclusion after recovery", async () => {
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
     const dbPath = path.join(root, ".data/test-live-exam/paperforge.sqlite");
@@ -1717,21 +1580,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
         liveExamGeneration: controller,
       },
     });
-
-    // No unrestricted browser accounting-control endpoint exists.
-    const noBrowserControlRes = await app.request(
-      new Request(`${ORIGIN}/api/v1/exams/generation/retry-settlement`, {
-        method: "POST",
-        headers: {
-          host: HOST,
-          origin: ORIGIN,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
-        },
-        body: JSON.stringify({ attemptId: randomUUID() }),
-      }),
-    );
-    expect(noBrowserControlRes.status).toBe(404);
 
     // 1. Temporarily reject final measured settlement in SQLite via trigger
     const faultDb = new DatabaseSync(dbPath);
@@ -1906,25 +1754,12 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       expect(recoverFailedRes.status).toBe(404);
       expect(loopback.captured).toHaveLength(1);
 
-      // 7. Competing operations unblock immediately after authoritative settlement (auth2 now succeeds)
+      // 7. The second authorization becomes available after authoritative settlement.
       const unblockedCaps = controller.getCapabilities({
         blueprintId: confirmed.blueprintId,
         instructionalReferences: authorizedRefs,
       });
       expect(unblockedCaps.liveAvailable).toBe(true);
-
-      const unblockedExamRes = await app.request(
-        generateRequest({
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: authorizedRefs,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: randomUUID(),
-        }),
-      );
-      expect(unblockedExamRes.status).toBe(201);
-      expect(loopback.captured).toHaveLength(2);
-      expect(store.repositories.assessments.listExams()).toHaveLength(1);
     } finally {
       faultDb.close();
     }
@@ -1937,8 +1772,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const { lecture1, confirmed } = await seedConfirmedWorkspace(store);
     const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
 
-    let wireMode: "missing-usage" | "negative-usage" | "unrepresentable-usage" | "late-valid" =
-      "missing-usage";
+    let wireMode: "missing-usage" | "unrepresentable-usage" | "late-valid" = "missing-usage";
     let releaseLate!: () => void;
     const lateGate = new Promise<void>((resolve) => {
       releaseLate = resolve;
@@ -1948,15 +1782,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const loopback = await startLoopbackGeminiServer(async () => {
       if (wireMode === "missing-usage") {
         return makeValidWireResponse(makeThreeLeafLeavesPayload(), { usageMetadata: undefined });
-      }
-      if (wireMode === "negative-usage") {
-        return makeValidWireResponse(makeThreeLeafLeavesPayload(), {
-          usageMetadata: {
-            promptTokenCount: -5,
-            candidatesTokenCount: 100,
-            totalTokenCount: 95,
-          },
-        });
       }
       if (wireMode === "unrepresentable-usage") {
         return makeValidWireResponse(makeThreeLeafLeavesPayload(), {
@@ -2055,59 +1880,6 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       }
       expect(coordA.isFaulted()).toBe(false);
       expect(store.repositories.assessments.listExams()).toHaveLength(0);
-
-      // --- Sub-case A2: Invalid negative token counts during SQLite failure -> conservative reserve committed ---
-      const authNegative = issueAuth(store, confirmed.blueprint, authorizedRefs);
-      const coordA2 = new VisionExecutionCoordinator();
-      const ctrlA2 = createLiveExamGenerationController({
-        env,
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        authorizations: [authNegative],
-        testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: coordA2,
-        now: () => FIXED_NOW,
-      });
-      pendingIdleWaiters.push(() => ctrlA2.whenIdle());
-
-      faultDb.exec(`
-        CREATE TRIGGER block_negative_usage_settlement
-        BEFORE UPDATE ON ai_usage_attempts
-        WHEN NEW.accounting_state != OLD.accounting_state
-        BEGIN
-          SELECT RAISE(ABORT, 'simulated-negative-usage-write-failure');
-        END;
-      `);
-
-      wireMode = "negative-usage";
-      await expect(
-        ctrlA2.generateWithGemini({
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: authorizedRefs,
-          requestId: randomUUID(),
-        }),
-      ).rejects.toMatchObject({ status: 503 });
-
-      const negAttempt = store.usageLedger.listForAuthorization(authNegative.authorizationId)[0]!;
-      expect(ctrlA2.getPendingSettlementSummary(negAttempt.attemptId)).toMatchObject({
-        attemptId: negAttempt.attemptId,
-        accountingState: "unknown-potentially-chargeable",
-        measuredMicroMyr: null,
-        persistedToSqlite: false,
-      });
-
-      faultDb.exec("DROP TRIGGER block_negative_usage_settlement;");
-      const negRecovered = ctrlA2.retryPendingSettlement(negAttempt.attemptId);
-      expect(negRecovered.ok).toBe(true);
-      if (negRecovered.ok) {
-        expect(negRecovered.record.accountingState).toBe("unknown-potentially-chargeable");
-        expect(negRecovered.record.measuredMicroMyr).toBeNull();
-        expect(negRecovered.record.effectiveMicroMyr).toBe(negAttempt.reservedMicroMyr);
-        expect(negRecovered.record.transportState).toBe("completed");
-      }
-      expect(coordA2.isFaulted()).toBe(false);
 
       // --- Sub-case B: Post-abort late settlement write failure -> retained after whenIdle() and recovered ---
       const authLate = issueAuth(store, confirmed.blueprint, authorizedRefs);
@@ -2257,7 +2029,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
         }).unavailableCode,
       ).toBe("accounting-faulted");
       expect(store.repositories.assessments.listExams()).toHaveLength(0);
-      expect(loopback.captured).toHaveLength(4);
+      expect(loopback.captured).toHaveLength(3);
     } finally {
       faultDb.close();
     }

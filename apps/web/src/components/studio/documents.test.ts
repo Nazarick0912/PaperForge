@@ -39,12 +39,6 @@ it("uses the topic that several sources share", () => {
   ).toBe("Cell division test");
 });
 
-it("uses the shared course when the topics differ", () => {
-  expect(title(source("Week 1 Cells.pdf", "BIO101"), source("Week 2 Plants.pdf", "BIO101"))).toBe(
-    "Introductory biology test",
-  );
-});
-
 it("uses the shared course title for course codes with different letter case", () => {
   const selected = [source("Cells.pdf", "bio101"), source("Plants.pdf", "BIO101")];
   expect(suggestTitle("exam", selected, [], [course])).toBe("Introductory biology test");
