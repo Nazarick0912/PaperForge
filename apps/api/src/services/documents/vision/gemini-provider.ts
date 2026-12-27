@@ -495,6 +495,12 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
   public async extractVisual(
     input: VerifiedVisualExtractionInput,
   ): Promise<VisionExtractionOutcome> {
+    const receivedAtMs = performance.now();
+    const effectiveDeadlineMs =
+      input.remainingIngestionDeadlineMs !== undefined
+        ? Math.min(this.maxRequestDeadlineMs, Math.floor(input.remainingIngestionDeadlineMs))
+        : this.maxRequestDeadlineMs;
+    const deadlineAtMs = receivedAtMs + effectiveDeadlineMs;
     const notReservedAccounting: VisionAccountingOutcome = {
       recorded: false,
       state: "not-reserved",
@@ -589,11 +595,6 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         accounting: notReservedAccounting,
       };
     }
-
-    const effectiveDeadlineMs =
-      input.remainingIngestionDeadlineMs !== undefined
-        ? Math.min(this.maxRequestDeadlineMs, Math.floor(input.remainingIngestionDeadlineMs))
-        : this.maxRequestDeadlineMs;
 
     if (!Number.isFinite(effectiveDeadlineMs) || effectiveDeadlineMs <= 0) {
       return {
@@ -790,7 +791,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       return { ok: true, accounting: toAccountingOutcome(settled.record) };
     };
 
-    // 7. Re-check cancellation immediately BEFORE dispatch (safe to release unused reservation here!).
+    // 7. An unused reservation can only be released before the dispatch claim.
     if (this.beforeDispatchForTest) {
       await this.beforeDispatchForTest(attemptId);
     }
@@ -803,6 +804,19 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         status: "cancelled",
         stage: "before-dispatch",
         message: "Visual extraction was cancelled after reservation and confirmed before dispatch.",
+        provenance: baseProvenance,
+        accounting: release.accounting,
+      };
+    }
+    if (performance.now() >= deadlineAtMs) {
+      const release = settleNotDispatched("timeout");
+      if (!release.ok) {
+        return release.failure;
+      }
+      return {
+        status: "timeout",
+        deadlineMs: 0,
+        message: "Remaining ingestion deadline expired before visual extraction dispatch.",
         provenance: baseProvenance,
         accounting: release.accounting,
       };
@@ -863,7 +877,6 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
 
     // 9. Execute single generateContent call while holding shared transport ownership until actual settlement.
     const startedAtMs = performance.now();
-    const deadlineAtMs = startedAtMs + effectiveDeadlineMs;
     const combinedController = new AbortController();
     let timedOutLocally = false;
     let cancelledByCaller = false;
@@ -880,12 +893,13 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       }
     }
 
+    const remainingMs = Math.max(0, Math.floor(deadlineAtMs - performance.now()));
     const deadlineTimer = setTimeout(() => {
       timedOutLocally = true;
       combinedController.abort(
         new Error(`Visual extraction request exceeded ${effectiveDeadlineMs}ms deadline.`),
       );
-    }, effectiveDeadlineMs);
+    }, remainingMs);
     deadlineTimer.unref();
 
     let underlyingSettled = false;
@@ -897,13 +911,22 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       | { readonly kind: "resolved"; readonly value: unknown }
       | { readonly kind: "rejected"; readonly error: unknown }
     > = (async () => {
+      if (remainingMs === 0) {
+        timedOutLocally = true;
+        return null;
+      }
       if (this.transportOverrideForTest) {
         return await this.transportOverrideForTest({
           abortSignal: combinedController.signal,
-          timeoutMs: effectiveDeadlineMs,
+          timeoutMs: remainingMs,
         });
       }
       const ai = this.getOrCreateClient();
+      const sdkTimeoutMs = Math.floor(deadlineAtMs - performance.now());
+      if (sdkTimeoutMs <= 0) {
+        timedOutLocally = true;
+        return null;
+      }
       return await ai.models.generateContent({
         model: this.modelId,
         contents: [
@@ -932,7 +955,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           },
           abortSignal: combinedController.signal,
           httpOptions: {
-            timeout: effectiveDeadlineMs,
+            timeout: sdkTimeoutMs,
             retryOptions: { attempts: 1 },
           },
         },
@@ -988,6 +1011,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     }
 
     const completedAtMs = performance.now();
+    const elapsedMs = Number((completedAtMs - receivedAtMs).toFixed(2));
     const durationMs = Number((completedAtMs - startedAtMs).toFixed(2));
     // Authoritative boundary evaluation (does not rely solely on setTimeout callback ordering):
     // Deterministic precedence: caller cancellation > local deadline > late provider completion.
@@ -1171,7 +1195,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         return {
           status: "timeout",
           deadlineMs: effectiveDeadlineMs,
-          message: `Visual extraction timed out after ${effectiveDeadlineMs}ms (${durationMs}ms elapsed); conservative expenditure reservation retained.`,
+          message: `Visual extraction timed out after ${effectiveDeadlineMs}ms (${elapsedMs}ms elapsed); conservative expenditure reservation retained.`,
           ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
           provenance: baseProvenance,
           accounting,
@@ -1368,7 +1392,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         return {
           status: "timeout",
           deadlineMs: effectiveDeadlineMs,
-          message: `Visual extraction exceeded the ${effectiveDeadlineMs}ms deadline (${durationMs}ms elapsed); late provider completion was discarded while usage accounting was settled independently.`,
+          message: `Visual extraction exceeded the ${effectiveDeadlineMs}ms deadline (${elapsedMs}ms elapsed); late provider completion was discarded while usage accounting was settled independently.`,
           ...(lateDiagnostic !== undefined ? { providerDiagnostic: lateDiagnostic } : {}),
           provenance: finalProvenance,
           accounting: lateAccounting,

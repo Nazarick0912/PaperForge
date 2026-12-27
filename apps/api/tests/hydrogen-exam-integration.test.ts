@@ -4176,7 +4176,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       },
     });
 
-    function createGatedLoopbackSdkTransport(baseUrl: string) {
+    function createGatedLoopbackSdkTransport(baseUrl: string, onAbort?: () => void) {
       const sdkClient = new GoogleGenAI({
         vertexai: false,
         apiKey: SYNTHETIC_API_KEY,
@@ -4185,8 +4185,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
       // Executes a real @google/genai HTTP request to the loopback server without forwarding the
       // local AbortSignal so the test can deterministically hold the response past abort grace.
-      return async () =>
-        await sdkClient.models.generateContent({
+      return async ({ abortSignal }: { abortSignal: AbortSignal }) => {
+        if (onAbort) abortSignal.addEventListener("abort", onAbort, { once: true });
+        return await sdkClient.models.generateContent({
           model: GEMINI_4_HYDROGEN_MODEL_ID,
           contents: [{ role: "user", parts: [{ text: "synthetic-gated-vision-loopback" }] }],
           config: {
@@ -4194,6 +4195,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             httpOptions: { retryOptions: { attempts: 1 } },
           },
         });
+      };
     }
 
     it("OBS-54-03C (Suite A): reconciles 5,437,125 micro-MYR post-grace vision usage atomically before transport release and refuses 7,216,128 micro-MYR exam under RM10 ceiling", async () => {
@@ -4231,7 +4233,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           apiKey: SYNTHETIC_API_KEY,
           usdToMyrRate: 4.5,
           expenditureGuard: visionGuard,
-          maxRequestDeadlineMs: 25,
+          maxRequestDeadlineMs: 1_000,
           postAbortSettleGraceMs: 20,
           transportOverrideForTest: createGatedLoopbackSdkTransport(visionLoopback.baseUrl),
         });
@@ -4351,7 +4353,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           apiKey: SYNTHETIC_API_KEY,
           usdToMyrRate: 4.5,
           expenditureGuard: lateGuard,
-          maxRequestDeadlineMs: 25,
+          maxRequestDeadlineMs: 1_000,
           postAbortSettleGraceMs: 20,
           transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
         });
@@ -4445,7 +4447,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           apiKey: SYNTHETIC_API_KEY,
           usdToMyrRate: 4.5,
           expenditureGuard: visionGuard,
-          maxRequestDeadlineMs: 25,
+          maxRequestDeadlineMs: 1_000,
           postAbortSettleGraceMs: 20,
           transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
         });
@@ -4628,6 +4630,10 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const png = makeSyntheticVisionPng();
       const fixedNow = () => new Date("2026-12-14T10:30:00.000Z");
 
+      let releaseWithinGrace!: () => void;
+      const withinGraceGate = new Promise<void>((resolve) => {
+        releaseWithinGrace = resolve;
+      });
       let releaseMissingUsage!: () => void;
       const missingUsageGate = new Promise<void>((r) => {
         releaseMissingUsage = r;
@@ -4635,7 +4641,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       let mode: "normal" | "within-grace" | "post-grace-missing-usage" = "normal";
       const loopback = await startLoopbackGeminiServer(async (_req, res) => {
         if (mode === "within-grace") {
-          await new Promise((r) => setTimeout(r, 45));
+          await withinGraceGate;
         } else if (mode === "post-grace-missing-usage") {
           await missingUsageGate;
         }
@@ -4714,9 +4720,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           apiKey: SYNTHETIC_API_KEY,
           usdToMyrRate: 4.5,
           expenditureGuard: guard1,
-          maxRequestDeadlineMs: 15,
+          maxRequestDeadlineMs: 1_000,
           postAbortSettleGraceMs: 400,
-          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
+          transportOverrideForTest: createGatedLoopbackSdkTransport(
+            loopback.baseUrl,
+            releaseWithinGrace,
+          ),
         });
         const withinGraceId = randomUUID();
         const withinGraceOut = await withinGraceSvc.extractVisual(
@@ -4736,7 +4745,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           apiKey: SYNTHETIC_API_KEY,
           usdToMyrRate: 4.5,
           expenditureGuard: guard1,
-          maxRequestDeadlineMs: 25,
+          maxRequestDeadlineMs: 1_000,
           postAbortSettleGraceMs: 20,
           transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
         });
