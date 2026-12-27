@@ -96,11 +96,16 @@ git diff --check
 
 `pnpm check` runs five sequential fail-fast gates: `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build`.
 
-GitHub Actions CI (`.github/workflows/ci.yml`) automatically runs `pnpm install --frozen-lockfile` and `pnpm check` on both `ubuntu-latest` and `windows-latest` (`fail-fast: false`) for pushes and pull requests. To inspect a failed CI run:
+GitHub Actions runs CI on pushes to `main` and on pull requests to any branch. To check a branch before opening a pull request, run **CI** from the **Actions** tab.
 
-1. Open the **Actions** tab (or the failing status check on your pull request) and inspect **both** `Verify (ubuntu-latest)` and `Verify (windows-latest)` jobs so OS-specific issues are not missed.
-2. Expand the **Run quality gate** step to identify which stage failed (`format:check`, `lint`, `typecheck`, `test`, or `build`).
-3. Reproduce and fix the failure locally using `pnpm check` (or the individual stage command such as `pnpm lint`, `pnpm format:check`, or `pnpm test:api`), then push the fix.
+The stages run in parallel on Ubuntu and Windows. If `Verify (ubuntu-latest)` or `Verify (windows-latest)` fails, open the failed job under that OS in **Actions**.
+
+- **Format and lint** runs Prettier and ESLint.
+- **Build and verify** runs the workspace type checks, builds, and six compiled verifiers.
+- **Shared and web tests** runs both Vitest suites.
+- **API tests** splits the API suite across numbered jobs. Open the failed shard to find the test file.
+
+Run the failing command locally. For a compiled verifier, run `pnpm build` first. To reproduce API failures across all shards, run `pnpm test:api`.
 
 Report actual command outcomes honestly in your pull request description — distinguish passed, failed, and skipped/unverified checks.
 

@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -9,55 +10,34 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+  ubuntu:
+    name: Ubuntu
+    uses: ./.github/workflows/verify.yml
+    with:
+      os: ubuntu-latest
+      api-shards: "[1, 2]"
 
+  windows:
+    name: Windows
+    uses: ./.github/workflows/verify.yml
+    with:
+      os: windows-latest
+      api-shards: "[1, 2, 3, 4]"
+
+  verify-ubuntu:
+    name: Verify (ubuntu-latest)
+    needs: ubuntu
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - run: test "${{ needs.ubuntu.result }}" = success && test "${{ needs.ubuntu.outputs.complete }}" = true
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: ".node-version"
-          cache: "pnpm"
-
-      - name: Print runtime versions
-        run: |
-          node --version
-          pnpm --version
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Run quality gate
-        run: pnpm check
-
-      - name: Verify compiled PDF worker supervision and active-native cleanup
-        run: pnpm verify:pdf-worker
-
-      - name: Verify compiled assessment editor PDF exports
-        run: pnpm verify:editor-pdf
-
-      - name: Verify compiled PDF ingestion and restart
-        run: node apps/api/scripts/verify-ingestion.mjs
-
-      - name: Verify compiled PDF visual assets and persistence
-        run: pnpm verify:pdf-assets
-
-      - name: Verify compiled offline vision provider and SQLite usage ledger
-        run: pnpm verify:vision-provider
-
-      - name: Verify compiled offline hybrid PDF ingestion and private asset retrieval
-        run: pnpm verify:hybrid-ingestion
+  verify-windows:
+    name: Verify (windows-latest)
+    needs: windows
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.windows.result }}" = success && test "${{ needs.windows.outputs.complete }}" = true
