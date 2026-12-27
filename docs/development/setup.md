@@ -175,7 +175,7 @@ For compiled integrated runs (`pnpm start`):
 
 CI runs on pushes to `main` and on pull requests targeting any branch. To run CI on a branch without a pull request, open a draft pull request or run the workflow manually from the **Actions** tab.
 
-`.github/workflows/ci.yml` defines a cross-platform CI matrix (`ubuntu-latest` and `windows-latest`, `fail-fast: false`, `permissions: { contents: read }`) that installs Node.js `24.22.3` and `pnpm` `11.29.0`, runs `pnpm install --frozen-lockfile`, and runs `pnpm check`. Both `windows-latest` and `ubuntu-latest` passed on the accepted Phase 01 foundation revision `4598b66` ([run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)).
+`.github/workflows/ci.yml` calls `verify.yml` for Ubuntu and Windows. Each job in `verify.yml` runs `pnpm install --frozen-lockfile`. The `pnpm check` stages run in parallel. Open **Format and lint** for Prettier or ESLint errors. Open **Build and verify** for type errors, build failures, or any of the six compiled verifiers. For test failures, open **Shared and web tests** or the failed **API tests** shard. The `Verify` check for each OS requires every job on that OS to pass.
 
 ## 7. Stopping Local Servers Cleanly
 

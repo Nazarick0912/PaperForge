@@ -1,0 +1,140 @@
+name: Verify
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+      api-shards:
+        description: One-based Vitest shard numbers
+        required: true
+        type: string
+    outputs:
+      complete:
+        description: A skipped job can leave the workflow green. Require every job to pass.
+        value: >-
+          ${{ jobs.static.outputs.result == 'success' && jobs.compiled.outputs.result == 'success' &&
+              jobs.tests.outputs.result == 'success' && jobs.api.outputs.result == 'success' }}
+
+permissions:
+  contents: read
+
+# Add any new pnpm check stage here too. Each workspace build runs its typecheck.
+jobs:
+  static:
+    name: Format and lint
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 15
+    outputs: &status
+      result: ${{ job.status }}
+    steps:
+      - &checkout
+        name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - &pnpm
+        name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - &node
+        name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+
+      - &versions
+        name: Print runtime versions
+        run: |
+          node --version
+          pnpm --version
+
+      - &install
+        name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - &temp
+        name: Use a private temp directory on the Windows runner drive
+        if: runner.os == 'Windows'
+        run: |
+          $dir = "$env:RUNNER_TEMP\paperforge"
+          New-Item -ItemType Directory -Path $dir
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $dir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "TEMP=$dir" >> $env:GITHUB_ENV
+          "TMP=$dir" >> $env:GITHUB_ENV
+
+      - run: pnpm format:check
+      - run: pnpm lint
+
+  compiled:
+    name: Build and verify
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 15
+    outputs: *status
+    steps:
+      - *checkout
+      - *pnpm
+      - *node
+      - *versions
+      - *install
+      - *temp
+      - run: pnpm build
+
+      - name: Verify compiled PDF worker supervision and active-native cleanup
+        run: pnpm verify:pdf-worker
+
+      - name: Verify compiled assessment editor PDF exports
+        run: pnpm verify:editor-pdf
+
+      - name: Verify compiled PDF ingestion and restart
+        run: node apps/api/scripts/verify-ingestion.mjs
+
+      - name: Verify compiled PDF visual assets and persistence
+        run: pnpm verify:pdf-assets
+
+      - name: Verify compiled offline vision provider and SQLite usage ledger
+        run: pnpm verify:vision-provider
+
+      - name: Verify compiled offline hybrid PDF ingestion and private asset retrieval
+        run: pnpm verify:hybrid-ingestion
+
+  tests:
+    name: Shared and web tests
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 15
+    outputs: *status
+    steps:
+      - *checkout
+      - *pnpm
+      - *node
+      - *versions
+      - *install
+      - *temp
+      - &shared
+        run: pnpm build:shared
+      - run: pnpm test:shared
+      - run: pnpm --filter @paperforge/web test
+
+  api:
+    name: API tests ${{ matrix.shard }}/${{ strategy.job-total }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 15
+    outputs: *status
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.api-shards) }}
+    steps:
+      - *checkout
+      - *pnpm
+      - *node
+      - *versions
+      - *install
+      - *temp
+      - *shared
+      - run: pnpm --filter @paperforge/api test --shard=${{ matrix.shard }}/${{ strategy.job-total }}
