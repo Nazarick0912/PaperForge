@@ -426,6 +426,29 @@ it("restores row focus on cancel and focuses a duplicate code in the dialog", as
   await waitFor(() => expect(trigger).toHaveFocus());
 });
 
+it.each(["Create a course", /Course for Seminar slides/])(
+  "moves focus to assignment when the %s trigger disappears after a failed assignment",
+  async (name) => {
+    courses = [];
+    items[0] = { ...source, courseCode: null };
+    assign = async () => new Response(null, { status: 503 });
+    open();
+    const trigger = await screen.findByRole("button", { name });
+    trigger.focus();
+    fireEvent.click(trigger);
+    edit("Course code", "BIO101");
+    edit("Course title", "Biology");
+    click("Create course");
+    expect(await screen.findByRole("alert")).toHaveTextContent("BIO101 was created.");
+    expect(trigger).not.toBeInTheDocument();
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(within(dialog).getByText("Close", { selector: "button" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const fallback = screen.getByRole("button", { name: "Assign to a course" });
+    await waitFor(() => expect(fallback).toHaveFocus());
+  },
+);
+
 it("blocks dismissal during a batch and retries a failed request without recreating the course", async () => {
   courses = [];
   items[0] = { ...source, courseCode: null };

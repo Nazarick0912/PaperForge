@@ -321,6 +321,12 @@ it("distinguishes skipped reading, visual gaps, blank pages and missing symbols"
 it("keeps partial reading as a note only where usable evidence remains", () => {
   const doc = scan(["Clouds", "Droplets"], []);
   visual(doc, 1, "OTHER_LIMITATION", "Partially read. A label was unclear.");
+  const order = "Some text may be out of order. Check the reading order.";
+  doc.warnings.push({
+    code: "LAYOUT_UNCERTAIN",
+    message: order,
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  });
   expect(build(SourceDocumentSchema.parse(doc)).readiness).toEqual({
     state: "ready",
     reasons: [
@@ -330,6 +336,7 @@ it("keeps partial reading as a note only where usable evidence remains", () => {
         message: "Small details may be missing or uncertain.",
         location: { unit: "page", numbers: [1] },
       },
+      { code: "order", severity: "note", message: order, location: { unit: "page", numbers: [1] } },
     ],
   });
   visual(doc, 2, "OTHER_LIMITATION", "Partially read. The page was unclear.");
@@ -338,6 +345,7 @@ it("keeps partial reading as a note only where usable evidence remains", () => {
     reasons: [
       { code: "partial", severity: "note", location: { numbers: [1] } },
       { code: "unread", severity: "gap", location: { numbers: [2] } },
+      { code: "order", severity: "note", location: { numbers: [1] } },
     ],
   });
 });
@@ -768,7 +776,8 @@ it("scopes ranking to selected owned sources on claim and keeps FTS in sync on e
   }
 });
 
-it.each([false, true])("refreshes v8 listings in place with a second gap: %s", (withGap) => {
+const refreshCases = ["none", "unread", "unreadable table", "invalid table"] as const;
+it.each(refreshCases)("refreshes v8 listings in place with another loss: %s", (loss) => {
   using db = new DatabaseSync(":memory:");
   applyCanonicalUpTo(db, 16);
   const saved = pdf(["Harbour pilots", "The boat sends its length to the", "pilot, who checks."]);
@@ -778,7 +787,22 @@ it.each([false, true])("refreshes v8 listings in place with a second gap: %s", (
     message: "The questions may be mixed up. Check their reading order.",
     locator: { kind: "pdf-page", pageNumber: 1 },
   });
-  if (withGap) visual(saved, 2, "PROVIDER_UNAVAILABLE");
+  if (loss === "unread") visual(saved, 2, "PROVIDER_UNAVAILABLE");
+  if (loss === "unreadable table" || loss === "invalid table") {
+    visual(
+      saved,
+      1,
+      loss === "unreadable table" ? "UNREADABLE_SOURCE" : "UNSUPPORTED_VISUAL_STRUCTURE",
+      loss === "unreadable table"
+        ? "Partially read. Some details could not be read with confidence."
+        : "Partially read. Some of the layout or math could not be saved accurately.",
+    );
+    saved.ingestion!.unresolvedVisuals[0]!.limitations = [
+      loss === "unreadable table"
+        ? "Table contained no readable text cells and could not be emitted as canonical SourceTable evidence."
+        : "Table observation failed canonical SourceTable validation and was omitted rather than coerced.",
+    ];
+  }
   db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(
     saved.id,
     JSON.stringify(SourceDocumentSchema.parse(saved)),
@@ -792,7 +816,16 @@ it.each([false, true])("refreshes v8 listings in place with a second gap: %s", (
   });
   const old = {
     state: "needs-check",
-    reasons: built.readiness.reasons.map((reason) => ({ ...reason, severity: "gap" })),
+    reasons: built.readiness.reasons.map((reason) =>
+      reason.code === "tables"
+        ? {
+            ...reason,
+            code: "partial",
+            severity: "note",
+            message: "Small details may be missing or uncertain.",
+          }
+        : { ...reason, severity: "gap" },
+    ),
   };
   db.prepare(
     `UPDATE source_understanding SET builder_version=8, overview=?,
@@ -807,14 +840,21 @@ it.each([false, true])("refreshes v8 listings in place with a second gap: %s", (
   const row = read();
   expect(row).toMatchObject({ overview, builder_version: 9 });
   const readiness = JSON.parse(String(row.listing)).readiness;
-  expect(readiness.state).toBe(withGap ? "needs-check" : "ready");
+  expect(readiness.state).toBe(loss === "none" ? "ready" : "needs-check");
   expect(readiness.reasons).toContainEqual(
     expect.objectContaining({ code: "order", severity: "note" }),
   );
-  if (withGap)
+  if (loss === "unread")
     expect(readiness.reasons).toContainEqual(
       expect.objectContaining({ code: "unread", severity: "gap" }),
     );
+  if (loss === "unreadable table" || loss === "invalid table")
+    expect(readiness.reasons).toContainEqual({
+      code: "tables",
+      severity: "gap",
+      message: "1 table could not be fully read.",
+      location: { unit: "page", numbers: [1] },
+    });
   expect(passages()).toEqual(before);
   migrate(db);
   expect(read()).toEqual(row);

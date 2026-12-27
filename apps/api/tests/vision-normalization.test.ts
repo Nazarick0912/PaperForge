@@ -3823,5 +3823,38 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       "Peak near 80%",
       "Independent footnote retained cleanly.",
     ]);
+    expect(result.document.ingestion?.unresolvedVisuals).toMatchObject([
+      {
+        explanation: expect.stringMatching(/^Partially read\./),
+        limitations: expect.arrayContaining([
+          "Table contained no readable text cells and could not be emitted as canonical SourceTable evidence.",
+        ]),
+      },
+    ]);
+    const tables = {
+      code: "tables",
+      severity: "gap",
+      message: "1 table could not be fully read.",
+      location: { unit: "page", numbers: [1] },
+    };
+    expect(buildSourceUnderstanding(result.document).readiness).toEqual({
+      state: "needs-check",
+      reasons: [tables],
+    });
+    const withOrder = SourceDocumentSchema.parse({
+      ...result.document,
+      warnings: [
+        ...result.document.warnings,
+        {
+          code: "LAYOUT_UNCERTAIN",
+          message: orderCheck,
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+      ],
+    });
+    expect(buildSourceUnderstanding(withOrder).readiness).toEqual({
+      state: "needs-check",
+      reasons: [tables, { ...tables, code: "order", severity: "note", message: orderCheck }],
+    });
   });
 });

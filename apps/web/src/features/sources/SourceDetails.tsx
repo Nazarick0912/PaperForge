@@ -123,7 +123,7 @@ function ExtractedContent({
       <Button
         compact
         variant="ghost"
-        className="justify-self-start"
+        className="-ml-[11px] justify-self-start"
         aria-controls={id}
         aria-expanded={expanded}
         onClick={() => {

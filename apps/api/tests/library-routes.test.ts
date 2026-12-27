@@ -188,6 +188,10 @@ const adminRoutes = [
   ["DELETE", "/admin/users/" + placeholder],
   ["GET", "/admin/diagnostics"],
 ] as const;
+const sourcePatchRoutes = [
+  ["PATCH", "/sources/" + placeholder, { title: "Lesson" }],
+  ["PATCH", "/sources", { ids: [placeholder], courseCode: null }],
+] as const;
 const newRoutes = [
   ...adminRoutes,
   ["GET", "/courses"],
@@ -198,8 +202,7 @@ const newRoutes = [
   ["PATCH", "/slides/" + placeholder, { status: "ready" }],
   ["DELETE", "/slides/" + placeholder],
   ["PATCH", "/assessments/" + placeholder, { status: "ready" }],
-  ["PATCH", "/sources/" + placeholder, { title: "Lesson" }],
-  ["PATCH", "/sources", { ids: [placeholder], courseCode: null }],
+  ...sourcePatchRoutes,
 ] as const;
 
 it("requires a session, admin role where applicable, and local same-origin requests", async () => {
@@ -208,6 +211,7 @@ it("requires a session, admin role where applicable, and local same-origin reque
     expect(unsigned.status, method + " " + route).toBe(401);
     expect(await unsigned.json()).toMatchObject({ error: { message: "Sign in to continue." } });
     const crossOrigin = await send(method, route, admin.cookie, body, {
+      ...(route === "/sources" || route.startsWith("/sources/") ? ingestionIntent : {}),
       origin: "http://other.test",
     });
     expect(crossOrigin.status, method + " " + route).toBe(403);
@@ -225,6 +229,17 @@ it("requires a session, admin role where applicable, and local same-origin reque
   ).toBe(403);
 });
 
+it.each(sourcePatchRoutes)(
+  "requires ingestion intent for same-origin %s %s",
+  async (method, route, body) => {
+    const response = await send(method, route, admin.cookie, body);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      error: { message: "The request lacks permitted local ingestion intent." },
+    });
+  },
+);
+
 it("assigns only owned sources and bounds the whole request", async () => {
   const { sources } = local.repositories;
   const second = { ...source, id: randomUUID() };
@@ -237,7 +252,6 @@ it("assigns only owned sources and bounds the whole request", async () => {
   const assign = (body: unknown) => send("PATCH", "/sources", alice.cookie, body, ingestionIntent);
   const ids = [source.id.toUpperCase(), second.id, foreign.id, randomUUID()];
   const body = { ids, courseCode: "CS101" };
-  expect((await send("PATCH", "/sources", alice.cookie, body)).status).toBe(403);
   const limit = Array.from({ length: SOURCE_ASSIGNMENT_LIMIT }, () => randomUUID());
   for (const invalid of [
     { ids },

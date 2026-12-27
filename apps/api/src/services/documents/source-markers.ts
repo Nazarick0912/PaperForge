@@ -1,10 +1,14 @@
 // v1 has no separate advisory reason code. Only OTHER_LIMITATION with this
-// prefix is benign. A partial read retains its loss-specific code and is a gap.
+// prefix is benign. A partial read retains its loss-specific code.
 export const NO_READING_NEEDED_PREFIX = "No reading needed.";
 export const PARTIALLY_READ_PREFIX = "Partially read.";
 // Table content that no segment holds. Readiness counts one lost table per warning.
 export const TABLE_CONTENT_OMITTED = "Unsupported table cell content was also omitted.";
 export const TABLE_TOO_DEEP = "is nested too deeply and was skipped.";
+export const TABLE_NO_READABLE_CELLS =
+  "Table contained no readable text cells and could not be emitted as canonical SourceTable evidence.";
+export const TABLE_VALIDATION_FAILED =
+  "Table observation failed canonical SourceTable validation and was omitted rather than coerced.";
 export const DOCX_CONTENT_OMITTED = "Some Word content could not be read.";
 export const HANDWRITING_OVERLAP =
   "Some handwriting may still be included. Check the marked pages before generating material.";
