@@ -16,6 +16,7 @@ import {
   EXAM_INTENT_HEADER,
   ExamGenerationCapabilitiesResponseSchema,
   GenerateExamAssessmentResponseSchema,
+  GeneratedExamAssessmentListResponseSchema,
   checkExamBlueprintConformity,
 } from "@paperforge/shared";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -26,10 +27,13 @@ import {
   CURRENT_DATABASE_SCHEMA_VERSION,
   openLocalPersistence,
 } from "../dist/infrastructure/database/index.js";
+import { runAsOwner } from "../dist/infrastructure/database/ownership.js";
 import { createIngestionRuntime } from "../dist/ingestion-runtime.js";
+import { sessionCookie } from "../dist/middleware/auth.js";
 import { createLiveBlueprintExtractionController } from "../dist/modules/exam/live-blueprint-extraction.js";
 import { createLiveExamGenerationController } from "../dist/modules/exam/live-exam-generation.js";
 import { browserPath } from "../dist/modules/editor/pdf.js";
+import { createAuthService, seedAccounts } from "../dist/services/auth.js";
 import {
   GEMINI_4_HYDROGEN_MODEL_ID,
   VisionExecutionCoordinator,
@@ -37,6 +41,14 @@ import {
   createSingleUseHydrogenExamPilotAuthorization,
 } from "../dist/services/index.js";
 import { buildSyntheticPdf, pdfTextOp } from "../tests/helpers/synthetic-pdf.ts";
+import { verifierAdminEnv } from "./verifier-auth.mjs";
+
+if (process.argv.length !== 3 || process.argv[2] !== "--offline") {
+  console.error(
+    "Run with --offline to exercise the exam verifier against synthetic loopback only.",
+  );
+  process.exit(1);
+}
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const apiRoot = path.resolve(scriptDir, "..");
@@ -217,8 +229,20 @@ async function readPdfTextAndVerifyA4(pdfBuffer, label) {
   }
 }
 
+function verifySchemaVersion(databasePath) {
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const version = database.prepare("PRAGMA user_version").get().user_version;
+    assert.equal(version, CURRENT_DATABASE_SCHEMA_VERSION, "Expected current SQLite schema");
+    return version;
+  } finally {
+    database.close();
+  }
+}
+
 const tempRoot = mkdtempSync(path.join(tmpdir(), "paperforge-verify-live-exam-e2e-"));
 const dataDir = ".data/verify-live-exam-e2e";
+const databasePath = path.join(tempRoot, dataDir, "paperforge.sqlite");
 let persistence;
 let loopbackServer;
 let appServer;
@@ -287,9 +311,9 @@ try {
   });
   const loopbackBaseUrl = `http://${HOST}:${loopbackServer.address().port}`;
 
-  // 2. Open disposable SQLite v14 persistence under os.tmpdir() (zero repo .data/ mutations)
+  // 2. Open disposable SQLite persistence under os.tmpdir()
   persistence = openLocalPersistence(tempRoot, dataDir);
-  assert.equal(CURRENT_DATABASE_SCHEMA_VERSION, 14, "Expected SQLite schema version 14");
+  verifySchemaVersion(databasePath);
   const port = await freePort();
   const origin = `http://${HOST}:${port}`;
   const env = parseEnv({
@@ -307,7 +331,12 @@ try {
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "30000000",
     PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
     PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR: "8000000",
+    ...verifierAdminEnv,
   });
+  const ownerId = await seedAccounts(env, persistence.repositories);
+  assert.ok(ownerId, "Expected a disposable verifier account");
+  const asVerifier = (fn) => runAsOwner(ownerId, fn);
+  const auth = createAuthService(persistence.repositories);
 
   const sharedCoordinator = new VisionExecutionCoordinator();
   const examAuthorizations = [];
@@ -342,6 +371,8 @@ try {
   ingestionRuntimeRef = ingestionRuntime;
 
   const app = createApp(env, {
+    auth,
+    accounts: persistence.repositories,
     frontendDistDir: webDistDir,
     ingestion: ingestionRuntime.routeDependencies,
     exam: {
@@ -357,8 +388,25 @@ try {
     },
   });
 
-  appServer = serve({ fetch: app.fetch, hostname: HOST, port });
+  let pdfResponseBytes;
+  appServer = serve({
+    fetch: async (request) => {
+      const response = await app.fetch(request);
+      // Chromium can omit the body of attachment responses from Playwright's network events.
+      if (
+        request.method === "POST" &&
+        new URL(request.url).pathname.endsWith("/export/pdf") &&
+        response.ok
+      ) {
+        pdfResponseBytes = Buffer.from(await response.clone().arrayBuffer());
+      }
+      return response;
+    },
+    hostname: HOST,
+    port,
+  });
   await new Promise((resolve) => appServer.once("listening", resolve));
+  assert.equal((await fetch(`${origin}/api/v1/sources`)).status, 401);
 
   // Build synthetic past-paper PDF and instructional notes PDF on disk in tempRoot
   const pastPaperPdfPath = path.join(tempRoot, "synthetic-os-past-paper-2025.pdf");
@@ -403,6 +451,17 @@ try {
     args: ["--no-sandbox", "--disable-gpu"],
   });
   const context = await browser.newContext({ acceptDownloads: true });
+  const login = await context.request.post(`${origin}/api/v1/auth/login`, {
+    headers: { origin },
+    data: {
+      email: verifierAdminEnv.PAPERFORGE_ADMIN_EMAIL,
+      password: verifierAdminEnv.PAPERFORGE_ADMIN_PASSWORD,
+    },
+  });
+  assert.equal(login.status(), 200, "The compiled verifier must sign in");
+  const session = (await context.cookies(origin)).find((cookie) => cookie.name === sessionCookie);
+  assert.ok(session?.value, "Login must issue a session cookie");
+  const sessionHeaders = { host: `${HOST}:${port}`, cookie: `${sessionCookie}=${session.value}` };
   const page = await context.newPage();
   const browserErrors = [];
   const apiErrorResponses = [];
@@ -417,23 +476,22 @@ try {
     }
   });
 
-  // Step 1 & 4: Import synthetic past paper PDF and synthetic instructional PDF via /ingestion UI
+  // Import the past paper and instructional notes through the Sources workspace.
   const uploadPdfViaUi = async (filePath, expectedName) => {
-    await page.goto(`${origin}/ingestion`, { waitUntil: "networkidle" });
-    await page.getByLabel(/Document file/i).setInputFiles(filePath);
-    const submitBtn = page.getByRole("button", { name: "Upload and extract" });
-    await submitBtn.waitFor({ state: "visible", timeout: 15_000 });
-    await submitBtn.click();
+    await page.goto(`${origin}/sources`);
+    await page.getByRole("button", { name: "Upload document", exact: true }).click();
+    const uploadDialog = page.getByRole("dialog", { name: "Upload documents" });
+    await uploadDialog.getByLabel("Documents").setInputFiles(filePath);
+    await uploadDialog.getByRole("button", { name: "Upload", exact: true }).click();
     const deadline = Date.now() + 25_000;
     while (Date.now() < deadline) {
       const res = await fetch(`${origin}/api/v1/sources`, {
-        headers: { host: `${HOST}:${port}` },
+        headers: sessionHeaders,
       });
-      if (res.ok) {
-        const body = await res.json();
-        if (Array.isArray(body.sources) && body.sources.some((s) => s.fileName === expectedName)) {
-          return;
-        }
+      assert.equal(res.status, 200, "Authenticated source polling must succeed");
+      const body = await res.json();
+      if (body.sources.some((source) => source.fileName === expectedName)) {
+        return;
       }
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -443,7 +501,7 @@ try {
   await uploadPdfViaUi(notesPdfPath, "synthetic-os-lecture-notes.pdf");
 
   const sourcesListRes = await fetch(`${origin}/api/v1/sources`, {
-    headers: { host: `${HOST}:${port}` },
+    headers: sessionHeaders,
   });
   assert.equal(sourcesListRes.status, 200);
   const persistedSources = (await sourcesListRes.json()).sources;
@@ -457,58 +515,58 @@ try {
     `Instructional notes PDF must be persisted in SQLite (got: ${JSON.stringify(persistedSources)})`,
   );
 
-  // Step 2 & 3: Navigate to /exam, run offline blueprint extraction, review, save if needed, and confirm blueprint
-  await page.goto(`${origin}/exam`, { waitUntil: "networkidle" });
-  await page.getByRole("button", { name: /select synthetic-os-past-paper-2025\.pdf/i }).click();
-  await page.getByRole("button", { name: /create saved draft \(offline\)/i }).click();
-  const confirmBtn = page.getByRole("button", { name: /confirm blueprint \(rev \d+\)/i });
-  await confirmBtn.waitFor({ timeout: 20_000 });
-  if (await confirmBtn.isDisabled()) {
-    const titleField = page.locator("#blueprint-title");
-    if ((await titleField.inputValue()).trim().length === 0) {
-      await titleField.fill("Operating Systems Final Examination");
-    }
-    const markResolvedButtons = page.getByRole("button", { name: /mark resolved/i });
-    const count = await markResolvedButtons.count();
-    for (let i = 0; i < count; i += 1) {
-      await markResolvedButtons.first().click();
-    }
-    const workspaceBar = page.getByRole("region", { name: "Active blueprint workspace bar" });
-    await workspaceBar.getByRole("button", { name: /save draft/i }).click();
-    await page.getByText(/Saved · Rev 2/i).waitFor({ timeout: 15_000 });
-  }
-  await confirmBtn.click();
-  await page
-    .getByText(/Confirmed examination blueprint — immutable persisted snapshot/i)
-    .waitFor({ timeout: 20_000 });
+  const composerUrl = `${origin}/exams/new?source=${notesDoc.id}`;
+  await page.goto(composerUrl);
+  await page.getByLabel("Past paper for structure (optional)").selectOption(pastPaperDoc.id);
+  await page.getByLabel("Title", { exact: true }).fill("Operating Systems Final Examination");
+  await page.getByRole("button", { name: "Extract structure" }).click();
+  const offlineDialog = page.getByRole("dialog", { name: "Use offline extraction?" });
+  await offlineDialog.getByRole("button", { name: "Extract offline" }).click();
+  await page.getByRole("heading", { name: "Review exam plan" }).waitFor();
+  await page.getByRole("button", { name: "Confirm plan" }).click();
+  await page.getByRole("heading", { name: "Confirmed plan" }).waitFor();
 
-  const confirmedList = persistence.repositories.examBlueprintLifecycle.listConfirmations();
+  const confirmedList = asVerifier(() =>
+    persistence.repositories.examBlueprintLifecycle.listConfirmations(),
+  );
   assert.equal(confirmedList.length, 1, "Expected 1 confirmed offline-extracted blueprint");
   const offlineConfirmed = persistence.repositories.examBlueprintLifecycle.getConfirmation(
     confirmedList[0].blueprintId,
   );
   assert.ok(offlineConfirmed, "Confirmed blueprint snapshot must exist");
 
-  // Step 5: Verify default offline mock generation in real browser (0 Gemini requests)
-  const notesCheckbox = page.getByLabel(
-    "Select instructional source synthetic-os-lecture-notes.pdf",
+  const generateBtn = page.getByRole("button", { name: "Generate 2 questions", exact: true });
+  const consentDialog = page.getByRole("dialog", { name: "Use AI assistance?" });
+  const openConfirmedPlan = async () => {
+    await page.goto(composerUrl);
+    await page.getByLabel("Resume a saved plan").selectOption(offlineConfirmed.draftId);
+    await page.getByRole("heading", { name: "Confirmed plan" }).waitFor();
+  };
+  const nextGenerationResponse = () =>
+    page.waitForResponse(
+      (res) => res.request().method() === "POST" && res.url().endsWith("/api/v1/exams/generate"),
+      { timeout: 20_000 },
+    );
+
+  const unauthorizedCaps = await fetch(
+    `${origin}/api/v1/exams/generation/capabilities?blueprintId=${offlineConfirmed.blueprintId}&ref=${notesDoc.id}`,
+    { headers: sessionHeaders },
   );
-  await notesCheckbox.waitFor({ timeout: 15_000 });
-  await notesCheckbox.check();
-  await page.getByRole("button", { name: /generate examination draft \(offline mock\)/i }).click();
-  await page.getByText(/Deterministic offline mock output/i).waitFor({ timeout: 20_000 });
+  assert.equal(unauthorizedCaps.status, 200);
+  assert.equal(
+    ExamGenerationCapabilitiesResponseSchema.parse(await unauthorizedCaps.json()).unavailableCode,
+    "authorization-unavailable",
+  );
+  const [mockResponse] = await Promise.all([nextGenerationResponse(), generateBtn.click()]);
+  assert.equal(mockResponse.status(), 201);
+  const mock = GenerateExamAssessmentResponseSchema.parse(await mockResponse.json());
+  await page.waitForURL(`${origin}/exams/${mock.assessment.id}`);
   assert.equal(loopbackRequests.length, 0, "Mock generation must dispatch 0 Gemini requests");
-  const mockExams = persistence.repositories.assessments.listExamsWithProvenance();
+  const mockExams = asVerifier(() =>
+    persistence.repositories.assessments.listExamsWithProvenance(),
+  );
   assert.equal(mockExams.length, 1);
   assert.equal(mockExams[0].provenance?.generationMode, "mock");
-
-  // Step 6: Return to confirmed blueprint, verify unauthorized refusal first, then authorize and verify disclosure
-  await page.getByRole("button", { name: /inspect confirmed blueprint/i }).click();
-  await notesCheckbox.waitFor({ timeout: 15_000 });
-  await notesCheckbox.check();
-  await page
-    .getByText(/does not have a server-side synthetic authorization/i)
-    .waitFor({ timeout: 10_000 });
 
   // Issue server-side single-use synthetic authorization for this confirmed blueprint + notes
   const offlineBpAuth = createSingleUseHydrogenExamPilotAuthorization({
@@ -520,50 +578,23 @@ try {
   });
   examAuthorizations.push(offlineBpAuth);
 
-  await page.getByRole("button", { name: /check status/i }).click();
-  await page.getByText(/External provider & expenditure disclosure/i).waitFor({ timeout: 10_000 });
-  const generateLiveBtn = page.getByRole("button", { name: /generate with gemini ai/i });
-  assert.equal(
-    await generateLiveBtn.isDisabled(),
-    true,
-    "Live trigger must require acknowledgment",
-  );
-
-  const ackCheckbox = page.getByRole("checkbox", {
-    name: /i understand that authorized instructional evidence/i,
-  });
-  await ackCheckbox.check();
-  assert.equal(
-    await generateLiveBtn.isEnabled(),
-    true,
-    "Live trigger enables after acknowledgment",
-  );
-
   // Step 7 & 8: Generate validated canonical examination through guarded SDK loopback path
+  await openConfirmedPlan();
+  await generateBtn.click();
+  await consentDialog.getByText(/This may incur charges/).waitFor();
+  assert.equal(loopbackRequests.length, 0, "Live generation must wait for consent");
   nextExamResponseKind = "offline-bp-live";
   const [liveGenResponse] = await Promise.all([
-    page.waitForResponse((res) => res.url().endsWith("/api/v1/exams/generate"), {
-      timeout: 20_000,
-    }),
-    generateLiveBtn.click(),
+    nextGenerationResponse(),
+    consentDialog.getByRole("button", { name: "Allow and continue" }).click(),
   ]);
   if (liveGenResponse.status() !== 201) {
     throw new Error(
       `Live generate returned HTTP ${liveGenResponse.status()}: ${await liveGenResponse.text()} (blueprint leaves: ${JSON.stringify(offlineConfirmed.blueprint.sections)})`,
     );
   }
-  await page
-    .getByText(/Live Gemini examination draft — persisted canonical assessment/i)
-    .waitFor({ timeout: 20_000 });
-  await page.getByText("Live Gemini AI output").waitFor({ timeout: 10_000 });
-  await page.getByText(/Explain how round-robin CPU scheduling/i).waitFor({ timeout: 10_000 });
-  await page.getByText(/Award 7\.5 marks for explaining time quantum cycling/i).waitFor({
-    timeout: 10_000,
-  });
-  await page
-    .getByText(/synthetic-os-lecture-notes\.pdf/i)
-    .first()
-    .waitFor({ timeout: 10_000 });
+  const liveGenerated = GenerateExamAssessmentResponseSchema.parse(await liveGenResponse.json());
+  await page.waitForURL(`${origin}/exams/${liveGenerated.assessment.id}`);
 
   assert.equal(loopbackRequests.length, 1, "Expected exactly 1 loopback Gemini request");
   assert.ok(
@@ -572,13 +603,19 @@ try {
     ),
   );
 
-  // Step 9: Verify atomic SQLite v14 assessment, live provenance, and measured accounting
-  const allExamsAfterLive = persistence.repositories.assessments.listExamsWithProvenance();
-  const liveRecord = allExamsAfterLive.find(
-    (entry) => entry.provenance?.generationMode === "live-gemini",
+  // Step 9: Verify atomic SQLite assessment, live provenance, and measured accounting
+  const liveRecord = asVerifier(() =>
+    persistence.repositories.assessments.getExamWithProvenance(liveGenerated.assessment.id),
   );
   assert.ok(liveRecord, "Live Gemini assessment & provenance must be atomically persisted");
+  assert.equal(liveRecord.provenance?.generationMode, "live-gemini");
   assert.equal(liveRecord.assessment.blueprintId, offlineConfirmed.blueprintId);
+  assert.ok(
+    liveRecord.assessment.sourceReferences.some(
+      (reference) => reference.documentId === notesDoc.id,
+    ),
+    "The generated exam must cite the selected instructional source",
+  );
   assert.deepEqual(
     checkExamBlueprintConformity(liveRecord.assessment, offlineConfirmed.blueprint),
     { conforms: true, issues: [] },
@@ -591,16 +628,17 @@ try {
   assert.equal(liveAttemptRows[0].transportState, "completed");
   assert.ok(liveAttemptRows[0].measuredMicroMyr > 0);
 
-  // Step 10, 11, 12: Open same persisted assessment in Module 3 Editor, edit, save, reload
-  await page.getByRole("link", { name: /open in assessment editor \(module 3\)/i }).click();
-  await page.waitForURL(new RegExp(`/editor/${liveRecord.assessment.id}`), { timeout: 15_000 });
-
-  const titleInput = page.getByLabel("Assessment title");
+  // Step 10, 11, 12: Edit, save and reload the generated exam in Exam Studio.
+  const titleInput = page.getByLabel("Document title");
   await titleInput.waitFor({ timeout: 15_000 });
   const editedTitle = "Operating Systems Live Final — Educator Verified Edit";
   await titleInput.fill(editedTitle);
 
-  const firstPromptInput = page.getByLabel("Prompt text 1").first();
+  const firstPromptInput = page.getByRole("textbox", { name: "Question 1", exact: true });
+  await firstPromptInput.waitFor();
+  assert.match(await firstPromptInput.innerText(), /Explain how round-robin CPU scheduling/i);
+  await page.getByRole("checkbox", { name: "Marking scheme" }).check();
+  await page.getByText(/Award 7\.5 marks for explaining time quantum cycling/i).waitFor();
   const editedPrompt = "Explain round-robin CPU scheduling quanta and context-switch trade-offs.";
   await firstPromptInput.fill(editedPrompt);
 
@@ -609,20 +647,24 @@ try {
 
   // Reload browser and confirm persisted edits survived reload with immutable live-gemini provenance
   await page.reload({ waitUntil: "networkidle" });
-  await page.getByLabel("Assessment title").waitFor({ timeout: 15_000 });
-  assert.equal(await page.getByLabel("Assessment title").inputValue(), editedTitle);
-  assert.equal(await page.getByLabel("Prompt text 1").first().inputValue(), editedPrompt);
+  await titleInput.waitFor({ timeout: 15_000 });
+  assert.equal(await titleInput.inputValue(), editedTitle);
+  assert.equal(await firstPromptInput.innerText(), editedPrompt);
   const reloadedProv = persistence.repositories.assessments.getExamWithProvenance(
     liveRecord.assessment.id,
   );
   assert.equal(reloadedProv?.provenance?.generationMode, "live-gemini");
   assert.equal(loopbackRequests.length, 1, "Module 3 edit/save/reload must send 0 Gemini calls");
 
-  // Step 13 & 14: Export actual Question Paper and Marking Scheme PDFs from Module 3 UI,
+  // Step 13 & 14: Export Question Paper and Marking Scheme PDFs from Exam Studio,
   // explicitly distinguishing and verifying BOTH:
   //   (a) HTTP export response (200, application/pdf, valid A4 PDF bytes & text)
   //   (b) Actual browser download completion (zero cancellation, byte-for-byte match)
-  async function verifyPdfExportAndDownload(buttonName, label) {
+  async function verifyPdfExportAndDownload(format, label) {
+    pdfResponseBytes = undefined;
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Export", exact: true });
+    await dialog.getByRole("radio", { name: format }).check();
     const [exportResponse, download] = await Promise.all([
       page.waitForResponse(
         (res) =>
@@ -631,7 +673,7 @@ try {
         { timeout: 20_000 },
       ),
       page.waitForEvent("download", { timeout: 20_000 }),
-      page.getByRole("button", { name: buttonName }).click(),
+      dialog.getByRole("button", { name: "Download", exact: true }).click(),
     ]);
 
     assert.equal(
@@ -644,7 +686,8 @@ try {
       contentType.toLowerCase().includes("application/pdf"),
       `${label}: expected application/pdf response content-type, got "${contentType}"`,
     );
-    const httpPdfBytes = await exportResponse.body();
+    const httpPdfBytes = pdfResponseBytes;
+    assert.ok(httpPdfBytes, `${label}: expected captured HTTP PDF bytes`);
     const httpPdfResult = await readPdfTextAndVerifyA4(httpPdfBytes, `${label} (HTTP response)`);
 
     const downloadFailure = await download.failure();
@@ -688,7 +731,7 @@ try {
   }
 
   const qpResult = await verifyPdfExportAndDownload(
-    "PDF Question Paper",
+    "Question paper PDF",
     "Live Exam Question Paper",
   );
   assert.ok(qpResult.text.includes(editedTitle), "QP PDF must contain edited title");
@@ -701,7 +744,7 @@ try {
   );
 
   const msResult = await verifyPdfExportAndDownload(
-    "PDF Marking Scheme",
+    "Marking scheme PDF",
     "Live Exam Marking Scheme",
   );
   assert.ok(msResult.text.includes(editedTitle), "MS PDF must contain edited title");
@@ -727,19 +770,19 @@ try {
   blueprintAuthorizations.push(bpAuth);
 
   const headersBlueprint = {
-    host: `${HOST}:${port}`,
+    ...sessionHeaders,
     origin,
     "content-type": "application/json",
     [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
   };
   const headersLifecycle = {
-    host: `${HOST}:${port}`,
+    ...sessionHeaders,
     origin,
     "content-type": "application/json",
     [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
   };
   const headersGen = {
-    host: `${HOST}:${port}`,
+    ...sessionHeaders,
     origin,
     "content-type": "application/json",
     [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
@@ -772,6 +815,7 @@ try {
       documentId: pastPaperDoc.id,
       mode: "live-gemini",
       stagedCandidateId: bpExtractBody.stagedCandidateId,
+      title: "Gemini Extracted Systems Examination",
     }),
   });
   assert.equal(createGeminiDraftRes.status, 201);
@@ -826,23 +870,26 @@ try {
   });
   examAuthorizations.push(invalidOutputAuth);
 
-  await page.goto(`${origin}/exam?blueprint=${offlineConfirmed.blueprintId}`, {
-    waitUntil: "networkidle",
-  });
-  await notesCheckbox.waitFor({ timeout: 15_000 });
-  await notesCheckbox.check();
-  await page.getByText(/External provider & expenditure disclosure/i).waitFor({ timeout: 10_000 });
-  await page
-    .getByRole("checkbox", { name: /i understand that authorized instructional evidence/i })
-    .check();
+  await openConfirmedPlan();
+  await generateBtn.click();
+  await consentDialog.getByText(/This may incur charges/).waitFor();
 
   const examCountBeforeInvalid = persistence.repositories.assessments.listExams().length;
   nextExamResponseKind = "invalid-json";
-  await page.getByRole("button", { name: /generate with gemini ai/i }).click();
+  const [invalidResponse] = await Promise.all([
+    nextGenerationResponse(),
+    consentDialog.getByRole("button", { name: "Allow and continue" }).click(),
+  ]);
+  assert.equal(invalidResponse.status(), 422);
   await page
     .getByText(/Gemini returned an invalid or non-conformant examination response/i)
     .waitFor({ timeout: 15_000 });
-  assert.equal(await notesCheckbox.isChecked(), true, "Selection must be preserved on 422 failure");
+  await page
+    .getByRole("button", {
+      name: `Remove ${notesDoc.title || notesDoc.fileName}`,
+      includeHidden: true,
+    })
+    .waitFor({ state: "attached" });
   assert.equal(
     persistence.repositories.assessments.listExams().length,
     examCountBeforeInvalid,
@@ -868,22 +915,33 @@ try {
     })),
   };
   delete legacyExam.blueprintId;
-  persistence.repositories.assessments.save(legacyExam);
+  asVerifier(() => persistence.repositories.assessments.save(legacyExam));
 
-  await page.goto(`${origin}/exam`, { waitUntil: "networkidle" });
-  const directoryRegion = page.getByRole("region", { name: "Saved examination assessments" });
-  await directoryRegion.waitFor({ timeout: 15_000 });
-  assert.equal(await directoryRegion.getByText("Offline mock").count(), 1);
-  assert.equal(await directoryRegion.getByText("Live Gemini").count(), 2);
-  assert.equal(
-    await directoryRegion.getByRole("button", { name: "Inspect assessment" }).count(),
-    1,
-    "Legacy unprovenanced exam must use neutral 'Inspect assessment'",
+  const directoryResponse = await fetch(`${origin}/api/v1/exams/assessments`, {
+    headers: sessionHeaders,
+  });
+  assert.equal(directoryResponse.status, 200);
+  const { assessments } = GeneratedExamAssessmentListResponseSchema.parse(
+    await directoryResponse.json(),
   );
+  assert.deepEqual(assessments.map((item) => item.generationProvenance).sort(), [
+    "live-gemini",
+    "live-gemini",
+    "mock",
+    "unknown",
+  ]);
+  await page.goto(`${origin}/exams`);
+  for (const assessment of assessments) {
+    await page
+      .getByRole("link", { name: assessment.title, exact: true })
+      .and(page.locator(`[href="/exams/${assessment.assessmentId}"]`))
+      .waitFor();
+  }
 
   // B3. Disabled, unauthorized, insufficient-budget, lost-response + transient read failure recovery,
   //     missing recovery (404), and cancellation/late settlement against compiled controller
   const disabledApp = createApp(parseEnv({ NODE_ENV: "production", HOST, PORT: String(port) }), {
+    auth,
     exam: {
       sources: persistence.repositories.sources,
       blueprintLifecycle: persistence.repositories.examBlueprintLifecycle,
@@ -894,7 +952,7 @@ try {
     await (
       await disabledApp.request(
         `/api/v1/exams/generation/capabilities?blueprintId=${offlineConfirmed.blueprintId}&ref=${notesDoc.id}`,
-        { headers: { host: `${HOST}:${port}` } },
+        { headers: sessionHeaders },
       )
     ).json(),
   );
@@ -931,6 +989,7 @@ try {
     blueprintLifecycle: persistence.repositories.examBlueprintLifecycle,
     assessments: persistence.repositories.assessments,
     authorizations: [],
+    testEndpointBaseUrl: loopbackBaseUrl,
     coordinator: new VisionExecutionCoordinator(),
     now: () => FIXED_NOW,
   });
@@ -997,12 +1056,14 @@ try {
   nextExamResponseKind = "recovery-live";
   const countBeforeRec = persistence.repositories.assessments.listExams().length;
   await assert.rejects(
-    recoveryCtrl.generateWithGemini({
-      blueprintId: offlineConfirmed.blueprintId,
-      instructionalReferences: [{ documentId: notesDoc.id }],
-      requestId: recReqId,
-      signal: postCommitAbort.signal,
-    }),
+    asVerifier(() =>
+      recoveryCtrl.generateWithGemini({
+        blueprintId: offlineConfirmed.blueprintId,
+        instructionalReferences: [{ documentId: notesDoc.id }],
+        requestId: recReqId,
+        signal: postCommitAbort.signal,
+      }),
+    ),
     (err) => err?.status === 408,
   );
   assert.equal(loopbackRequests.length, 5);
@@ -1011,18 +1072,22 @@ try {
   failOneRecoveryRead = true;
   assert.throws(
     () =>
-      recoveryCtrl.recoverCommittedGeneration({
-        blueprintId: offlineConfirmed.blueprintId,
-        instructionalReferences: [{ documentId: notesDoc.id }],
-        requestId: recReqId,
-      }),
+      asVerifier(() =>
+        recoveryCtrl.recoverCommittedGeneration({
+          blueprintId: offlineConfirmed.blueprintId,
+          instructionalReferences: [{ documentId: notesDoc.id }],
+          requestId: recReqId,
+        }),
+      ),
     (err) => err?.status === 500,
   );
-  const recovered = recoveryCtrl.recoverCommittedGeneration({
-    blueprintId: offlineConfirmed.blueprintId,
-    instructionalReferences: [{ documentId: notesDoc.id }],
-    requestId: recReqId,
-  });
+  const recovered = asVerifier(() =>
+    recoveryCtrl.recoverCommittedGeneration({
+      blueprintId: offlineConfirmed.blueprintId,
+      instructionalReferences: [{ documentId: notesDoc.id }],
+      requestId: recReqId,
+    }),
+  );
   assert.equal(recovered.deduplicated, true);
   assert.equal(recovered.summary.generationProvenance, "live-gemini");
   assert.equal(loopbackRequests.length, 5, "Recovery must send 0 additional Gemini calls");
@@ -1070,11 +1135,13 @@ try {
   const countBeforeLate = persistence.repositories.assessments.listExams().length;
   nextExamResponseKind = "late-hung";
   await assert.rejects(
-    lateCtrl.generateWithGemini({
-      blueprintId: offlineConfirmed.blueprintId,
-      instructionalReferences: [{ documentId: notesDoc.id }],
-      requestId: randomUUID(),
-    }),
+    asVerifier(() =>
+      lateCtrl.generateWithGemini({
+        blueprintId: offlineConfirmed.blueprintId,
+        instructionalReferences: [{ documentId: notesDoc.id }],
+        requestId: randomUUID(),
+      }),
+    ),
     (err) => err?.status === 408 || err?.status === 503,
   );
   assert.equal(loopbackRequests.length, 6);
@@ -1109,7 +1176,7 @@ try {
     now: () => FIXED_NOW,
   });
   const countBeforeSettlementFault = persistence.repositories.assessments.listExams().length;
-  const faultDb = new DatabaseSync(path.join(tempRoot, dataDir, "paperforge.sqlite"));
+  const faultDb = new DatabaseSync(databasePath);
   faultDb.exec(`
     CREATE TRIGGER e2e_block_final_measured_settlement
     BEFORE UPDATE ON ai_usage_attempts
@@ -1120,11 +1187,13 @@ try {
   `);
   nextExamResponseKind = "offline-bp-live";
   await assert.rejects(
-    settlementRetryCtrl.generateWithGemini({
-      blueprintId: offlineConfirmed.blueprintId,
-      instructionalReferences: [{ documentId: notesDoc.id }],
-      requestId: randomUUID(),
-    }),
+    asVerifier(() =>
+      settlementRetryCtrl.generateWithGemini({
+        blueprintId: offlineConfirmed.blueprintId,
+        instructionalReferences: [{ documentId: notesDoc.id }],
+        requestId: randomUUID(),
+      }),
+    ),
     (err) => err?.status === 503,
   );
   assert.equal(loopbackRequests.length, 7);
@@ -1163,13 +1232,26 @@ try {
     "Settlement recovery must create 0 assessments",
   );
 
-  // Confirm SQLite v14 user_version and zero browser runtime page errors
-  const rawDb = new DatabaseSync(path.join(tempRoot, dataDir, "paperforge.sqlite"), {
-    readOnly: true,
-  });
-  const userVersion = rawDb.prepare("PRAGMA user_version").get().user_version;
-  rawDb.close();
-  assert.equal(userVersion, 14);
+  await ingestionRuntime.jobs.shutdown();
+  ingestionRuntimeRef = undefined;
+  await liveExamController.whenIdle();
+  await liveBlueprintController.whenIdle();
+  await new Promise((resolve) => appServer.close(() => resolve()));
+  appServer = undefined;
+  persistence.close();
+  persistence = openLocalPersistence(tempRoot, dataDir);
+  const userVersion = verifySchemaVersion(databasePath);
+  assert.equal(
+    createAuthService(persistence.repositories).authenticate(session.value)?.id,
+    ownerId,
+  );
+  assert.deepEqual(
+    asVerifier(() =>
+      persistence.repositories.assessments.getExamWithProvenance(liveRecord.assessment.id),
+    ),
+    reloadedProv,
+    "Edited assessment and its provenance must survive reopening persistence",
+  );
   assert.deepEqual(
     browserErrors,
     [],
@@ -1218,7 +1300,7 @@ try {
   };
   console.log(JSON.stringify(report, null, 2));
   console.log(
-    "PASS verify-live-exam-e2e: compiled browser-to-editor live exam generation, SQLite v14 provenance, PDF exports, failure/recovery, and accounting verified.",
+    "PASS verify-live-exam-e2e: authenticated Exam Studio, SQLite restart, PDF exports, loopback generation and recovery, and accounting verified.",
   );
 } finally {
   await ingestionRuntimeRef?.jobs.shutdown().catch(() => undefined);
