@@ -71,6 +71,29 @@ it("orders events on the same date by their names in the source", () => {
 });
 
 it.each([
+  ["On 1 June 2024, Landing happened after Launch.", "1 June 2024", true],
+  ["On 1 June 2024, Landing, three hours after the Launch.", "1 June 2024", true],
+  ["In 2024, Landing followed Launch.", "2024", true],
+  ["In 2024, Landing follows Launch.", "2024", true],
+  ["In 2024, Landing happened following Launch.", "2024", true],
+  ["In 2024, Landing was preceded by Launch.", "2024", true],
+  ["On 1 June 2024, before the Landing, Launch happened.", "1 June 2024", true],
+  ["Landing on 1 June 2024 came after Launch on 1 June 2024.", "1 June 2024", true],
+  ["In 2024, Launch followed by Landing.", "2024", true],
+  ["In 2024, Launch before Landing.", "2024", true],
+  ["In 2024, Launch preceded Landing.", "2024", true],
+  ["In 2024, after Launch, Landing happened.", "2024", true],
+  ["On 1 June 2024, Launch, Landing.", "1 June 2024", true],
+  ["In 2024, Landing happened. In 2024, Launch occurred before Landing.", "2024", false],
+])("orders equal dates in %j", (source, date, launchFirst) => {
+  const labels = [`${date}: Launch`, `${date}: Landing`];
+  expect.soft(!!inspected(diagram("timeline", labels, [[0, 1]]), source).visual).toBe(launchFirst);
+  expect(!!inspected(diagram("timeline", [...labels].reverse(), [[0, 1]]), source).visual).toBe(
+    !launchFirst,
+  );
+});
+
+it.each([
   ["2024: Workshop", "2024: Conference", true],
   ["2024: Conference", "2024: Workshop", false],
 ])("orders the dated occurrence from %s to %s", (from, to, accepted) => {
@@ -90,6 +113,45 @@ it("reads the direction of left and right arrows", () => {
     expect(supported(link, "Beta " + left + " Alpha")).toBe(true);
     expect(supported(link, "Alpha " + left + " Beta")).toBe(false);
   }
+});
+
+it.each([
+  ["→", false],
+  ["⇒", false],
+  ["⟶", false],
+  ["->", false],
+  ["=>", false],
+  ["←", true],
+  ["⇐", true],
+  ["<-", true],
+  ["<=", true],
+])("keeps each link in a numbered chain written with %s", (arrow, leftward) => {
+  for (const nodes of [
+    ["1", "2", "3"],
+    ["1", "2", "3", "4"],
+    ["Router 1", "2", "Router 3"],
+    ["Router 1", "Router 2", "Router 3"],
+  ]) {
+    const source = `The only links are ${nodes.join(` ${arrow} `)}.`;
+    const labels = leftward ? [...nodes].reverse() : nodes;
+    const adjacent = labels.slice(1).map((_, i): [number, number] => [i, i + 1]);
+    expect.soft(supported(diagram("network", labels, adjacent, true), source), source).toBe(true);
+    for (const weight of [undefined, "2"]) {
+      const shortcut = diagram("network", [labels[0]!, labels.at(-1)!], [[0, 1, weight]], true);
+      expect.soft(supported(shortcut, source), source).toBe(false);
+    }
+  }
+});
+
+it.each([
+  ["Alpha → 12 → Beta", ["Alpha", "Beta"], "12", true],
+  ["Alpha --12--> Beta", ["Alpha", "Beta"], "-12", true],
+  ["Alpha <--12--> Beta", ["Beta", "Alpha"], "-12", false],
+  ["1 --12--> 3", ["1", "3"], "-12", true],
+  ["1 <--12--> 3", ["3", "1"], "-12", false],
+])("keeps the link and weight in %j", (source, labels, weight, directed) => {
+  expect(supported(diagram("network", labels, [[0, 1]], directed), source)).toBe(true);
+  expect(supported(diagram("network", labels, [[0, 1, weight]], directed), source)).toBe(true);
 });
 
 it("checks a link weight against the unit in its own clause", () => {

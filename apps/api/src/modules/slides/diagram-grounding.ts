@@ -71,7 +71,12 @@ function sameDate(label: EventDate, source: EventDate) {
 
 /** The dates one statement gives an event. The narrowest clause that names both decides. */
 function eventDates(statement: string, name: RegExp | undefined) {
-  if (!name) return dates(statement).map((date) => ({ ...date, position: date.start }));
+  if (!name)
+    return dates(statement).map((date) => ({
+      ...date,
+      position: date.start,
+      mentionEnd: date.end,
+    }));
   const nearest = (text: string, offset: number) => {
     const names = [...text.matchAll(name)];
     if (!names.length) return;
@@ -83,7 +88,9 @@ function eventDates(statement: string, name: RegExp | undefined) {
       const best = Math.min(...all.map(far));
       const closest = all.filter((d) => far(d) === best);
       // Two dates at the same distance leave it open which one is meant.
-      return closest.length === 1 ? [{ ...closest[0]!, position: offset + start }] : [];
+      return closest.length === 1
+        ? [{ ...closest[0]!, position: offset + start, mentionEnd: offset + end }]
+        : [];
     });
   };
   const dated: NonNullable<ReturnType<typeof nearest>>[] = [];
@@ -137,7 +144,19 @@ function datedOrder({ labels, links }: SlideDiagram, source: string): boolean | 
     ])
       if (x !== undefined && y !== undefined && x !== y) return x < y;
       else if (x === undefined || y === undefined) break;
-    return a.line === b.line ? a.position <= b.position : a.line < b.line;
+    if (a.line !== b.line) return a.line < b.line;
+    const mentionOrder = a.position <= b.position;
+    if (!sameDate(a, b) || !sameDate(b, a)) return mentionOrder;
+    const [first, second] = mentionOrder ? [a, b] : [b, a];
+    const statement = statements[a.line]!;
+    const between = statement.slice(first.mentionEnd, second.position);
+    const reverse =
+      /\b(?:after|follows?|followed|following|preceded\s+by)\s+(?:(?:the|an?)\s+)?$/u.test(
+        between,
+      ) ||
+      (between.includes(",") &&
+        /(?:^|,)\s*before\s+(?:(?:the|an?)\s+)?$/u.test(statement.slice(0, first.position)));
+    return reverse ? !mentionOrder : mentionOrder;
   });
 }
 
@@ -255,25 +274,38 @@ const determiner = new RegExp(
 const isDeterminer = (text: string) => determiner.test(text.trim() ? text + " " : text);
 const listBreak = /,|\b(?:and|or)\b/iu;
 const arrows = /[→⇒⟶↔⇄←⇐]|<?[-–—=]+>|<[-–—=]+/gu;
+const arrowDirections = [/^(?:[←⇐]|<[-–—=]+)$/u, /^(?:[→⇒⟶]|[-–—=]+>)$/u];
 
 /**
  * Whether the words between two labels link the first straight to the second. "connects to Gamma
  * and Gamma connects to" does not, whether or not the diagram also shows Gamma.
  */
-function linksDirectly(part: string, lead: string): boolean {
+function linksDirectly(part: string, lead: string, numberedEnds: boolean): boolean {
   if (/^\s*:/u.test(part)) {
     const list = part.replace(/^\s*:/u, "");
     // "A: B(4), C(2)" lists what A is linked to.
     return hasVerb.test(list)
-      ? linksDirectly(list, "")
+      ? linksDirectly(list, "", numberedEnds)
       : isDeterminer(list.split(listBreak).at(-1)!) || !/\p{L}/u.test(list);
   }
-  const marks = [...part.matchAll(arrows)];
-  if (marks.length) {
+  const marks = part.match(arrows);
+  if (marks) {
     const sides = part.split(arrows);
     const [before, after] = [sides[0]!, sides.at(-1)!];
+    const middle = sides.slice(1, -1);
+    // In "1 → 2 → 3", the number between the arrows names another node.
+    const numberedChain =
+      numberedEnds &&
+      middle.some(
+        (side, i) =>
+          /^\s*\p{Nd}+\s*$/u.test(side) &&
+          arrowDirections.some(
+            (direction) => direction.test(marks[i]!) && direction.test(marks[i + 1]!),
+          ),
+      );
     return (
-      sides.slice(1, -1).every((side) => !/\p{L}/u.test(side)) &&
+      !numberedChain &&
+      middle.every((side) => !/\p{L}/u.test(side)) &&
       !listBreak.test(before + after) &&
       // A label can sit on the line itself, as in "A --invoices--> B".
       (!/\p{L}/u.test(before) || isDeterminer(before) || /^\s*[-–—=([]/u.test(before)) &&
@@ -377,6 +409,7 @@ const newTarget = /(?:,|\b(?:and|or)\b)\s+(?!(?:and|or|then|the|an?)\b)\p{L}/iu;
 function statedLink(text: string, labels: string[], from: number, to: number): Found[] {
   const at = nodeMentions(text, labels);
   const found: Found[] = [];
+  const numberedEnds = [from, to].every((index) => /\p{Nd}\s*$/u.test(labels[index]!));
   const numbersIn = (part: string) =>
     readings(part).map((r): Weight => ({
       text: r.next ? r.text + " " + r.next : r.text,
@@ -409,7 +442,7 @@ function statedLink(text: string, labels: string[], from: number, to: number): F
         parts.every((part) => part === linking[0] || separator.test(part))
       ) {
         const part = linking[0]!;
-        if (!linksDirectly(part, lead)) continue;
+        if (!linksDirectly(part, lead, numberedEnds)) continue;
         // "Alpha and Gamma connect to" has two subjects, unless an earlier verb already took them.
         if (part !== parts[0] && hasVerb.test(lead)) continue;
         const both = /[↔⇄]|<[-–—=]+>/u.test(part);
