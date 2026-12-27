@@ -452,18 +452,19 @@ async function currentEntry(kind: Doc["kind"], id: string, signal?: AbortSignal)
 }
 
 export async function loadDocument(
-  entry: DocMeta & Pick<Doc, "id" | "kind">,
+  entry: (DocMeta & Pick<Doc, "id" | "kind">) | Pick<Doc, "id" | "kind">,
   signal?: AbortSignal,
 ) {
   const { kind, id } = entry;
   const { value, revision: updatedAt } = await loadCanonical(kind, id, signal);
   // Course and status come from the list. Never combine snapshots across an edit.
-  if ((entry.updatedAt ?? LEGACY_DOCUMENT_REVISION) !== updatedAt) {
-    entry = await currentEntry(kind, id, signal);
-    if ((entry.updatedAt ?? LEGACY_DOCUMENT_REVISION) !== updatedAt)
-      throw new Error("The document changed while opening. Please try again.");
-  }
-  return { value, doc: toDoc(value, { ...metadata(entry), updatedAt }) };
+  const current =
+    "updatedAt" in entry && (entry.updatedAt ?? LEGACY_DOCUMENT_REVISION) === updatedAt
+      ? entry
+      : await currentEntry(kind, id, signal);
+  if ((current.updatedAt ?? LEGACY_DOCUMENT_REVISION) !== updatedAt)
+    throw new Error("The document changed while opening. Please try again.");
+  return { value, doc: toDoc(value, { ...metadata(current), updatedAt }), revision: updatedAt };
 }
 
 // The list can reveal a conflict early. Only the revision from the body can authorize a save.

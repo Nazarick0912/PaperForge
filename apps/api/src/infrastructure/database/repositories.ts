@@ -47,6 +47,7 @@ import {
   currentTimestamp as timestamps,
   nextRevision,
   RevisionConflictError,
+  storedRevision,
 } from "./document-revisions.js";
 
 import { indexSource, sourceUnderstandingRepository } from "./source-understanding.js";
@@ -105,13 +106,10 @@ function parseDocument<T extends { id: string }>(
   return document;
 }
 
-const metadataFields =
-  "course_code AS courseCode, draft_status AS status, created_at AS createdAt, updated_at AS updatedAt";
+const metadataFields = "course_code AS courseCode, draft_status AS status, created_at AS createdAt";
+const documentMetadataFields = `${metadataFields}, CASE WHEN updated_at IS NOT NULL THEN ${storedRevision} END AS updatedAt`;
 const sourceFields =
   "title, category, course_code AS courseCode, draft_status AS draftStatus, created_at AS createdAt, updated_at AS updatedAt";
-
-// Rows from before migration 15 have no timestamp until the first edit.
-const revisionColumn = `coalesce(updated_at,'${LEGACY_DOCUMENT_REVISION}') AS revision`;
 
 function checkRevision(
   database: DatabaseSync,
@@ -122,7 +120,7 @@ function checkRevision(
 ) {
   if (expected === undefined) return;
   const row = database
-    .prepare(`SELECT ${revisionColumn} FROM ${table} WHERE id=? AND ${owned}`)
+    .prepare(`SELECT ${storedRevision} AS revision FROM ${table} WHERE id=? AND ${owned}`)
     .get(id);
   if (!row && operation === "delete") return;
   if (row?.revision !== expected) throw new RevisionConflictError();
@@ -138,8 +136,13 @@ function documentRepository<T extends { id: string }>(
   table: DocumentTable,
   schema: z.ZodType<T>,
 ) {
+  const blueprint = table === "exam_blueprints";
+  const revision = blueprint
+    ? `coalesce(updated_at,'${LEGACY_DOCUMENT_REVISION}')`
+    : storedRevision;
+  const fields = blueprint ? `${metadataFields}, updated_at AS updatedAt` : documentMetadataFields;
   const select = database.prepare(
-    `SELECT payload, ${revisionColumn} FROM ${table} WHERE id = ? AND ${owned}`,
+    `SELECT payload, ${revision} AS revision FROM ${table} WHERE id = ? AND ${owned}`,
   );
   function getWithRevision(id: string) {
     const row = select.get(id);
@@ -149,7 +152,7 @@ function documentRepository<T extends { id: string }>(
       revision: DocumentRevisionSchema.parse(row.revision),
     };
   }
-  const stamp = table === "exam_blueprints" ? timestamps : nextRevision;
+  const stamp = blueprint ? timestamps : nextRevision;
   const sameKind =
     table === "assessments"
       ? "AND json_extract(assessments.payload, '$.kind') = json_extract(excluded.payload, '$.kind')"
@@ -167,7 +170,7 @@ function documentRepository<T extends { id: string }>(
       const patch = DocumentMetadataUpdateSchema.parse(metadata);
       const row = database
         .prepare(
-          `UPDATE ${table} SET course_code=CASE WHEN ? THEN ? ELSE course_code END,draft_status=coalesce(?,draft_status),updated_at=${stamp} WHERE id=? AND ${owned} RETURNING id,${metadataFields}`,
+          `UPDATE ${table} SET course_code=CASE WHEN ? THEN ? ELSE course_code END,draft_status=coalesce(?,draft_status),updated_at=${stamp} WHERE id=? AND ${owned} RETURNING id,${fields}`,
         )
         .get(
           Number(patch.courseCode !== undefined),
@@ -469,7 +472,7 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
     listSummaries() {
       return database
         .prepare(
-          `SELECT id,payload,${metadataFields} FROM slide_decks WHERE ${owned} ORDER BY updated_at DESC,id`,
+          `SELECT id,payload,${documentMetadataFields} FROM slide_decks WHERE ${owned} ORDER BY updated_at DESC,id`,
         )
         .all()
         .map(({ payload, ...row }) => {
@@ -637,7 +640,7 @@ function assessmentRepository(database: DatabaseSync) {
   `);
   const base = documentRepository(database, "assessments", AssessmentSchema);
   const selectAllAssessments = database.prepare(
-    `SELECT id, payload,${metadataFields} FROM assessments WHERE ${owned} ORDER BY id`,
+    `SELECT id, payload,${documentMetadataFields} FROM assessments WHERE ${owned} ORDER BY id`,
   );
   const selectCourseCode = database.prepare(
     `SELECT course_code AS courseCode FROM assessments WHERE id = ? AND ${owned}`,

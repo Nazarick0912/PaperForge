@@ -31,7 +31,7 @@ import {
   useGenerationTask,
 } from "../../components/studio";
 import { count } from "../../components/studio/documents";
-import { getAssessment, saveAssessment } from "../../lib/api/assessments";
+import { saveAssessment } from "../../lib/api/assessments";
 import { requestQuizGeneration, setGeneratedQuizCourse } from "../../lib/api/quizzes";
 import { useGenerationProvider } from "../../lib/api/use-generation-provider";
 import {
@@ -165,12 +165,22 @@ export function QuizComposer() {
     generated.current = quiz;
     if (quiz.title !== action.config.title) {
       saving("Saving quiz details");
-      const current = await getAssessment(quiz.id, signal);
+      const intended = { ...quiz, title: action.config.title };
+      const current = await loadDocument({ id: quiz.id, kind: "quiz" }, signal);
       checkSession();
-      if (!sameValue(current.value, quiz))
+      const { courseCode, status } = current.doc;
+      if (
+        status === "draft" &&
+        courseCode === action.course &&
+        sameValue(current.value, intended)
+      ) {
+        rememberDoc(current.value, metadata(current.doc));
+        return quiz.id;
+      }
+      if (status !== "draft" || courseCode !== "" || !sameValue(current.value, quiz))
         throw new Error("This quiz changed elsewhere. Open it from Quizzes to review the changes.");
       const { value: saved, revision } = await saveAssessment(
-        { ...quiz, title: action.config.title },
+        intended,
         { courseCode: action.course, status: "draft" },
         signal,
         current.revision,
@@ -178,7 +188,11 @@ export function QuizComposer() {
       checkSession();
       if (saved.kind !== "quiz" || saved.id !== quiz.id || saved.title !== action.config.title)
         throw new Error("PaperForge returned a different quiz.");
-      rememberDoc(saved, { courseCode: action.course, updatedAt: revision });
+      rememberDoc(saved, {
+        ...metadata(current.doc),
+        courseCode: action.course,
+        updatedAt: revision,
+      });
     } else if (action.course) {
       saving("Saving course");
       const meta = await setGeneratedQuizCourse(quiz.id, action.course, signal);

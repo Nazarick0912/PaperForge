@@ -12,6 +12,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { documentResponse } from "../../tests/document-response";
 import {
+  EXPECTED_REVISION_HEADER,
   QuizAssessmentSchema,
   QuizGenerationConfigSchema,
   AssessmentPresentationProfileSchema,
@@ -478,6 +479,66 @@ it("keeps the lecturer's title when a generator returns its own", async () => {
   expect(request("PUT", assessmentUrl)?.[0]).toBe(
     assessmentUrl + "?courseCode=CAT+304&status=draft",
   );
+});
+
+it.each([
+  { scenario: "a lost save response", otherTab: false },
+  { scenario: "another tab changes the course", otherTab: true },
+])("retries a title correction after $scenario", async ({ otherTab }) => {
+  generatedTitle = "Generated title";
+  const fallback = fetcher.getMockImplementation()!;
+  const initialRevision = "2026-01-01T00:00:00.000Z";
+  let revision = initialRevision;
+  fetcher.mockImplementation(async (url, init) => {
+    const path = new URL(String(url), window.location.origin);
+    if (path.pathname === assessmentUrl && init?.method === "PUT") {
+      expect(new Headers(init.headers).get(EXPECTED_REVISION_HEADER)).toBe(revision);
+      if (otherTab && revision === initialRevision) {
+        courseCode = "OTHER 101";
+        revision = "2026-01-01T00:00:00.001Z";
+        return Response.json(
+          { error: { code: "REVISION_CONFLICT", message: "This revision is no longer current." } },
+          { status: 409 },
+        );
+      }
+      draft = QuizAssessmentSchema.parse(JSON.parse(String(init.body)));
+      courseCode = path.searchParams.get("courseCode");
+      revision = "2026-01-01T00:00:00.002Z";
+      if (!otherTab) throw new Error("Lost save response");
+      return documentResponse(draft, revision);
+    }
+    if (path.pathname === assessmentUrl && init?.method === "GET")
+      return documentResponse(draft, revision);
+    const response = await fallback(url, init);
+    if (path.pathname === "/api/v1/assessments") {
+      const [entry] = await response.json();
+      return Response.json([{ ...entry, updatedAt: revision }]);
+    }
+    return response;
+  });
+
+  mount("/quizzes/new?source=" + sourceId);
+  await screen.findByText("Route planning notes");
+  input("Title", "Lecturer's title");
+  count("Multiple choice", 1);
+  count("True / False", 0);
+  count("Fill in the blank", 0);
+  count("Short answer", 0);
+  click("Generate 1 question");
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+
+  if (otherTab) {
+    await screen.findByText(
+      "This quiz changed elsewhere. Open it from Quizzes to review the changes.",
+    );
+    expect(courseCode).toBe("OTHER 101");
+    expect(draft.title).toBe("Generated title");
+  } else {
+    expect(await screen.findByRole("heading", { name: "Lecturer's title" })).toBeVisible();
+    expect(courseCode).toBe("CAT 304");
+  }
+  expect(requests("PUT", assessmentUrl)).toHaveLength(1);
+  expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1);
 });
 
 it("retries a blank quiz with the same ID if the first save response is lost", async () => {
