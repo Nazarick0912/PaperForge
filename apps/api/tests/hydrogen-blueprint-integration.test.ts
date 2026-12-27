@@ -2685,6 +2685,7 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
         structuralReferences: refs,
         sources: store1.repositories.sources,
       });
+      let deletedBeforeClaim = false;
       const runtimeOrder1 = createBlueprintExtractionServiceRuntime({
         env: makeLiveBlueprintEnv(),
         usageLedger: store1.usageLedger,
@@ -2694,12 +2695,13 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
         coordinator: new VisionExecutionCoordinator(),
         now: () => FIXED_NOW,
         beforeDispatchForTest: () => {
-          expect(store2.repositories.sources.delete(source.id)).toBe(true);
+          deletedBeforeClaim = store2.repositories.sources.delete(source.id);
         },
       });
       await expect(
         createExamBlueprintExtraction(store1.repositories.sources, runtimeOrder1.extractor)(refs),
       ).rejects.toThrow(ServiceError);
+      expect(deletedBeforeClaim).toBe(true);
       expect(loopbackOrder1.captured).toHaveLength(0);
       const order1Attempt = store1.usageLedger.get(
         runtimeOrder1.transportHandle!.getLastAttemptId()!,

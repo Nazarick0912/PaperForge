@@ -1217,7 +1217,7 @@ export function Structure({ state }: { state: ReviewState }) {
                       compact
                       variant="ghost"
                       className="justify-self-start text-ed-ink-2"
-                      onClick={() => change(addChildToDraftGroup(draft, sid, id, "question"))}
+                      onClick={() => change(addChildToDraftGroup(draft, sid, id))}
                     >
                       <Plus aria-hidden="true" />
                       Add part to {shortName}

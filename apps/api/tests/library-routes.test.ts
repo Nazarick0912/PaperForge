@@ -423,6 +423,7 @@ it("saves and patches metadata, retains omitted values and cascades course renam
 });
 
 it("rejects invalid metadata queries before saving or admitting an upload and bounds JSON bodies", async () => {
+  const admit = vi.spyOn(jobs, "admit");
   for (const query of [
     "status=unknown",
     "status=",
@@ -435,7 +436,7 @@ it("rejects invalid metadata queries before saving or admitting an upload and bo
       (await send("POST", "/sources/upload" + params, alice.cookie, undefined, ingestionIntent))
         .status,
     ).toBe(400);
-    expect(jobs.processing).toBe(false);
+    expect(admit).not.toHaveBeenCalled();
     expect(
       (await send("PUT", "/slides/" + deck.id + params, alice.cookie, deck, slideIntent)).status,
     ).toBe(400);
