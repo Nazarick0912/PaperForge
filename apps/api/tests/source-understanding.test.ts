@@ -321,6 +321,12 @@ it("distinguishes skipped reading, visual gaps, blank pages and missing symbols"
 it("keeps partial reading as a note only where usable evidence remains", () => {
   const doc = scan(["Clouds", "Droplets"], []);
   visual(doc, 1, "OTHER_LIMITATION", "Partially read. A label was unclear.");
+  const order = "Some text may be out of order. Check the reading order.";
+  doc.warnings.push({
+    code: "LAYOUT_UNCERTAIN",
+    message: order,
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  });
   expect(build(SourceDocumentSchema.parse(doc)).readiness).toEqual({
     state: "ready",
     reasons: [
@@ -330,6 +336,7 @@ it("keeps partial reading as a note only where usable evidence remains", () => {
         message: "Small details may be missing or uncertain.",
         location: { unit: "page", numbers: [1] },
       },
+      { code: "order", severity: "note", message: order, location: { unit: "page", numbers: [1] } },
     ],
   });
   visual(doc, 2, "OTHER_LIMITATION", "Partially read. The page was unclear.");
@@ -338,6 +345,7 @@ it("keeps partial reading as a note only where usable evidence remains", () => {
     reasons: [
       { code: "partial", severity: "note", location: { numbers: [1] } },
       { code: "unread", severity: "gap", location: { numbers: [2] } },
+      { code: "order", severity: "note", location: { numbers: [1] } },
     ],
   });
 });
@@ -768,47 +776,112 @@ it("scopes ranking to selected owned sources on claim and keeps FTS in sync on e
   }
 });
 
-it("preserves already-saved builder_version 8 overviews and passage citations across startup migration", () => {
+const refreshCases = ["none", "unread", "unreadable table", "invalid table"] as const;
+it.each(refreshCases)("refreshes v8 listings in place with another loss: %s", (loss) => {
   using db = new DatabaseSync(":memory:");
   applyCanonicalUpTo(db, 16);
   const saved = pdf(["Harbour pilots", "The boat sends its length to the", "pilot, who checks."]);
+  saved.status = "partial";
+  saved.warnings.push({
+    code: "LAYOUT_UNCERTAIN",
+    message: "The questions may be mixed up. Check their reading order.",
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  });
+  if (loss === "unread") visual(saved, 2, "PROVIDER_UNAVAILABLE");
+  if (loss === "unreadable table" || loss === "invalid table") {
+    visual(
+      saved,
+      1,
+      loss === "unreadable table" ? "UNREADABLE_SOURCE" : "UNSUPPORTED_VISUAL_STRUCTURE",
+      loss === "unreadable table"
+        ? "Partially read. Some details could not be read with confidence."
+        : "Partially read. Some of the layout or math could not be saved accurately.",
+    );
+    saved.ingestion!.unresolvedVisuals[0]!.limitations = [
+      loss === "unreadable table"
+        ? "Table contained no readable text cells and could not be emitted as canonical SourceTable evidence."
+        : "Table observation failed canonical SourceTable validation and was omitted rather than coerced.",
+    ];
+  }
+  db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(
+    saved.id,
+    JSON.stringify(SourceDocumentSchema.parse(saved)),
+  );
+  migrate(db);
+  const built = build(saved);
+  const overview = JSON.stringify({
+    ...built.overview,
+    origin: "ai",
+    summary: "Custom saved AI overview.",
+  });
+  const old = {
+    state: "needs-check",
+    reasons: built.readiness.reasons.map((reason) =>
+      reason.code === "tables"
+        ? {
+            ...reason,
+            code: "partial",
+            severity: "note",
+            message: "Small details may be missing or uncertain.",
+          }
+        : { ...reason, severity: "gap" },
+    ),
+  };
+  db.prepare(
+    `UPDATE source_understanding SET builder_version=8, overview=?,
+     listing=json_set(listing,'$.readiness',json(?))`,
+  ).run(overview, JSON.stringify(old));
+  db.exec("UPDATE source_passages SET heading='AI heading',topics='pilotage'");
+  const passages = () => db.prepare("SELECT * FROM source_passages ORDER BY id").all();
+  const before = passages();
+  expect(before.length).toBeGreaterThan(0);
+  const read = () => db.prepare("SELECT * FROM source_understanding").get()!;
+  migrate(db);
+  const row = read();
+  expect(row).toMatchObject({ overview, builder_version: 9 });
+  const readiness = JSON.parse(String(row.listing)).readiness;
+  expect(readiness.state).toBe(loss === "none" ? "ready" : "needs-check");
+  expect(readiness.reasons).toContainEqual(
+    expect.objectContaining({ code: "order", severity: "note" }),
+  );
+  if (loss === "unread")
+    expect(readiness.reasons).toContainEqual(
+      expect.objectContaining({ code: "unread", severity: "gap" }),
+    );
+  if (loss === "unreadable table" || loss === "invalid table")
+    expect(readiness.reasons).toContainEqual({
+      code: "tables",
+      severity: "gap",
+      message: "Some tables could not be fully read.",
+      location: { unit: "page", numbers: [1] },
+    });
+  expect(passages()).toEqual(before);
+  migrate(db);
+  expect(read()).toEqual(row);
+  expect(passages()).toEqual(before);
+});
+
+it("rebuilds the overview and passages from a v7 snapshot", () => {
+  using db = new DatabaseSync(":memory:");
+  applyCanonicalUpTo(db, 16);
+  const saved = pdf(["Harbour pilots"]);
   db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(
     saved.id,
     JSON.stringify(saved),
   );
   migrate(db);
-  const customOverview = JSON.stringify({
-    origin: "ai",
-    summary: "Custom saved AI overview that must stay intact.",
-    sections: [
-      {
-        title: "Harbour pilots",
-        characterCount: 60,
-        keyConcepts: ["harbour", "pilots"],
-        segmentIds: saved.segments.map((s) => s.id),
-        location: { unit: "page", from: 1, to: 1 },
-      },
-    ],
-  });
-  db.prepare("UPDATE source_understanding SET overview=? WHERE source_id=?").run(
-    customOverview,
-    saved.id,
-  );
-  const beforePassages = db
-    .prepare("SELECT ordinal, body, provenance FROM source_passages WHERE source_id=?")
-    .all(saved.id);
+  db.exec(`UPDATE source_understanding SET builder_version=7,
+    overview=json_set(overview,'$.origin','ai');
+    UPDATE source_passages SET body='Outdated'`);
   migrate(db);
   expect(
     db
-      .prepare("SELECT builder_version, overview FROM source_understanding WHERE source_id=?")
-      .get(saved.id),
-  ).toEqual({
-    builder_version: 8,
-    overview: customOverview,
-  });
-  expect(
-    db
-      .prepare("SELECT ordinal, body, provenance FROM source_passages WHERE source_id=?")
-      .all(saved.id),
-  ).toEqual(beforePassages);
+      .prepare(
+        "SELECT builder_version,json_extract(overview,'$.origin') AS origin FROM source_understanding",
+      )
+      .get(),
+  ).toEqual({ builder_version: 9, origin: "structural" });
+  expect(db.prepare("SELECT body FROM source_passages").all()).toEqual([
+    { body: "Harbour pilots" },
+  ]);
 });

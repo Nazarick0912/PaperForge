@@ -49,6 +49,8 @@ import {
   READING_ORDER,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
+  TABLE_NO_READABLE_CELLS,
+  TABLE_VALIDATION_FAILED,
 } from "../source-markers.js";
 import { detectMaterialReadingOrderUncertainty } from "../pdf/text-assembly.js";
 import type { WorkerPlannedPageGeometry } from "../pdf/types.js";
@@ -1254,9 +1256,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
   }
 
   if (readableTextCells === 0) {
-    limitations.push(
-      "Table contained no readable text cells and could not be emitted as canonical SourceTable evidence.",
-    );
+    limitations.push(TABLE_NO_READABLE_CELLS);
     return {
       hasUnreadableCells: unreadableCoords.length > 0,
       unreadableCoords,
@@ -1283,9 +1283,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
 
   const parsed = SourceTableSchema.safeParse(candidate);
   if (!parsed.success) {
-    limitations.push(
-      "Table observation failed canonical SourceTable validation and was omitted rather than coerced.",
-    );
+    limitations.push(TABLE_VALIDATION_FAILED);
     return {
       hasUnreadableCells: unreadableCoords.length > 0,
       unreadableCoords,

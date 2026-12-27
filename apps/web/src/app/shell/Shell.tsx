@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { ChevronDown, LayoutDashboard, LibraryBig, Plus, Upload } from "lucide-react";
 import { docTitle, moduleIcons } from "../../components/studio/documents";
 import { useEntryScroll } from "../../components/studio/entry";
@@ -7,7 +7,6 @@ import { Menu, Toaster } from "../../components/studio";
 import { PolicyLinks } from "../../components/PolicyLinks";
 import { Wordmark } from "../../components/Wordmark";
 import { AccountMenu } from "../../features/auth";
-import { getHealth } from "../../lib/api/health";
 import { useWorkspace, draftDoc } from "../../lib/workspace";
 
 const navigation = [
@@ -52,62 +51,6 @@ function NewMenu() {
         },
       ]}
     />
-  );
-}
-function ServiceStatus() {
-  const [status, setStatus] = useState("Checking");
-  useEffect(() => {
-    let timer: number | undefined;
-    let controller: AbortController | undefined;
-    function stop() {
-      window.clearTimeout(timer);
-      controller?.abort();
-    }
-    function poll() {
-      stop();
-      if (document.hidden) return;
-      controller = new AbortController();
-      const { signal } = controller;
-      void getHealth({ signal })
-        .then(
-          () => {
-            if (!signal.aborted) setStatus("Connected");
-          },
-          () => {
-            if (!signal.aborted) setStatus("Can't reach PaperForge");
-          },
-        )
-        .finally(() => {
-          if (!signal.aborted) timer = window.setTimeout(poll, 60000);
-        });
-    }
-    poll();
-    document.addEventListener("visibilitychange", poll);
-    return () => {
-      stop();
-      document.removeEventListener("visibilitychange", poll);
-    };
-  }, []);
-  return (
-    <span
-      role="status"
-      title={"Service: " + status}
-      className="ed-service flex items-center gap-2 text-xs text-ed-board-ink-2"
-    >
-      <span
-        aria-hidden="true"
-        className={
-          "size-2 shrink-0 rounded-full " +
-          (status === "Connected"
-            ? "bg-green-400"
-            : status === "Checking"
-              ? "bg-slate-400"
-              : "bg-amber-400")
-        }
-      />
-      <span className="sr-only">Service: </span>
-      <span className="ed-health">{status}</span>
-    </span>
   );
 }
 export function Shell({ children }: { children: ReactNode }) {
@@ -196,7 +139,7 @@ export function Shell({ children }: { children: ReactNode }) {
           ))}
         </nav>
         <footer className="ed-footer">
-          <AccountMenu status={<ServiceStatus />} />
+          <AccountMenu />
           <PolicyLinks placement="sidebar" />
         </footer>
       </aside>

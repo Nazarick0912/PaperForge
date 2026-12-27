@@ -179,6 +179,7 @@ export function createIngestionRuntime({
     readSource: (id) => local.repositories.sources.get(id)?.document,
     readUnderstanding: local.repositories.sources.understanding,
     listSources: (cursor) => local.repositories.sources.list(cursor),
+    assignCourse: local.repositories.sources.assignCourse,
     updateSourceMetadata: local.repositories.sources.updateMetadata,
     deleteUploadedSource: local.deleteUploadedSource,
     readSourceAccountingSummary: (sourceId) => {

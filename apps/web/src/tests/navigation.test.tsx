@@ -108,7 +108,7 @@ function open(url = "/") {
     </MemoryRouter>,
   );
 }
-it("shows five destinations, account, health and the New menu", async () => {
+it("shows five destinations, account and the New menu", async () => {
   open();
   const nav = await screen.findByRole("navigation", { name: "Main" });
   await waitFor(() => expect(document.title).toBe("Dashboard \u00b7 PaperForge"));
@@ -119,14 +119,10 @@ it("shows five destinations, account, health and the New menu", async () => {
       .getAllByRole("link")
       .map((link) => link.getAttribute("href")),
   ).toEqual(["/", "/sources", "/exams", "/quizzes", "/slides"]);
-  const status = await screen.findByTitle("Service: Connected");
   const account = screen.getByRole("button", { name: /Account for Lee/ });
   const policies = screen.getByRole("navigation", { name: "PaperForge policies" });
-  expect(status).toHaveAttribute("role", "status");
-  expect(status).toHaveTextContent("Service: Connected");
-  expect(account.parentElement).toContainElement(status);
-  expect(account.compareDocumentPosition(status)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-  expect(status.compareDocumentPosition(policies)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(screen.queryByTitle(/^Service:/)).toBeNull();
+  expect(account.compareDocumentPosition(policies)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   fireEvent.click(account);
   expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "New" }));
@@ -135,13 +131,14 @@ it("shows five destinations, account, health and the New menu", async () => {
   expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
   await waitFor(() => expect(document.title).toBe("New exam \u00b7 PaperForge"));
 });
-it("opens the account menu from the service status without renaming the button", async () => {
+it("toggles the account menu from the avatar with a stable accessible name", async () => {
   open();
-  const status = await screen.findByTitle("Service: Connected");
-  const account = screen.getByRole("button", { name: "Account for Lee Tan (lee@example.test)" });
-  fireEvent.click(status);
+  const account = await screen.findByRole("button", {
+    name: "Account for Lee Tan (lee@example.test)",
+  });
+  fireEvent.click(within(account).getByText("LT"));
   expect(account).toHaveAttribute("aria-expanded", "true");
-  fireEvent.click(status);
+  fireEvent.click(account);
   expect(account).toHaveAttribute("aria-expanded", "false");
 });
 it.each([
@@ -276,20 +273,11 @@ it("redirects a protected API 401 with the current return path", async () => {
   });
   await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/login/sources"));
 });
-it("pauses health checks when hidden and checks again on activation", async () => {
+it("does not check service health when opening or returning to the dashboard", async () => {
   open();
-  await screen.findByTitle("Service: Connected");
-  const calls = () => fetcher.mock.calls.filter(([url]) => url === "/api/v1/health").length;
-  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
-  try {
-    document.dispatchEvent(new Event("visibilitychange"));
-    expect(calls()).toBe(1);
-    hidden.mockReturnValue(false);
-    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
-    expect(calls()).toBe(2);
-  } finally {
-    hidden.mockRestore();
-  }
+  await screen.findByRole("navigation", { name: "Main" });
+  await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+  expect(fetcher.mock.calls.some(([url]) => url === "/api/v1/health")).toBe(false);
 });
 
 it.each([

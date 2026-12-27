@@ -18,7 +18,7 @@ At startup, the migration transaction rebuilds missing or outdated rows with the
 
 Builder version 8 keeps numeric choices inside questions even when a choice equals the page number. It flags unresolved question order and uncertain scan readings. It reads extraction warnings and counts lost table content, including merged continuation cells. The `handwriting` reason is a note when the API could separate handwriting from print and a gap when it could not. The rebuild applies both to saved sources without changing the saved copy. A Word source saved earlier can move to Needs check because its lost cells were recorded but never counted. Uploading it again reads nested tables and clears the gap if nothing is lost.
 
-The order warning no longer assumes that the document holds questions. This wording did not change the builder version, so sources saved earlier show the old wording until a later rebuild.
+Builder version 9 treats uncertain reading order as a note. A source with only this warning is Ready. During startup the migration refreshes only the listing for valid version 8 sources, preserving AI overviews, passages and their search index because the passage projection is unchanged. Older versions, missing rows and invalid snapshots still follow the full rebuild path.
 
 An older Word or PowerPoint table can have an unreadable cell that originally held only spaces. Those snapshots used one marker for both whitespace and unsupported content. The `legacyCells` note advises the lecturer to upload the file again. A fallback warning that explicitly reports an omission still counts as a gap.
 

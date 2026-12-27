@@ -169,11 +169,13 @@ export function SourcesPage() {
   const { userId } = useWorkspace();
   const [manageCourses, setManageCourses] = useState(false);
   const [courseFlow, setCourseFlow] = useState<{ userId: string | null; assignment: Assignment }>();
-  const courseTrigger = useRef<HTMLElement>(null);
+  const courseTrigger = useRef<HTMLButtonElement>(null);
+  const assignCourseTrigger = useRef<HTMLButtonElement>(null);
+  const manageCoursesTrigger = useRef<HTMLButtonElement>(null);
   const assignment = (courseFlow?.userId === userId && courseFlow.assignment) || undefined;
   function startAssignment(assignment: Assignment) {
-    if (document.activeElement instanceof HTMLElement)
-      courseTrigger.current = document.activeElement;
+    courseTrigger.current =
+      document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
     setCourseFlow({ userId, assignment });
   }
   const { sources, courses, status } = library;
@@ -262,7 +264,9 @@ export function SourcesPage() {
     <div className="mx-auto max-w-[1224px] p-4 sm:p-8">
       <PageHeader title="Source Library">
         <div className="flex flex-wrap gap-2">
-          <Button onClick={() => setManageCourses(true)}>Manage courses</Button>
+          <Button ref={manageCoursesTrigger} onClick={() => setManageCourses(true)}>
+            Manage courses
+          </Button>
           <Button data-upload-trigger variant="primary" onClick={() => launch({ initialCourse })}>
             <Upload /> Upload document
           </Button>
@@ -279,7 +283,13 @@ export function SourcesPage() {
         close={() => setCourseFlow(undefined)}
         cancel={() => {
           setCourseFlow(undefined);
-          requestAnimationFrame(() => courseTrigger.current?.focus({ preventScroll: true }));
+          requestAnimationFrame(() => {
+            const trigger = courseTrigger.current;
+            const target = trigger?.isConnected
+              ? trigger
+              : (assignCourseTrigger.current ?? manageCoursesTrigger.current);
+            target?.focus({ preventScroll: true });
+          });
         }}
       />
       {status === "loading" && (
@@ -364,7 +374,7 @@ export function SourcesPage() {
       )}
       {filtered.length > 0 ? (
         <div className="rounded-ed-panel border border-ed-line bg-ed-surface">
-          {courses.length > 0 && !assignment && unassignedIds.length > 0 && (
+          {courses.length > 0 && unassignedIds.length > 0 && (
             <div className="flex items-center justify-between gap-2 border-b border-ed-line px-3 py-1.5 text-[13px] text-ed-ink-2 sm:px-5">
               <span>
                 {unassignedIds.length === 1
@@ -372,6 +382,7 @@ export function SourcesPage() {
                   : unassignedIds.length + " documents have no course"}
               </span>
               <Button
+                ref={assignCourseTrigger}
                 compact
                 variant="ghost"
                 onClick={() =>
@@ -408,7 +419,7 @@ export function SourcesPage() {
                 visualAvailable={visualAvailable}
                 courses={courses}
                 createCourse={
-                  !assignment && !source.courseCode && !library.loading && !library.errors.courses
+                  !source.courseCode && !library.loading && !library.errors.courses
                     ? () => startAssignment({ create: true, ids: [source.id] })
                     : undefined
                 }

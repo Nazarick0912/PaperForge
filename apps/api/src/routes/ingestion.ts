@@ -10,6 +10,7 @@ import {
   IngestionIdSchema,
   IngestionJobSchema,
   SourceListSchema,
+  SourceAssignmentSchema,
   SourceMetadataResponseSchema,
   SourceMetadataUpdateSchema,
   SourceRetrievalSchema,
@@ -49,6 +50,7 @@ export interface IngestionRouteDependencies {
   readSource(id: string): SourceDocument | undefined;
   readUnderstanding?: ReturnType<typeof createRepositories>["sources"]["understanding"];
   listSources?(cursor?: string): SourceList;
+  assignCourse?: ReturnType<typeof createRepositories>["sources"]["assignCourse"];
   updateSourceMetadata?: ReturnType<typeof createRepositories>["sources"]["updateMetadata"];
   readSourceAccountingSummary?(sourceId: string): IngestionAccountingSummary | undefined;
   readSourceVisualAsset?(sourceId: string, assetId: string): ReadSourceVisualAssetResult;
@@ -112,6 +114,7 @@ export function createIngestionRoutes(
     readSource,
     readUnderstanding,
     listSources,
+    assignCourse,
     updateSourceMetadata,
     deleteUploadedSource,
     readSourceAccountingSummary,
@@ -123,6 +126,7 @@ export function createIngestionRoutes(
   const localOnly = createLocalOnlyMiddleware(config, {
     intentHeader: INGESTION_INTENT_HEADER,
     intentValue: INGESTION_INTENT_VALUE,
+    protectedMethods: ["POST", "PATCH", "DELETE"],
     deniedMessage: "The request lacks permitted local ingestion intent.",
   });
 
@@ -366,6 +370,14 @@ export function createIngestionRoutes(
       case "deleted":
         return c.body(null, 204);
     }
+  });
+
+  routes.patch("/sources", async (c) => {
+    const body = await readJsonRequest(c, SourceAssignmentSchema, "Invalid source assignment.");
+    if (body.response) return body.response;
+    if (!assignCourse)
+      return createErrorResponse(c, 503, "HTTP_ERROR", "Source metadata updates are unavailable.");
+    return c.json(assignCourse(body.data));
   });
 
   routes.patch("/sources/:sourceId", async (c) => {

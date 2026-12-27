@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp } from "lucide-react";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { PolicyLinks } from "../../components/PolicyLinks";
@@ -8,16 +8,9 @@ import { Chip, ConfirmDialog } from "../../components/studio";
 import { useAuth } from "./auth-context";
 import { describeAuthError } from "./auth-errors";
 
-export function AccountMenu({
-  placement = "sidebar",
-  status,
-}: {
-  placement?: "sidebar" | "topbar";
-  status?: ReactNode;
-}) {
+export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" | "topbar" }) {
   const { user, logout } = useAuth();
   const panelId = useId();
-  const triggerId = useId();
   const widget = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -83,7 +76,6 @@ export function AccountMenu({
       <div className={sidebar ? "relative rounded-lg border border-ed-board-line" : undefined}>
         <button
           ref={trigger}
-          id={triggerId}
           type="button"
           aria-label={`Account for ${displayName} (${email})`}
           aria-expanded={open}
@@ -110,8 +102,6 @@ export function AccountMenu({
           </span>
           <Chevron aria-hidden="true" className={`size-4 shrink-0 ${sidebar ? "ed-wide" : ""}`} />
         </button>
-        {/* The status sits on the avatar. As a label it keeps its tooltip and still opens the menu. */}
-        {status && <label htmlFor={triggerId}>{status}</label>}
       </div>
       <div
         id={panelId}
