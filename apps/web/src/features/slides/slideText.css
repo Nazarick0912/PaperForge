@@ -139,7 +139,7 @@
   );
   width: var(--width);
   height: var(--height);
-  z-index: 7;
+  z-index: 8;
   position: absolute;
   pointer-events: auto;
   touch-action: none;
@@ -166,6 +166,7 @@
 /* A side handle shrinks to nothing unless all of it fits between the two corner handles.
    Corners reach further into the box at the edge of the slide, so measure from where they are. */
 .slide-frame .slide-handle:is(.n, .s, .e, .w) {
+  z-index: 7;
   --corner: calc(var(--hit) / 2 - var(--inset));
   --corner-near: calc(var(--hit) / 2 - var(--room));
   --taken: calc((var(--hit) + var(--size)) / 2 - 0.01px);
