@@ -203,37 +203,34 @@ it("tries only unsupported formats, remembers success, includes schema and unwra
   expect(calls.at(-1)?.auth).toBeUndefined();
 });
 
-it.each([{ choices: [] }, { choices: null }, {}])(
-  "decodes bytewise SSE, joins text parts and reads final usage without a blank line (%j)",
-  async (chunk) => {
-    const bytes = Buffer.from(
-      '\uFEFFdata:{"model":"lab",\r\n: ping\r\nevent: message\rid: 1\nretry: 500\r\n' +
-        'data: "choices":[{"index":0,"delta":{"content":null,"reasoning":"ignore"}}]}\r\r' +
-        delta("<think>hidden</think>\n```json\n") +
-        delta([{ type: "text", text: '{"name":"界"}\n```' }]) +
-        event({ choices: [{ delta: null, finish_reason: "stop" }] }) +
-        event({
-          ...chunk,
-          usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
-        }).trim(),
-    );
-    respond = async (res) => {
-      stream(res);
-      for (const byte of bytes) {
-        res.write(Buffer.of(byte));
-        await setImmediate();
-      }
-      res.end();
-    };
-    await expect(client().generate(request)).resolves.toEqual({
-      text: '{"name":"界"}',
-      model: "lab",
-      usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
-    });
-    expect(calls[0]?.stream).toBe(true);
-    expect(calls[0]).not.toHaveProperty("stream_options");
-  },
-);
+it("decodes bytewise SSE, joins text parts and reads final usage without a blank line", async () => {
+  const bytes = Buffer.from(
+    '\uFEFFdata:{"model":"lab",\r\n: ping\r\nevent: message\rid: 1\nretry: 500\r\n' +
+      'data: "choices":[{"index":0,"delta":{"content":null,"reasoning":"ignore"}}]}\r\r' +
+      delta("<think>hidden</think>\n```json\n") +
+      delta([{ type: "text", text: '{"name":"界"}\n```' }]) +
+      event({ choices: [{ delta: null, finish_reason: "stop" }] }) +
+      event({
+        choices: [],
+        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+      }).trim(),
+  );
+  respond = async (res) => {
+    stream(res);
+    for (const byte of bytes) {
+      res.write(Buffer.of(byte));
+      await setImmediate();
+    }
+    res.end();
+  };
+  await expect(client().generate(request)).resolves.toEqual({
+    text: '{"name":"界"}',
+    model: "lab",
+    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+  });
+  expect(calls[0]?.stream).toBe(true);
+  expect(calls[0]).not.toHaveProperty("stream_options");
+});
 
 it("stops at DONE without waiting for EOF or requiring finish_reason or usage", async () => {
   let closed = false;
@@ -261,6 +258,22 @@ it.each([
 ])("rejects a bad stream (%s)", async (_, tail, reason) => {
   respond = (res) => stream(res).end(delta("{}") + tail);
   await expect(client().generate(request)).rejects.toMatchObject({ reason });
+});
+
+it.each([
+  { error: "upstream timeout" },
+  { type: "error", code: "524", message: "x" },
+  { object: "error", type: "server_error", code: 524, message: "x" },
+])("rejects unrecognized in-stream errors before DONE (%j)", async (payload) => {
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  respond = (res) => stream(res).end(delta("{}") + event(payload) + done);
+  await expect(client().generate(request)).rejects.toMatchObject({
+    reason: "invalid-response",
+    message: "The AI server returned an invalid answer.",
+  });
+  expect(log).toHaveBeenCalledExactlyOnceWith(
+    expect.stringMatching(/^\{"reason":"invalid-response","status":200,"durationMs":\d+\}$/),
+  );
 });
 
 it.each([

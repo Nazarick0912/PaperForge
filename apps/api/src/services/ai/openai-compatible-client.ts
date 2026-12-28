@@ -44,8 +44,7 @@ const streamChunk = z.union([
           delta: message.nullish(),
         }),
       )
-      .max(1)
-      .nullish(),
+      .max(1),
   }),
 ]);
 
@@ -202,7 +201,7 @@ async function readStream(response: Response, r: StructuredModelRequest) {
     if ("error" in chunk) throw streamError(chunk.error, r.schemaName, response);
     if (chunk.model) info.model = chunk.model;
     if (chunk.usage) info.usage = chunk.usage;
-    const choice = chunk.choices?.[0];
+    const choice = chunk.choices[0];
     if (!choice) continue;
     if (choice.finish_reason && (!finish || finish === "stop")) finish = choice.finish_reason;
     refused ||= Boolean(choice.delta?.refusal);
