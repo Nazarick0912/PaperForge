@@ -395,7 +395,7 @@ it("updates missing-part review progress as the mark changes and follows server 
     expect(screen.getByText(/Mark entered$/)).toBeVisible();
     expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
   }
-  expect(screen.queryByLabelText(/How did you resolve/)).toBeNull();
+  expect(screen.queryByLabelText(/Explain why you are keeping this difference/)).toBeNull();
   click("Save plan");
   expect(await screen.findByRole("button", { name: "Confirm plan" })).toBeEnabled();
   expect(body(writes()[0]!)).toMatchObject({ reviewDecisions: [] });
@@ -424,15 +424,17 @@ it.each(["group", "section", "paper", "choose"] as const)(
       scenario === "group" ? "Q1 (group)" : scenario === "section" ? "Section A" : "Paper",
     );
     expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
-    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+    fireEvent.change(screen.getByLabelText(/Explain why you are keeping this difference/), {
       target: { value: "Updated total" },
     });
     expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
-    fireEvent.change(screen.getByLabelText(/How did you resolve/), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText(/Explain why you are keeping this difference/), {
+      target: { value: "" },
+    });
     if (scenario === "choose") fireEvent.change(marks[1]!, { target: { value: "5" } });
     fireEvent.change(target, { target: { value: scenario === "group" ? "3" : "5" } });
     expect(screen.getByText(/Mark entered$/)).toBeVisible();
-    expect(screen.queryByLabelText(/How did you resolve/)).toBeNull();
+    expect(screen.queryByLabelText(/Explain why you are keeping this difference/)).toBeNull();
   },
 );
 it("checks all missing parts in a group report and reopens it when a part is cleared", async () => {
@@ -444,7 +446,7 @@ it("checks all missing parts in a group report and reopens it when a part is cle
   expect(screen.getByText(/Mark entered$/)).toBeVisible();
   fireEvent.change(a!, { target: { value: "3" } });
   expect(screen.getByText(/do not add up to the printed total/)).toBeVisible();
-  expect(screen.getByLabelText(/How did you resolve/)).toBeVisible();
+  expect(screen.getByLabelText(/Explain why you are keeping this difference/)).toBeVisible();
   fireEvent.change(b!, { target: { value: "" } });
   expect(screen.getByText(/Enter a mark$/)).toBeVisible();
 });
@@ -452,7 +454,7 @@ it("reopens a total explanation when the sibling allocation changes", async () =
   await resumeReview("missing", "group");
   const [a, b] = screen.getAllByLabelText(/ marks$/);
   fireEvent.change(b!, { target: { value: "4" } });
-  fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+  fireEvent.change(screen.getByLabelText(/Explain why you are keeping this difference/), {
     target: { value: "Reviewed total of 6." },
   });
   expect(screen.getByText(/Reviewed$/)).toBeVisible();
@@ -469,7 +471,7 @@ it.each(["delete", "split"] as const)(
       fireEvent.click(screen.getByRole("button", { name: /Q1\(a\) actions$/ }));
       fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
     } else click("Split into parts");
-    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+    fireEvent.change(screen.getByLabelText(/Explain why you are keeping this difference/), {
       target: { value: "Revised structure" },
     });
     expect(screen.getByText(/Reviewed$/)).toBeVisible();
@@ -482,7 +484,7 @@ it("requires a stale note to be removed or reviewed before saving a changed allo
   fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "4" } });
   expect(screen.getByText(/Review again after changes/)).toBeVisible();
   expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
-  fireEvent.change(screen.getByLabelText(/How did you resolve/), { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText(/Review note \(optional\)/), { target: { value: "" } });
   expect(screen.getByText(/Mark entered$/)).toBeVisible();
   click("Save plan");
   await screen.findByRole("button", { name: "Confirm plan" });
@@ -490,8 +492,8 @@ it("requires a stale note to be removed or reviewed before saving a changed allo
 });
 it("saves a new title together with unsaved notes on the whole paper", async () => {
   await resumeReview("needs-notes");
-  const notes = screen.getAllByLabelText(/How did you resolve/);
-  fireEvent.change(notes[3]!, { target: { value: "Checked the total." } });
+  const explanation = screen.getByLabelText(/Explain why you are keeping this difference/);
+  fireEvent.change(explanation, { target: { value: "Checked the total." } });
   change("Title", "Solid geometry");
   click("Save plan");
   await waitFor(() => expect(writes()).toHaveLength(1));
@@ -531,10 +533,15 @@ it.each([
 });
 it("leaves notes about an older structure out of the save and asks for another check", async () => {
   await resumeReview("needs-notes");
-  const notes = () => screen.getAllByLabelText(/How did you resolve/);
-  fireEvent.change(notes()[2]!, { target: { value: "Follows the second rule." } });
+  const checkboxes = () => screen.getAllByRole("checkbox");
+  const explanation = () => screen.getByLabelText(/Explain why you are keeping this difference/);
+  fireEvent.click(checkboxes()[2]!);
+  fireEvent.click(screen.getAllByRole("button", { name: "Add optional note" })[2]!);
+  fireEvent.change(screen.getByLabelText("Review note (optional)"), {
+    target: { value: "Follows the second rule." },
+  });
   fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "4" } });
-  fireEvent.change(notes()[3]!, { target: { value: "Total is 4." } });
+  fireEvent.change(explanation(), { target: { value: "Total is 4." } });
   expect(screen.getByText(/Review again after changes/)).toBeVisible();
   click("Save plan");
 
@@ -543,10 +550,10 @@ it("leaves notes about an older structure out of the save and asks for another c
   expect(body(writes()[0]!).reviewDecisions).toEqual([
     expect.objectContaining({ note: "Total is 4." }),
   ]);
-  expect(notes()[2]).toHaveValue("Follows the second rule.");
-  await waitFor(() => expect(notes()[2]).toHaveFocus());
+  expect(screen.getByDisplayValue("Follows the second rule.")).toBeVisible();
+  await waitFor(() => expect(checkboxes()[2]).toHaveFocus());
 
-  click("Confirm note still applies");
+  fireEvent.click(checkboxes()[2]!);
   click("Save plan");
   await waitFor(() => expect(writes()).toHaveLength(2));
   expect(body(writes()[1]!).reviewDecisions.map(({ note }: { note: string }) => note)).toEqual([
@@ -572,9 +579,14 @@ it.each(["needs-notes", "saved-notes"] as const)(
     expect(screen.getByLabelText(/ marks$/)).toHaveValue("5");
     expect(screen.getByText(`${saved ? 4 : 0} of 4 required checks complete`)).toBeVisible();
     expect(screen.getAllByText(saved ? /Reviewed$/ : /Needs review$/)).toHaveLength(4);
-    const notes = screen.getAllByLabelText(/How did you resolve/);
-    expect(notes).toHaveLength(4);
-    for (const note of notes) expect(note).toHaveValue(saved ? "Checked the printed paper." : "");
+    const checkboxes = screen.getAllByRole("checkbox");
+    expect(checkboxes).toHaveLength(3);
+    for (const checkbox of checkboxes) expect(checkbox).toHaveProperty("checked", saved);
+    const explanation = screen.getByLabelText(/Explain why you are keeping this difference/);
+    expect(explanation).toHaveValue(saved ? "Checked the printed paper." : "");
+    if (saved) {
+      expect(screen.getAllByDisplayValue("Checked the printed paper.")).toHaveLength(4);
+    }
     expect(screen.getByRole("button", { name: "Confirm plan" })).toHaveProperty("disabled", !saved);
   },
 );
@@ -960,7 +972,13 @@ it.each(["offline", "scan with marks table", "lost extraction", "lost exam", "fa
     }
     expect(screen.getByRole("button", { name: "Confirm plan" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "2" } });
-    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+    fireEvent.click(
+      screen.getByRole("checkbox", {
+        name: /I checked this against the past paper and confirm it is correct/,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add optional note" }));
+    fireEvent.change(screen.getByLabelText("Review note (optional)"), {
       target: { value: "Checked the paper" },
     });
     fireEvent.click(screen.getByText("Paper format", { exact: true }));

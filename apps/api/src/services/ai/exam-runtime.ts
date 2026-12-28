@@ -1,14 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { generateAssessmentWithRepair } from "./assessment-repair.js";
+import { generateCompatibleExamInBatches } from "./compatible-exam-batches.js";
 import { generationBudgetMs } from "./operation.js";
 import { configuredModel } from "./openai-compatible-client.js";
 import type { StructuredModelClient } from "./structured-model.js";
-import { codeInstruction } from "./generated-content.js";
-import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
-import {
-  buildGeminiExamResponseSchema,
-  convertGeminiExamResponse,
-} from "./gemini-exam-response.js";
 import {
   resolveEducationalExamRuntimeConfig,
   type AppEnv,
@@ -30,7 +24,6 @@ import {
   verifyEducationalRequestAgainstAuthorization,
   type LiveEducationalExamAuthorization,
 } from "./exam-authorization.js";
-import { missedSources } from "./passage-packing.js";
 import type { InstructionalSourceReader } from "./evidence.js";
 import {
   createGuardedHydrogenExamTransport,
@@ -111,29 +104,17 @@ export function createEducationalExamServiceRuntime(
   if (resolved.provider === "openai-compatible") {
     const model = options.client ?? configuredModel(options.env);
     const sharedMs = generationBudgetMs(options.env.AI_TIMEOUT_MS);
+    const perBatchTimeoutMs = options.env.AI_TIMEOUT_MS;
     return {
       provider: model.provider,
       safeConfig: resolved.safeSnapshot,
       generation: {
-        async generateExam(input, options) {
-          const plan = buildGeminiExamPrompt(input, { leaves: 64, sections: 16, nodes: 200 });
-          const deadline = performance.now() + sharedMs;
-          return generateAssessmentWithRepair({
-            kind: "exam",
-            generate: (repair) =>
-              model.generate({
-                schemaName: "exam",
-                systemInstruction: plan.systemInstruction + "\n" + codeInstruction + repair,
-                userText: plan.contents,
-                jsonSchema: buildGeminiExamResponseSchema(),
-                maxTextBytes: 256 * 1024,
-                remainingMs: deadline - performance.now(),
-                signal: options?.signal,
-              }),
-            convert: ({ text }) => convertGeminiExamResponse(text, plan, randomUUID),
-            missedSources: (exam) =>
-              missedSources(plan.passages, plan.slots.size, exam.sourceReferences),
-            signal: options?.signal,
+        async generateExam(input, callOptions) {
+          return generateCompatibleExamInBatches(input, model, {
+            sharedMs,
+            ...(perBatchTimeoutMs !== undefined ? { perBatchTimeoutMs } : {}),
+            ...(callOptions?.signal !== undefined ? { signal: callOptions.signal } : {}),
+            allocateId: options.allocateId ?? randomUUID,
           });
         },
       },

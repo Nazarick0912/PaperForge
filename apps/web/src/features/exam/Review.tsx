@@ -5,6 +5,7 @@ import {
   computeExamBlueprintFindingContextFingerprint,
   computeExamBlueprintFindingKey,
   evaluateExamBlueprintFindingReview,
+  examBlueprintFindingRequiresExplanation,
   type ExamBlueprintCandidateNodeMarksSummary,
   type ExamBlueprintCandidateSectionMarksSummary,
   type ExamBlueprintDraftDetailResponse as Detail,
@@ -65,6 +66,7 @@ import {
   type LocalReviewDecision,
   type WorkingDraftEvaluation,
 } from "./blueprint-draft";
+import { describeBlueprintFinding } from "./finding-descriptions";
 
 type MarkBadgeTone = "normal" | "warn" | "danger";
 
@@ -385,6 +387,9 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
   const [appliedMarkSources, setAppliedMarkSources] = useState<
     ReadonlyMap<string, { readonly kind: MarkFillKind; readonly value: string }>
   >(() => new Map());
+  const [inspectedFingerprints, setInspectedFingerprints] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
   const handledFocusSeqRef = useRef(0);
   const markFill = computeMarkFillPlans(draft, record.originalCandidate, evaluation);
 
@@ -428,14 +433,42 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
         : undefined,
     );
     const decision = decisions.get(findingKey);
+    const needsExplanation = examBlueprintFindingRequiresExplanation(
+      issue,
+      evaluation.markReviews,
+      evaluation.statedTotalChecksByOwnerId,
+    );
     const review = evaluateExamBlueprintFindingReview(
       issue,
       currentFingerprint,
       decision,
       evaluation.markReviews,
+      evaluation.statedTotalChecksByOwnerId,
     );
-    return { issue, findingKey, currentFingerprint, decision, review };
+    return { issue, findingKey, currentFingerprint, decision, review, needsExplanation };
   });
+
+  const findingByKey = new Map(findings.map((entry) => [entry.findingKey, entry]));
+
+  function markFindingInspected(findingKey: string, fingerprint: string) {
+    setInspectedFingerprints((prev) => {
+      if (prev.get(findingKey) === fingerprint) return prev;
+      const next = new Map(prev);
+      next.set(findingKey, fingerprint);
+      return next;
+    });
+  }
+
+  const hasIncompleteExplanations = findings.some(
+    ({ currentFingerprint, decision, needsExplanation }) =>
+      Boolean(
+        decision &&
+        decision.status === "resolved" &&
+        decision.contextFingerprint === currentFingerprint &&
+        needsExplanation &&
+        decision.note.trim().length < limits.minBlockingResolutionNoteLength,
+      ),
+  );
 
   // A note describes the plan it was written for. One that no longer matches, and was never saved,
   // must not be sent as a review of the current plan.
@@ -574,6 +607,11 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
     const followingKeys =
       currentIndex >= 0 ? unresolvedTargets.slice(currentIndex + 1).map((item) => item.key) : [];
     setLastJump({ key: target.key, followingKeys });
+    if (target.kind === "finding" && target.key.startsWith("finding:")) {
+      const fKey = target.key.slice("finding:".length);
+      const entry = findingByKey.get(fKey);
+      if (entry) markFindingInspected(fKey, entry.currentFingerprint);
+    }
     expandIds(target.ancestorIds);
     scheduleFocus(target.elementId, target.fallbackId);
   }
@@ -674,6 +712,9 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
     staleNotes,
     detail,
     findings,
+    inspectedFingerprints,
+    markFindingInspected,
+    hasIncompleteExplanations,
     scopeId,
     collapsed,
     toggleCollapsed,
@@ -1558,112 +1599,319 @@ export function Findings({ state }: { state: ReviewState }) {
     evaluation,
     dirty,
     findings,
+    inspectedFingerprints,
+    markFindingInspected,
     findingCardId,
     findingInputId,
     jumpToMark,
   } = state;
+  const [openNoteKeys, setOpenNoteKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [draftNotes, setDraftNotes] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const cardElementsRef = useRef<Map<string, HTMLElement>>(new Map());
   const hasBlockers =
     !dirty &&
     !detail.eligibility.isCurrentRevisionConfirmed &&
     detail.eligibility.blockers.length > 0;
+
+  const checkboxOpenFindings = useMemo(
+    () =>
+      findings.filter(
+        ({ issue, review, needsExplanation }) =>
+          issue.severity === "blocking" &&
+          !needsExplanation &&
+          (review === "open" || review === "outdated"),
+      ),
+    [findings],
+  );
+
+  const explanationOpenCount = useMemo(
+    () =>
+      findings.filter(
+        ({ issue, review, needsExplanation }) =>
+          issue.severity === "blocking" &&
+          needsExplanation &&
+          (review === "open" || review === "outdated"),
+      ).length,
+    [findings],
+  );
+
+  const bulkEligibleFindings = useMemo(
+    () =>
+      checkboxOpenFindings.filter(
+        ({ findingKey, currentFingerprint }) =>
+          inspectedFingerprints.get(findingKey) === currentFingerprint,
+      ),
+    [checkboxOpenFindings, inspectedFingerprints],
+  );
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined" || checkboxOpenFindings.length === 0) return;
+    const byElement = new Map<Element, { findingKey: string; currentFingerprint: string }>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
+            const meta = byElement.get(entry.target);
+            if (meta) markFindingInspected(meta.findingKey, meta.currentFingerprint);
+          }
+        }
+      },
+      { threshold: 0.5 },
+    );
+    for (const { findingKey, currentFingerprint } of checkboxOpenFindings) {
+      const el = cardElementsRef.current.get(findingKey);
+      if (el) {
+        byElement.set(el, { findingKey, currentFingerprint });
+        observer.observe(el);
+      }
+    }
+    return () => observer.disconnect();
+  }, [checkboxOpenFindings, markFindingInspected]);
+
   if (findings.length === 0 && !hasBlockers) return null;
+
+  function confirmReviewedInBulk() {
+    if (bulkEligibleFindings.length === 0) return;
+    const next = new Map(decisions);
+    for (const { findingKey, currentFingerprint, decision } of bulkEligibleFindings) {
+      const note = draftNotes.get(findingKey) ?? decision?.note ?? "";
+      next.set(findingKey, {
+        findingKey,
+        status: "resolved",
+        contextFingerprint: currentFingerprint,
+        note,
+      });
+    }
+    change(draft, next);
+  }
 
   return (
     <div className="grid gap-3 border-t border-ed-line pt-4 text-sm wrap-anywhere">
-      <h3 className="text-base font-semibold">Findings</h3>
-      {findings.map(({ issue, findingKey, currentFingerprint, decision, review }) => {
-        const blocking = issue.severity === "blocking";
-        const markEntry = review === "mark-entered" || review === "mark-needed";
-        const status = {
-          "mark-entered": "Mark entered",
-          "mark-needed": "Enter a mark",
-          reviewed: "Reviewed",
-          outdated: "Review again after changes",
-          open: blocking ? "Needs review" : "Check this",
-        }[review];
-        const target =
-          issue.targetId && evaluation.labelsById.get(normalizeId(issue.targetId))?.fullLabel;
-        function record(note: string) {
-          const next = new Map(decisions);
-          if (!note) next.delete(findingKey);
-          else
-            next.set(findingKey, {
-              findingKey,
-              status: blocking ? "resolved" : "acknowledged",
-              contextFingerprint: currentFingerprint,
-              note,
-            });
-          change(draft, next);
-        }
-        const cardId = findingCardId(findingKey);
-        const titleId = `${cardId}-title`;
-        const messageId = `${cardId}-message`;
-        return (
-          <div
-            key={findingKey}
-            id={cardId}
-            tabIndex={-1}
-            className={
-              "grid gap-2 rounded-ed-control border p-3 " +
-              (review === "mark-entered" || review === "reviewed"
-                ? "border-ed-line bg-ed-surface"
-                : "border-ed-warn/35 bg-ed-warn-soft")
-            }
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <b id={titleId}>{target ? `${target} ${status}` : status}</b>
-              {review === "mark-needed" && issue.targetId && (
-                <Button compact variant="ghost" onClick={() => jumpToMark(issue.targetId!)}>
-                  Go to mark
-                </Button>
-              )}
-            </div>
-            <p id={messageId}>{issue.message}</p>
-            {issue.resolution === "enter-mark" &&
-              issue.targetId &&
-              evaluation.markReviews.get(normalizeId(issue.targetId))?.conflicts.map((id) => {
-                const owner = evaluation.labelsById.get(id);
-                return (
-                  <p key={id}>
-                    {owner
-                      ? "The marks do not add up to the printed total for " + owner.fullLabel + "."
-                      : "The original printed total can no longer be checked."}{" "}
-                    Check the marks or explain the difference below.
-                  </p>
-                );
-              })}
-            {issue.evidenceText && <blockquote>“{issue.evidenceText}”</blockquote>}
-            {!!issue.additionalSourceReferences?.length && (
-              <p className="text-ed-ink-2">
-                Covers {issue.additionalSourceReferences.length + 1} passages of the past paper.
-              </p>
-            )}
-            {(!markEntry || decision) && (
-              <TextField
-                id={findingInputId(findingKey)}
-                aria-describedby={`${titleId} ${messageId}`}
-                label={
-                  blocking
-                    ? "How did you resolve this? (at least 3 characters)"
-                    : "Review note (optional)"
-                }
-                value={decision?.note ?? ""}
-                maxLength={limits.maxReviewNoteLength}
-                onChange={(e) => record(e.target.value)}
-              />
-            )}
-            {review === "outdated" && decision && (
-              <Button compact onClick={() => record(decision.note)}>
-                Confirm note still applies
-              </Button>
-            )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-base font-semibold">Review items</h3>
+        {checkboxOpenFindings.length >= 2 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-ed-ink-2">
+              {bulkEligibleFindings.length} of {checkboxOpenFindings.length} reviewed
+              {explanationOpenCount > 0
+                ? ` · ${explanationOpenCount} ${explanationOpenCount === 1 ? "conflict requires" : "conflicts require"} an explanation`
+                : ""}
+            </span>
+            <Button
+              compact
+              variant="secondary"
+              disabled={bulkEligibleFindings.length === 0}
+              onClick={confirmReviewedInBulk}
+            >
+              {bulkEligibleFindings.length === 0
+                ? "Confirm reviewed items"
+                : `Confirm ${bulkEligibleFindings.length} reviewed ${bulkEligibleFindings.length === 1 ? "item" : "items"}`}
+            </Button>
           </div>
-        );
-      })}
+        )}
+      </div>
+      {checkboxOpenFindings.length >= 2 && bulkEligibleFindings.length === 0 && (
+        <p className="text-xs text-ed-ink-2">
+          Inspect each item below (scroll through or use Next) to enable bulk confirmation, or tick
+          items individually.
+        </p>
+      )}
+      {findings.map(
+        ({ issue, findingKey, currentFingerprint, decision, review, needsExplanation }) => {
+          const blocking = issue.severity === "blocking";
+          const markEntry = review === "mark-entered" || review === "mark-needed";
+          const isConfirmed = review === "reviewed";
+          const status = {
+            "mark-entered": "Mark entered",
+            "mark-needed": "Enter a mark",
+            reviewed: "Reviewed",
+            outdated: "Review again after changes",
+            open: blocking ? "Needs review" : "Check this",
+          }[review];
+          const target =
+            issue.targetId && evaluation.labelsById.get(normalizeId(issue.targetId))?.fullLabel;
+          const displayMessage = describeBlueprintFinding(issue.message);
+          const currentNote = draftNotes.get(findingKey) ?? decision?.note ?? "";
+          const showOptionalNote = openNoteKeys.has(findingKey) || currentNote.length > 0;
+
+          function recordNote(note: string) {
+            const next = new Map(decisions);
+            if (!note) next.delete(findingKey);
+            else
+              next.set(findingKey, {
+                findingKey,
+                status: blocking ? "resolved" : "acknowledged",
+                contextFingerprint: currentFingerprint,
+                note,
+              });
+            change(draft, next);
+          }
+
+          function toggleCheckbox(checked: boolean) {
+            markFindingInspected(findingKey, currentFingerprint);
+            const next = new Map(decisions);
+            if (checked) {
+              next.set(findingKey, {
+                findingKey,
+                status: blocking ? "resolved" : "acknowledged",
+                contextFingerprint: currentFingerprint,
+                note: currentNote,
+              });
+            } else {
+              next.delete(findingKey);
+            }
+            change(draft, next);
+          }
+
+          const markSatisfied =
+            issue.resolution === "enter-mark" &&
+            issue.targetId !== undefined &&
+            evaluation.markReviews.get(normalizeId(issue.targetId))?.status === "mark-entered";
+
+          function updateOptionalNote(note: string) {
+            setDraftNotes((prev) => {
+              const next = new Map(prev);
+              next.set(findingKey, note);
+              return next;
+            });
+            if (isConfirmed) {
+              const next = new Map(decisions);
+              if (markSatisfied && !note) next.delete(findingKey);
+              else
+                next.set(findingKey, {
+                  findingKey,
+                  status: blocking ? "resolved" : "acknowledged",
+                  contextFingerprint: currentFingerprint,
+                  note,
+                });
+              change(draft, next);
+            } else if (markSatisfied && decision && !note) {
+              const next = new Map(decisions);
+              next.delete(findingKey);
+              change(draft, next);
+            }
+          }
+
+          const cardId = findingCardId(findingKey);
+          const titleId = `${cardId}-title`;
+          const messageId = `${cardId}-message`;
+          return (
+            <div
+              key={findingKey}
+              id={cardId}
+              ref={(el) => {
+                if (el) cardElementsRef.current.set(findingKey, el);
+                else cardElementsRef.current.delete(findingKey);
+              }}
+              tabIndex={-1}
+              onFocus={() => markFindingInspected(findingKey, currentFingerprint)}
+              onClick={() => markFindingInspected(findingKey, currentFingerprint)}
+              className={
+                "grid gap-2 rounded-ed-control border p-3 " +
+                (review === "mark-entered" || review === "reviewed"
+                  ? "border-ed-line bg-ed-surface"
+                  : "border-ed-warn/35 bg-ed-warn-soft")
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <b id={titleId}>{target ? `${target} ${status}` : status}</b>
+                {review === "mark-needed" && issue.targetId && (
+                  <Button compact variant="ghost" onClick={() => jumpToMark(issue.targetId!)}>
+                    Go to mark
+                  </Button>
+                )}
+              </div>
+              <p id={messageId}>{displayMessage}</p>
+              {issue.resolution === "enter-mark" &&
+                issue.targetId &&
+                evaluation.markReviews.get(normalizeId(issue.targetId))?.conflicts.map((id) => {
+                  const owner = evaluation.labelsById.get(id);
+                  return (
+                    <p key={id}>
+                      {owner
+                        ? "The marks do not add up to the printed total for " +
+                          owner.fullLabel +
+                          "."
+                        : "The original printed total can no longer be checked."}{" "}
+                      Check the marks or explain the difference below.
+                    </p>
+                  );
+                })}
+              {issue.evidenceText && <blockquote>“{issue.evidenceText}”</blockquote>}
+              {!!issue.additionalSourceReferences?.length && (
+                <p className="text-ed-ink-2">
+                  Covers {issue.additionalSourceReferences.length + 1} passages of the past paper.
+                </p>
+              )}
+              {(!markEntry || decision) &&
+                (needsExplanation ? (
+                  <>
+                    <TextField
+                      id={findingInputId(findingKey)}
+                      aria-describedby={`${titleId} ${messageId}`}
+                      label="Explain why you are keeping this difference (at least 3 characters)"
+                      value={decision?.note ?? ""}
+                      maxLength={limits.maxReviewNoteLength}
+                      onChange={(e) => recordNote(e.target.value)}
+                    />
+                    {review === "outdated" && decision && (
+                      <Button compact onClick={() => recordNote(decision.note)}>
+                        Confirm note still applies
+                      </Button>
+                    )}
+                  </>
+                ) : (
+                  <div className="grid gap-2">
+                    <label className="flex cursor-pointer items-start gap-2 select-none">
+                      <input
+                        type="checkbox"
+                        id={findingInputId(findingKey)}
+                        aria-describedby={`${titleId} ${messageId}`}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-ed-accent"
+                        checked={isConfirmed}
+                        onChange={(e) => toggleCheckbox(e.target.checked)}
+                      />
+                      <span>
+                        {blocking
+                          ? review === "outdated"
+                            ? "Re-confirm this item after changes"
+                            : "I checked this against the past paper and confirm it is correct"
+                          : "Mark as checked"}
+                      </span>
+                    </label>
+                    {showOptionalNote ? (
+                      <TextField
+                        label="Review note (optional)"
+                        value={currentNote}
+                        maxLength={limits.maxReviewNoteLength}
+                        onChange={(e) => updateOptionalNote(e.target.value)}
+                      />
+                    ) : (
+                      <Button
+                        compact
+                        variant="ghost"
+                        className="justify-self-start text-ed-ink-2"
+                        onClick={() =>
+                          setOpenNoteKeys((prev) => {
+                            const next = new Set(prev);
+                            next.add(findingKey);
+                            return next;
+                          })
+                        }
+                      >
+                        Add optional note
+                      </Button>
+                    )}
+                  </div>
+                ))}
+            </div>
+          );
+        },
+      )}
       {hasBlockers &&
         detail.eligibility.blockers.map((x, i) => (
           <p className="text-ed-warn" key={i}>
-            {x.message}
+            {describeBlueprintFinding(x.message)}
           </p>
         ))}
     </div>

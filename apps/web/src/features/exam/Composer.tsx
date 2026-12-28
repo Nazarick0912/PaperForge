@@ -682,12 +682,10 @@ function Review({
               start({
                 title: "Saving your plan",
                 run: async (signal) => {
-                  if (
-                    state.input.reviewDecisions.some(
-                      (x) => x.status === "resolved" && x.note.trim().length < 3,
-                    )
-                  )
-                    throw new Error("Add at least three characters to each resolution note.");
+                  if (state.hasIncompleteExplanations)
+                    throw new Error(
+                      "Add at least three characters to explain each unresolved conflict or override.",
+                    );
                   const next = await saveExamBlueprintDraft(draft.id, state.input, signal);
                   const { id: draftId, revision } = next.draft;
                   return () => save(next, { draftId, revision, decisions: state.staleNotes });

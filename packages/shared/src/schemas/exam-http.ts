@@ -861,11 +861,44 @@ export function evaluateExamBlueprintTotals(
   return { statedTotalChecksByOwnerId, markReviews };
 }
 
+/**
+ * Determines whether a blocking extraction finding represents a genuine override or unresolved
+ * conflict that still requires a written educator explanation (>= 3 characters), rather than an
+ * ordinary verification item that can be confirmed via an explicit review checkbox.
+ */
+export function examBlueprintFindingRequiresExplanation(
+  issue: ExamBlueprintExtractionIssue,
+  markReviews: ReadonlyMap<string, ExamMarkReview>,
+  statedTotalChecksByOwnerId?: ReadonlyMap<string, readonly StatedTotalCheck[]>,
+): boolean {
+  if (issue.severity !== "blocking") return false;
+  if (issue.code === "UNSUPPORTED_OPTIONAL_PATTERN") return true;
+  if (
+    issue.code === "MISSING_MARKS" &&
+    issue.resolution === "enter-mark" &&
+    issue.targetId !== undefined
+  ) {
+    return markReviews.get(normalizeUuid(issue.targetId))?.status === "note";
+  }
+  if (
+    issue.code === "TOTAL_MISMATCH" ||
+    issue.code === "SECTION_TOTAL_MISMATCH" ||
+    issue.code === "GROUP_TOTAL_MISMATCH"
+  ) {
+    const ownerId = issue.targetId ? normalizeUuid(issue.targetId) : undefined;
+    const checks = ownerId ? statedTotalChecksByOwnerId?.get(ownerId) : undefined;
+    if (!checks || checks.length === 0) return true;
+    return checks.some((check) => check.status === "disagrees" || check.status === "pending");
+  }
+  return false;
+}
+
 export function evaluateExamBlueprintFindingReview(
   issue: ExamBlueprintExtractionIssue,
   currentFingerprint: string,
   decision: ExamBlueprintReviewDecisionInput | undefined,
   markReviews: ReadonlyMap<string, ExamMarkReview>,
+  statedTotalChecksByOwnerId?: ReadonlyMap<string, readonly StatedTotalCheck[]>,
 ) {
   if (
     issue.severity === "blocking" &&
@@ -880,11 +913,18 @@ export function evaluateExamBlueprintFindingReview(
       return "mark-entered";
     }
   }
+  const requiresExplanation = examBlueprintFindingRequiresExplanation(
+    issue,
+    markReviews,
+    statedTotalChecksByOwnerId,
+  );
   if (
     !decision ||
     (issue.severity === "blocking" &&
       (decision.status !== "resolved" ||
-        decision.note.trim().length < EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength))
+        (requiresExplanation &&
+          decision.note.trim().length <
+            EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength)))
   ) {
     return "open";
   }

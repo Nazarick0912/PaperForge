@@ -183,7 +183,7 @@ it("tries only unsupported formats, remembers success, includes schema and unwra
       auth: "Bearer " + apiKey,
       url: "/v1/chat/completions",
       model: modelId,
-      stream: false,
+      stream: true,
     });
     expect(call.messages[0]?.content).toContain(JSON.stringify(request.jsonSchema));
     expect(call.messages[1]?.content).toBe(request.userText);
@@ -234,7 +234,7 @@ it.each([400, 401, 404, 429, 500, 307])(
       code: "PROVIDER_UNAVAILABLE",
       retryable: status === 429 || status === 500,
     });
-    expect(calls).toHaveLength(status === 400 ? 3 : 1);
+    expect(calls).toHaveLength(status === 400 ? 4 : 1);
     expect(log).toHaveBeenCalledTimes(1);
     for (const secret of [baseUrl, apiKey, request.userText])
       expect(JSON.stringify([error, log.mock.calls, error.message])).not.toContain(secret);
@@ -460,18 +460,37 @@ it("saves 20-mark questions as parts whose marks add up", async () => {
     ],
   };
   const working = "Step. ".repeat(500);
+  let sawGroupBatch = false;
   respond = (res, call) => {
     const { blueprint } = JSON.parse(call.messages[1]!.content);
-    expect(blueprint.sections[1].items[0]).toMatchObject({
-      kind: "group",
-      children: [{ answerWords: 60 }, { answerWords: 70 }, { answerWords: 70 }],
-    });
+    const collectSlots = (
+      items: { kind: string; slot?: string; children?: unknown[] }[],
+    ): string[] =>
+      items.flatMap((item) =>
+        item.kind === "question"
+          ? [item.slot!]
+          : collectSlots(item.children as { kind: string; slot?: string; children?: unknown[] }[]),
+      );
+    for (const section of blueprint.sections) {
+      for (const item of section.items) {
+        if (item.kind === "group") {
+          sawGroupBatch = true;
+          expect(item).toMatchObject({
+            kind: "group",
+            children: [{ answerWords: 60 }, { answerWords: 70 }, { answerWords: 70 }],
+          });
+        }
+      }
+    }
+    const batchSlots = blueprint.sections.flatMap((section: { items: unknown[] }) =>
+      collectSlots(section.items as { kind: string; slot?: string; children?: unknown[] }[]),
+    );
     answer(
       res,
       JSON.stringify({
-        leaves: Array.from({ length: 17 }, (_, n) => ({
-          slot: `q${n + 1}`,
-          question: "Trace the stack for case " + (n + 1) + ".",
+        leaves: batchSlots.map((slot: string) => ({
+          slot,
+          question: "Trace the stack for case " + slot + ".",
           modelAnswer: working,
           markingGuidance: "Check each step.",
           criteria: [],
@@ -486,7 +505,8 @@ it("saves 20-mark questions as parts whose marks add up", async () => {
     plan,
   });
   expect(response.status).toBe(201);
-  expect(calls).toHaveLength(1);
+  expect(sawGroupBatch).toBe(true);
+  expect(calls.length).toBeGreaterThan(1);
   const exam = GenerateExamAssessmentResponseSchema.parse(await response.json()).assessment;
   for (const item of exam.sections[1]!.items) {
     if (item.kind !== "group") throw new Error("Expected parts.");
@@ -789,12 +809,16 @@ it("supports 64 leaves while rejecting 65 before dispatch", async () => {
     },
     instructionalSources: resolveInstructionalContext(sourceReferences, local.repositories.sources),
   };
-  respond = (res) =>
+  respond = (res, call) => {
+    const { blueprint } = JSON.parse(call.messages[1]!.content);
+    const batchSlots: string[] = blueprint.sections.flatMap(
+      (section: { items: { slot: string }[] }) => section.items.map((item) => item.slot),
+    );
     answer(
       res,
       JSON.stringify({
-        leaves: items.map((_, i) => ({
-          slot: "q" + (i + 1),
+        leaves: batchSlots.map((slot) => ({
+          slot,
           question: "What is a stack?",
           modelAnswer: "Last in first out.",
           markingGuidance: "Explain ordering.",
@@ -803,12 +827,15 @@ it("supports 64 leaves while rejecting 65 before dispatch", async () => {
         })),
       }),
     );
+  };
   expect((await runtime.generation.generateExam(input)).sections[0]?.items).toHaveLength(64);
+  const callsFor64 = calls.length;
+  expect(callsFor64).toBe(8);
   items.push({ kind: "question", id: randomUUID(), marksHundredths: 100 });
   await expect(runtime.generation.generateExam(input)).rejects.toMatchObject({
     code: "INVALID_INPUT",
   });
-  expect(calls).toHaveLength(1);
+  expect(calls).toHaveLength(callsFor64);
 });
 
 it("rejects live Gemini exam generation and recovery without calling the configured model", async () => {
@@ -1884,7 +1911,26 @@ it.each(["quiz", "exam"])(
               criteria: [],
             })),
           };
-    respond = (res) => answer(res, JSON.stringify(response));
+    respond = (res, call) => {
+      if (kind === "quiz") {
+        answer(res, JSON.stringify(response));
+        return;
+      }
+      const { blueprint } = JSON.parse(call.messages[1]!.content);
+      const requested = new Set<string>(
+        blueprint.sections.flatMap((section: { items: { slot: string }[] }) =>
+          section.items.map((item) => item.slot),
+        ),
+      );
+      answer(
+        res,
+        JSON.stringify({
+          leaves: (response as { leaves: { slot: string }[] }).leaves.filter((leaf) =>
+            requested.has(leaf.slot),
+          ),
+        }),
+      );
+    };
     const result =
       kind === "quiz"
         ? await send(

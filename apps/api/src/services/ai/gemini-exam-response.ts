@@ -3,6 +3,7 @@ import {
   MarkUnitsSchema,
   checkExamBlueprintConformity,
   type ExamAssessment,
+  type ExamBlueprint,
   type ExamLeafQuestion,
   type SourceReference,
 } from "@paperforge/shared";
@@ -18,22 +19,19 @@ const note = z.string().trim().min(1, "Text is required.").max(1_200);
 // Leave room for a high-mark question with its own scenario, and an answer of about 600 words.
 const question = z.string().trim().min(1, "Text is required.").max(4_000);
 const answer = z.string().trim().min(1, "Text is required.").max(8_000);
-const responseSchema = z.strictObject({
-  leaves: z
-    .array(
-      z.strictObject({
-        slot: z.string(),
-        question,
-        modelAnswer: answer,
-        markingGuidance: note,
-        criteria: z
-          .array(z.strictObject({ description: note, marksHundredths: MarkUnitsSchema }))
-          .max(6),
-        citations: z.array(z.string()).min(1),
-      }),
-    )
-    .min(1),
+const leafSchema = z.strictObject({
+  slot: z.string(),
+  question,
+  modelAnswer: answer,
+  markingGuidance: note,
+  criteria: z.array(z.strictObject({ description: note, marksHundredths: MarkUnitsSchema })).max(6),
+  citations: z.array(z.string()).min(1),
 });
+const responseSchema = z.strictObject({
+  leaves: z.array(leafSchema).min(1),
+});
+
+export type ParsedExamResponseLeaf = z.infer<typeof leafSchema>;
 
 export const GEMINI_EXAM_SCHEMA_VERSION = "exam-leaves-v1";
 export const MAX_GEMINI_EXAM_RESPONSE_BYTES = 64 * 1024;
@@ -74,13 +72,24 @@ export function buildGeminiExamResponseSchema() {
   };
 }
 
-type ExamPrompt = ReturnType<typeof buildGeminiExamPrompt>;
+export interface ValidatedExamLeaf {
+  readonly slotAlias: string;
+  readonly slotId: string;
+  readonly leaf: ParsedExamResponseLeaf;
+  readonly sourceReferences: SourceReference[];
+}
 
-export function convertGeminiExamResponse(
+/**
+ * Parses and validates one response payload against an expected subset (or full set) of
+ * blueprint leaf slots, verifying schema shape, slot coverage, citations, and exact BigInt
+ * criteria mark totals.
+ */
+export function parseExamResponseLeaves(
   text: string,
-  plan: ExamPrompt,
-  allocateId: () => string,
-): ExamAssessment {
+  expectedSlots: ReadonlyMap<string, string>,
+  references: ReadonlyMap<string, SourceReference[]>,
+  slotMarksById: ReadonlyMap<string, number>,
+): Map<string, ValidatedExamLeaf> {
   let json: unknown;
   try {
     json = JSON.parse(text);
@@ -100,9 +109,9 @@ export function convertGeminiExamResponse(
       },
     );
   }
-  const bySlotId = new Map<string, (typeof payload.data.leaves)[number]>();
+  const bySlotId = new Map<string, ValidatedExamLeaf>();
   for (const leaf of payload.data.leaves) {
-    const slotId = plan.slots.get(leaf.slot);
+    const slotId = expectedSlots.get(leaf.slot);
     if (slotId === undefined || bySlotId.has(slotId)) {
       throw new ServiceError(
         "INVALID_OUTPUT",
@@ -117,23 +126,10 @@ export function convertGeminiExamResponse(
         },
       );
     }
-    bySlotId.set(slotId, leaf);
-  }
-  if (bySlotId.size !== plan.slots.size) {
-    const missing = [...plan.slots].filter(([, id]) => !bySlotId.has(id)).map(([alias]) => alias);
-    throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.", {
-      repairInstruction: `Include the missing examination slots: ${missing.join(", ")}.`,
-    });
-  }
-
-  const id = allocateId();
-  const references: SourceReference[] = [];
-  const sections = buildExamSections(plan.blueprint, allocateId, (slot) => {
-    const leaf = bySlotId.get(slot.id)!;
     const admitted = new Set<string>();
     const sourceReferences = uniqueEvidenceReferences(
       leaf.citations.flatMap((citation) => {
-        const reference = plan.references.get(citation);
+        const reference = references.get(citation);
         if (!reference || admitted.has(citation)) {
           throw new ServiceError(
             "INVALID_OUTPUT",
@@ -149,6 +145,46 @@ export function convertGeminiExamResponse(
         return reference;
       }),
     );
+    const expectedMarks = slotMarksById.get(slotId);
+    if (expectedMarks !== undefined && leaf.criteria.length > 0) {
+      const total = leaf.criteria.reduce((sum, item) => sum + BigInt(item.marksHundredths), 0n);
+      if (total !== BigInt(expectedMarks)) {
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The marking criteria do not add up to the confirmed marks.",
+          {
+            repairInstruction: `Slot ${leaf.slot} has criteria totaling ${total} hundredths of a mark. It requires ${expectedMarks} hundredths. Correct the marks.`,
+          },
+        );
+      }
+    }
+    bySlotId.set(slotId, { slotAlias: leaf.slot, slotId, leaf, sourceReferences });
+  }
+  if (bySlotId.size !== expectedSlots.size) {
+    const missing = [...expectedSlots]
+      .filter(([, id]) => !bySlotId.has(id))
+      .map(([alias]) => alias);
+    throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.", {
+      repairInstruction: `Include the missing examination slots: ${missing.join(", ")}.`,
+    });
+  }
+  return bySlotId;
+}
+
+/** Assembles and canonically validates one full `ExamAssessment` from validated leaf payloads. */
+export function assembleExamAssessment(
+  blueprint: ExamBlueprint,
+  bySlotId: ReadonlyMap<string, ValidatedExamLeaf>,
+  allocateId: () => string,
+): ExamAssessment {
+  const id = allocateId();
+  const references: SourceReference[] = [];
+  const sections = buildExamSections(blueprint, allocateId, (slot) => {
+    const entry = bySlotId.get(slot.id);
+    if (!entry) {
+      throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.");
+    }
+    const { leaf, sourceReferences } = entry;
     references.push(...sourceReferences);
     const modelAnswer = generatedContent(leaf.modelAnswer);
     const guidance = generatedContent(leaf.markingGuidance);
@@ -165,18 +201,6 @@ export function convertGeminiExamResponse(
               marksHundredths: criterion.marksHundredths,
             })),
           };
-    if (marking.mode === "criteria") {
-      const total = marking.criteria.reduce((sum, item) => sum + BigInt(item.marksHundredths), 0n);
-      if (total !== BigInt(slot.marksHundredths)) {
-        throw new ServiceError(
-          "INVALID_OUTPUT",
-          "The marking criteria do not add up to the confirmed marks.",
-          {
-            repairInstruction: `Slot ${leaf.slot} has criteria totaling ${total} hundredths of a mark. It requires ${slot.marksHundredths} hundredths. Correct the marks.`,
-          },
-        );
-      }
-    }
     return {
       kind: "question",
       id: allocateId(),
@@ -192,12 +216,12 @@ export function convertGeminiExamResponse(
   const exam = ExamAssessmentSchema.safeParse({
     kind: "exam",
     id,
-    title: plan.blueprint.title,
-    blueprintId: plan.blueprint.id,
+    title: blueprint.title,
+    blueprintId: blueprint.id,
     sourceReferences: uniqueEvidenceReferences(references),
     sections,
   });
-  if (!exam.success || !checkExamBlueprintConformity(exam.data, plan.blueprint).conforms) {
+  if (!exam.success || !checkExamBlueprintConformity(exam.data, blueprint).conforms) {
     throw new ServiceError(
       "INVALID_OUTPUT",
       "The generated examination failed validation against the blueprint or exam format.",
@@ -205,4 +229,42 @@ export function convertGeminiExamResponse(
   }
   checkAssessmentSize(exam.data, "The generated exam");
   return exam.data;
+}
+
+function collectBlueprintLeafMarks(blueprint: ExamBlueprint): Map<string, number> {
+  const marks = new Map<string, number>();
+  for (const section of blueprint.sections) {
+    for (const item of section.items) {
+      if (item.kind === "question") {
+        marks.set(item.id, item.marksHundredths);
+      } else {
+        for (const child of item.children) {
+          if (child.kind === "question") {
+            marks.set(child.id, child.marksHundredths);
+          } else {
+            for (const leaf of child.children) {
+              marks.set(leaf.id, leaf.marksHundredths);
+            }
+          }
+        }
+      }
+    }
+  }
+  return marks;
+}
+
+type ExamPrompt = ReturnType<typeof buildGeminiExamPrompt>;
+
+export function convertGeminiExamResponse(
+  text: string,
+  plan: ExamPrompt,
+  allocateId: () => string,
+): ExamAssessment {
+  const bySlotId = parseExamResponseLeaves(
+    text,
+    plan.slots,
+    plan.references,
+    collectBlueprintLeafMarks(plan.blueprint),
+  );
+  return assembleExamAssessment(plan.blueprint, bySlotId, allocateId);
 }

@@ -9,6 +9,7 @@ import {
   createWorkingDraftFromCandidate,
   evaluateExamBlueprintFindingReview,
   evaluateExamBlueprintTotals,
+  examBlueprintFindingRequiresExplanation,
   parseMarkUnits,
   type ConfirmedExamBlueprintRecord,
   type ConfirmedExamBlueprintSummary,
@@ -293,7 +294,11 @@ function draftMarks(
 
   const marksInput = buildMarksInput(workingDraft, leafMarks, choiceCounts);
   const marksSummary = calculateExamBlueprintCandidateMarks(marksInput);
-  const { markReviews } = evaluateExamBlueprintTotals(originalCandidate, marksInput, marksSummary);
+  const { statedTotalChecksByOwnerId, markReviews } = evaluateExamBlueprintTotals(
+    originalCandidate,
+    marksInput,
+    marksSummary,
+  );
 
   function fingerprint(issue: ExamBlueprintExtractionIssue) {
     const context =
@@ -317,7 +322,15 @@ function draftMarks(
       ? { ...decision, contextFingerprint: fingerprint(issue) }
       : decision;
   });
-  return { leafMarks, choiceCounts, marksSummary, markReviews, fingerprint, decisions };
+  return {
+    leafMarks,
+    choiceCounts,
+    marksSummary,
+    statedTotalChecksByOwnerId,
+    markReviews,
+    fingerprint,
+    decisions,
+  };
 }
 
 export interface EvaluatedDraftConfirmation {
@@ -381,11 +394,15 @@ export function evaluatePersistedDraftConfirmation(
     });
   }
 
-  const { leafMarks, choiceCounts, marksSummary, markReviews, fingerprint, decisions } = draftMarks(
-    draft.originalCandidate,
-    workingDraft,
-    draft.reviewDecisions,
-  );
+  const {
+    leafMarks,
+    choiceCounts,
+    marksSummary,
+    statedTotalChecksByOwnerId,
+    markReviews,
+    fingerprint,
+    decisions,
+  } = draftMarks(draft.originalCandidate, workingDraft, draft.reviewDecisions);
   const sectionMarksById = new Map(
     marksSummary.sections.map((section) => [section.sectionId.toLowerCase(), section]),
   );
@@ -647,6 +664,7 @@ export function evaluatePersistedDraftConfirmation(
       currentFingerprint,
       decisionsByKey.get(findingKey),
       markReviews,
+      statedTotalChecksByOwnerId,
     );
 
     if (issue.severity === "blocking") {
@@ -733,7 +751,10 @@ function validateAndNormalizeReviewDecisions(
     findingsByKey.set(computeExamBlueprintFindingKey(issue, index), { index, issue });
   }
 
-  const { fingerprint } = draftMarks(originalCandidate, workingDraft);
+  const { fingerprint, markReviews, statedTotalChecksByOwnerId } = draftMarks(
+    originalCandidate,
+    workingDraft,
+  );
   const priorDecisions = draftMarks(
     originalCandidate,
     previous.workingDraft,
@@ -763,17 +784,10 @@ function validateAndNormalizeReviewDecisions(
     }
 
     const trimmedNote = input.note.trim();
-    if (finding.issue.severity === "blocking") {
-      if (input.status !== "resolved") {
-        throw new ExamBlueprintValidationError(
-          `Blocking extraction finding "${finding.issue.code}" requires explicit resolution rather than acknowledgment alone.`,
-        );
-      }
-      if (trimmedNote.length < EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength) {
-        throw new ExamBlueprintValidationError(
-          `Blocking extraction finding "${finding.issue.code}" requires a brief educator resolution note (at least ${EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength} characters).`,
-        );
-      }
+    if (finding.issue.severity === "blocking" && input.status !== "resolved") {
+      throw new ExamBlueprintValidationError(
+        "Each required review item must be explicitly confirmed before saving.",
+      );
     }
 
     const currentFingerprint = fingerprint(finding.issue);
@@ -814,6 +828,22 @@ function validateAndNormalizeReviewDecisions(
     if (!matchesCurrent && !matchesPrior) {
       throw new ExamBlueprintValidationError(
         `The plan changed after you wrote a review note. Check this finding again, then save: ${finding.issue.message}`,
+      );
+    }
+
+    const requiresExplanation = examBlueprintFindingRequiresExplanation(
+      finding.issue,
+      markReviews,
+      statedTotalChecksByOwnerId,
+    );
+    if (
+      finding.issue.severity === "blocking" &&
+      requiresExplanation &&
+      matchesCurrent &&
+      trimmedNote.length < EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength
+    ) {
+      throw new ExamBlueprintValidationError(
+        `Explain why you are keeping this difference (at least ${EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength} characters).`,
       );
     }
 

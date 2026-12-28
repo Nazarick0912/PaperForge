@@ -385,9 +385,13 @@ describe("Exam structure review editor", () => {
     expect(markInput).toBeVisible();
     expect(markInput).toHaveFocus();
 
-    // Second click on Next jumps to the remaining finding's resolution note input
+    // Second click on Next jumps to the remaining finding's confirmation checkbox
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    expect(screen.getByLabelText(/How did you resolve/)).toHaveFocus();
+    expect(
+      screen.getByRole("checkbox", {
+        name: /I checked this against the past paper and confirm it is correct/,
+      }),
+    ).toHaveFocus();
   });
 
   it("hides empty guidance and instructions until toggled and shows pre-populated ones immediately", () => {
@@ -559,9 +563,13 @@ describe("Exam structure review editor", () => {
 
     renderReview(detail);
 
-    // Jump from Q2 inline indicator directly to its finding note input
+    // Jump from Q2 inline indicator directly to its finding confirmation checkbox
     fireEvent.click(screen.getByRole("button", { name: "Go to finding" }));
-    expect(screen.getByLabelText(/How did you resolve/)).toHaveFocus();
+    expect(
+      screen.getByRole("checkbox", {
+        name: /I checked this against the past paper and confirm it is correct/,
+      }),
+    ).toHaveFocus();
 
     // Collapse Section A, then click "Go to mark" in Findings to expand and focus Q1 marks
     const sectionA = screen.getByRole("region", { name: "Section A" });
@@ -963,7 +971,9 @@ describe("Exam structure review editor", () => {
     renderReview(detail);
 
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    const resolutionInput = screen.getByLabelText(/How did you resolve/);
+    const resolutionInput = screen.getByRole("checkbox", {
+      name: /I checked this against the past paper and confirm it is correct/,
+    });
     expect(resolutionInput).toHaveFocus();
 
     const describedBy = resolutionInput.getAttribute("aria-describedby");
@@ -1107,7 +1117,11 @@ describe("Exam structure review editor", () => {
 
     // Blocking structural finding still requires explicit review
     expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
-    expect(screen.getByLabelText(/How did you resolve/)).toBeVisible();
+    expect(
+      screen.getByRole("checkbox", {
+        name: /I checked this against the past paper and confirm it is correct/,
+      }),
+    ).toBeVisible();
   });
 
   it("keeps edited preview, mismatch warning, and disabled Apply all when collapsing an edited split", () => {
@@ -1204,5 +1218,98 @@ describe("Exam structure review editor", () => {
       within(splitPanel).getByText(/Split total exceeds the maximum supported value/i),
     ).toBeVisible();
     expect(applyBtn).toBeDisabled();
+  });
+
+  it("PF-08.2: uses checkboxes for ordinary findings, supports optional notes, translates technical wording, bulk-confirms only reviewed items, and invalidates on edit", () => {
+    const sourceId = uid();
+    const secAId = uid();
+    const q1Id = uid();
+    const q2Id = uid();
+    const detail = makeDetail({
+      id: uid(),
+      title: "PF-08.2 Educator Review UX Paper",
+      structuralSourceReferences: [{ documentId: sourceId }],
+      statedTotals: [{ basis: "required", marksHundredths: 1500 }],
+      sections: [
+        {
+          id: secAId,
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            { id: q1Id, kind: "question", marksHundredths: 500 },
+            { id: q2Id, kind: "question", marksHundredths: 500 },
+          ],
+        },
+      ],
+      extractionIssues: [
+        {
+          code: "UNREADABLE_STRUCTURE",
+          severity: "blocking",
+          targetId: q1Id,
+          message: "Excluded 2 table evidence entries. Review the original source.",
+        },
+        {
+          code: "OTHER_EXTRACTION_ISSUE",
+          severity: "blocking",
+          targetId: q2Id,
+          message: "Verify a proposed total inconsistent with the source observations.",
+        },
+        {
+          code: "TOTAL_MISMATCH",
+          severity: "blocking",
+          targetId: undefined,
+          message: "The printed total matches neither offered nor required marks.",
+        },
+      ],
+    });
+
+    let latestState: ReturnType<typeof useReview> | undefined;
+    renderReview(detail, (state) => {
+      latestState = state;
+    });
+
+    // Educator-friendly descriptions replace technical phrasing
+    expect(
+      screen.getByText(/2 parts of the past paper could not be read automatically/i),
+    ).toBeVisible();
+    expect(screen.queryByText(/evidence entries/i)).toBeNull();
+    expect(
+      screen.getByText(/total printed on the past paper does not match the marks in this plan/i),
+    ).toBeVisible();
+
+    // 2 ordinary findings use checkboxes; 1 unresolved TOTAL_MISMATCH requires an explanation
+    const checkboxes = screen.getAllByRole("checkbox");
+    expect(checkboxes).toHaveLength(2);
+    expect(screen.getByLabelText(/Explain why you are keeping this difference/)).toBeVisible();
+
+    // Bulk confirm button starts disabled until items are actually inspected
+    const bulkBtn = screen.getByRole("button", { name: /Confirm.*reviewed item/i });
+    expect(bulkBtn).toBeDisabled();
+
+    // Inspect only the first ordinary finding (via Next jump) -> bulk confirms ONLY that 1 item
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("button", { name: "Confirm 1 reviewed item" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm 1 reviewed item" }));
+
+    expect(screen.getAllByRole("checkbox")[0]).toBeChecked();
+    expect(screen.getAllByRole("checkbox")[1]).not.toBeChecked();
+    expect(screen.getByText("1 of 3 required checks complete")).toBeVisible();
+    expect(latestState?.hasIncompleteExplanations).toBe(false);
+
+    // Optional note remains available on the confirmed checkbox item
+    fireEvent.click(screen.getAllByRole("button", { name: "Add optional note" })[0]!);
+    fireEvent.change(screen.getByLabelText("Review note (optional)"), {
+      target: { value: "Matched against PDF page 2" },
+    });
+    expect(latestState?.input.reviewDecisions[0]).toMatchObject({
+      status: "resolved",
+      note: "Matched against PDF page 2",
+    });
+
+    // Editing Q1 marks invalidates Q1's confirmation checkbox AND resets its reviewed state
+    fireEvent.change(screen.getByLabelText("Section A · Q1 marks"), { target: { value: "6" } });
+    expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked();
+    expect(screen.getByText("0 of 3 required checks complete")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Confirm.*reviewed item/i })).toBeDisabled();
   });
 });

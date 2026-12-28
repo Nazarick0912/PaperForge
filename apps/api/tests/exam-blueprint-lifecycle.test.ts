@@ -1035,4 +1035,213 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
       ctx.cleanup();
     }
   });
+
+  it("PF-08.2: accepts checkbox confirmation without a note for ordinary verified findings, requires explanations for active conflicts/overrides, and invalidates confirmations on edit", async () => {
+    const ctx = setupLifecycleApp();
+    try {
+      const source = saveSource(ctx.local, examples[0]!.source);
+      const id = randomUUID();
+      const secA = randomUUID();
+      const q1 = randomUUID();
+      const candidate = ExamBlueprintCandidateSchema.parse({
+        id,
+        title: "PF-08.2 Review Flow Exam",
+        structuralSourceReferences: [{ documentId: source.id }],
+        statedTotals: [{ marksHundredths: 1000, basis: "required" }],
+        sections: [
+          {
+            id: secA,
+            title: "Section A",
+            answeringPolicy: { mode: "all" },
+            items: [{ id: q1, kind: "question", marksHundredths: 800 }],
+          },
+        ],
+        extractionIssues: [
+          {
+            code: "UNREADABLE_STRUCTURE",
+            severity: "blocking",
+            targetId: q1,
+            message: "Check scanned wording for Q1.",
+          },
+          {
+            code: "TOTAL_MISMATCH",
+            severity: "blocking",
+            targetId: id,
+            message: "The printed total matches neither offered nor required marks.",
+          },
+          {
+            code: "UNSUPPORTED_OPTIONAL_PATTERN",
+            severity: "blocking",
+            targetId: secA,
+            message: "Review an unsupported optional answering arrangement.",
+          },
+        ],
+      });
+      const workingDraft = createWorkingDraftFromCandidate(candidate, candidate.title);
+      testAuth(ctx.local.repositories).asOwner(() =>
+        ctx.local.repositories.examBlueprintLifecycle.createDraft({
+          id,
+          sourceDocumentId: source.id,
+          extractionMode: "offline",
+          originalCandidate: candidate,
+          workingDraft,
+          reviewDecisions: [],
+          nowIso: "2026-06-01T00:00:00.000Z",
+        }),
+      );
+      const url = "/api/v1/exams/blueprint-drafts/" + id;
+      const [ordinaryIssue, totalIssue, overrideIssue] = candidate.extractionIssues;
+      const ordinaryKey = computeExamBlueprintFindingKey(ordinaryIssue!, 0);
+      const totalKey = computeExamBlueprintFindingKey(totalIssue!, 1);
+      const overrideKey = computeExamBlueprintFindingKey(overrideIssue!, 2);
+
+      // 1. Ordinary verified finding confirms cleanly with status "resolved" and empty note ""
+      const ordinarySave = await ctx.app.request(url, {
+        method: "PUT",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({
+          expectedRevision: 1,
+          workingDraft,
+          reviewDecisions: [
+            {
+              findingKey: ordinaryKey,
+              status: "resolved",
+              note: "",
+              contextFingerprint: computeExamBlueprintFindingContextFingerprint(workingDraft, q1),
+            },
+          ],
+        }),
+      });
+      expect(ordinarySave.status).toBe(200);
+      const afterOrdinary = ExamBlueprintDraftDetailResponseSchema.parse(await ordinarySave.json());
+      expect(afterOrdinary.eligibility).toMatchObject({
+        eligible: false,
+        mandatoryBlockingCount: 3,
+        resolvedBlockingCount: 1,
+      });
+
+      // 2. Unresolved TOTAL_MISMATCH (8 marks vs 10 printed) STILL requires >= 3 char explanation
+      const emptyTotalAttempt = await ctx.app.request(url, {
+        method: "PUT",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({
+          expectedRevision: 2,
+          workingDraft,
+          reviewDecisions: [
+            {
+              findingKey: totalKey,
+              status: "resolved",
+              note: "",
+              contextFingerprint: computeExamBlueprintFindingContextFingerprint(workingDraft, id),
+            },
+          ],
+        }),
+      });
+      expect(emptyTotalAttempt.status).toBe(400);
+
+      // 3. UNSUPPORTED_OPTIONAL_PATTERN (genuine override) STILL requires >= 3 char explanation
+      const emptyOverrideAttempt = await ctx.app.request(url, {
+        method: "PUT",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({
+          expectedRevision: 2,
+          workingDraft,
+          reviewDecisions: [
+            {
+              findingKey: overrideKey,
+              status: "resolved",
+              note: "",
+              contextFingerprint: computeExamBlueprintFindingContextFingerprint(workingDraft, secA),
+            },
+          ],
+        }),
+      });
+      expect(emptyOverrideAttempt.status).toBe(400);
+
+      // 4. Fixing Q1 marks from 8 -> 10 resolves the printed-total mismatch AND invalidates Q1's earlier checkbox confirmation!
+      const fixedDraft = structuredClone(workingDraft);
+      const firstQ = fixedDraft.sections[0]!.items[0]!;
+      if (firstQ.kind !== "question") throw new Error("Expected question");
+      firstQ.rawMarks = "10";
+
+      const staleAfterEdit = await ctx.app.request(url, {
+        method: "PUT",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({
+          expectedRevision: 2,
+          workingDraft: fixedDraft,
+          reviewDecisions: [
+            // Keep prior revision's checkbox confirmation for Q1 -> must be marked outdated!
+            {
+              findingKey: afterOrdinary.draft.reviewDecisions[0]!.findingKey,
+              status: afterOrdinary.draft.reviewDecisions[0]!.status,
+              note: afterOrdinary.draft.reviewDecisions[0]!.note,
+              contextFingerprint: afterOrdinary.draft.reviewDecisions[0]!.contextFingerprint,
+            },
+          ],
+        }),
+      });
+      expect(staleAfterEdit.status).toBe(200);
+      const afterEdit = ExamBlueprintDraftDetailResponseSchema.parse(await staleAfterEdit.json());
+      expect(afterEdit.eligibility).toMatchObject({
+        eligible: false,
+        outdatedBlockingCount: 1,
+      });
+
+      // 5. Once Q1 = 10 matches printed total 10, TOTAL_MISMATCH can be confirmed via checkbox (empty note),
+      // while UNSUPPORTED_OPTIONAL_PATTERN still uses an explanation note; then confirmation succeeds!
+      const readySave = await ctx.app.request(url, {
+        method: "PUT",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({
+          expectedRevision: 3,
+          workingDraft: fixedDraft,
+          reviewDecisions: [
+            {
+              findingKey: ordinaryKey,
+              status: "resolved",
+              note: "",
+              contextFingerprint: computeExamBlueprintFindingContextFingerprint(fixedDraft, q1),
+            },
+            {
+              findingKey: totalKey,
+              status: "resolved",
+              note: "",
+              contextFingerprint: computeExamBlueprintFindingContextFingerprint(fixedDraft, id),
+            },
+            {
+              findingKey: overrideKey,
+              status: "resolved",
+              note: "Simplified to compulsory for this sitting.",
+              contextFingerprint: computeExamBlueprintFindingContextFingerprint(fixedDraft, secA),
+            },
+          ],
+        }),
+      });
+      expect(readySave.status).toBe(200);
+      const readyDetail = ExamBlueprintDraftDetailResponseSchema.parse(await readySave.json());
+      expect(readyDetail.eligibility).toMatchObject({
+        eligible: true,
+        mandatoryBlockingCount: 3,
+        resolvedBlockingCount: 3,
+        outdatedBlockingCount: 0,
+      });
+
+      const confirmed = await ctx.app.request(url + "/confirm", {
+        method: "POST",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({ expectedRevision: 4 }),
+      });
+      expect(confirmed.status).toBe(201);
+      const snapshot = ConfirmExamBlueprintResponseSchema.parse(await confirmed.json()).confirmation
+        .reviewDecisionsSnapshot;
+      expect(snapshot.map((entry) => [entry.findingCode, entry.status, entry.note])).toEqual([
+        ["UNREADABLE_STRUCTURE", "resolved", ""],
+        ["TOTAL_MISMATCH", "resolved", ""],
+        ["UNSUPPORTED_OPTIONAL_PATTERN", "resolved", "Simplified to compulsory for this sitting."],
+      ]);
+    } finally {
+      ctx.cleanup();
+    }
+  });
 });
