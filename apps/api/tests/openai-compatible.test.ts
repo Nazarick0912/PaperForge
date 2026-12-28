@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import {
   ApiErrorResponseSchema,
   ASSESSMENT_INTENT_VALUE,
@@ -65,6 +66,7 @@ const request = {
   maxTextBytes: 100,
 };
 type Call = {
+  stream: boolean;
   auth?: string;
   url?: string;
   messages: { content: string }[];
@@ -75,6 +77,12 @@ let respond: (res: ServerResponse, call: Call) => void;
 function answer(res: ServerResponse, content: unknown) {
   res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
 }
+function stream(res: ServerResponse) {
+  return res.writeHead(200, { "Content-Type": "Text/Event-Stream; charset=utf-8" });
+}
+const event = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
+const delta = (content: unknown) => event({ choices: [{ delta: { content } }] });
+const done = "data: [DONE]\n\n";
 const server = createServer(async (req, res) => {
   res.setHeader("Connection", "close");
   const chunks: Buffer[] = [];
@@ -189,10 +197,199 @@ it("tries only unsupported formats, remembers success, includes schema and unwra
     expect(call.messages[1]?.content).toBe(request.userText);
     expect(call).not.toHaveProperty("temperature");
     expect(call).not.toHaveProperty("max_tokens");
+    expect(call).not.toHaveProperty("stream_options");
   }
   await client().generate(request);
   expect(calls.at(-1)?.auth).toBeUndefined();
 });
+
+it("decodes bytewise SSE, joins text parts and reads final usage without a blank line", async () => {
+  const bytes = Buffer.from(
+    '\uFEFFdata:{"model":"lab",\r\n: ping\r\nevent: message\rid: 1\nretry: 500\r\n' +
+      'data: "choices":[{"index":0,"delta":{"content":null,"reasoning":"ignore"}}]}\r\r' +
+      delta("<think>hidden</think>\n```json\n") +
+      delta([{ type: "text", text: '{"name":"界"}\n```' }]) +
+      event({ choices: [{ delta: null, finish_reason: "stop" }] }) +
+      event({
+        choices: [],
+        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+      }).trim(),
+  );
+  respond = async (res) => {
+    stream(res);
+    for (const byte of bytes) {
+      res.write(Buffer.of(byte));
+      await setImmediate();
+    }
+    res.end();
+  };
+  await expect(client().generate(request)).resolves.toEqual({
+    text: '{"name":"界"}',
+    model: "lab",
+    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+  });
+  expect(calls[0]?.stream).toBe(true);
+  expect(calls[0]).not.toHaveProperty("stream_options");
+});
+
+it("stops at DONE without waiting for EOF or requiring finish_reason or usage", async () => {
+  let closed = false;
+  respond = (res) => {
+    res.on("close", () => (closed = true));
+    stream(res).write(delta("{}") + done);
+  };
+  const result = await client().generate(request);
+  expect(result.text).toBe("{}");
+  expect(result.usage).toBeUndefined();
+  await vi.waitFor(() => expect(closed).toBe(true));
+});
+
+it.each([
+  ["truncated", "", "incomplete"],
+  ["empty finish", event({ choices: [{ finish_reason: "" }] }), "incomplete"],
+  ["length", event({ choices: [{ finish_reason: "length" }] }), "incomplete"],
+  ["filter", event({ choices: [{ finish_reason: "content_filter" }] }), "refused"],
+  ["refusal", event({ choices: [{ delta: { refusal: "no" } }] }) + delta(null) + done, "refused"],
+  ["multiple choices", event({ choices: [{}, {}] }), "invalid-response"],
+  ["other choice", event({ choices: [{ index: 1 }] }), "invalid-response"],
+  ["malformed JSON", "data: {", "invalid-response"],
+  ["invalid content", delta(5), "invalid-response"],
+  ["text limit", delta("界".repeat(34)) + done, "too-large"],
+])("rejects a bad stream (%s)", async (_, tail, reason) => {
+  respond = (res) => stream(res).end(delta("{}") + tail);
+  await expect(client().generate(request)).rejects.toMatchObject({ reason });
+});
+
+it.each([
+  { error: "upstream timeout" },
+  { type: "error", code: "524", message: "x" },
+  { object: "error", type: "server_error", code: 524, message: "x" },
+])("rejects unrecognized in-stream errors before DONE (%j)", async (payload) => {
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  respond = (res) => stream(res).end(delta("{}") + event(payload) + done);
+  await expect(client().generate(request)).rejects.toMatchObject({
+    reason: "invalid-response",
+    message: "The AI server returned an invalid answer.",
+  });
+  expect(log).toHaveBeenCalledExactlyOnceWith(
+    expect.stringMatching(
+      /^\{"reason":"invalid-response","status":200,"schema":"test","requestBytes":\d+,"durationMs":\d+\}$/,
+    ),
+  );
+});
+
+it.each([
+  [{ code: 524 }, "timeout", 524, true],
+  [{ code: "524" }, "timeout", 524, true],
+  [{ code: "invalid_api_key", type: "invalid_request_error" }, "auth", 401, false],
+  [{ type: "authentication_error" }, "auth", 401, false],
+  [{ type: "permission_error" }, "auth", 401, false],
+  [{ code: "model_not_found", type: "invalid_request_error" }, "not-found", 404, false],
+  [{ code: "context_length_exceeded" }, "request-too-large", 400, false],
+  [{ code: "insufficient_quota" }, "quota", 429, false],
+  [{ type: "rate_limit_error" }, "rate-limited", 429, true],
+  [{ code: "rate_limit_exceeded" }, "rate-limited", 429, true],
+  [{ code: "429" }, "rate-limited", 429, true, "visual"],
+  [{ code: "unknown" }, "unavailable", undefined, true],
+] as const)(
+  "sanitizes in-stream provider errors (%j)",
+  async (details, reason, httpStatus, retryable, schemaName: string = request.schemaName) => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    respond = (res) => {
+      res.setHeader("Retry-After", "3");
+      stream(res).write(event({ error: { ...details, message: apiKey } }));
+    };
+    const failure = await client()
+      .generate({ ...request, schemaName })
+      .catch((e) => e);
+    expect(failure).toMatchObject({ reason, httpStatus, retryable });
+    if (schemaName === "visual") expect(failure.retryAfterMs).toBe(3000);
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify([failure, failure.message, log.mock.calls])).not.toContain(apiKey);
+  },
+);
+
+it.each([422, "422"])(
+  "negotiates in-stream rejections and remembers the non-streaming fallback (%j)",
+  async (code) => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    respond = (res, call) => {
+      if (!call.stream) return answer(res, "{}");
+      const error = calls.length === 2 ? { code } : { type: "invalid_request_error" };
+      stream(res).write(event({ error: { ...error, message: apiKey } }));
+    };
+    const model = client();
+    for (let i = 0; i < 2; i++) expect((await model.generate(request)).text).toBe("{}");
+    expect(calls.map((c) => [c.stream, c.response_format?.type])).toEqual([
+      [true, "json_schema"],
+      [true, "json_object"],
+      [true, undefined],
+      [false, undefined],
+      [false, undefined],
+    ]);
+    expect(log).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["timeout", "caller", "shutdown"])("cancels a partial stream on %s", async (stage) => {
+  const abort = new AbortController();
+  let closed = false;
+  respond = (res) => {
+    res.on("close", () => (closed = true));
+    stream(res).write(delta("{}"));
+    if (stage !== "timeout") setTimeout(() => abort.abort(), 50);
+  };
+  await expect(
+    client(stage === "shutdown" ? abort.signal : undefined).generate({
+      ...request,
+      signal: stage === "caller" ? abort.signal : undefined,
+      timeoutMs: stage === "timeout" ? 500 : 3000,
+    }),
+  ).rejects.toMatchObject({
+    reason: stage === "timeout" ? "timeout" : "cancelled",
+    retryable: false,
+  });
+  await vi.waitFor(() => expect(closed).toBe(true));
+});
+
+it.each(["event", "answer", "wire", "overhead"])("bounds streamed data (%s)", async (kind) => {
+  const padding = "x".repeat(1024 * 1024);
+  respond = (res) => {
+    stream(res);
+    if (kind === "event") return void res.write("data: " + padding.repeat(4));
+    if (kind === "answer") {
+      res.write(delta("<think>"));
+      for (let i = 0; i < 4; i++) res.write(delta(padding));
+      res.end(delta("</think>{}") + done);
+      return;
+    }
+    const comment = Buffer.from(":" + padding + "\n\n");
+    for (let i = 0; i < (kind === "wire" ? 64 : 5); i++) res.write(comment);
+    res.end(delta("{}") + done);
+  };
+  const result = client().generate(request);
+  if (kind === "overhead") await expect(result).resolves.toMatchObject({ text: "{}" });
+  else await expect(result).rejects.toMatchObject({ reason: "too-large" });
+});
+
+it.each([408, 504, 524, 500, 502, 503])(
+  "classifies HTTP %i and keeps Retry-After",
+  async (status) => {
+    respond = (res) => res.writeHead(status, { "Retry-After": "4" }).end();
+    const timeout = [408, 504, 524].includes(status);
+    await expect(client().generate(request)).rejects.toMatchObject({
+      reason: timeout ? "timeout" : "unavailable",
+      message: timeout
+        ? "The AI server took too long to respond."
+        : "The AI server is having problems. Try again later.",
+      code: "PROVIDER_UNAVAILABLE",
+      httpStatus: status,
+      retryAfterMs: 4000,
+      retryable: true,
+    });
+    expect(calls).toHaveLength(1);
+  },
+);
 it("distinguishes a throttled image request from an exhausted account without exposing provider text", async () => {
   const log = vi.spyOn(console, "warn").mockImplementation(() => {});
   for (const [code, expected] of [
@@ -235,6 +432,7 @@ it.each([400, 401, 404, 429, 500, 307])(
       retryable: status === 429 || status === 500,
     });
     expect(calls).toHaveLength(status === 400 ? 4 : 1);
+    if (status === 307) expect(error).toMatchObject({ reason: "http", httpStatus: 307 });
     expect(log).toHaveBeenCalledTimes(1);
     for (const secret of [baseUrl, apiKey, request.userText])
       expect(JSON.stringify([error, log.mock.calls, error.message])).not.toContain(secret);
@@ -338,7 +536,7 @@ function setup({
 const notes = createServiceFixtures().sources.instructional;
 const sourceReferences = [{ documentId: notes.id, segmentId: notes.segments[0]!.id }];
 
-const repairPlan = () => ({
+const repairPlan = (count = 2) => ({
   id: randomUUID(),
   title: "Data structures",
   structuralSourceReferences: [],
@@ -347,7 +545,7 @@ const repairPlan = () => ({
       id: randomUUID(),
       title: "Stacks",
       answeringPolicy: { mode: "all" as const },
-      items: [1, 2].map(() => ({
+      items: Array.from({ length: count }, () => ({
         id: randomUUID(),
         kind: "question" as const,
         marksHundredths: 300,
@@ -613,7 +811,39 @@ it("cancels an exam after the first answer without a repair call", async () => {
   expect(generate).toHaveBeenCalledTimes(1);
 });
 
-it.each([401, 402, 429, 503])("does not repair exam provider status %s", async (status) => {
+it("creates a 24-question exam from streamed hierarchy-aligned batches", async () => {
+  await using harness = setup();
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  respond = (res, call) => {
+    const { blueprint } = JSON.parse(call.messages[1]!.content) as {
+      blueprint: { sections: { items: { slot: string }[] }[] };
+    };
+    const leaves = blueprint.sections.flatMap((section) =>
+      section.items.map(({ slot }) => ({
+        slot,
+        question: "Explain stack operation " + slot,
+        modelAnswer: "Last in, first out.",
+        markingGuidance: "Check the order.",
+        criteria: [],
+        citations: ["e1"],
+      })),
+    );
+    stream(res).write(delta('{"leaves":['));
+    leaves.forEach((leaf, i) => res.write(delta((i ? "," : "") + JSON.stringify(leaf))));
+    res.end(delta("]}") + done);
+  };
+  const response = await harness.send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    requestId: randomUUID(),
+    instructionalReferences: sourceReferences,
+    plan: repairPlan(24),
+  });
+  expect(response.status).toBe(201);
+  const { assessment } = GenerateExamAssessmentResponseSchema.parse(await response.json());
+  expect(assessment.sections[0]!.items).toHaveLength(24);
+  expect(calls.map((call) => call.stream)).toEqual([true, true, true]);
+});
+
+it.each([401, 402, 429, 503, 524])("does not repair exam provider status %s", async (status) => {
   await using harness = setup();
   const { local, send } = harness;
   asTestOwner(local, () => local.repositories.sources.save(notes));
@@ -624,6 +854,10 @@ it.each([401, 402, 429, 503])("does not repair exam provider status %s", async (
     plan: repairPlan(),
   });
   expect(response.status).toBe(503);
+  if (status === 524)
+    expect(ApiErrorResponseSchema.parse(await response.json()).error.message).toBe(
+      "The AI server took too long to respond.",
+    );
   expect(calls).toHaveLength(1);
 });
 

@@ -10,7 +10,11 @@ import {
 import { ServiceError } from "../errors.js";
 import { generateAssessmentWithRepair } from "./assessment-repair.js";
 import { evidencePassages, prepareEvidence, uniqueEvidenceReferences } from "./evidence.js";
-import { GEMINI_EXAM_PROMPT_VERSION, buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
+import {
+  EXAM_SYSTEM_INSTRUCTION,
+  GEMINI_EXAM_PROMPT_VERSION,
+  buildGeminiExamPrompt,
+} from "./gemini-exam-prompt.js";
 import {
   assembleExamAssessment,
   buildGeminiExamResponseSchema,
@@ -502,24 +506,7 @@ export async function generateCompatibleExamInBatches(
     return { id, ...describePassage(passage) };
   });
 
-  // Reuse base system instructions from buildGeminiExamPrompt without duplicating prompt prose.
-  const baseSystemInstruction = buildGeminiExamPrompt(
-    {
-      blueprint: {
-        ...planned.blueprint,
-        sections: [
-          {
-            id: planned.blueprint.sections[0]!.id,
-            title: planned.blueprint.sections[0]!.title,
-            answeringPolicy: { mode: "all" },
-            items: [{ id: randomUUID(), kind: "question", marksHundredths: 100 }],
-          },
-        ],
-      },
-      instructionalSources: context,
-    },
-    COMPATIBLE_EXAM_LIMITS,
-  ).systemInstruction;
+  const baseSystemInstruction = EXAM_SYSTEM_INSTRUCTION;
 
   const paperTargets = questionTargets(passages, planned.totalLeaves);
   const batchTargetsList = allocateBatchSourceTargets(
@@ -527,6 +514,10 @@ export async function generateCompatibleExamInBatches(
     planned.batches.map((batch) => batch.leafCount),
   );
   const responseSchema = buildGeminiExamResponseSchema();
+  const reservePerRemainingBatchMs = Math.min(
+    30_000,
+    Math.floor(options.sharedMs / planned.batches.length),
+  );
 
   const mergedLeaves = new Map<string, ValidatedExamLeaf>();
   const priorQuestions: PriorQuestionSummary[] = [];
@@ -541,6 +532,7 @@ export async function generateCompatibleExamInBatches(
 
     const batch = planned.batches[i]!;
     const batchTargets = batchTargetsList[i]!;
+    const remainingBatchesAfterThis = planned.batches.length - 1 - i;
     const continuedGroup = batch.continuedGroupId
       ? splitGroupLeads.get(batch.continuedGroupId)
       : undefined;
@@ -595,15 +587,23 @@ export async function generateCompatibleExamInBatches(
       },
       convert: ({ text }) =>
         parseExamResponseLeaves(text, batch.slots, references, batch.slotMarksById),
-      missedSources: (parsedBatch) =>
-        missedBatchSources(
+      missedSources: (parsedBatch) => {
+        // Never let an optional source-coverage retry starve remaining batches of the shared deadline.
+        if (
+          remainingBatchesAfterThis > 0 &&
+          deadline - performance.now() <= remainingBatchesAfterThis * reservePerRemainingBatchMs
+        ) {
+          return [];
+        }
+        return missedBatchSources(
           passages,
           batchTargets,
           batch.leafCount,
           uniqueEvidenceReferences(
             [...parsedBatch.values()].flatMap((entry) => entry.sourceReferences),
           ),
-        ),
+        );
+      },
       signal: options.signal,
     });
 

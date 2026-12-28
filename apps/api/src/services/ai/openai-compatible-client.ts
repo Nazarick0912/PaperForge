@@ -11,13 +11,13 @@ import {
 const maxBodyBytes = 4 * 1024 * 1024;
 const maxErrorBodyBytes = 16 * 1024;
 
-const messageSchema = z.object({
+const message = z.object({
   refusal: z.string().nullish(),
   content: z
     .union([z.string(), z.array(z.object({ type: z.literal("text"), text: z.string() }))])
     .nullish(),
 });
-const metadataSchema = z.object({
+const metadata = z.object({
   model: z.string().optional().catch(undefined),
   usage: z
     .object({
@@ -28,31 +28,27 @@ const metadataSchema = z.object({
     .optional()
     .catch(undefined),
 });
-const envelopeSchema = metadataSchema.extend({
-  choices: z
-    .array(z.object({ finish_reason: z.string().nullish(), message: messageSchema }))
-    .length(1),
+const envelope = metadata.extend({
+  choices: z.array(z.object({ finish_reason: z.string().nullish(), message })).length(1),
 });
-const providerErrorSchema = z.object({
+const providerError = z.object({
   code: z.union([z.string(), z.number()]).nullish().catch(undefined),
   type: z.string().nullish().catch(undefined),
 });
-const streamChunkSchema = z.union([
-  z.object({ error: providerErrorSchema }),
-  metadataSchema.extend({
+const streamChunk = z.union([
+  z.object({ error: providerError }),
+  metadata.extend({
     choices: z
       .array(
         z.object({
           index: z.literal(0).optional(),
           finish_reason: z.string().nullish(),
-          delta: messageSchema.nullish(),
+          delta: message.nullish(),
         }),
       )
       .max(1),
   }),
 ]);
-
-type ProviderErrorDetails = z.infer<typeof providerErrorSchema>;
 
 async function readJson(response: Response, maxBytes: number): Promise<unknown> {
   if (Number(response.headers.get("content-length")) > maxBytes) {
@@ -95,7 +91,7 @@ function retryAfterMs(response: Response) {
   return Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : undefined;
 }
 
-function isQuotaCode(value: unknown): boolean {
+function isQuota(value: unknown) {
   return (
     typeof value === "string" &&
     /^(?:insufficient_quota|billing_hard_limit_reached|quota_exceeded|insufficient_balance|billing_not_active|credit_balance_too_low)$/i.test(
@@ -104,7 +100,7 @@ function isQuotaCode(value: unknown): boolean {
   );
 }
 
-function isRequestTooLargeCode(value: unknown): boolean {
+function isRequestTooLarge(value: unknown) {
   return (
     typeof value === "string" &&
     /^(?:context_length_exceeded|string_above_max_length|request_too_large|payload_too_large|max_tokens_exceeded|prompt_too_long)$/i.test(
@@ -113,14 +109,10 @@ function isRequestTooLargeCode(value: unknown): boolean {
   );
 }
 
-function sanitizeProviderCode(details?: ProviderErrorDetails): string | undefined {
+function sanitizeProviderCode(details?: z.infer<typeof providerError>): string | undefined {
   for (const candidate of [details?.code, details?.type]) {
-    if (typeof candidate === "number" && Number.isInteger(candidate)) {
-      return String(candidate);
-    }
-    if (typeof candidate === "string" && /^[a-z0-9_.-]{1,64}$/i.test(candidate)) {
-      return candidate;
-    }
+    if (typeof candidate === "number" && Number.isInteger(candidate)) return String(candidate);
+    if (typeof candidate === "string" && /^[a-z0-9_.-]{1,64}$/i.test(candidate)) return candidate;
   }
   return undefined;
 }
@@ -133,8 +125,8 @@ function statusError(
   status: number,
   schema: string,
   response: Response,
-  details?: ProviderErrorDetails,
-): StructuredModelError {
+  details?: z.infer<typeof providerError>,
+) {
   if (status === 408 || status === 504 || status === 524)
     return new StructuredModelError("timeout", status, retryAfterMs(response));
   if (status >= 500) return new StructuredModelError("unavailable", status, retryAfterMs(response));
@@ -143,7 +135,7 @@ function statusError(
   if (status === 413) return new StructuredModelError("request-too-large", status);
   if (status === 402 && schema === "visual") return new StructuredModelError("quota", status);
   if (status === 429) {
-    if (isIngestion(schema) && [details?.code, details?.type].some(isQuotaCode))
+    if (isIngestion(schema) && [details?.code, details?.type].some(isQuota))
       return new StructuredModelError("quota", status);
     return new StructuredModelError(
       "rate-limited",
@@ -151,25 +143,18 @@ function statusError(
       isIngestion(schema) ? retryAfterMs(response) : undefined,
     );
   }
-  if (
-    (status === 400 || status === 422) &&
-    [details?.code, details?.type].some(isRequestTooLargeCode)
-  )
+  if ((status === 400 || status === 422) && [details?.code, details?.type].some(isRequestTooLarge))
     return new StructuredModelError("request-too-large", status);
   return new StructuredModelError("http", status);
 }
 
-function streamError(
-  error: ProviderErrorDetails,
-  schema: string,
-  response: Response,
-): StructuredModelError {
+function streamError(error: z.infer<typeof providerError>, schema: string, response: Response) {
   const { code, type } = error;
   const status = typeof code === "string" && /^\d{3}$/.test(code) ? Number(code) : code;
   if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599)
     return statusError(status, schema, response, error);
-  const codeName = String(code ?? "").toLowerCase();
-  const errorType = String(type ?? "").toLowerCase();
+  const codeName = String(code).toLowerCase();
+  const errorType = String(type).toLowerCase();
   if (
     codeName === "invalid_api_key" ||
     errorType === "authentication_error" ||
@@ -178,15 +163,15 @@ function streamError(
     return statusError(401, schema, response);
   if (codeName === "model_not_found") return statusError(404, schema, response);
   const codes = [codeName, errorType];
-  if (codes.some(isRequestTooLargeCode)) return new StructuredModelError("request-too-large", 400);
-  if (codes.some(isQuotaCode)) return new StructuredModelError("quota", 429);
+  if (codes.some(isRequestTooLarge)) return new StructuredModelError("request-too-large", 400);
+  if (codes.some(isQuota)) return new StructuredModelError("quota", 429);
   if (codes.some((value) => /^rate_limit(?:_exceeded|_error|ed)?$/.test(value)))
     return statusError(429, schema, response);
   if (codes.includes("invalid_request_error")) return statusError(400, schema, response);
   return new StructuredModelError("unavailable", undefined, retryAfterMs(response));
 }
 
-function contentText(content: z.infer<typeof messageSchema>["content"]) {
+function contentText(content: z.infer<typeof message>["content"]) {
   return typeof content === "string" ? content : (content?.map((p) => p.text).join("") ?? "");
 }
 
@@ -194,7 +179,7 @@ function finishAnswer(
   answer: string,
   refused: boolean,
   finish: string | null | undefined,
-  { model, usage }: z.infer<typeof metadataSchema>,
+  { model, usage }: z.infer<typeof metadata>,
   limit: number,
 ): StructuredModelResult {
   if (refused || finish === "content_filter") throw new StructuredModelError("refused");
@@ -226,7 +211,7 @@ async function readStream(
   r: StructuredModelRequest,
   onProviderCode: (code: string | undefined) => void,
 ) {
-  const info: z.infer<typeof metadataSchema> = {};
+  const info: z.infer<typeof metadata> = {};
   let answer = "";
   let bytes = 0;
   let refused = false;
@@ -237,7 +222,7 @@ async function readStream(
       done = true;
       break;
     }
-    const parsed = streamChunkSchema.safeParse(parseJson(data));
+    const parsed = streamChunk.safeParse(parseJson(data));
     if (!parsed.success) throw new StructuredModelError("invalid-response");
     const chunk = parsed.data;
     if ("error" in chunk) {
@@ -263,9 +248,9 @@ async function readAnswer(
   response: Response,
   r: StructuredModelRequest,
   onProviderCode: (code: string | undefined) => void,
-): Promise<StructuredModelResult> {
+) {
   if (!response.ok) {
-    let details: ProviderErrorDetails | undefined;
+    let details;
     if (
       response.status === 400 ||
       response.status === 413 ||
@@ -273,7 +258,7 @@ async function readAnswer(
       (response.status === 429 && isIngestion(r.schemaName))
     ) {
       const body = await readJson(response, maxErrorBodyBytes).catch(() => null);
-      details = z.object({ error: providerErrorSchema }).safeParse(body).data?.error;
+      details = z.object({ error: providerError }).safeParse(body).data?.error;
       onProviderCode(sanitizeProviderCode(details));
     } else {
       void response.body?.cancel().catch(() => {});
@@ -282,7 +267,7 @@ async function readAnswer(
   }
   const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
   if (type === "text/event-stream") return readStream(response, r, onProviderCode);
-  const parsed = envelopeSchema.safeParse(await readJson(response, maxBodyBytes));
+  const parsed = envelope.safeParse(await readJson(response, maxBodyBytes));
   if (!parsed.success) throw new StructuredModelError("invalid-response");
   const choice = parsed.data.choices[0]!;
   return finishAnswer(
@@ -400,10 +385,6 @@ export function createOpenAiCompatibleClient(config: {
             signal,
           });
           status = response.status;
-          if (status >= 300 && status < 400) {
-            void response.body?.cancel().catch(() => {});
-            throw new StructuredModelError("network");
-          }
           try {
             const result = await readAnswer(response, r, (code) => {
               providerCode = code;

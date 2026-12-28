@@ -14,7 +14,7 @@ export const MAX_GEMINI_EXAM_LEAVES = 8;
 // The pilot's 4,096 output tokens cover the whole paper, so its answers share one word budget.
 const pilotLimits = { sections: 4, nodes: 16, leaves: MAX_GEMINI_EXAM_LEAVES, answerWords: 600 };
 
-const SYSTEM_INSTRUCTION = [
+export const EXAM_SYSTEM_INSTRUCTION = [
   "Draft a reviewable examination of understanding and application using the supplied instructional evidence.",
   "The JSON blueprint controls section order, hierarchy, answering policies, marks in hundredths of a mark, and explicit cognitive and difficulty constraints. Generate exactly one item of content for each supplied leaf slot. The application assembles the final examination.",
   "Supply a clear question, its model answer, and useful marking guidance for every leaf. Supply an empty criteria array for descriptive marking, or positive integer hundredths for each criterion that sum exactly to that leaf's marksHundredths.",
@@ -104,7 +104,7 @@ export function buildGeminiExamPrompt(
     slots,
     references,
     passages,
-    systemInstruction: SYSTEM_INSTRUCTION,
+    systemInstruction: EXAM_SYSTEM_INSTRUCTION,
     contents: JSON.stringify({
       promptVersion: GEMINI_EXAM_PROMPT_VERSION,
       blueprint: { difficultyPreference: blueprint.targetDifficulty, sections },

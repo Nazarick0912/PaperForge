@@ -26,9 +26,18 @@ Use the server's model ID and API base URL, without `/chat/completions`. PaperFo
 - `AI_PROVIDER=openai-compatible` enables model generation for exams, quizzes, blueprints and slides. The backend sends task instructions and the selected source evidence to the configured server. Exams send the confirmed blueprint and selected instructional text, blueprints send structural evidence and any educator guidance, quizzes send selected instructional text and settings, and slides send selected text and the relevant deck settings, wording or revision instructions.
 - `PAPERFORGE_VISION_MODE=openai-compatible` separately enables model-assisted visual extraction for consented hybrid imports. Eligible PDF requests can send verified PNGs of visual regions or full pages and up to 2,048 UTF-8 bytes of nearby native text where applicable. Office visual requests send eligible embedded images as PNGs. Use a model that accepts images. Both switches share the same server and model settings when enabled together. In that configuration, upload consent also permits an overview request with bounded text from across the document.
 
-PaperForge tries `json_schema`, then `json_object`, then omits the response format. It moves to the next format only after HTTP 400 or 422 and remembers the successful format for subsequent calls in the same server process. PaperForge validates the returned data locally. Provider and validation errors never fall back to mock generation.
+PaperForge asks the server to stream answers so a gateway can see progress during long requests. Servers that reply with plain JSON still work. PaperForge records token usage only when the server sends it.
 
-Each exam, quiz or past-paper blueprint uses at most two model answers. Requests rejected during response format negotiation do not count as answers. If the first answer fails local conversion, PaperForge asks the model to correct it once. If a valid first answer misses selected sources, PaperForge can ask for a revision to improve coverage.
+PaperForge tries these settings in order.
+
+1. Stream with `json_schema`.
+2. Stream with `json_object`.
+3. Stream without a response format.
+4. Turn off streaming and omit the response format.
+
+PaperForge moves to the next setting only after a 400 or 422 format error (not size/context-limit errors). It remembers the successful setting until the backend restarts. It validates each answer locally and never substitutes mock output after an error.
+
+Small exams (up to 8 questions and 35 marks), quizzes, and past-paper blueprints use at most two model answers. Larger exams are partitioned into bounded hierarchy-aligned batches (up to 8 questions and 35 marks per batch, keeping top-level main questions intact where possible), with batch-local repair and cross-batch diversity and source coverage. All batches share the overall generation deadline and assemble into one canonically validated, atomically persisted examination. Requests rejected during response format negotiation do not count as answers. If a response fails local conversion, PaperForge asks the model to correct it once. If a valid answer misses selected sources and sufficient deadline remains, PaperForge can ask for a revision to improve coverage.
 
 For a past paper, PaperForge checks each mark against the question or part, its continuation, the entries cited for its parent and any per-question rule for the section. A reworded label does not erase a printed mark. Each printed allocation can support one claim, unless it applies to every question. If the value appears only elsewhere or has already been used, the lecturer can confirm or correct the filled value. A conflicting or entirely unsupported mark stays blank.
 
@@ -38,7 +47,9 @@ A past-paper request can carry up to 512 AI-read entries from a scan. The 24,000
 
 A paper with more than 512 native entries uses a compact format that groups consecutive lines from one page. Shorter papers use it only when AI-read text would otherwise be left out. Every line keeps its own alias, so citations still point to one source segment. A paper that does not fit even then is refused with HTTP 422 before any request is sent. When the AI service refuses a past paper with HTTP 422, the exam composer offers offline extraction beside Retry.
 
-`AI_TIMEOUT_MS` defaults to 120,000 milliseconds and accepts 1,000 through 300,000. The two answers of an exam share twice that time, up to 300,000 milliseconds, so the first answer of a long paper can take more than one timeout. The browser allows 310 seconds for a single compatible model operation and 30 minutes for deck generation or revision, which can make multiple calls. The compatible visual reader has a 15-minute deadline per upload and reserves the last 15 seconds for saving. Native-only and Gemini uploads keep their five-minute deadline. The separate 60-second extraction worker limit still applies.
+`AI_TIMEOUT_MS` defaults to 120,000 milliseconds and accepts 1,000 through 300,000. Exam generation shares twice that time, up to 300,000 milliseconds, across its calls and batches. Streaming does not reset this deadline. PaperForge reports gateway timeouts, including HTTP 408, 504, and 524, as timeouts, server outages as temporary unavailability, and HTTP 413 or context-length rejections as size-limit errors.
+
+The browser allows 310 seconds for a single compatible model operation and 30 minutes for deck generation or revision, which can make multiple calls. The compatible visual reader has a 15-minute deadline per upload and reserves the last 15 seconds for saving. Native-only and Gemini uploads keep their five-minute deadline. The separate 60-second extraction worker limit still applies.
 
 ### Visual reading
 

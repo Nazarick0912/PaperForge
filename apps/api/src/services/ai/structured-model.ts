@@ -32,8 +32,8 @@ const messages = {
   "rate-limited": "The AI server is busy or its quota was reached.",
   unavailable: "The AI server is having problems. Try again later.",
   "request-too-large":
-    "The request exceeded the AI server's input or output size limit. Select fewer sources or try a smaller blueprint.",
-  http: "The AI server rejected the request. Check the configured model and server compatibility.",
+    "The request exceeded the AI server's size limit. Select fewer sources or reduce the request size.",
+  http: "The AI server rejected the request. Check the configured model and server settings.",
   incomplete: "The AI server did not complete the answer.",
   refused: "The AI server declined the request.",
   "invalid-response": "The AI server returned an invalid answer.",

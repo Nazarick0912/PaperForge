@@ -1,6 +1,6 @@
 import { StructuredModelError } from "./structured-model.js";
 
-// Token-sized deltas carry framing and metadata beyond the raw answer text.
+// Token-sized deltas can carry much more framing and metadata than answer text.
 const maxWireBytes = 64 * 1024 * 1024;
 
 export async function* serverSentEvents(response: Response, maxEventBytes: number) {
@@ -17,6 +17,7 @@ export async function* serverSentEvents(response: Response, maxEventBytes: numbe
       const { done, value } = await reader.read();
       wireBytes += value?.byteLength ?? 0;
       if (wireBytes > maxWireBytes) throw new StructuredModelError("too-large");
+      // Flush an unterminated line and event at EOF. Scan only newly decoded text.
       const chunk = done ? decoder.decode() + "\n\n" : decoder.decode(value, { stream: true });
       let start = 0;
       for (const match of chunk.matchAll(/[\r\n]/g)) {

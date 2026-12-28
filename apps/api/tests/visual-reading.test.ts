@@ -608,8 +608,8 @@ it("keeps output in page order despite retries and out-of-order completions", as
     if (page === 1 && attempt === 1) await secondFinished;
     if (page === 2 && attempt === 1) finishSecond();
     active--;
-    if (page === 1 && attempt === 1) throw new StructuredModelError("timeout");
-    if (page === 2 && attempt === 1) throw new StructuredModelError("http", 503);
+    if (page === 1 && attempt === 1) throw new StructuredModelError("timeout", 524);
+    if (page === 2 && attempt === 1) throw new StructuredModelError("unavailable", 503);
     if (page === 3) throw new StructuredModelError("network");
     if (page === 4) throw new StructuredModelError("http", 400);
     return answer(request);
