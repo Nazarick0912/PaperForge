@@ -44,7 +44,8 @@ const streamChunk = z.union([
           delta: message.nullish(),
         }),
       )
-      .max(1),
+      .max(1)
+      .nullish(),
   }),
 ]);
 
@@ -128,9 +129,19 @@ function statusError(
 
 function streamError(error: z.infer<typeof providerError>, schema: string, response: Response) {
   const { code, type } = error;
-  if (typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599)
-    return statusError(code, schema, response, error);
-  const codes = [code, type].map((value) => String(value).toLowerCase());
+  const status = typeof code === "string" && /^\d{3}$/.test(code) ? Number(code) : code;
+  if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599)
+    return statusError(status, schema, response, error);
+  const codeName = String(code).toLowerCase();
+  const errorType = String(type).toLowerCase();
+  if (
+    codeName === "invalid_api_key" ||
+    errorType === "authentication_error" ||
+    errorType === "permission_error"
+  )
+    return statusError(401, schema, response);
+  if (codeName === "model_not_found") return statusError(404, schema, response);
+  const codes = [codeName, errorType];
   if (codes.some(isQuota)) return new StructuredModelError("quota", 429);
   if (codes.some((value) => /^rate_limit(?:_exceeded|_error|ed)?$/.test(value)))
     return statusError(429, schema, response);
@@ -191,7 +202,7 @@ async function readStream(response: Response, r: StructuredModelRequest) {
     if ("error" in chunk) throw streamError(chunk.error, r.schemaName, response);
     if (chunk.model) info.model = chunk.model;
     if (chunk.usage) info.usage = chunk.usage;
-    const choice = chunk.choices[0];
+    const choice = chunk.choices?.[0];
     if (!choice) continue;
     if (choice.finish_reason && (!finish || finish === "stop")) finish = choice.finish_reason;
     refused ||= Boolean(choice.delta?.refusal);

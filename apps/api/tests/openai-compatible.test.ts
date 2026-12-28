@@ -203,34 +203,37 @@ it("tries only unsupported formats, remembers success, includes schema and unwra
   expect(calls.at(-1)?.auth).toBeUndefined();
 });
 
-it("decodes bytewise SSE, joins text parts and reads final usage without a blank line", async () => {
-  const bytes = Buffer.from(
-    '\uFEFFdata:{"model":"lab",\r\n: ping\r\nevent: message\rid: 1\nretry: 500\r\n' +
-      'data: "choices":[{"index":0,"delta":{"content":null,"reasoning":"ignore"}}]}\r\r' +
-      delta("<think>hidden</think>\n```json\n") +
-      delta([{ type: "text", text: '{"name":"界"}\n```' }]) +
-      event({ choices: [{ delta: null, finish_reason: "stop" }] }) +
-      event({
-        choices: [],
-        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
-      }).trim(),
-  );
-  respond = async (res) => {
-    stream(res);
-    for (const byte of bytes) {
-      res.write(Buffer.of(byte));
-      await setImmediate();
-    }
-    res.end();
-  };
-  await expect(client().generate(request)).resolves.toEqual({
-    text: '{"name":"界"}',
-    model: "lab",
-    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
-  });
-  expect(calls[0]?.stream).toBe(true);
-  expect(calls[0]).not.toHaveProperty("stream_options");
-});
+it.each([{ choices: [] }, { choices: null }, {}])(
+  "decodes bytewise SSE, joins text parts and reads final usage without a blank line (%j)",
+  async (chunk) => {
+    const bytes = Buffer.from(
+      '\uFEFFdata:{"model":"lab",\r\n: ping\r\nevent: message\rid: 1\nretry: 500\r\n' +
+        'data: "choices":[{"index":0,"delta":{"content":null,"reasoning":"ignore"}}]}\r\r' +
+        delta("<think>hidden</think>\n```json\n") +
+        delta([{ type: "text", text: '{"name":"界"}\n```' }]) +
+        event({ choices: [{ delta: null, finish_reason: "stop" }] }) +
+        event({
+          ...chunk,
+          usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+        }).trim(),
+    );
+    respond = async (res) => {
+      stream(res);
+      for (const byte of bytes) {
+        res.write(Buffer.of(byte));
+        await setImmediate();
+      }
+      res.end();
+    };
+    await expect(client().generate(request)).resolves.toEqual({
+      text: '{"name":"界"}',
+      model: "lab",
+      usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+    });
+    expect(calls[0]?.stream).toBe(true);
+    expect(calls[0]).not.toHaveProperty("stream_options");
+  },
+);
 
 it("stops at DONE without waiting for EOF or requiring finish_reason or usage", async () => {
   let closed = false;
@@ -262,42 +265,55 @@ it.each([
 
 it.each([
   [{ code: 524 }, "timeout", 524, true],
+  [{ code: "524" }, "timeout", 524, true],
+  [{ code: "invalid_api_key", type: "invalid_request_error" }, "auth", 401, false],
+  [{ type: "authentication_error" }, "auth", 401, false],
+  [{ type: "permission_error" }, "auth", 401, false],
+  [{ code: "model_not_found", type: "invalid_request_error" }, "not-found", 404, false],
   [{ code: "insufficient_quota" }, "quota", 429, false],
   [{ type: "rate_limit_error" }, "rate-limited", 429, true],
   [{ code: "rate_limit_exceeded" }, "rate-limited", 429, true],
+  [{ code: "429" }, "rate-limited", 429, true, "visual"],
   [{ code: "unknown" }, "unavailable", undefined, true],
 ] as const)(
   "sanitizes in-stream provider errors (%j)",
-  async (details, reason, httpStatus, retryable) => {
+  async (details, reason, httpStatus, retryable, schemaName: string = request.schemaName) => {
     const log = vi.spyOn(console, "warn").mockImplementation(() => {});
-    respond = (res) => stream(res).write(event({ error: { ...details, message: apiKey } }));
+    respond = (res) => {
+      res.setHeader("Retry-After", "3");
+      stream(res).write(event({ error: { ...details, message: apiKey } }));
+    };
     const failure = await client()
-      .generate(request)
+      .generate({ ...request, schemaName })
       .catch((e) => e);
     expect(failure).toMatchObject({ reason, httpStatus, retryable });
+    if (schemaName === "visual") expect(failure.retryAfterMs).toBe(3000);
     expect(calls).toHaveLength(1);
     expect(JSON.stringify([failure, failure.message, log.mock.calls])).not.toContain(apiKey);
   },
 );
 
-it("negotiates in-stream rejections and remembers the non-streaming fallback", async () => {
-  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
-  respond = (res, call) => {
-    if (!call.stream) return answer(res, "{}");
-    const error = calls.length === 2 ? { code: 422 } : { type: "invalid_request_error" };
-    stream(res).write(event({ error: { ...error, message: apiKey } }));
-  };
-  const model = client();
-  for (let i = 0; i < 2; i++) expect((await model.generate(request)).text).toBe("{}");
-  expect(calls.map((c) => [c.stream, c.response_format?.type])).toEqual([
-    [true, "json_schema"],
-    [true, "json_object"],
-    [true, undefined],
-    [false, undefined],
-    [false, undefined],
-  ]);
-  expect(log).not.toHaveBeenCalled();
-});
+it.each([422, "422"])(
+  "negotiates in-stream rejections and remembers the non-streaming fallback (%j)",
+  async (code) => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    respond = (res, call) => {
+      if (!call.stream) return answer(res, "{}");
+      const error = calls.length === 2 ? { code } : { type: "invalid_request_error" };
+      stream(res).write(event({ error: { ...error, message: apiKey } }));
+    };
+    const model = client();
+    for (let i = 0; i < 2; i++) expect((await model.generate(request)).text).toBe("{}");
+    expect(calls.map((c) => [c.stream, c.response_format?.type])).toEqual([
+      [true, "json_schema"],
+      [true, "json_object"],
+      [true, undefined],
+      [false, undefined],
+      [false, undefined],
+    ]);
+    expect(log).not.toHaveBeenCalled();
+  },
+);
 
 it.each(["timeout", "caller", "shutdown"])("cancels a partial stream on %s", async (stage) => {
   const abort = new AbortController();
