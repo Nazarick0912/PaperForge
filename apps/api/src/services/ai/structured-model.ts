@@ -30,6 +30,7 @@ const messages = {
   "not-found": "Model or endpoint not found. Check AI_MODEL and AI_BASE_URL.",
   quota: "The AI server rejected the request because of a quota or billing limit.",
   "rate-limited": "The AI server is busy or its quota was reached.",
+  unavailable: "The AI server is having problems. Try again later.",
   http: "The AI server rejected the request.",
   incomplete: "The AI server did not complete the answer.",
   refused: "The AI server declined the request.",
@@ -50,7 +51,13 @@ export class StructuredModelError extends ServiceError {
           ? "INVALID_OUTPUT"
           : "PROVIDER_UNAVAILABLE",
       messages[reason],
-      { retryable: reason === "rate-limited" || (httpStatus !== undefined && httpStatus >= 500) },
+      {
+        retryable:
+          reason === "rate-limited" ||
+          reason === "unavailable" ||
+          httpStatus === 408 ||
+          (httpStatus !== undefined && httpStatus >= 500),
+      },
     );
     this.name = "StructuredModelError";
   }

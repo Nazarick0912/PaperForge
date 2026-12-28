@@ -95,7 +95,7 @@ it("backs off on throttling, outages and timeouts, bounding retries and preservi
   const generate = vi
     .fn<StructuredModelClient["generate"]>()
     .mockRejectedValueOnce(new StructuredModelError("rate-limited", 429, 50))
-    .mockRejectedValueOnce(new StructuredModelError("http", 503, 1))
+    .mockRejectedValueOnce(new StructuredModelError("unavailable", 503, 1))
     .mockRejectedValueOnce(new StructuredModelError("timeout"))
     .mockRejectedValueOnce(new StructuredModelError("quota", 429))
     .mockRejectedValueOnce(new StructuredModelError("timeout"))
