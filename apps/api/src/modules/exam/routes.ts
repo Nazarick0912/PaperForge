@@ -26,6 +26,7 @@ import {
   RecoverGeneratedExamRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
   SourceReferenceListSchema,
+  type ApiErrorCode,
   type ConfirmExamBlueprintResponse,
   type ConfirmedExamBlueprintDetailResponse,
   type ConfirmedExamBlueprintListResponse,
@@ -40,7 +41,7 @@ import {
   type GeneratedExamAssessmentListResponse,
   type SourceReference,
 } from "@paperforge/shared";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../../config/env.js";
 import {
@@ -190,6 +191,180 @@ function buildGenerationFingerprint(
       : ref.documentId.toLowerCase(),
   );
   return `${mode}|${structureKey}|${normalizedRefs.join(",")}`;
+}
+
+/** Checks content type, size, cancellation, JSON syntax and schema, in that order. */
+async function readRequest<Output>(
+  c: Context,
+  schema: z.ZodType<Output>,
+  options: {
+    readonly maxBytes: number;
+    readonly cancelled: string;
+    readonly tooLarge?: string;
+    readonly invalid: string | ((error: z.ZodError<Output>) => string);
+  },
+): Promise<
+  { readonly ok: true; readonly data: Output } | { readonly ok: false; readonly response: Response }
+> {
+  const refuse = (...error: [status: 400 | 408 | 413, code: ApiErrorCode, message: string]) => ({
+    ok: false as const,
+    response: createErrorResponse(c, ...error),
+  });
+  if (!isJsonContentType(c.req.header("content-type"))) {
+    return refuse(400, "VALIDATION_ERROR", "Use application/json request data.");
+  }
+  const body = await readBoundedJsonBody(c.req.raw, options.maxBytes, c.req.raw.signal);
+  if (!body.ok) {
+    switch (body.kind) {
+      case "too-large":
+        return refuse(413, "HTTP_ERROR", options.tooLarge ?? "The request body is too large.");
+      case "aborted":
+        return refuse(408, "HTTP_ERROR", options.cancelled);
+      case "invalid-json":
+        return refuse(400, "INVALID_JSON", "Malformed JSON request body.");
+    }
+  }
+  const parsed = schema.safeParse(body.data);
+  if (!parsed.success) {
+    const { invalid } = options;
+    return refuse(
+      400,
+      "VALIDATION_ERROR",
+      typeof invalid === "string" ? invalid : invalid(parsed.error),
+    );
+  }
+  return { ok: true, data: parsed.data };
+}
+
+/** Logs only the error name, since messages can carry private source or provider text. */
+function unexpectedErrorResponse(
+  c: Context,
+  error: unknown,
+  describe: (errorName: string) => string,
+  message: string,
+): Response {
+  console.error(`[api] ${describe(error instanceof Error ? error.name : "UnknownError")}`);
+  return createErrorResponse(c, 500, "INTERNAL_ERROR", message);
+}
+
+function startDeadline(
+  c: Context,
+  timeoutMs: number,
+  messages: { readonly timedOut: string; readonly cancelled: string },
+) {
+  const timeoutController = new AbortController();
+  const timer =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timeoutController.abort("timeout");
+        }, timeoutMs)
+      : undefined;
+  return {
+    signal: AbortSignal.any([c.req.raw.signal, timeoutController.signal]),
+    /** The time limit takes precedence when the client has also disconnected. */
+    interruption(): Response | undefined {
+      if (timeoutController.signal.aborted) {
+        return createErrorResponse(c, 408, "HTTP_ERROR", messages.timedOut);
+      }
+      if (c.req.raw.signal.aborted) {
+        return createErrorResponse(c, 408, "HTTP_ERROR", messages.cancelled);
+      }
+      return undefined;
+    },
+    clear(): void {
+      clearTimeout(timer);
+    },
+  };
+}
+
+/** Returns the refusal for a missing, unreadable or unusable source, if any. */
+function refuseUnavailableSource(
+  c: Context,
+  sources: InstructionalSourceReader,
+  documentId: string,
+  purpose: string,
+  unusableMessage: string,
+): Response | undefined {
+  let saved;
+  try {
+    saved = sources.get(documentId);
+  } catch (error) {
+    return unexpectedErrorResponse(
+      c,
+      error,
+      (name) => `Failed to read ${purpose} (${name})`,
+      "The examination source could not be loaded.",
+    );
+  }
+  if (!saved) {
+    return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
+  }
+  if (saved.document.status === "unusable") {
+    return createErrorResponse(c, 422, "HTTP_ERROR", unusableMessage);
+  }
+  return undefined;
+}
+
+/** A candidate must cite exactly the requested source as a whole document. */
+function extractionResponse(
+  c: Context,
+  result: ExamBlueprintExtractionResponse,
+  documentId: string,
+  messages: { readonly unexpectedReference: string; readonly unserializable: string },
+): Response {
+  const references = result.candidate.structuralSourceReferences;
+  const [rootReference] = references;
+  if (
+    references.length !== 1 ||
+    rootReference?.documentId.toLowerCase() !== documentId ||
+    rootReference.segmentId !== undefined
+  ) {
+    return createErrorResponse(c, 500, "INTERNAL_ERROR", messages.unexpectedReference);
+  }
+  const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse(result);
+  if (!validatedResponse.success) {
+    return createErrorResponse(c, 500, "INTERNAL_ERROR", messages.unserializable);
+  }
+  return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
+}
+
+function extractionServiceErrorResponse(
+  c: Context,
+  error: ServiceError,
+  operation: string,
+  messages: { readonly cancelled: string; readonly failed: string },
+): Response {
+  switch (error.code) {
+    case "INVALID_INPUT":
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Select one valid persisted whole examination source.",
+      );
+    case "SOURCE_UNUSABLE":
+    case "INVALID_OUTPUT":
+      return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
+    case "UNSUPPORTED_FORMAT":
+      return createErrorResponse(
+        c,
+        422,
+        "HTTP_ERROR",
+        "The selected source format is not supported for blueprint extraction.",
+      );
+    case "CANCELLED":
+      return createErrorResponse(c, 408, "HTTP_ERROR", messages.cancelled);
+    case "PROVIDER_UNAVAILABLE":
+      return createErrorResponse(
+        c,
+        503,
+        "HTTP_ERROR",
+        "Blueprint extraction is temporarily unavailable.",
+      );
+    case "INTERNAL_ERROR":
+      console.error(`[api] ServiceError(INTERNAL_ERROR) during ${operation}`);
+      return createErrorResponse(c, 500, "INTERNAL_ERROR", messages.failed);
+  }
 }
 
 /**
@@ -381,34 +556,12 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
   // Strict recovery-only endpoint (PF063C-02 R2): retrieves a previously staged result by logical
   // requestId with ZERO execution path into new extraction admission, reservation, or SDK dispatch.
   routes.post("/blueprint-candidates/recover", async (c) => {
-    if (!isJsonContentType(c.req.header("content-type"))) {
-      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use application/json request data.");
-    }
-
-    const bodyResult = await readBoundedJsonBody(
-      c.req.raw,
-      MAX_EXTRACTION_REQUEST_BYTES,
-      c.req.raw.signal,
-    );
-    if (!bodyResult.ok) {
-      if (bodyResult.kind === "too-large") {
-        return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
-      }
-      if (bodyResult.kind === "aborted") {
-        return createErrorResponse(c, 408, "HTTP_ERROR", "Staged result recovery was cancelled.");
-      }
-      return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
-    }
-
-    const parsedRequest = ExamBlueprintExtractionRecoveryRequestSchema.safeParse(bodyResult.data);
-    if (!parsedRequest.success) {
-      return createErrorResponse(
-        c,
-        400,
-        "VALIDATION_ERROR",
-        "Supply one valid persisted source ID and original extraction requestId.",
-      );
-    }
+    const parsedRequest = await readRequest(c, ExamBlueprintExtractionRecoveryRequestSchema, {
+      maxBytes: MAX_EXTRACTION_REQUEST_BYTES,
+      cancelled: "Staged result recovery was cancelled.",
+      invalid: "Supply one valid persisted source ID and original extraction requestId.",
+    });
+    if (!parsedRequest.ok) return parsedRequest.response;
 
     if (!dependencies.liveBlueprintExtraction) {
       return createErrorResponse(
@@ -429,75 +582,30 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           : {}),
       });
 
-      const [rootReference] = result.candidate.structuralSourceReferences;
-      if (
-        result.candidate.structuralSourceReferences.length !== 1 ||
-        rootReference?.documentId.toLowerCase() !== documentId ||
-        rootReference.segmentId !== undefined
-      ) {
-        return createErrorResponse(
-          c,
-          500,
-          "INTERNAL_ERROR",
-          "Recovered blueprint candidate has an unexpected source reference.",
-        );
-      }
-
-      const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse(result);
-      if (!validatedResponse.success) {
-        return createErrorResponse(
-          c,
-          500,
-          "INTERNAL_ERROR",
-          "The recovered AI-assisted blueprint candidate could not be serialized.",
-        );
-      }
-
-      return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
+      return extractionResponse(c, result, documentId, {
+        unexpectedReference: "Recovered blueprint candidate has an unexpected source reference.",
+        unserializable: "The recovered AI-assisted blueprint candidate could not be serialized.",
+      });
     } catch (error) {
       if (error instanceof LiveBlueprintExtractionHttpError) {
         return createErrorResponse(c, error.status, error.errorCode, error.message);
       }
-      const errorName = error instanceof Error ? error.name : "UnknownError";
-      console.error(`[api] Unhandled ${errorName} recovering staged blueprint extraction`);
-      return createErrorResponse(
+      return unexpectedErrorResponse(
         c,
-        500,
-        "INTERNAL_ERROR",
+        error,
+        (name) => `Unhandled ${name} recovering staged blueprint extraction`,
         "Staged blueprint extraction result could not be recovered. No new provider request was sent.",
       );
     }
   });
 
   routes.post("/blueprint-candidates/extract", async (c) => {
-    if (!isJsonContentType(c.req.header("content-type"))) {
-      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use application/json request data.");
-    }
-
-    const bodyResult = await readBoundedJsonBody(
-      c.req.raw,
-      MAX_EXTRACTION_REQUEST_BYTES,
-      c.req.raw.signal,
-    );
-    if (!bodyResult.ok) {
-      if (bodyResult.kind === "too-large") {
-        return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
-      }
-      if (bodyResult.kind === "aborted") {
-        return createErrorResponse(c, 408, "HTTP_ERROR", "Blueprint extraction was cancelled.");
-      }
-      return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
-    }
-
-    const parsedRequest = ExamBlueprintExtractionRequestSchema.safeParse(bodyResult.data);
-    if (!parsedRequest.success) {
-      return createErrorResponse(
-        c,
-        400,
-        "VALIDATION_ERROR",
-        "Supply one valid persisted source ID and supported extraction parameters.",
-      );
-    }
+    const parsedRequest = await readRequest(c, ExamBlueprintExtractionRequestSchema, {
+      maxBytes: MAX_EXTRACTION_REQUEST_BYTES,
+      cancelled: "Blueprint extraction was cancelled.",
+      invalid: "Supply one valid persisted source ID and supported extraction parameters.",
+    });
+    if (!parsedRequest.ok) return parsedRequest.response;
 
     const requestedMode = parsedRequest.data.mode ?? "offline";
     const documentId = parsedRequest.data.documentId.toLowerCase();
@@ -549,41 +657,19 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           signal: c.req.raw.signal,
         });
 
-        const [rootReference] = result.candidate.structuralSourceReferences;
-        if (
-          result.candidate.structuralSourceReferences.length !== 1 ||
-          rootReference?.documentId.toLowerCase() !== documentId ||
-          rootReference.segmentId !== undefined
-        ) {
-          return createErrorResponse(
-            c,
-            500,
-            "INTERNAL_ERROR",
+        return extractionResponse(c, result, documentId, {
+          unexpectedReference:
             "AI-assisted blueprint extraction returned an unexpected source reference.",
-          );
-        }
-
-        const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse(result);
-        if (!validatedResponse.success) {
-          return createErrorResponse(
-            c,
-            500,
-            "INTERNAL_ERROR",
-            "The AI-assisted blueprint candidate could not be serialized.",
-          );
-        }
-
-        return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
+          unserializable: "The AI-assisted blueprint candidate could not be serialized.",
+        });
       } catch (error) {
         if (error instanceof LiveBlueprintExtractionHttpError) {
           return createErrorResponse(c, error.status, error.errorCode, error.message);
         }
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} during live blueprint extraction`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} during live blueprint extraction`,
           "AI-assisted blueprint extraction failed unexpectedly. No automatic retry was performed.",
         );
       }
@@ -610,156 +696,52 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
       );
     }
 
-    let saved;
-    try {
-      saved = dependencies.sources.get(documentId);
-    } catch (error) {
-      const errorName = error instanceof Error ? error.name : "UnknownError";
-      console.error(
-        `[api] Failed to read persisted source for blueprint extraction (${errorName})`,
-      );
-      return createErrorResponse(
-        c,
-        500,
-        "INTERNAL_ERROR",
-        "The examination source could not be loaded.",
-      );
-    }
-
-    if (!saved) {
-      return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
-    }
-
-    if (saved.document.status === "unusable") {
-      return createErrorResponse(
-        c,
-        422,
-        "HTTP_ERROR",
-        "The selected source is marked unusable and cannot be used for blueprint extraction.",
-      );
-    }
+    const refusal = refuseUnavailableSource(
+      c,
+      dependencies.sources,
+      documentId,
+      "persisted source for blueprint extraction",
+      "The selected source is marked unusable and cannot be used for blueprint extraction.",
+    );
+    if (refusal) return refusal;
 
     if (c.req.raw.signal.aborted) {
       return createErrorResponse(c, 408, "HTTP_ERROR", "Blueprint extraction was cancelled.");
     }
 
-    const timeoutController = new AbortController();
-    const timer =
-      Number.isFinite(timeoutMs) && timeoutMs > 0
-        ? setTimeout(() => {
-            timeoutController.abort("timeout");
-          }, timeoutMs)
-        : undefined;
-    const signal = AbortSignal.any([c.req.raw.signal, timeoutController.signal]);
+    const deadline = startDeadline(c, timeoutMs, {
+      timedOut: "Blueprint extraction exceeded the request time limit.",
+      cancelled: "Blueprint extraction was cancelled.",
+    });
 
     inFlight += 1;
     try {
-      const candidate = await extractBlueprint([{ documentId }], { signal });
+      const candidate = await extractBlueprint([{ documentId }], { signal: deadline.signal });
 
-      if (timeoutController.signal.aborted) {
-        return createErrorResponse(
-          c,
-          408,
-          "HTTP_ERROR",
-          "Blueprint extraction exceeded the request time limit.",
-        );
-      }
-      if (c.req.raw.signal.aborted) {
-        return createErrorResponse(c, 408, "HTTP_ERROR", "Blueprint extraction was cancelled.");
-      }
+      const interruption = deadline.interruption();
+      if (interruption) return interruption;
 
-      const [rootReference] = candidate.structuralSourceReferences;
-      if (
-        candidate.structuralSourceReferences.length !== 1 ||
-        rootReference?.documentId.toLowerCase() !== documentId ||
-        rootReference.segmentId !== undefined
-      ) {
-        return createErrorResponse(
-          c,
-          500,
-          "INTERNAL_ERROR",
-          "Blueprint extraction returned an unexpected source reference.",
-        );
-      }
-
-      const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse({
-        mode: "offline",
-        candidate,
+      return extractionResponse(c, { mode: "offline", candidate }, documentId, {
+        unexpectedReference: "Blueprint extraction returned an unexpected source reference.",
+        unserializable: "The extracted blueprint candidate could not be serialized.",
       });
-      if (!validatedResponse.success) {
-        return createErrorResponse(
-          c,
-          500,
-          "INTERNAL_ERROR",
-          "The extracted blueprint candidate could not be serialized.",
-        );
-      }
-
-      return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
     } catch (error) {
-      if (timeoutController.signal.aborted) {
-        return createErrorResponse(
-          c,
-          408,
-          "HTTP_ERROR",
-          "Blueprint extraction exceeded the request time limit.",
-        );
-      }
-      if (c.req.raw.signal.aborted) {
-        return createErrorResponse(c, 408, "HTTP_ERROR", "Blueprint extraction was cancelled.");
-      }
+      const interruption = deadline.interruption();
+      if (interruption) return interruption;
       if (error instanceof ServiceError) {
-        switch (error.code) {
-          case "INVALID_INPUT":
-            return createErrorResponse(
-              c,
-              400,
-              "VALIDATION_ERROR",
-              "Select one valid persisted whole examination source.",
-            );
-          case "SOURCE_UNUSABLE":
-            return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
-          case "UNSUPPORTED_FORMAT":
-            return createErrorResponse(
-              c,
-              422,
-              "HTTP_ERROR",
-              "The selected source format is not supported for blueprint extraction.",
-            );
-          case "INVALID_OUTPUT":
-            return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
-          case "CANCELLED":
-            return createErrorResponse(c, 408, "HTTP_ERROR", "Blueprint extraction was cancelled.");
-          case "PROVIDER_UNAVAILABLE":
-            return createErrorResponse(
-              c,
-              503,
-              "HTTP_ERROR",
-              "Blueprint extraction is temporarily unavailable.",
-            );
-          case "INTERNAL_ERROR": {
-            console.error("[api] ServiceError(INTERNAL_ERROR) during blueprint extraction");
-            return createErrorResponse(
-              c,
-              500,
-              "INTERNAL_ERROR",
-              "Examination blueprint extraction failed.",
-            );
-          }
-        }
+        return extractionServiceErrorResponse(c, error, "blueprint extraction", {
+          cancelled: "Blueprint extraction was cancelled.",
+          failed: "Examination blueprint extraction failed.",
+        });
       }
-      const errorName = error instanceof Error ? error.name : "UnknownError";
-      console.error(`[api] Unhandled ${errorName} during blueprint extraction`);
-      return createErrorResponse(
+      return unexpectedErrorResponse(
         c,
-        500,
-        "INTERNAL_ERROR",
+        error,
+        (name) => `Unhandled ${name} during blueprint extraction`,
         "Examination blueprint extraction failed.",
       );
     } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
+      deadline.clear();
       inFlight -= 1;
     }
   });
@@ -793,51 +775,22 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           200,
         );
       } catch (error) {
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} listing blueprint drafts`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} listing blueprint drafts`,
           "Saved examination blueprint drafts could not be loaded.",
         );
       }
     });
 
     routes.post("/blueprint-drafts", async (c) => {
-      if (!isJsonContentType(c.req.header("content-type"))) {
-        return createErrorResponse(
-          c,
-          400,
-          "VALIDATION_ERROR",
-          "Use application/json request data.",
-        );
-      }
-
-      const bodyResult = await readBoundedJsonBody(
-        c.req.raw,
-        MAX_EXTRACTION_REQUEST_BYTES,
-        c.req.raw.signal,
-      );
-      if (!bodyResult.ok) {
-        if (bodyResult.kind === "too-large") {
-          return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
-        }
-        if (bodyResult.kind === "aborted") {
-          return createErrorResponse(c, 408, "HTTP_ERROR", "Draft creation was cancelled.");
-        }
-        return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
-      }
-
-      const parsedRequest = CreateExamBlueprintDraftRequestSchema.safeParse(bodyResult.data);
-      if (!parsedRequest.success) {
-        return createErrorResponse(
-          c,
-          400,
-          "VALIDATION_ERROR",
-          "Supply one valid persisted source ID to create a saved blueprint draft.",
-        );
-      }
+      const parsedRequest = await readRequest(c, CreateExamBlueprintDraftRequestSchema, {
+        maxBytes: MAX_EXTRACTION_REQUEST_BYTES,
+        cancelled: "Draft creation was cancelled.",
+        invalid: "Supply one valid persisted source ID to create a saved blueprint draft.",
+      });
+      if (!parsedRequest.ok) return parsedRequest.response;
 
       const documentId = parsedRequest.data.documentId.toLowerCase();
       const requestedMode = parsedRequest.data.mode ?? "offline";
@@ -878,32 +831,14 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             "AI-assisted Gemini blueprint extraction is disabled on this server.",
           );
         }
-        let savedSource;
-        try {
-          savedSource = dependencies.sources.get(documentId);
-        } catch (error) {
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(
-            `[api] Failed to read source for AI blueprint draft creation (${errorName})`,
-          );
-          return createErrorResponse(
-            c,
-            500,
-            "INTERNAL_ERROR",
-            "The examination source could not be loaded.",
-          );
-        }
-        if (!savedSource) {
-          return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
-        }
-        if (savedSource.document.status === "unusable") {
-          return createErrorResponse(
-            c,
-            422,
-            "HTTP_ERROR",
-            "The selected source is marked unusable and cannot be used to create a blueprint draft.",
-          );
-        }
+        const refusal = refuseUnavailableSource(
+          c,
+          dependencies.sources,
+          documentId,
+          "source for AI blueprint draft creation",
+          "The selected source is marked unusable and cannot be used to create a blueprint draft.",
+        );
+        if (refusal) return refusal;
         const acquired = dependencies.liveBlueprintExtraction.acquireStagedCandidateForSave(
           stagedCandidateId,
           documentId,
@@ -942,14 +877,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               200,
             );
           } catch (error) {
-            const errorName = error instanceof Error ? error.name : "UnknownError";
-            console.error(
-              `[api] Unhandled ${errorName} reloading previously saved AI blueprint draft`,
-            );
-            return createErrorResponse(
+            return unexpectedErrorResponse(
               c,
-              500,
-              "INTERNAL_ERROR",
+              error,
+              (name) => `Unhandled ${name} reloading previously saved AI blueprint draft`,
               "The previously saved examination blueprint draft could not be loaded.",
             );
           }
@@ -971,12 +902,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           if (error instanceof SourceDocumentNotFoundError) {
             return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
           }
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(`[api] Unhandled ${errorName} saving AI blueprint draft`);
-          return createErrorResponse(
+          return unexpectedErrorResponse(
             c,
-            500,
-            "INTERNAL_ERROR",
+            error,
+            (name) => `Unhandled ${name} saving AI blueprint draft`,
             "Examination blueprint draft could not be created.",
           );
         }
@@ -994,14 +923,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             201,
           );
         } catch (error) {
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(
-            `[api] Post-commit detail failure after saving AI blueprint draft (${errorName})`,
-          );
-          return createErrorResponse(
+          return unexpectedErrorResponse(
             c,
-            500,
-            "INTERNAL_ERROR",
+            error,
+            (name) => `Post-commit detail failure after saving AI blueprint draft (${name})`,
             "The examination blueprint draft was saved, but its details could not be loaded. Retry saving to open the existing saved draft.",
           );
         }
@@ -1016,62 +941,32 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         );
       }
 
-      let saved;
-      try {
-        saved = dependencies.sources.get(documentId);
-      } catch (error) {
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Failed to read source for blueprint draft creation (${errorName})`);
-        return createErrorResponse(
-          c,
-          500,
-          "INTERNAL_ERROR",
-          "The examination source could not be loaded.",
-        );
-      }
-
-      if (!saved) {
-        return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
-      }
-      if (saved.document.status === "unusable") {
-        return createErrorResponse(
-          c,
-          422,
-          "HTTP_ERROR",
-          "The selected source is marked unusable and cannot be used to create a blueprint draft.",
-        );
-      }
+      const refusal = refuseUnavailableSource(
+        c,
+        dependencies.sources,
+        documentId,
+        "source for blueprint draft creation",
+        "The selected source is marked unusable and cannot be used to create a blueprint draft.",
+      );
+      if (refusal) return refusal;
       if (c.req.raw.signal.aborted) {
         return createErrorResponse(c, 408, "HTTP_ERROR", "Draft creation was cancelled.");
       }
 
-      const timeoutController = new AbortController();
-      const timer =
-        Number.isFinite(timeoutMs) && timeoutMs > 0
-          ? setTimeout(() => {
-              timeoutController.abort("timeout");
-            }, timeoutMs)
-          : undefined;
-      const signal = AbortSignal.any([c.req.raw.signal, timeoutController.signal]);
+      const deadline = startDeadline(c, timeoutMs, {
+        timedOut: "Blueprint draft creation exceeded the request time limit.",
+        cancelled: "Draft creation was cancelled.",
+      });
 
       inFlight += 1;
       try {
         const detail = await lifecycleService.createDraftFromSource(
           documentId,
-          { signal },
+          { signal: deadline.signal },
           parsedRequest.data.title,
         );
-        if (timeoutController.signal.aborted) {
-          return createErrorResponse(
-            c,
-            408,
-            "HTTP_ERROR",
-            "Blueprint draft creation exceeded the request time limit.",
-          );
-        }
-        if (c.req.raw.signal.aborted) {
-          return createErrorResponse(c, 408, "HTTP_ERROR", "Draft creation was cancelled.");
-        }
+        const interruption = deadline.interruption();
+        if (interruption) return interruption;
         return c.json(
           ExamBlueprintDraftDetailResponseSchema.parse(
             detail,
@@ -1079,70 +974,25 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           201,
         );
       } catch (error) {
-        if (timeoutController.signal.aborted) {
-          return createErrorResponse(
-            c,
-            408,
-            "HTTP_ERROR",
-            "Blueprint draft creation exceeded the request time limit.",
-          );
-        }
-        if (c.req.raw.signal.aborted) {
-          return createErrorResponse(c, 408, "HTTP_ERROR", "Draft creation was cancelled.");
-        }
+        const interruption = deadline.interruption();
+        if (interruption) return interruption;
         if (error instanceof ServiceError) {
-          switch (error.code) {
-            case "INVALID_INPUT":
-              return createErrorResponse(
-                c,
-                400,
-                "VALIDATION_ERROR",
-                "Select one valid persisted whole examination source.",
-              );
-            case "SOURCE_UNUSABLE":
-            case "INVALID_OUTPUT":
-              return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
-            case "UNSUPPORTED_FORMAT":
-              return createErrorResponse(
-                c,
-                422,
-                "HTTP_ERROR",
-                "The selected source format is not supported for blueprint extraction.",
-              );
-            case "CANCELLED":
-              return createErrorResponse(c, 408, "HTTP_ERROR", "Draft creation was cancelled.");
-            case "PROVIDER_UNAVAILABLE":
-              return createErrorResponse(
-                c,
-                503,
-                "HTTP_ERROR",
-                "Blueprint extraction is temporarily unavailable.",
-              );
-            case "INTERNAL_ERROR":
-              console.error("[api] ServiceError(INTERNAL_ERROR) during draft creation");
-              return createErrorResponse(
-                c,
-                500,
-                "INTERNAL_ERROR",
-                "Examination blueprint draft could not be created.",
-              );
-          }
+          return extractionServiceErrorResponse(c, error, "draft creation", {
+            cancelled: "Draft creation was cancelled.",
+            failed: "Examination blueprint draft could not be created.",
+          });
         }
         if (error instanceof SourceDocumentNotFoundError) {
           return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
         }
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} during blueprint draft creation`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} during blueprint draft creation`,
           "Examination blueprint draft could not be created.",
         );
       } finally {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-        }
+        deadline.clear();
         inFlight -= 1;
       }
     });
@@ -1169,12 +1019,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           200,
         );
       } catch (error) {
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} loading blueprint draft`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} loading blueprint draft`,
           "The saved examination blueprint draft could not be loaded.",
         );
       }
@@ -1185,40 +1033,15 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
       if (!parsedId.success) {
         return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid blueprint draft ID.");
       }
-      if (!isJsonContentType(c.req.header("content-type"))) {
-        return createErrorResponse(
-          c,
-          400,
-          "VALIDATION_ERROR",
-          "Use application/json request data.",
-        );
-      }
-
-      const bodyResult = await readBoundedJsonBody(
-        c.req.raw,
-        MAX_DRAFT_SAVE_REQUEST_BYTES,
-        c.req.raw.signal,
-      );
-      if (!bodyResult.ok) {
-        if (bodyResult.kind === "too-large") {
-          return createErrorResponse(c, 413, "HTTP_ERROR", "The draft payload is too large.");
-        }
-        if (bodyResult.kind === "aborted") {
-          return createErrorResponse(c, 408, "HTTP_ERROR", "Draft save was cancelled.");
-        }
-        return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
-      }
-
-      const parsedRequest = SaveExamBlueprintDraftRequestSchema.safeParse(bodyResult.data);
-      if (!parsedRequest.success) {
-        const firstIssue = parsedRequest.error.issues[0]?.message;
-        return createErrorResponse(
-          c,
-          400,
-          "VALIDATION_ERROR",
-          firstIssue ?? "Supply a valid blueprint working draft, review decisions, and revision.",
-        );
-      }
+      const parsedRequest = await readRequest(c, SaveExamBlueprintDraftRequestSchema, {
+        maxBytes: MAX_DRAFT_SAVE_REQUEST_BYTES,
+        cancelled: "Draft save was cancelled.",
+        tooLarge: "The draft payload is too large.",
+        invalid: (error) =>
+          error.issues[0]?.message ??
+          "Supply a valid blueprint working draft, review decisions, and revision.",
+      });
+      if (!parsedRequest.ok) return parsedRequest.response;
 
       try {
         const detail = lifecycleService.saveDraft({
@@ -1251,12 +1074,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         if (error instanceof ExamBlueprintValidationError) {
           return createErrorResponse(c, 400, "VALIDATION_ERROR", error.message);
         }
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} saving blueprint draft`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} saving blueprint draft`,
           "The examination blueprint draft could not be saved.",
         );
       }
@@ -1267,39 +1088,12 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
       if (!parsedId.success) {
         return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid blueprint draft ID.");
       }
-      if (!isJsonContentType(c.req.header("content-type"))) {
-        return createErrorResponse(
-          c,
-          400,
-          "VALIDATION_ERROR",
-          "Use application/json request data.",
-        );
-      }
-
-      const bodyResult = await readBoundedJsonBody(
-        c.req.raw,
-        MAX_EXTRACTION_REQUEST_BYTES,
-        c.req.raw.signal,
-      );
-      if (!bodyResult.ok) {
-        if (bodyResult.kind === "too-large") {
-          return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
-        }
-        if (bodyResult.kind === "aborted") {
-          return createErrorResponse(c, 408, "HTTP_ERROR", "Confirmation was cancelled.");
-        }
-        return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
-      }
-
-      const parsedRequest = ConfirmExamBlueprintDraftRequestSchema.safeParse(bodyResult.data);
-      if (!parsedRequest.success) {
-        return createErrorResponse(
-          c,
-          400,
-          "VALIDATION_ERROR",
-          "Supply the exact saved draft revision to confirm.",
-        );
-      }
+      const parsedRequest = await readRequest(c, ConfirmExamBlueprintDraftRequestSchema, {
+        maxBytes: MAX_EXTRACTION_REQUEST_BYTES,
+        cancelled: "Confirmation was cancelled.",
+        invalid: "Supply the exact saved draft revision to confirm.",
+      });
+      if (!parsedRequest.ok) return parsedRequest.response;
 
       try {
         const result = lifecycleService.confirmDraft({
@@ -1323,12 +1117,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         if (error instanceof ExamBlueprintIneligibleError) {
           return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
         }
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} confirming blueprint draft`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} confirming blueprint draft`,
           "The examination blueprint could not be confirmed.",
         );
       }
@@ -1344,12 +1136,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           200,
         );
       } catch (error) {
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} listing confirmed blueprints`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} listing confirmed blueprints`,
           "Confirmed examination blueprints could not be loaded.",
         );
       }
@@ -1377,12 +1167,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           200,
         );
       } catch (error) {
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`[api] Unhandled ${errorName} loading confirmed blueprint`);
-        return createErrorResponse(
+        return unexpectedErrorResponse(
           c,
-          500,
-          "INTERNAL_ERROR",
+          error,
+          (name) => `Unhandled ${name} loading confirmed blueprint`,
           "The confirmed examination blueprint could not be loaded.",
         );
       }
@@ -1425,44 +1213,13 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
       // examination draft by logical requestId with ZERO execution path into new generation
       // admission, expenditure reservation, authorization consumption, or SDK dispatch.
       routes.post("/generate/recover", async (c) => {
-        if (!isJsonContentType(c.req.header("content-type"))) {
-          return createErrorResponse(
-            c,
-            400,
-            "VALIDATION_ERROR",
-            "Use application/json request data.",
-          );
-        }
-
-        const bodyResult = await readBoundedJsonBody(
-          c.req.raw,
-          MAX_GENERATION_REQUEST_BYTES,
-          c.req.raw.signal,
-        );
-        if (!bodyResult.ok) {
-          if (bodyResult.kind === "too-large") {
-            return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
-          }
-          if (bodyResult.kind === "aborted") {
-            return createErrorResponse(
-              c,
-              408,
-              "HTTP_ERROR",
-              "Committed examination recovery was cancelled.",
-            );
-          }
-          return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
-        }
-
-        const parsedRequest = RecoverGeneratedExamRequestSchema.safeParse(bodyResult.data);
-        if (!parsedRequest.success) {
-          return createErrorResponse(
-            c,
-            400,
-            "VALIDATION_ERROR",
+        const parsedRequest = await readRequest(c, RecoverGeneratedExamRequestSchema, {
+          maxBytes: MAX_GENERATION_REQUEST_BYTES,
+          cancelled: "Committed examination recovery was cancelled.",
+          invalid:
             "Supply a valid confirmed blueprint ID, one or more unique instructional source references, and original generation requestId.",
-          );
-        }
+        });
+        if (!parsedRequest.ok) return parsedRequest.response;
 
         if (!dependencies.liveExamGeneration) {
           return createErrorResponse(
@@ -1495,61 +1252,27 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           if (error instanceof LiveExamGenerationHttpError) {
             return createErrorResponse(c, error.status, error.errorCode, error.message);
           }
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(`[api] Unhandled ${errorName} recovering committed live exam generation`);
-          return createErrorResponse(
+          return unexpectedErrorResponse(
             c,
-            500,
-            "INTERNAL_ERROR",
+            error,
+            (name) => `Unhandled ${name} recovering committed live exam generation`,
             "Committed live examination draft could not be recovered. No new provider request was sent.",
           );
         }
       });
 
       routes.post("/generate", async (c) => {
-        if (!isJsonContentType(c.req.header("content-type"))) {
-          return createErrorResponse(
-            c,
-            400,
-            "VALIDATION_ERROR",
-            "Use application/json request data.",
-          );
-        }
-
-        const bodyResult = await readBoundedJsonBody(
-          c.req.raw,
-          MAX_GENERATION_REQUEST_BYTES,
-          c.req.raw.signal,
-        );
-        if (!bodyResult.ok) {
-          if (bodyResult.kind === "too-large") {
-            return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
-          }
-          if (bodyResult.kind === "aborted") {
-            return createErrorResponse(
-              c,
-              408,
-              "HTTP_ERROR",
-              "Examination generation was cancelled.",
-            );
-          }
-          return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
-        }
-
-        const parsedRequest = GenerateExamAssessmentRequestSchema.safeParse(bodyResult.data);
-        if (!parsedRequest.success) {
-          const specificIssue = parsedRequest.error.issues.find(
-            (issue) =>
-              issue.path[0] === "externalProviderAcknowledged" || issue.path[0] === "requestId",
-          );
-          return createErrorResponse(
-            c,
-            400,
-            "VALIDATION_ERROR",
-            specificIssue?.message ??
-              "Supply either a confirmed blueprint ID or a plan without structural sources, and one or more unique instructional references. Live Gemini requires a confirmed blueprint.",
-          );
-        }
+        const parsedRequest = await readRequest(c, GenerateExamAssessmentRequestSchema, {
+          maxBytes: MAX_GENERATION_REQUEST_BYTES,
+          cancelled: "Examination generation was cancelled.",
+          invalid: (error) =>
+            error.issues.find(
+              (issue) =>
+                issue.path[0] === "externalProviderAcknowledged" || issue.path[0] === "requestId",
+            )?.message ??
+            "Supply either a confirmed blueprint ID or a plan without structural sources, and one or more unique instructional references. Live Gemini requires a confirmed blueprint.",
+        });
+        if (!parsedRequest.ok) return parsedRequest.response;
 
         if (
           Buffer.byteLength(
@@ -1619,12 +1342,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             if (error instanceof LiveExamGenerationHttpError) {
               return createErrorResponse(c, error.status, error.errorCode, error.message);
             }
-            const errorName = error instanceof Error ? error.name : "UnknownError";
-            console.error(`[api] Unhandled ${errorName} during live examination generation`);
-            return createErrorResponse(
+            return unexpectedErrorResponse(
               c,
-              500,
-              "INTERNAL_ERROR",
+              error,
+              (name) => `Unhandled ${name} during live examination generation`,
               "Live Gemini examination generation failed unexpectedly. No automatic retry was performed.",
             );
           }
@@ -1649,12 +1370,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           try {
             confirmed = lifecycleService.getConfirmedBlueprint(blueprintId);
           } catch (error) {
-            const errorName = error instanceof Error ? error.name : "UnknownError";
-            console.error(`[api] Failed to load confirmed blueprint for generation (${errorName})`);
-            return createErrorResponse(
+            return unexpectedErrorResponse(
               c,
-              500,
-              "INTERNAL_ERROR",
+              error,
+              (name) => `Failed to load confirmed blueprint for generation (${name})`,
               "The confirmed examination blueprint could not be loaded.",
             );
           }
@@ -1716,12 +1435,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           try {
             saved = dependencies.sources.get(docId);
           } catch (error) {
-            const errorName = error instanceof Error ? error.name : "UnknownError";
-            console.error(`[api] Failed to read persisted instructional source (${errorName})`);
-            return createErrorResponse(
+            return unexpectedErrorResponse(
               c,
-              500,
-              "INTERNAL_ERROR",
+              error,
+              (name) => `Failed to read persisted instructional source (${name})`,
               "The selected instructional sources could not be loaded.",
             );
           }
@@ -1767,12 +1484,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             try {
               existing = assessmentsRepo.getExamWithProvenance(completed.assessmentId);
             } catch (error) {
-              const errorName = error instanceof Error ? error.name : "UnknownError";
-              console.error(`[api] Failed to reload committed exam for replay (${errorName})`);
-              return createErrorResponse(
+              return unexpectedErrorResponse(
                 c,
-                500,
-                "INTERNAL_ERROR",
+                error,
+                (name) => `Failed to reload committed exam for replay (${name})`,
                 "The previously persisted examination draft could not be loaded.",
               );
             }
@@ -1818,14 +1533,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           return createErrorResponse(c, 408, "HTTP_ERROR", "Examination generation was cancelled.");
         }
 
-        const timeoutController = new AbortController();
-        const timer =
-          Number.isFinite(generationTimeout) && generationTimeout > 0
-            ? setTimeout(() => {
-                timeoutController.abort("timeout");
-              }, generationTimeout)
-            : undefined;
-        const signal = AbortSignal.any([c.req.raw.signal, timeoutController.signal]);
+        const deadline = startDeadline(c, generationTimeout, {
+          timedOut: "Examination generation exceeded the request time limit.",
+          cancelled: "Examination generation was cancelled.",
+        });
 
         inFlightGenerations += 1;
         inFlightByFingerprint.add(ownerKey(submissionFingerprint));
@@ -1870,7 +1581,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               instructionalReferences: parsedRequest.data.instructionalReferences,
             },
             {
-              signal,
+              signal: deadline.signal,
               budget: config.AI_EVIDENCE_CHARACTERS,
               focus: configuredMode === "openai-compatible",
               onCoverage: (rows) =>
@@ -1887,22 +1598,8 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             recordCompletedRequest(requestId, submissionFingerprint, assessment.id);
           }
 
-          if (timeoutController.signal.aborted) {
-            return createErrorResponse(
-              c,
-              408,
-              "HTTP_ERROR",
-              "Examination generation exceeded the request time limit.",
-            );
-          }
-          if (c.req.raw.signal.aborted) {
-            return createErrorResponse(
-              c,
-              408,
-              "HTTP_ERROR",
-              "Examination generation was cancelled.",
-            );
-          }
+          const interruption = deadline.interruption();
+          if (interruption) return interruption;
 
           if (!usedDefaultAtomicPersistence && !plan) {
             const persisted = assessmentsRepo.getExamWithProvenance(assessment.id);
@@ -1937,22 +1634,8 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
           return c.json(responsePayload.data satisfies GenerateExamAssessmentResponse, 201);
         } catch (error) {
-          if (timeoutController.signal.aborted) {
-            return createErrorResponse(
-              c,
-              408,
-              "HTTP_ERROR",
-              "Examination generation exceeded the request time limit.",
-            );
-          }
-          if (c.req.raw.signal.aborted) {
-            return createErrorResponse(
-              c,
-              408,
-              "HTTP_ERROR",
-              "Examination generation was cancelled.",
-            );
-          }
+          const interruption = deadline.interruption();
+          if (interruption) return interruption;
           if (error instanceof ServiceError) {
             switch (error.code) {
               case "INVALID_INPUT":
@@ -1996,18 +1679,14 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               }
             }
           }
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(`[api] Unhandled ${errorName} during examination generation`);
-          return createErrorResponse(
+          return unexpectedErrorResponse(
             c,
-            500,
-            "INTERNAL_ERROR",
+            error,
+            (name) => `Unhandled ${name} during examination generation`,
             "The examination draft could not be generated or saved.",
           );
         } finally {
-          if (timer !== undefined) {
-            clearTimeout(timer);
-          }
+          deadline.clear();
           inFlightGenerations -= 1;
           inFlightByFingerprint.delete(ownerKey(submissionFingerprint));
           if (requestId !== undefined) {
@@ -2042,12 +1721,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             200,
           );
         } catch (error) {
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(`[api] Unhandled ${errorName} listing generated exam assessments`);
-          return createErrorResponse(
+          return unexpectedErrorResponse(
             c,
-            500,
-            "INTERNAL_ERROR",
+            error,
+            (name) => `Unhandled ${name} listing generated exam assessments`,
             "Generated examination drafts could not be loaded.",
           );
         }
@@ -2082,12 +1759,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             200,
           );
         } catch (error) {
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(`[api] Unhandled ${errorName} loading generated exam assessment`);
-          return createErrorResponse(
+          return unexpectedErrorResponse(
             c,
-            500,
-            "INTERNAL_ERROR",
+            error,
+            (name) => `Unhandled ${name} loading generated exam assessment`,
             "The generated examination draft could not be loaded.",
           );
         }

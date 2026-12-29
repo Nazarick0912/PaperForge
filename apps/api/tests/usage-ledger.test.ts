@@ -142,6 +142,29 @@ it.each([
 });
 
 it.each([
+  "settleAttempt",
+  "settleAttemptAndCompleteTransport",
+  "reconcileLateUnsettledAttempt",
+  "reconcileLateUnsettledAttemptAndCompleteTransport",
+] as const)("%s keeps exposure as unknown when the accounting state is malformed", (method) => {
+  const malformedStates: (string | null)[] = ["reserved", "invalid", null];
+  for (const accountingState of malformedStates) {
+    using db = new DatabaseSync(":memory:");
+    const { ledger, attemptId, unknown } = dispatchExam(db);
+    if (method.startsWith("reconcile")) {
+      ledger.settleAttempt({ ...unknown, outcomeCategory: "unsettled-after-abort" });
+    }
+    ledger[method](Object.assign({}, unknown, { accountingState }));
+    expect(ledger.get(attemptId)).toMatchObject({
+      accountingState: "unknown-potentially-chargeable",
+      outcomeCategory: "provider-response-received",
+      measuredMicroMyr: null,
+      effectiveMicroMyr: 20,
+    });
+  }
+});
+
+it.each([
   ["measured", 5],
   ["reconciled", 7],
   ["reserved", 10],
