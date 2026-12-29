@@ -212,10 +212,13 @@ function guardOptions(
 
 function makeRuntime(
   store: TestStore,
-  overrides: Partial<Parameters<typeof createEducationalExamServiceRuntime>[0]>,
+  {
+    env = makeLiveEnv(),
+    ...overrides
+  }: Partial<Parameters<typeof createEducationalExamServiceRuntime>[0]>,
 ) {
   return createEducationalExamServiceRuntime({
-    env: makeLiveEnv(),
+    env,
     usageLedger: store.usageLedger,
     sources: store.repositories.sources,
     coordinator: new VisionExecutionCoordinator(),
@@ -1387,12 +1390,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const loopback = await startWireResponseServer();
 
       try {
+        const env = makeLiveEnv();
         const fixedNow = () => new Date("2026-12-13T16:00:00.000Z");
         const pilotAuth = issuePilotAuth({ blueprint: confirmed });
         // Clone into a mutable JS object to verify construction-time freezing blocks post-hoc mutation
         const mutableCopy = structuredClone(pilotAuth) as unknown as Record<string, unknown>;
 
         const runtime = makeRuntime(local, {
+          env,
           coordinator: undefined, // use the process-shared coordinator
           liveAuthorization: mutableCopy as unknown as LiveEducationalExamAuthorization,
           testEndpointBaseUrl: loopback.baseUrl,
@@ -1428,6 +1433,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 4. Reconstructing a brand-new runtime with the SAME authorization -> still refused!
         const runtimeReconstructed = makeRuntime(local, {
+          env,
           liveAuthorization: pilotAuth,
           testEndpointBaseUrl: loopback.baseUrl,
           now: fixedNow,
@@ -1450,6 +1456,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         const reopened = openLocalPersistence(root);
         try {
           const runtimeReopened = makeRuntime(reopened, {
+            env,
             liveAuthorization: pilotAuth,
             testEndpointBaseUrl: loopback.baseUrl,
             now: fixedNow,
@@ -1480,6 +1487,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const conn2 = openLocalPersistence(root);
       const confirmed = makeFourLeafBlueprint();
       const pilotAuth = issuePilotAuth({ blueprint: confirmed });
+      const env = makeLiveEnv();
       const fixedNow = () => new Date("2026-12-13T16:10:00.000Z");
 
       let enteredFirst!: () => void;
@@ -1494,6 +1502,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       try {
         const runtime1 = makeRuntime(conn1, {
+          env,
           liveAuthorization: pilotAuth,
           now: fixedNow,
           transportOverrideForTest: async () => {
@@ -1504,6 +1513,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           },
         });
         const runtime2 = makeRuntime(conn2, {
+          env,
           liveAuthorization: pilotAuth,
           now: fixedNow,
           transportOverrideForTest: async () => {
@@ -1547,6 +1557,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     it("refuses dispatch before SDK when persisted evidence content or expenditure/model configuration changes", async () => {
       const confirmed = makeFourLeafBlueprint();
       const pilotAuth = issuePilotAuth({ blueprint: confirmed });
+      const env = makeLiveEnv();
       const fixedNow = () => new Date("2026-12-13T16:20:00.000Z");
 
       let sdkCalls = 0;
@@ -1555,6 +1566,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         return makeValidWireResponse();
       };
       const runtime = makeRuntime(local, {
+        env,
         liveAuthorization: pilotAuth,
         now: fixedNow,
         transportOverrideForTest: countedReply,
@@ -1564,6 +1576,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       // 3. Lower authorized maxReservedMicroMyr than required RM7.216128 -> rejected without lowering reserve
       const tightAuth = issuePilotAuth({ blueprint: confirmed, maxReservedMicroMyr: 7_000_000 });
       const tightRuntime = makeRuntime(local, {
+        env,
         liveAuthorization: tightAuth,
         now: fixedNow,
         transportOverrideForTest: countedReply,
@@ -1653,6 +1666,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
     it("keeps authorization irreversibly consumed after post-dispatch cancellation, timeout, invalid output, and provider failure; handles proven pre-dispatch failure safely", async () => {
       const confirmed = makeFourLeafBlueprint();
+      const env = makeLiveEnv();
       const fixedNow = () => new Date("2026-12-13T16:30:00.000Z");
 
       // A. Post-dispatch cancellation -> permanently consumed!
@@ -1665,6 +1679,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         let sdkCalls = 0;
         const controller = new AbortController();
         const rt = makeRuntime(local, {
+          env,
           liveAuthorization: auth,
           now: fixedNow,
           transportOverrideForTest: async ({ abortSignal }) => {
@@ -1707,6 +1722,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         const auth = issuePilotAuth({ blueprint: confirmed });
         let sdkCalls = 0;
         const rt = makeRuntime(local, {
+          env,
           liveAuthorization: auth,
           maxRequestDeadlineMs: 25,
           postAbortSettleGraceMs: 200,
@@ -1752,6 +1768,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         const auth = issuePilotAuth({ blueprint: confirmed });
         let sdkCalls = 0;
         const rt = makeRuntime(local, {
+          env,
           liveAuthorization: auth,
           now: fixedNow,
           transportOverrideForTest: async () => {
@@ -1801,6 +1818,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         try {
           const auth = issuePilotAuth({ blueprint: confirmed });
           const rt = makeRuntime(local, {
+            env,
             liveAuthorization: auth,
             testEndpointBaseUrl: loopback.baseUrl,
             now: fixedNow,
@@ -1842,6 +1860,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         let sdkCalls = 0;
         const controller = new AbortController();
         const rtPreCancel = makeRuntime(local, {
+          env,
           liveAuthorization: auth,
           now: () => new Date("2027-03-01T10:00:00.000Z"),
           beforeDispatchForTest: () => {
@@ -1894,6 +1913,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // Retrying the exact same immutable authorization succeeds once, then permanently consumes it!
         const rtRetry = makeRuntime(local, {
+          env,
           liveAuthorization: auth,
           now: () => new Date("2027-03-01T10:02:00.000Z"),
           transportOverrideForTest: async () => {
@@ -1937,6 +1957,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const authA = issuePilotAuth({ blueprint: confirmed });
       const authB = issuePilotAuth({ blueprint: confirmed });
       const authC = issuePilotAuth({ blueprint: confirmed });
+      const env = makeLiveEnv();
       const fixedNow = () => new Date("2026-12-13T17:00:00.000Z");
 
       let enteredA!: () => void;
@@ -1951,6 +1972,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       try {
         const runtimeA = makeRuntime(connA, {
+          env,
           liveAuthorization: authA,
           maxRequestDeadlineMs: 25,
           postAbortSettleGraceMs: 20,
@@ -1961,6 +1983,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           },
         });
         const runtimeB = makeRuntime(connB, {
+          env,
           liveAuthorization: authB,
           now: fixedNow,
           transportOverrideForTest: async () => {
@@ -2087,6 +2110,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           finishB = r;
         });
         const runtimeBGated = makeRuntime(connB, {
+          env,
           liveAuthorization: authB,
           now: fixedNow,
           transportOverrideForTest: async () => {
@@ -2117,6 +2141,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 7. Ordinary completed request B did NOT permanently block subsequent separately authorized pilot C!
         const runtimeC = makeRuntime(connB, {
+          env,
           liveAuthorization: authC,
           now: fixedNow,
           transportOverrideForTest: async () => makeValidWireResponse(),
@@ -2579,6 +2604,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const confirmed = makeFourLeafBlueprint();
       const authA = issuePilotAuth({ blueprint: confirmed });
       const authB = issuePilotAuth({ blueprint: confirmed });
+      const env = makeLiveEnv();
       const fixedNow = () => new Date("2026-12-13T21:00:00.000Z");
 
       // Exact reviewer usage producing 9,487,125 micro-MYR at RM4.50/USD:
@@ -2604,6 +2630,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       try {
         const runtimeA = makeRuntime(connA, {
+          env,
           liveAuthorization: authA,
           maxRequestDeadlineMs: 25,
           postAbortSettleGraceMs: 20,
@@ -2615,6 +2642,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           },
         });
         const runtimeB = makeRuntime(connB, {
+          env,
           liveAuthorization: authB,
           now: fixedNow,
           transportOverrideForTest: async () => {
