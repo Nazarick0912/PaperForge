@@ -1,6 +1,8 @@
 import { ServiceError } from "../errors.js";
 import { checkGenerationCancellation } from "./operation.js";
 
+type Attempt = "initial" | "repair" | "coverage";
+
 export async function generateAssessmentWithRepair<Answer, Assessment>({
   kind,
   generate,
@@ -8,27 +10,27 @@ export async function generateAssessmentWithRepair<Answer, Assessment>({
   missedSources,
   signal,
 }: {
-  kind: "exam" | "quiz" | "blueprint";
-  generate: (instruction: string) => Promise<Answer>;
+  kind: "exam" | "quiz" | "quiz batch" | "blueprint";
+  generate: (instruction: string, attempt: Attempt) => Promise<Answer>;
   convert: (answer: Answer) => Assessment;
   missedSources: (assessment: Assessment) => number[];
   signal?: AbortSignal | undefined;
 }): Promise<Assessment> {
-  async function request(instruction = "") {
+  async function request(attempt: Attempt, instruction = "") {
     checkGenerationCancellation(signal);
-    const answer = await generate(instruction);
+    const answer = await generate(instruction, attempt);
     checkGenerationCancellation(signal);
     return answer;
   }
 
-  const answer = await request();
+  const answer = await request("initial");
   let first: Assessment;
   try {
     first = convert(answer);
   } catch (error) {
     if (!(error instanceof ServiceError) || error.code !== "INVALID_OUTPUT") throw error;
     const instruction = error.repairInstruction ?? error.message;
-    const retry = await request(`\nRevise the full ${kind}. ${instruction}`);
+    const retry = await request("repair", `\nRevise the full ${kind}. ${instruction}`);
     return convert(retry);
   }
 
@@ -37,6 +39,7 @@ export async function generateAssessmentWithRepair<Answer, Assessment>({
   try {
     const retry = convert(
       await request(
+        "coverage",
         `\nRevise the full ${kind}. You missed sources ${missed.join(", ")}. Meet the per-source targets using supported citations.`,
       ),
     );
