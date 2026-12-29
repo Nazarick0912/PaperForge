@@ -7,14 +7,11 @@ import {
 } from "@paperforge/shared";
 import { countMarks, marksNoun } from "../../lib/workspace";
 import {
+  mapSectionLeaves,
   normalizeId,
   type BlueprintWorkingDraft,
-  type DraftGroupSlot,
-  type DraftItem,
   type DraftLeafSlot,
   type DraftSection,
-  type DraftSubGroupSlot,
-  type DraftSubItem,
   type WorkingDraftEvaluation,
 } from "./blueprint-draft";
 
@@ -124,28 +121,19 @@ export function splitMarkUnits(totalHundredths: number, count: number): number[]
   return null;
 }
 
-interface LeafEntry {
-  readonly leafId: string;
-  readonly sectionId: string;
-}
+/** A question, or anything a total can be printed for: a subgroup, a group or a whole section. */
+type MarkScope =
+  | DraftLeafSlot
+  | { readonly id: string; readonly kind: "group"; readonly children: readonly MarkScope[] };
 
-function collectNodeLeaves(node: DraftItem | DraftSubItem, sectionId: string): LeafEntry[] {
-  if (node.kind === "question") {
-    return [{ leafId: node.id, sectionId }];
-  }
-  const out: LeafEntry[] = [];
-  for (const child of node.children) {
-    out.push(...collectNodeLeaves(child, sectionId));
-  }
-  return out;
-}
+type LeafEntry = Pick<MarkFillAllocation, "leafId" | "sectionId">;
 
-function collectSectionLeaves(section: DraftSection): LeafEntry[] {
-  const out: LeafEntry[] = [];
-  for (const item of section.items) {
-    out.push(...collectNodeLeaves(item, section.id));
-  }
-  return out;
+function collectLeaves(scopes: readonly MarkScope[], sectionId: string): LeafEntry[] {
+  return scopes.flatMap((scope) =>
+    scope.kind === "question"
+      ? [{ leafId: scope.id, sectionId }]
+      : collectLeaves(scope.children, sectionId),
+  );
 }
 
 function readUniqueStatedTotal(totals: readonly StatedMarkTotal[] | undefined): number | undefined {
@@ -172,64 +160,24 @@ function readChooseSectionTarget(
       readonly divisor: number;
     }
   | undefined {
-  if (!totals || totals.length === 0) return undefined;
+  const totalByBasis = new Map<StatedMarkTotal["basis"], number>();
+  for (const { basis, marksHundredths } of totals ?? []) {
+    if ((totalByBasis.get(basis) ?? marksHundredths) !== marksHundredths) return undefined;
+    totalByBasis.set(basis, marksHundredths);
+  }
 
-  const requiredValues = new Set(
-    totals.filter((t) => t.basis === "required").map((t) => t.marksHundredths),
-  );
-  const offeredValues = new Set(
-    totals.filter((t) => t.basis === "offered").map((t) => t.marksHundredths),
-  );
-  const unknownValues = new Set(
-    totals.filter((t) => t.basis === "unknown").map((t) => t.marksHundredths),
-  );
+  const basis = (["required", "offered", "unknown"] as const).find((x) => totalByBasis.has(x));
+  if (!basis) return undefined;
+  const printedTotalHundredths = totalByBasis.get(basis)!;
+  const divisor = basis === "offered" ? itemCount : requiredCount;
+  const perItemHundredths = printedTotalHundredths / divisor;
+  if (printedTotalHundredths % divisor !== 0 || perItemHundredths < 1) return undefined;
 
-  if (requiredValues.size > 1 || offeredValues.size > 1 || unknownValues.size > 1) {
+  const offeredTotal = totalByBasis.get("offered");
+  if (offeredTotal !== undefined && offeredTotal !== perItemHundredths * itemCount) {
     return undefined;
   }
-
-  const requiredTotal = requiredValues.size === 1 ? [...requiredValues][0]! : undefined;
-  const offeredTotal = offeredValues.size === 1 ? [...offeredValues][0]! : undefined;
-
-  if (requiredTotal !== undefined) {
-    if (requiredTotal % requiredCount !== 0) return undefined;
-    const perItem = requiredTotal / requiredCount;
-    if (perItem < 1) return undefined;
-    if (offeredTotal !== undefined && offeredTotal !== perItem * itemCount) return undefined;
-    return {
-      printedTotalHundredths: requiredTotal,
-      perItemHundredths: perItem,
-      basis: "required",
-      divisor: requiredCount,
-    };
-  }
-
-  if (offeredTotal !== undefined) {
-    if (offeredTotal % itemCount !== 0) return undefined;
-    const perItem = offeredTotal / itemCount;
-    if (perItem < 1) return undefined;
-    return {
-      printedTotalHundredths: offeredTotal,
-      perItemHundredths: perItem,
-      basis: "offered",
-      divisor: itemCount,
-    };
-  }
-
-  if (unknownValues.size === 1) {
-    const unknownTotal = [...unknownValues][0]!;
-    if (unknownTotal % requiredCount !== 0) return undefined;
-    const perItem = unknownTotal / requiredCount;
-    if (perItem < 1) return undefined;
-    return {
-      printedTotalHundredths: unknownTotal,
-      perItemHundredths: perItem,
-      basis: "unknown",
-      divisor: requiredCount,
-    };
-  }
-
-  return undefined;
+  return { printedTotalHundredths, perItemHundredths, basis, divisor };
 }
 
 function collectOriginalStatedTotals(
@@ -271,13 +219,14 @@ interface ScopedGroupStats extends LeafGroupStats {
 }
 
 function inspectLeaves(
-  leaves: readonly LeafEntry[],
+  scopes: readonly MarkScope[],
+  sectionId: string,
   evaluation: WorkingDraftEvaluation,
 ): LeafGroupStats {
   const missing: LeafEntry[] = [];
   let assignedTotal = 0n;
   let invalidCount = 0;
-  for (const leaf of leaves) {
+  for (const leaf of collectLeaves(scopes, sectionId)) {
     const state = evaluation.leafMarkStates.get(normalizeId(leaf.leafId));
     if (!state || state.kind === "missing") {
       missing.push(leaf);
@@ -296,9 +245,10 @@ function inspectLeaves(
   };
 }
 
-function inspectScopedNodes(
-  nodes: readonly (DraftItem | DraftSubItem)[],
-  sectionId: string,
+/** The paper has no `ownerSectionId`, because each of its scopes is itself a section. */
+function inspectScopes(
+  scopes: readonly MarkScope[],
+  ownerSectionId: string | undefined,
   totalsByOwner: ReadonlyMap<string, readonly StatedMarkTotal[]>,
   evaluation: WorkingDraftEvaluation,
 ): ScopedGroupStats {
@@ -308,11 +258,12 @@ function inspectScopedNodes(
   let conflict = false;
   let overflow = false;
 
-  for (const node of nodes) {
-    if (node.kind === "question") {
-      const state = evaluation.leafMarkStates.get(normalizeId(node.id));
+  for (const scope of scopes) {
+    const sectionId = ownerSectionId ?? scope.id;
+    if (scope.kind === "question") {
+      const state = evaluation.leafMarkStates.get(normalizeId(scope.id));
       if (!state || state.kind === "missing") {
-        missing.push({ leafId: node.id, sectionId });
+        missing.push({ leafId: scope.id, sectionId });
       } else if (state.kind === "invalid") {
         invalidCount += 1;
       } else {
@@ -321,9 +272,9 @@ function inspectScopedNodes(
       continue;
     }
 
-    const ownTotals = totalsByOwner.get(normalizeId(node.id));
+    const ownTotals = totalsByOwner.get(normalizeId(scope.id));
     const ownTotal = readUniqueStatedTotal(ownTotals);
-    const rawStats = inspectLeaves(collectNodeLeaves(node, sectionId), evaluation);
+    const rawStats = inspectLeaves(scope.children, sectionId, evaluation);
     if (rawStats.invalidCount > 0) {
       invalidCount += rawStats.invalidCount;
       continue;
@@ -349,7 +300,7 @@ function inspectScopedNodes(
       continue;
     }
 
-    const childStats = inspectScopedNodes(node.children, sectionId, totalsByOwner, evaluation);
+    const childStats = inspectScopes(scope.children, sectionId, totalsByOwner, evaluation);
     missing.push(...childStats.missing);
     invalidCount += childStats.invalidCount;
     conflict ||= childStats.conflict;
@@ -372,65 +323,17 @@ function inspectScopedNodes(
   };
 }
 
-function inspectScopedSections(
-  sections: readonly DraftSection[],
-  totalsByOwner: ReadonlyMap<string, readonly StatedMarkTotal[]>,
+function buildAllocation(
+  { leafId, sectionId }: LeafEntry,
+  marksHundredths: number,
   evaluation: WorkingDraftEvaluation,
-): ScopedGroupStats {
-  const missing: LeafEntry[] = [];
-  let assignedTotal = 0n;
-  let invalidCount = 0;
-  let conflict = false;
-  let overflow = false;
-
-  for (const section of sections) {
-    const secTotals = totalsByOwner.get(normalizeId(section.id));
-    const secTotal = readUniqueStatedTotal(secTotals);
-    const rawStats = inspectLeaves(collectSectionLeaves(section), evaluation);
-    if (rawStats.invalidCount > 0) {
-      invalidCount += rawStats.invalidCount;
-      continue;
-    }
-    if (rawStats.overflow) {
-      overflow = true;
-      continue;
-    }
-    if (rawStats.missing.length > 0 && hasConflictingStatedTotals(secTotals)) {
-      conflict = true;
-      continue;
-    }
-
-    if (secTotal !== undefined) {
-      if (rawStats.missing.length === 0) {
-        assignedTotal += BigInt(rawStats.assignedHundredths);
-      } else if (rawStats.assignedHundredths >= secTotal) {
-        conflict = true;
-      } else {
-        assignedTotal += BigInt(secTotal);
-      }
-      continue;
-    }
-
-    const childStats = inspectScopedNodes(section.items, section.id, totalsByOwner, evaluation);
-    missing.push(...childStats.missing);
-    invalidCount += childStats.invalidCount;
-    conflict ||= childStats.conflict;
-    overflow ||= childStats.overflow;
-    if (!childStats.overflow) {
-      assignedTotal += BigInt(childStats.assignedHundredths);
-    }
-  }
-
-  if (assignedTotal > MAX_SAFE_INTEGER_BIGINT) {
-    overflow = true;
-  }
-
+): MarkFillAllocation {
   return {
-    missing,
-    assignedHundredths: overflow ? 0 : Number(assignedTotal),
-    invalidCount,
-    conflict,
-    overflow,
+    leafId,
+    sectionId,
+    label: evaluation.labelsById.get(normalizeId(leafId))?.shortLabel ?? "Question",
+    marksHundredths,
+    formattedMarks: formatMarkUnits(marksHundredths),
   };
 }
 
@@ -457,7 +360,7 @@ function buildLinearFillPlan(params: {
   }
 
   // Avoid duplicating a wider suggestion when tighter printed totals already cover every missing leaf.
-  if (stats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))) {
+  if (stats.missing.every(({ leafId }) => coveredLeafIds.has(normalizeId(leafId)))) {
     return undefined;
   }
 
@@ -468,16 +371,9 @@ function buildLinearFillPlan(params: {
   if (!split) return undefined;
 
   const kind: MarkFillKind = stats.missing.length === 1 ? "calculated" : "suggested";
-  const allocations: MarkFillAllocation[] = stats.missing.map((leaf, idx) => {
-    const marksHundredths = split[idx]!;
-    return {
-      leafId: leaf.leafId,
-      sectionId: leaf.sectionId,
-      label: evaluation.labelsById.get(normalizeId(leaf.leafId))?.shortLabel ?? "Question",
-      marksHundredths,
-      formattedMarks: formatMarkUnits(marksHundredths),
-    };
-  });
+  const allocations = stats.missing.map((leaf, idx) =>
+    buildAllocation(leaf, split[idx]!, evaluation),
+  );
 
   const printedText = formatMarkUnits(printedTotalHundredths);
   const assignedText =
@@ -528,12 +424,11 @@ function buildChooseSectionFillPlan(params: {
   const target = readChooseSectionTarget(totals, requiredCount, section.items.length);
   if (!target) return undefined;
 
-  const sectionLeaves = collectSectionLeaves(section);
-  const sectionStats = inspectLeaves(sectionLeaves, evaluation);
+  const sectionStats = inspectLeaves(section.items, section.id, evaluation);
   if (sectionStats.invalidCount > 0 || sectionStats.overflow || sectionStats.missing.length === 0) {
     return undefined;
   }
-  if (sectionStats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))) {
+  if (sectionStats.missing.every(({ leafId }) => coveredLeafIds.has(normalizeId(leafId)))) {
     return undefined;
   }
 
@@ -542,7 +437,7 @@ function buildChooseSectionFillPlan(params: {
   let singleAllocationItemAssignedHundredths = 0;
 
   for (const item of section.items) {
-    const rawStats = inspectLeaves(collectNodeLeaves(item, section.id), evaluation);
+    const rawStats = inspectLeaves([item], section.id, evaluation);
     if (rawStats.invalidCount > 0 || rawStats.overflow) return undefined;
 
     if (rawStats.missing.length === 0) {
@@ -558,7 +453,7 @@ function buildChooseSectionFillPlan(params: {
 
     const itemStats: ScopedGroupStats =
       item.kind === "group"
-        ? inspectScopedNodes(item.children, section.id, totalsByOwner, evaluation)
+        ? inspectScopes(item.children, section.id, totalsByOwner, evaluation)
         : { ...rawStats, conflict: false };
     if (itemStats.invalidCount > 0 || itemStats.conflict || itemStats.overflow) return undefined;
     if (itemStats.missing.length === 0) {
@@ -569,7 +464,7 @@ function buildChooseSectionFillPlan(params: {
     // The question's own printed total already produced a plan for these parts.
     if (
       ownTotal !== undefined &&
-      rawStats.missing.every((leaf) => coveredLeafIds.has(normalizeId(leaf.leafId)))
+      rawStats.missing.every(({ leafId }) => coveredLeafIds.has(normalizeId(leafId)))
     ) {
       continue;
     }
@@ -587,20 +482,11 @@ function buildChooseSectionFillPlan(params: {
       itemId: item.id,
       label: evaluation.labelsById.get(normalizeId(item.id))?.shortLabel ?? "Question",
       existingAssignedHundredths: itemStats.assignedHundredths,
-      leafIds: itemStats.missing.map((leaf) => normalizeId(leaf.leafId)),
+      leafIds: itemStats.missing.map(({ leafId }) => normalizeId(leafId)),
     });
-
-    for (let i = 0; i < itemStats.missing.length; i += 1) {
-      const leaf = itemStats.missing[i]!;
-      const marksHundredths = split[i]!;
-      allocations.push({
-        leafId: leaf.leafId,
-        sectionId: leaf.sectionId,
-        label: evaluation.labelsById.get(normalizeId(leaf.leafId))?.shortLabel ?? "Question",
-        marksHundredths,
-        formattedMarks: formatMarkUnits(marksHundredths),
-      });
-    }
+    itemStats.missing.forEach((leaf, idx) =>
+      allocations.push(buildAllocation(leaf, split[idx]!, evaluation)),
+    );
   }
 
   if (allocations.length === 0) return undefined;
@@ -616,12 +502,8 @@ function buildChooseSectionFillPlan(params: {
     allocations.length === 1 && target.basis !== "unknown" ? "calculated" : "suggested";
   const printedText = formatMarkUnits(target.printedTotalHundredths);
   const perItemText = formatMarkUnits(target.perItemHundredths);
-  const basisQualifier =
-    target.basis === "offered"
-      ? `${target.divisor} offered questions`
-      : `${target.divisor} required questions`;
-  const basisShort =
-    target.basis === "offered" ? `${target.divisor} offered` : `${target.divisor} required`;
+  const basisShort = `${target.divisor} ${target.basis === "offered" ? "offered" : "required"}`;
+  const basisQualifier = `${basisShort} questions`;
 
   const explanation =
     kind === "calculated"
@@ -720,22 +602,16 @@ export function evaluateSuggestedSplitEdits(
   const canApply = allValid && !overflowsSafeInteger && chooseRuleError === null && matchesTarget;
 
   let statusMessage: string;
-  let statusTone: "normal" | "warn";
   if (!allValid) {
     statusMessage = "Enter a positive mark for every part before applying.";
-    statusTone = "warn";
   } else if (overflowsSafeInteger) {
     statusMessage = `Split total exceeds the maximum supported value (${formatMarkUnits(Number(MAX_SAFE_INTEGER_BIGINT))} marks).`;
-    statusTone = "warn";
   } else if (chooseRuleError !== null) {
     statusMessage = chooseRuleError;
-    statusTone = "warn";
   } else if (!matchesTarget) {
     statusMessage = `Split total: ${countMarks(currentSumHundredths!)} (target ${countMarks(targetSumHundredths)})`;
-    statusTone = "warn";
   } else {
     statusMessage = `Split total: ${formatMarkUnits(currentSumHundredths!)} of ${countMarks(targetSumHundredths)}`;
-    statusTone = "normal";
   }
 
   return {
@@ -749,7 +625,7 @@ export function evaluateSuggestedSplitEdits(
     canApply,
     summaryPreview,
     statusMessage,
-    statusTone,
+    statusTone: canApply ? "normal" : "warn",
   };
 }
 
@@ -790,101 +666,74 @@ export function computeMarkFillPlans(
   const labelFor = (id: string, fallback: string): string =>
     evaluation.labelsById.get(normalizeId(id))?.shortLabel ?? fallback;
 
+  const registerLinearPlan = (
+    ownerId: string,
+    ownerKind: MarkFillPlan["ownerKind"],
+    fallbackLabel: string,
+    scopes: readonly MarkScope[],
+    sectionId?: string,
+  ): void => {
+    const printedTotalHundredths = readUniqueStatedTotal(totalsByOwner.get(normalizeId(ownerId)));
+    if (printedTotalHundredths === undefined) return;
+    registerPlan(
+      buildLinearFillPlan({
+        ownerId,
+        ownerKind,
+        ownerLabel: labelFor(ownerId, fallbackLabel),
+        printedTotalHundredths,
+        stats: inspectScopes(scopes, sectionId, totalsByOwner, evaluation),
+        evaluation,
+        coveredLeafIds,
+      }),
+    );
+  };
+
   // Walk bottom-up: subgroups -> top-level groups -> sections -> paper root.
   for (const section of draft.sections) {
     for (const item of section.items) {
       if (item.kind !== "group") continue;
-
       for (const child of item.children) {
-        if (child.kind !== "group") continue;
-        const subTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(child.id)));
-        if (subTotal !== undefined) {
-          registerPlan(
-            buildLinearFillPlan({
-              ownerId: child.id,
-              ownerKind: "subgroup",
-              ownerLabel: labelFor(child.id, "Subgroup"),
-              printedTotalHundredths: subTotal,
-              stats: inspectScopedNodes(child.children, section.id, totalsByOwner, evaluation),
-              evaluation,
-              coveredLeafIds,
-            }),
-          );
+        if (child.kind === "group") {
+          registerLinearPlan(child.id, "subgroup", "Subgroup", child.children, section.id);
         }
       }
-
-      const groupTotal = readUniqueStatedTotal(totalsByOwner.get(normalizeId(item.id)));
-      if (groupTotal !== undefined) {
-        registerPlan(
-          buildLinearFillPlan({
-            ownerId: item.id,
-            ownerKind: "group",
-            ownerLabel: labelFor(item.id, "Question"),
-            printedTotalHundredths: groupTotal,
-            stats: inspectScopedNodes(item.children, section.id, totalsByOwner, evaluation),
-            evaluation,
-            coveredLeafIds,
-          }),
-        );
-      }
+      registerLinearPlan(item.id, "group", "Question", item.children, section.id);
     }
 
     const secKey = normalizeId(section.id);
-    const secTotals = totalsByOwner.get(secKey);
     const secPolicy = evaluation.sectionPoliciesById.get(secKey);
-    if (secTotals && secPolicy?.status === "valid") {
-      if (secPolicy.mode === "all") {
-        const secTotal = readUniqueStatedTotal(secTotals);
-        if (secTotal !== undefined) {
-          registerPlan(
-            buildLinearFillPlan({
-              ownerId: section.id,
-              ownerKind: "section",
-              ownerLabel: labelFor(section.id, "Section"),
-              printedTotalHundredths: secTotal,
-              stats: inspectScopedNodes(section.items, section.id, totalsByOwner, evaluation),
-              evaluation,
-              coveredLeafIds,
-            }),
-          );
-        }
-      } else {
-        registerPlan(
-          buildChooseSectionFillPlan({
-            section,
-            sectionLabel: labelFor(section.id, "Section"),
-            requiredCount: secPolicy.requiredCount,
-            totals: secTotals,
-            totalsByOwner,
-            evaluation,
-            coveredLeafIds,
-          }),
-        );
-      }
+    if (secPolicy?.status !== "valid") continue;
+    if (secPolicy.mode === "all") {
+      registerLinearPlan(section.id, "section", "Section", section.items, section.id);
+    } else {
+      registerPlan(
+        buildChooseSectionFillPlan({
+          section,
+          sectionLabel: labelFor(section.id, "Section"),
+          requiredCount: secPolicy.requiredCount,
+          totals: totalsByOwner.get(secKey),
+          totalsByOwner,
+          evaluation,
+          coveredLeafIds,
+        }),
+      );
     }
   }
 
   // Paper-level printed total applies when every section is compulsory ("all").
-  const paperTotals = totalsByOwner.get(normalizeId(draft.id));
-  const paperTotal = readUniqueStatedTotal(paperTotals);
   const allSectionsCompulsory =
     draft.sections.length > 0 &&
     draft.sections.every((section) => {
       const policy = evaluation.sectionPoliciesById.get(normalizeId(section.id));
       return policy?.status === "valid" && policy.mode === "all";
     });
-  if (paperTotal !== undefined && allSectionsCompulsory) {
-    registerPlan(
-      buildLinearFillPlan({
-        ownerId: draft.id,
-        ownerKind: "paper",
-        ownerLabel: labelFor(draft.id, "Paper"),
-        printedTotalHundredths: paperTotal,
-        stats: inspectScopedSections(draft.sections, totalsByOwner, evaluation),
-        evaluation,
-        coveredLeafIds,
-      }),
-    );
+  if (allSectionsCompulsory) {
+    const sections = draft.sections.map(({ id, items }) => ({
+      id,
+      kind: "group" as const,
+      children: items,
+    }));
+    registerLinearPlan(draft.id, "paper", "Paper", sections);
   }
 
   return { plansByOwnerId, calculatedByLeafId };
@@ -904,30 +753,13 @@ export function applyDraftLeafMarks(
     normalized.set(normalizeId(id), rawMarks);
   }
 
-  const updateLeaf = (leaf: DraftLeafSlot): DraftLeafSlot => {
-    const next = normalized.get(normalizeId(leaf.id));
-    return next !== undefined ? { ...leaf, rawMarks: next } : leaf;
-  };
-  const updateSubItem = (item: DraftSubItem): DraftSubItem =>
-    item.kind === "question"
-      ? updateLeaf(item)
-      : ({
-          ...item,
-          children: item.children.map(updateLeaf),
-        } satisfies DraftSubGroupSlot);
-  const updateItem = (item: DraftItem): DraftItem =>
-    item.kind === "question"
-      ? updateLeaf(item)
-      : ({
-          ...item,
-          children: item.children.map(updateSubItem),
-        } satisfies DraftGroupSlot);
-
   return {
     ...draft,
-    sections: draft.sections.map((section) => ({
-      ...section,
-      items: section.items.map(updateItem),
-    })),
+    sections: draft.sections.map((section) =>
+      mapSectionLeaves(section, (leaf) => {
+        const rawMarks = normalized.get(normalizeId(leaf.id));
+        return rawMarks !== undefined ? { ...leaf, rawMarks } : leaf;
+      }),
+    ),
   };
 }

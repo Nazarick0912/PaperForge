@@ -1,6 +1,14 @@
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createWorkingDraftFromCandidate, ExamBlueprintCandidateSchema } from "@paperforge/shared";
-import { computeDerivedLabels, evaluateWorkingDraft } from "./blueprint-draft";
+import {
+  computeDerivedLabels,
+  evaluateWorkingDraft,
+  moveDraftGroupChild,
+  splitDraftLeafIntoGroup,
+  updateDraftLeaf,
+  type BlueprintWorkingDraft,
+  type DraftNode,
+} from "./blueprint-draft";
 
 it.each([
   ["all", 1000, "The paper states 10 marks, which matches this plan."],
@@ -70,4 +78,50 @@ it("tells apart two sections with the same printed title", () => {
     "Section A: Stats",
     "Section 2 · Section A: Stats",
   ]);
+});
+
+it("splits, moves and edits nested parts only in the named section", () => {
+  const uid = () => crypto.randomUUID();
+  const [sectionId, otherId, groupId, partId] = [uid(), uid(), uid(), uid()] as const;
+  const [firstId, secondId] = [uid(), uid()] as const;
+  const question = (marksHundredths: number, id = uid()) =>
+    ({ id, kind: "question", marksHundredths }) as const;
+  const answeringPolicy = { mode: "all" };
+  const children = [question(500, partId), question(100)];
+  const draft = createWorkingDraftFromCandidate(
+    ExamBlueprintCandidateSchema.parse({
+      id: uid(),
+      title: "Paper",
+      structuralSourceReferences: [],
+      sections: [
+        { id: sectionId, answeringPolicy, items: [{ id: groupId, kind: "group", children }] },
+        { id: otherId, answeringPolicy, items: [question(300)] },
+      ],
+      extractionIssues: [],
+    }),
+  );
+  /** Raw marks of every question, with a nested list for each group. */
+  type Marks = string | Marks[];
+  const marksOf = (node: DraftNode): Marks =>
+    node.kind === "question" ? node.rawMarks : node.children.map(marksOf);
+  const marks = ({ sections }: BlueprintWorkingDraft) => sections.map((s) => s.items.map(marksOf));
+  const newId = vi.spyOn(crypto, "randomUUID");
+  onTestFinished(() => newId.mockRestore());
+  newId.mockReturnValueOnce(firstId).mockReturnValueOnce(secondId);
+  // IDs from the page and stored IDs can differ in letter case.
+  const at = (id: string) => [sectionId.toUpperCase(), id.toUpperCase()] as const;
+
+  const split = splitDraftLeafIntoGroup(draft, ...at(partId));
+  expect(marks(split)).toEqual([[[["5", ""], "1"]], ["3"]]);
+  const moved = moveDraftGroupChild(split, ...at(partId), 0, 1);
+  expect(marks(moved)).toEqual([[[["", "5"], "1"]], ["3"]]);
+  const reordered = moveDraftGroupChild(moved, ...at(groupId), 1, -1);
+  expect(marks(reordered)).toEqual([[["1", ["", "5"]]], ["3"]]);
+  const edited = updateDraftLeaf(reordered, ...at(secondId), (x) => ({ ...x, rawMarks: "2" }));
+  expect(marks(edited)).toEqual([[["1", ["2", "5"]]], ["3"]]);
+  expect(splitDraftLeafIntoGroup(edited, ...at(firstId))).toEqual(edited);
+  expect(updateDraftLeaf(edited, otherId, secondId, (x) => ({ ...x, rawMarks: "9" }))).toEqual(
+    edited,
+  );
+  expect(marks(draft)).toEqual([[["5", "1"]], ["3"]]);
 });

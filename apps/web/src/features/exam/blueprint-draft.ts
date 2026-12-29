@@ -57,6 +57,8 @@ export interface DraftGroupSlot {
 
 export type DraftItem = DraftLeafSlot | DraftGroupSlot;
 
+export type DraftNode = DraftItem | DraftSubItem;
+
 export type DraftAnsweringPolicyMode = "unset" | "all" | "choose";
 
 export interface DraftSection {
@@ -181,6 +183,10 @@ export function createEntityId(): string {
 
 export function normalizeId(id: string): string {
   return id.toLowerCase();
+}
+
+function isSameId(a: string | undefined, b: string): boolean {
+  return a !== undefined && normalizeId(a) === normalizeId(b);
 }
 
 export function parseDraftLeafMarks(rawMarks: string): LeafMarkParseState {
@@ -354,51 +360,35 @@ function toOptionalTrimmed(value: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function leafToBlueprintInput(
-  leaf: DraftLeafSlot,
+/** Yields every group and question in reading order, each group before its parts. */
+function* walkDraftNodes(nodes: readonly DraftNode[]): Generator<DraftNode> {
+  for (const node of nodes) {
+    yield node;
+    if (node.kind === "group") yield* walkDraftNodes(node.children);
+  }
+}
+
+function nodeToBlueprintInput(
+  node: DraftNode,
   leafMarkStates: ReadonlyMap<string, LeafMarkParseState>,
 ): Record<string, unknown> {
-  const markState = leafMarkStates.get(normalizeId(leaf.id));
-  const guidance = toOptionalTrimmed(leaf.guidance);
+  const guidance = toOptionalTrimmed(node.guidance);
+  if (node.kind === "group") {
+    return {
+      id: node.id,
+      kind: "group",
+      ...(guidance !== undefined ? { guidance } : {}),
+      children: node.children.map((child) => nodeToBlueprintInput(child, leafMarkStates)),
+    };
+  }
+  const markState = leafMarkStates.get(normalizeId(node.id));
   return {
-    id: leaf.id,
+    id: node.id,
     kind: "question",
     ...(markState?.kind === "valid" ? { marksHundredths: markState.units } : {}),
-    ...(leaf.cognitiveLevel !== undefined ? { cognitiveLevel: leaf.cognitiveLevel } : {}),
-    ...(leaf.difficulty !== undefined ? { difficulty: leaf.difficulty } : {}),
+    ...(node.cognitiveLevel !== undefined ? { cognitiveLevel: node.cognitiveLevel } : {}),
+    ...(node.difficulty !== undefined ? { difficulty: node.difficulty } : {}),
     ...(guidance !== undefined ? { guidance } : {}),
-  };
-}
-
-function subItemToBlueprintInput(
-  item: DraftSubItem,
-  leafMarkStates: ReadonlyMap<string, LeafMarkParseState>,
-): Record<string, unknown> {
-  if (item.kind === "question") {
-    return leafToBlueprintInput(item, leafMarkStates);
-  }
-  const guidance = toOptionalTrimmed(item.guidance);
-  return {
-    id: item.id,
-    kind: "group",
-    ...(guidance !== undefined ? { guidance } : {}),
-    children: item.children.map((child) => leafToBlueprintInput(child, leafMarkStates)),
-  };
-}
-
-function itemToBlueprintInput(
-  item: DraftItem,
-  leafMarkStates: ReadonlyMap<string, LeafMarkParseState>,
-): Record<string, unknown> {
-  if (item.kind === "question") {
-    return leafToBlueprintInput(item, leafMarkStates);
-  }
-  const guidance = toOptionalTrimmed(item.guidance);
-  return {
-    id: item.id,
-    kind: "group",
-    ...(guidance !== undefined ? { guidance } : {}),
-    children: item.children.map((child) => subItemToBlueprintInput(child, leafMarkStates)),
   };
 }
 
@@ -470,23 +460,10 @@ export function evaluateWorkingDraft(
         parseDraftChoiceCount(section.rawRequiredCount),
       );
     }
-    for (const item of section.items) {
-      if (item.kind === "question") {
-        leaves += 1;
-        leafMarkStates.set(normalizeId(item.id), parseDraftLeafMarks(item.rawMarks));
-        continue;
-      }
-      for (const child of item.children) {
-        if (child.kind === "question") {
-          leaves += 1;
-          leafMarkStates.set(normalizeId(child.id), parseDraftLeafMarks(child.rawMarks));
-          continue;
-        }
-        for (const leaf of child.children) {
-          leaves += 1;
-          leafMarkStates.set(normalizeId(leaf.id), parseDraftLeafMarks(leaf.rawMarks));
-        }
-      }
+    for (const node of walkDraftNodes(section.items)) {
+      if (node.kind === "group") continue;
+      leaves += 1;
+      leafMarkStates.set(normalizeId(node.id), parseDraftLeafMarks(node.rawMarks));
     }
   }
 
@@ -652,22 +629,9 @@ export function evaluateWorkingDraft(
       }
     };
 
-    for (const item of section.items) {
-      if (item.kind === "question") {
-        checkLeaf(item);
-        continue;
-      }
-      checkGroup(item);
-      for (const child of item.children) {
-        if (child.kind === "question") {
-          checkLeaf(child);
-          continue;
-        }
-        checkGroup(child);
-        for (const leaf of child.children) {
-          checkLeaf(leaf);
-        }
-      }
+    for (const node of walkDraftNodes(section.items)) {
+      if (node.kind === "question") checkLeaf(node);
+      else checkGroup(node);
     }
 
     if (
@@ -720,7 +684,7 @@ export function evaluateWorkingDraft(
         ...(section.targetDifficulty !== undefined
           ? { targetDifficulty: section.targetDifficulty }
           : {}),
-        items: section.items.map((item) => itemToBlueprintInput(item, leafMarkStates)),
+        items: section.items.map((item) => nodeToBlueprintInput(item, leafMarkStates)),
       };
     }),
   };
@@ -851,6 +815,43 @@ export function moveDraftSectionItem(
   }));
 }
 
+/**
+ * Rewrites every list of siblings in one section. `parentId` is the group that owns the list, and
+ * is absent for the section's own questions. An edit may add questions, which fit at any depth.
+ */
+function mapSiblings(
+  section: DraftSection,
+  edit: <N extends DraftNode>(
+    siblings: readonly N[],
+    parentId?: string,
+  ) => readonly (N | DraftLeafSlot)[],
+): DraftSection {
+  return {
+    ...section,
+    items: edit(section.items).map((item) =>
+      item.kind === "question"
+        ? item
+        : {
+            ...item,
+            children: edit(item.children, item.id).map((child) =>
+              child.kind === "question"
+                ? child
+                : { ...child, children: edit(child.children, child.id) },
+            ),
+          },
+    ),
+  };
+}
+
+export function mapSectionLeaves(
+  section: DraftSection,
+  updater: (leaf: DraftLeafSlot) => DraftLeafSlot,
+): DraftSection {
+  return mapSiblings(section, (siblings) =>
+    siblings.map((node) => (node.kind === "question" ? updater(node) : node)),
+  );
+}
+
 export function moveDraftGroupChild(
   draft: BlueprintWorkingDraft,
   sectionId: string,
@@ -858,24 +859,11 @@ export function moveDraftGroupChild(
   childIndex: number,
   delta: -1 | 1,
 ): BlueprintWorkingDraft {
-  const gKey = normalizeId(groupId);
-  return updateDraftSection(draft, sectionId, (section) => ({
-    ...section,
-    items: section.items.map((item) => {
-      if (item.kind !== "group") return item;
-      if (normalizeId(item.id) === gKey) {
-        return { ...item, children: moveInArray(item.children, childIndex, delta) };
-      }
-      return {
-        ...item,
-        children: item.children.map((child) =>
-          child.kind === "group" && normalizeId(child.id) === gKey
-            ? { ...child, children: moveInArray(child.children, childIndex, delta) }
-            : child,
-        ),
-      };
-    }),
-  }));
+  return updateDraftSection(draft, sectionId, (section) =>
+    mapSiblings(section, (siblings, parentId) =>
+      isSameId(parentId, groupId) ? moveInArray(siblings, childIndex, delta) : siblings,
+    ),
+  );
 }
 
 export function removeDraftNode(
@@ -883,28 +871,9 @@ export function removeDraftNode(
   sectionId: string,
   nodeId: string,
 ): BlueprintWorkingDraft {
-  const nKey = normalizeId(nodeId);
-  return updateDraftSection(draft, sectionId, (section) => ({
-    ...section,
-    items: section.items
-      .filter((item) => normalizeId(item.id) !== nKey)
-      .map((item) => {
-        if (item.kind !== "group") return item;
-        return {
-          ...item,
-          children: item.children
-            .filter((child) => normalizeId(child.id) !== nKey)
-            .map((child) =>
-              child.kind === "group"
-                ? {
-                    ...child,
-                    children: child.children.filter((leaf) => normalizeId(leaf.id) !== nKey),
-                  }
-                : child,
-            ),
-        };
-      }),
-  }));
+  return updateDraftSection(draft, sectionId, (section) =>
+    mapSiblings(section, (siblings) => siblings.filter((node) => !isSameId(node.id, nodeId))),
+  );
 }
 
 export function updateDraftLeaf(
@@ -913,29 +882,9 @@ export function updateDraftLeaf(
   leafId: string,
   updater: (leaf: DraftLeafSlot) => DraftLeafSlot,
 ): BlueprintWorkingDraft {
-  const lKey = normalizeId(leafId);
-  return updateDraftSection(draft, sectionId, (section) => ({
-    ...section,
-    items: section.items.map((item) => {
-      if (item.kind === "question") {
-        return normalizeId(item.id) === lKey ? updater(item) : item;
-      }
-      return {
-        ...item,
-        children: item.children.map((child) => {
-          if (child.kind === "question") {
-            return normalizeId(child.id) === lKey ? updater(child) : child;
-          }
-          return {
-            ...child,
-            children: child.children.map((leaf) =>
-              normalizeId(leaf.id) === lKey ? updater(leaf) : leaf,
-            ),
-          };
-        }),
-      };
-    }),
-  }));
+  return updateDraftSection(draft, sectionId, (section) =>
+    mapSectionLeaves(section, (leaf) => (isSameId(leaf.id, leafId) ? updater(leaf) : leaf)),
+  );
 }
 
 export function updateDraftGroupGuidance(
@@ -944,22 +893,13 @@ export function updateDraftGroupGuidance(
   groupId: string,
   guidance: string,
 ): BlueprintWorkingDraft {
-  const gKey = normalizeId(groupId);
-  return updateDraftSection(draft, sectionId, (section) => ({
-    ...section,
-    items: section.items.map((item) => {
-      if (item.kind !== "group") return item;
-      if (normalizeId(item.id) === gKey) {
-        return { ...item, guidance };
-      }
-      return {
-        ...item,
-        children: item.children.map((child) =>
-          child.kind === "group" && normalizeId(child.id) === gKey ? { ...child, guidance } : child,
-        ),
-      };
-    }),
-  }));
+  return updateDraftSection(draft, sectionId, (section) =>
+    mapSiblings(section, (siblings) =>
+      siblings.map((node) =>
+        node.kind === "group" && isSameId(node.id, groupId) ? { ...node, guidance } : node,
+      ),
+    ),
+  );
 }
 
 export function addChildToDraftGroup(
@@ -967,24 +907,11 @@ export function addChildToDraftGroup(
   sectionId: string,
   groupId: string,
 ): BlueprintWorkingDraft {
-  const gKey = normalizeId(groupId);
-  return updateDraftSection(draft, sectionId, (section) => ({
-    ...section,
-    items: section.items.map((item) => {
-      if (item.kind !== "group") return item;
-      if (normalizeId(item.id) === gKey) {
-        return { ...item, children: [...item.children, createEmptyLeaf()] };
-      }
-      return {
-        ...item,
-        children: item.children.map((child) =>
-          child.kind === "group" && normalizeId(child.id) === gKey
-            ? { ...child, children: [...child.children, createEmptyLeaf()] }
-            : child,
-        ),
-      };
-    }),
-  }));
+  return updateDraftSection(draft, sectionId, (section) =>
+    mapSiblings(section, (siblings, parentId) =>
+      isSameId(parentId, groupId) ? [...siblings, createEmptyLeaf()] : siblings,
+    ),
+  );
 }
 
 /**
@@ -997,56 +924,30 @@ export function splitDraftLeafIntoGroup(
   sectionId: string,
   leafId: string,
 ): BlueprintWorkingDraft {
-  const lKey = normalizeId(leafId);
-  return updateDraftSection(draft, sectionId, (section) => ({
-    ...section,
-    items: section.items.map((item) => {
-      if (item.kind === "question" && normalizeId(item.id) === lKey) {
-        return {
-          id: item.id,
+  const split = (leaf: DraftLeafSlot): DraftSubItem =>
+    isSameId(leaf.id, leafId)
+      ? {
+          id: leaf.id,
           kind: "group",
-          guidance: item.guidance,
+          guidance: leaf.guidance,
           children: [
-            {
-              id: createEntityId(),
-              kind: "question",
-              rawMarks: item.rawMarks,
-              ...(item.cognitiveLevel !== undefined ? { cognitiveLevel: item.cognitiveLevel } : {}),
-              ...(item.difficulty !== undefined ? { difficulty: item.difficulty } : {}),
-              guidance: "",
-            },
+            { ...serializeLeaf(leaf), id: createEntityId(), guidance: "" },
             createEmptyLeaf(),
           ],
-        };
-      }
-      if (item.kind !== "group") return item;
-      return {
-        ...item,
-        children: item.children.map((child) => {
-          if (child.kind === "question" && normalizeId(child.id) === lKey) {
-            return {
-              id: child.id,
-              kind: "group",
-              guidance: child.guidance,
-              children: [
-                {
-                  id: createEntityId(),
-                  kind: "question",
-                  rawMarks: child.rawMarks,
-                  ...(child.cognitiveLevel !== undefined
-                    ? { cognitiveLevel: child.cognitiveLevel }
-                    : {}),
-                  ...(child.difficulty !== undefined ? { difficulty: child.difficulty } : {}),
-                  guidance: "",
-                },
-                createEmptyLeaf(),
-              ],
-            };
-          }
-          return child;
-        }),
-      };
-    }),
+        }
+      : leaf;
+  return updateDraftSection(draft, sectionId, (section) => ({
+    ...section,
+    items: section.items.map((item) =>
+      item.kind === "question"
+        ? split(item)
+        : {
+            ...item,
+            children: item.children.map((child) =>
+              child.kind === "question" ? split(child) : child,
+            ),
+          },
+    ),
   }));
 }
 
@@ -1058,6 +959,17 @@ export interface LocalReviewDecision {
   readonly note: string;
   readonly contextFingerprint: string;
   readonly decidedAt?: string;
+}
+
+function serializeLeaf(leaf: DraftLeafSlot) {
+  return {
+    id: leaf.id,
+    kind: "question" as const,
+    rawMarks: leaf.rawMarks,
+    ...(leaf.cognitiveLevel !== undefined ? { cognitiveLevel: leaf.cognitiveLevel } : {}),
+    ...(leaf.difficulty !== undefined ? { difficulty: leaf.difficulty } : {}),
+    guidance: leaf.guidance,
+  };
 }
 
 export function serializeWorkingDraftForSave(
@@ -1080,52 +992,25 @@ export function serializeWorkingDraftForSave(
       ...(section.targetDifficulty !== undefined
         ? { targetDifficulty: section.targetDifficulty }
         : {}),
-      items: section.items.map((item) => {
-        if (item.kind === "question") {
-          return {
-            id: item.id,
-            kind: "question",
-            rawMarks: item.rawMarks,
-            ...(item.cognitiveLevel !== undefined ? { cognitiveLevel: item.cognitiveLevel } : {}),
-            ...(item.difficulty !== undefined ? { difficulty: item.difficulty } : {}),
-            guidance: item.guidance,
-          };
-        }
-        return {
-          id: item.id,
-          kind: "group",
-          guidance: item.guidance,
-          children: item.children.map((child) => {
-            if (child.kind === "question") {
-              return {
-                id: child.id,
-                kind: "question",
-                rawMarks: child.rawMarks,
-                ...(child.cognitiveLevel !== undefined
-                  ? { cognitiveLevel: child.cognitiveLevel }
-                  : {}),
-                ...(child.difficulty !== undefined ? { difficulty: child.difficulty } : {}),
-                guidance: child.guidance,
-              };
-            }
-            return {
-              id: child.id,
+      items: section.items.map((item) =>
+        item.kind === "question"
+          ? serializeLeaf(item)
+          : {
+              id: item.id,
               kind: "group",
-              guidance: child.guidance,
-              children: child.children.map((leaf) => ({
-                id: leaf.id,
-                kind: "question",
-                rawMarks: leaf.rawMarks,
-                ...(leaf.cognitiveLevel !== undefined
-                  ? { cognitiveLevel: leaf.cognitiveLevel }
-                  : {}),
-                ...(leaf.difficulty !== undefined ? { difficulty: leaf.difficulty } : {}),
-                guidance: leaf.guidance,
-              })),
-            };
-          }),
-        };
-      }),
+              guidance: item.guidance,
+              children: item.children.map((child) =>
+                child.kind === "question"
+                  ? serializeLeaf(child)
+                  : {
+                      id: child.id,
+                      kind: "group",
+                      guidance: child.guidance,
+                      children: child.children.map(serializeLeaf),
+                    },
+              ),
+            },
+      ),
     })),
   };
 }
