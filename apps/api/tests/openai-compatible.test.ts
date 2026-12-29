@@ -29,6 +29,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createAiRuntime } from "../src/ai-runtime.js";
+import type { QuizAiQuestionSlot } from "../src/modules/quiz/quiz-ai-prompt.js";
 import { createCompatibleBlueprintController } from "../src/modules/exam/compatible-blueprint.js";
 import { createCompatibleSlideGeneration } from "../src/modules/slides/compatible-generation.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
@@ -489,7 +490,8 @@ const origin = "http://" + host;
 function setup({
   vision = false,
   provider = vision ? "mock" : mode,
-}: { vision?: boolean; provider?: "mock" | typeof mode } = {}) {
+  timeoutMs,
+}: { vision?: boolean; provider?: "mock" | typeof mode; timeoutMs?: number } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "pf-compatible-"));
   const local = openLocalPersistence(root);
   const env = parseEnv({
@@ -497,6 +499,7 @@ function setup({
     AI_PROVIDER: provider,
     AI_MODEL: modelId,
     AI_BASE_URL: baseUrl,
+    AI_TIMEOUT_MS: timeoutMs?.toString(),
     PAPERFORGE_VISION_MODE: vision ? mode : undefined,
   });
   const runtime = createAiRuntime(env, local);
@@ -923,6 +926,183 @@ it("tells the exam provider which slot repeated an evidence alias", async () => 
   expect(response.status).toBe(201);
   expect(calls).toHaveLength(2);
   expect(calls[1]!.messages[0]!.content).toContain("Slot q1 repeats evidence alias e1.");
+});
+
+function quizSlots(call: Call): QuizAiQuestionSlot[] {
+  return JSON.parse(call.messages[1]!.content).questionSlots;
+}
+
+function quizAnswer(slots: QuizAiQuestionSlot[], citations = ["e1"]) {
+  return JSON.stringify({
+    questions: slots.map(({ slot, kind }) => {
+      const base = { slot, kind, explanation: "A stack uses LIFO.", citations };
+      switch (kind) {
+        case "mcq":
+          return {
+            ...base,
+            prompt: "Stack order?",
+            options: ["LIFO", "FIFO"],
+            correctOptionIndex: 0,
+          };
+        case "trueFalse":
+          return { ...base, prompt: "Stacks use LIFO.", correctAnswer: true };
+        case "fillInBlank":
+          return {
+            ...base,
+            blankSentence: { before: "Stacks use ", after: "." },
+            acceptedAnswers: ["LIFO"],
+          };
+        case "shortAnswer":
+          return {
+            ...base,
+            prompt: "Explain stack order.",
+            answer: { mode: "modelAnswer", modelAnswer: "Last in, first out." },
+          };
+      }
+    }),
+  });
+}
+
+it("saves 30 medium quiz questions when the gateway times out on large completions", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  respond = (res, call) => {
+    const slots = quizSlots(call);
+    if (slots.length > 8) res.writeHead(524).end();
+    else answer(res, quizAnswer(slots));
+  };
+  const questionCounts = { mcq: 10, trueFalse: 10, fillInBlank: 5, shortAnswer: 5 };
+  const response = await send(
+    "quizzes/generate",
+    "quiz-generation",
+    {
+      title: "Practice",
+      sourceReferences,
+      questionCounts,
+      targetDifficulty: "medium",
+      shortAnswerMarksHundredths: 200,
+    },
+    { "X-PaperForge-Generator": mode },
+  );
+  expect(response.status).toBe(200);
+  expect(calls.map((call) => quizSlots(call).length)).toEqual([8, 8, 8, 6]);
+  const quiz = QuizAssessmentSchema.parse(await response.json());
+  expect(quiz.questions.map((q) => q.kind)).toEqual(
+    Object.entries(questionCounts).flatMap(([kind, count]) => Array(count).fill(kind)),
+  );
+  for (const question of quiz.questions) {
+    expect(question).toMatchObject({
+      sourceReferences,
+      difficulty: "medium",
+      marksHundredths: question.kind === "shortAnswer" ? 200 : 100,
+    });
+  }
+  expect(asTestOwner(local, () => local.repositories.assessments.list())).toHaveLength(1);
+  expect(asTestOwner(local, () => local.repositories.assessments.get(quiz.id))).toEqual(quiz);
+});
+
+it("reports a gateway timeout in a later quiz batch without saving a partial draft", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  respond = (res, call) => {
+    if (calls.length === 1) answer(res, quizAnswer(quizSlots(call)));
+    else res.writeHead(524).end("private upstream details");
+  };
+  const response = await send(
+    "quizzes/generate",
+    "quiz-generation",
+    { title: "Review", sourceReferences, questionCounts: { trueFalse: 17 } },
+    { "X-PaperForge-Generator": mode },
+  );
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({
+    error: { code: "HTTP_ERROR", message: "The AI server took too long to respond." },
+  });
+  expect(calls).toHaveLength(2);
+  expect(asTestOwner(local, () => local.repositories.assessments.list())).toEqual([]);
+});
+
+it("saves the full quiz when final source coverage exhausts the provider deadline", async () => {
+  await using harness = setup({ timeoutMs: 1000 });
+  const { local, send } = harness;
+  const otherReference = { documentId: randomUUID(), segmentId: randomUUID() };
+  asTestOwner(local, () => {
+    local.repositories.sources.save(notes);
+    local.repositories.sources.save({
+      ...notes,
+      id: otherReference.documentId,
+      segments: [{ id: otherReference.segmentId, text: "Queues use FIFO." }],
+    });
+  });
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  try {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+      const call: Call = JSON.parse(String(init?.body));
+      if (call.messages[0]!.content.includes("missed sources")) {
+        const signal = init?.signal;
+        if (!signal) throw new Error("Missing provider abort signal");
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      const slots = quizSlots(call);
+      const content = quizAnswer(slots, slots.length === 8 ? ["e1", "e2"] : ["e2"]);
+      return new Promise<Response>((resolve) => {
+        setTimeout(
+          () =>
+            resolve(Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] })),
+          600,
+        );
+      });
+    });
+    const pending = send(
+      "quizzes/generate",
+      "quiz-generation",
+      {
+        title: "Review",
+        sourceReferences: [...sourceReferences, otherReference],
+        questionCounts: { trueFalse: 9 },
+      },
+      { "X-PaperForge-Generator": mode },
+    );
+    await vi.advanceTimersByTimeAsync(2000);
+    const response = await pending;
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch.mock.calls[2]?.[1]?.signal?.aborted).toBe(true);
+    expect(response.status).toBe(200);
+    const quiz = QuizAssessmentSchema.parse(await response.json());
+    expect(quiz.questions).toHaveLength(9);
+    expect(quiz.questions[8]?.sourceReferences).toEqual([otherReference]);
+    expect(asTestOwner(local, () => local.repositories.assessments.list())).toHaveLength(1);
+    expect(asTestOwner(local, () => local.repositories.assessments.get(quiz.id))).toEqual(quiz);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("charges format negotiation and quiz repair to the same deadline as later batches", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  respond = (res, call) => {
+    now += 60_000;
+    if (calls.length === 1) res.writeHead(422).end();
+    else if (calls.length === 2) answer(res, "{}");
+    else answer(res, quizAnswer(quizSlots(call)));
+  };
+  const response = await send(
+    "quizzes/generate",
+    "quiz-generation",
+    { title: "Practice", sourceReferences, questionCounts: { trueFalse: 17 } },
+    { "X-PaperForge-Generator": mode },
+  );
+  expect(response.status).toBe(503);
+  expect(calls.map((call) => quizSlots(call)[0]?.slot)).toEqual(["q1", "q1", "q1", "q9"]);
+  expect(asTestOwner(local, () => local.repositories.assessments.list())).toEqual([]);
 });
 
 it("tells the quiz provider which slot cited unknown evidence without copying arbitrary text", async () => {
@@ -2146,8 +2326,12 @@ it.each(["quiz", "exam"])(
             })),
           };
     respond = (res, call) => {
-      if (kind === "quiz") {
-        answer(res, JSON.stringify(response));
+      if (response.questions) {
+        const requested = new Set(quizSlots(call).map(({ slot }) => slot));
+        answer(
+          res,
+          JSON.stringify({ questions: response.questions.filter((q) => requested.has(q.slot)) }),
+        );
         return;
       }
       const { blueprint } = JSON.parse(call.messages[1]!.content);
@@ -2159,9 +2343,7 @@ it.each(["quiz", "exam"])(
       answer(
         res,
         JSON.stringify({
-          leaves: (response as { leaves: { slot: string }[] }).leaves.filter((leaf) =>
-            requested.has(leaf.slot),
-          ),
+          leaves: response.leaves.filter((leaf) => requested.has(leaf.slot)),
         }),
       );
     };
@@ -2195,6 +2377,10 @@ it.each(["quiz", "exam"])(
             },
           });
     expect(result.status).toBe(kind === "quiz" ? 200 : 201);
+    if (kind === "quiz") {
+      expect(calls.map((call) => quizSlots(call).length)).toEqual(Array(8).fill(8));
+      expect(calls.flatMap(quizSlots).map((q) => q.slot)).toEqual(slots.map((q) => q.slot));
+    }
     const draft =
       kind === "quiz"
         ? QuizAssessmentSchema.parse(await result.json())

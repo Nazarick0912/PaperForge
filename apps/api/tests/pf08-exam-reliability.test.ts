@@ -15,10 +15,8 @@ import { createAiRuntime } from "../src/ai-runtime.js";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
-import {
-  allocateBatchSourceTargets,
-  planCompatibleExamBatches,
-} from "../src/services/ai/compatible-exam-batches.js";
+import { planCompatibleExamBatches } from "../src/services/ai/compatible-exam-batches.js";
+import { allocateBatchSourceTargets } from "../src/services/ai/passage-packing.js";
 import { createOpenAiCompatibleClient } from "../src/services/ai/openai-compatible-client.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { testAuth } from "./helpers/auth.js";

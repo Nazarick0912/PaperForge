@@ -24,7 +24,12 @@ import {
 import { codeInstruction } from "./generated-content.js";
 import type { GenerateExamInput } from "./index.js";
 import { checkGenerationCancellation, textExcerpt } from "./operation.js";
-import { describePassage, questionTargets, type EvidencePassage } from "./passage-packing.js";
+import {
+  allocateBatchSourceTargets,
+  describePassage,
+  missedBatchSources,
+  questionTargets,
+} from "./passage-packing.js";
 import { StructuredModelError, type StructuredModelClient } from "./structured-model.js";
 
 export const COMPATIBLE_EXAM_LIMITS = Object.freeze({
@@ -389,53 +394,6 @@ export function planCompatibleExamBatches(
     totalMarksHundredths,
     batches,
   };
-}
-
-/**
- * Distributes paper-wide per-source question targets cleanly across batches so that every
- * batch's targets sum to its leaf count and the per-source sums across all batches equal the
- * overall paper targets.
- */
-export function allocateBatchSourceTargets(
-  paperTargets: readonly { readonly source: number; readonly questions: number }[],
-  batchLeafCounts: readonly number[],
-): { source: number; questions: number }[][] {
-  const remaining = paperTargets.map((target) => ({ ...target }));
-  let cursor = 0;
-  return batchLeafCounts.map((leafCount) => {
-    const allocated = new Map<number, number>();
-    let needed = leafCount;
-    let safety = 0;
-    while (needed > 0 && remaining.length > 0 && safety < remaining.length * (leafCount + 1)) {
-      safety += 1;
-      const entry = remaining[cursor % remaining.length]!;
-      cursor = (cursor + 1) % remaining.length;
-      if (entry.questions <= 0) continue;
-      entry.questions -= 1;
-      needed -= 1;
-      allocated.set(entry.source, (allocated.get(entry.source) ?? 0) + 1);
-    }
-    return paperTargets
-      .map((target) => ({ source: target.source, questions: allocated.get(target.source) ?? 0 }))
-      .filter((entry) => entry.questions > 0);
-  });
-}
-
-function missedBatchSources(
-  passages: readonly EvidencePassage[],
-  batchTargets: readonly { readonly source: number; readonly questions: number }[],
-  leafCount: number,
-  refs: readonly SourceReference[],
-): number[] {
-  if (batchTargets.length > leafCount) return [];
-  const citedDocIds = new Set(refs.map((ref) => ref.documentId.toLowerCase()));
-  return batchTargets
-    .filter(({ source }) => {
-      const firstPassage = passages.find((passage) => passage.source === source);
-      const docId = firstPassage?.references[0]?.documentId.toLowerCase();
-      return docId !== undefined && !citedDocIds.has(docId);
-    })
-    .map((target) => target.source);
 }
 
 interface PriorQuestionSummary {

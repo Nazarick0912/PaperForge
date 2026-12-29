@@ -1,16 +1,22 @@
 import { randomUUID } from "node:crypto";
 import {
   QuizAssessmentSchema,
+  QuizQuestionSchema,
   checkQuizGenerationConformity,
   type InlineNode,
   type QuizAssessment,
+  type QuizGenerationConfig,
   type QuizQuestion,
   type QuizTextMatchingPolicy,
 } from "@paperforge/shared";
 import { z } from "zod";
 import { generatedContent } from "../../services/ai/generated-content.js";
 import { uniqueEvidenceReferences } from "../../services/ai/evidence.js";
-import { checkAssessmentSize, checkGenerationOutputSize } from "../../services/ai/operation.js";
+import {
+  checkAssessmentSize,
+  checkGenerationOutputSize,
+  textExcerpt,
+} from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import type { QuizAiPromptPlan } from "./quiz-ai-prompt.js";
 
@@ -225,6 +231,15 @@ export function convertQuizAiResponse(
   plan: QuizAiPromptPlan,
   allocateId: () => string = randomUUID,
 ): QuizAssessment {
+  const { questions } = convertQuizAiBatch(response, plan, allocateId);
+  return assembleQuiz(questions, plan.config, allocateId);
+}
+
+export function convertQuizAiBatch(
+  response: unknown,
+  plan: Pick<QuizAiPromptPlan, "slots" | "evidence">,
+  allocateId: () => string = randomUUID,
+) {
   const payload = parseProviderResponse(response);
 
   const bySlot = new Map<string, ProviderQuestion>();
@@ -271,9 +286,15 @@ export function convertQuizAiResponse(
   }
 
   const questions: QuizQuestion[] = [];
+  const summaries: string[] = [];
 
   for (const [slotId, slot] of plan.slots) {
     const question = bySlot.get(slotId)!;
+    const prompt =
+      question.kind === "fillInBlank"
+        ? `${question.blankSentence.before}___${question.blankSentence.after}`
+        : question.prompt;
+    summaries.push(textExcerpt(prompt, 140));
 
     const seenAliases = new Set<string>();
 
@@ -378,17 +399,28 @@ export function convertQuizAiResponse(
     }
   }
 
+  if (!QuizQuestionSchema.array().safeParse(questions).success) {
+    throw new ServiceError("INVALID_OUTPUT", "The generated quiz questions failed validation.");
+  }
+  return { questions, summaries };
+}
+
+export function assembleQuiz(
+  questions: QuizQuestion[],
+  config: QuizGenerationConfig,
+  allocateId: () => string = randomUUID,
+): QuizAssessment {
   const quiz = QuizAssessmentSchema.safeParse({
     id: allocateId(),
     kind: "quiz",
-    title: plan.config.title,
+    title: config.title,
     sourceReferences: uniqueEvidenceReferences(
       questions.flatMap((question) => question.sourceReferences),
     ),
     questions,
   });
 
-  if (!quiz.success || !checkQuizGenerationConformity(quiz.data, plan.config).conforms) {
+  if (!quiz.success || !checkQuizGenerationConformity(quiz.data, config).conforms) {
     throw new ServiceError(
       "INVALID_OUTPUT",
       "The generated quiz failed canonical validation or configuration conformity.",

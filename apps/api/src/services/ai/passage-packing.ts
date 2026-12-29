@@ -366,18 +366,46 @@ export function questionTargets(passages: EvidencePassage[], count: number) {
   }));
 }
 
-export function missedSources(passages: EvidencePassage[], count: number, refs: SourceReference[]) {
-  const ids = new Set(refs.map((r) => r.documentId.toLowerCase()));
-  const targets = questionTargets(passages, count);
-  if (targets.length > count) return [];
-  return targets
-    .filter(
-      ({ source }) =>
-        !ids.has(
-          passages.find((p) => p.source === source)!.references[0]!.documentId.toLowerCase(),
-        ),
-    )
-    .map((t) => t.source);
+export function allocateBatchSourceTargets(
+  paperTargets: readonly { readonly source: number; readonly questions: number }[],
+  batchLeafCounts: readonly number[],
+): { source: number; questions: number }[][] {
+  const remaining = paperTargets.map((target) => ({ ...target }));
+  let cursor = 0;
+  return batchLeafCounts.map((leafCount) => {
+    const allocated = new Map<number, number>();
+    let needed = leafCount;
+    let safety = 0;
+    while (needed > 0 && remaining.length > 0 && safety < remaining.length * (leafCount + 1)) {
+      safety += 1;
+      const entry = remaining[cursor % remaining.length]!;
+      cursor = (cursor + 1) % remaining.length;
+      if (entry.questions <= 0) continue;
+      entry.questions -= 1;
+      needed -= 1;
+      allocated.set(entry.source, (allocated.get(entry.source) ?? 0) + 1);
+    }
+    return paperTargets
+      .map((target) => ({ source: target.source, questions: allocated.get(target.source) ?? 0 }))
+      .filter((entry) => entry.questions > 0);
+  });
+}
+
+export function missedBatchSources(
+  passages: readonly EvidencePassage[],
+  batchTargets: readonly { readonly source: number; readonly questions: number }[],
+  leafCount: number,
+  refs: readonly SourceReference[],
+): number[] {
+  if (batchTargets.length > leafCount) return [];
+  const citedDocIds = new Set(refs.map((ref) => ref.documentId.toLowerCase()));
+  return batchTargets
+    .filter(({ source }) => {
+      const firstPassage = passages.find((passage) => passage.source === source);
+      const docId = firstPassage?.references[0]?.documentId.toLowerCase();
+      return docId !== undefined && !citedDocIds.has(docId);
+    })
+    .map((target) => target.source);
 }
 
 export function interleavePassages(passages: EvidencePassage[]) {

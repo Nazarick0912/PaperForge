@@ -129,7 +129,8 @@ export function createAiRuntime(
     adapter: model
       ? createQuizAiGeneration({
           limits: { maxQuestions: MAX_QUIZ_QUESTIONS, maxPromptBytes: 4 * 1024 * 1024 },
-          provider: async (prompt, options) =>
+          timeoutMs,
+          provider: async (prompt, { signal, remainingMs }) =>
             (
               await model.generate({
                 schemaName: "quiz",
@@ -137,7 +138,9 @@ export function createAiRuntime(
                 userText: prompt.contents,
                 jsonSchema: buildQuizAiResponseJsonSchema(),
                 maxTextBytes: MAX_QUIZ_AI_RESPONSE_BYTES,
-                signal: options?.signal,
+                timeoutMs,
+                remainingMs,
+                signal,
               })
             ).text,
         })
