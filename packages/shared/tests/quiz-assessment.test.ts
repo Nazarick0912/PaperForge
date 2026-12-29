@@ -17,16 +17,7 @@ import {
   scenarioISourcedQuizFixture,
   scenarioJFractionalQuizFixture,
 } from "./fixtures/quizzes/index.js";
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    Object.freeze(value);
-    for (const entry of Object.values(value as Record<string, unknown>)) {
-      deepFreeze(entry);
-    }
-  }
-  return value;
-}
+import { deepFreeze } from "./fixtures/deep-freeze.js";
 
 describe("QuizAssessmentSchema — positive scenarios A through K and conforming fixtures", () => {
   const positiveQuizzes: ReadonlyArray<readonly [string, QuizAssessment, number, number]> = [

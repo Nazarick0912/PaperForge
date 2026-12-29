@@ -1,63 +1,23 @@
-import { z } from "zod";
 import type { MarkUnits } from "../assessment.js";
+import {
+  createPositiveSafeIntegerSchema,
+  createUuidV4Schema,
+  toBigIntPositiveSafeInteger as toBigIntMarkUnits,
+  toSafeMarkUnits,
+} from "../domain-helpers.js";
 
-export const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+export {
+  MAX_SAFE_INTEGER_BIGINT,
+  deepClonePlain,
+  formatZodPath,
+  recordUniqueEntityId,
+  sumPositiveMarkUnitsBigInt,
+} from "../domain-helpers.js";
+export { nonWhitespaceString, normalizeUuid } from "../source-primitives.js";
+export { toBigIntMarkUnits, toSafeMarkUnits };
 
-export function nonWhitespaceString(message: string) {
-  return z
-    .string()
-    .min(1, message)
-    .refine((value) => value.trim().length > 0, message);
-}
-
-export function normalizeUuid(id: string): string {
-  return id.toLowerCase();
-}
-
-export const UuidV4Schema = z.uuid({
-  version: "v4",
-  error: "Identifier must be a valid UUID v4",
-});
-
-export const PositiveSafeIntegerSchema = z
-  .int("Value must be a safe integer")
-  .positive("Value must be a positive safe integer");
-
-export function toBigIntMarkUnits(value: unknown): bigint | null {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    return null;
-  }
-
-  return BigInt(value);
-}
-
-export function toSafeMarkUnits(total: bigint): MarkUnits | null {
-  if (total < 1n || total > MAX_SAFE_INTEGER_BIGINT) {
-    return null;
-  }
-
-  return Number(total);
-}
-
-export function sumPositiveMarkUnitsBigInt(
-  values: readonly unknown[],
-): { ok: true; total: bigint; safe: MarkUnits | null } | { ok: false } {
-  let total = 0n;
-
-  for (const value of values) {
-    const units = toBigIntMarkUnits(value);
-    if (units === null) {
-      return { ok: false };
-    }
-    total += units;
-  }
-
-  return {
-    ok: true,
-    total,
-    safe: toSafeMarkUnits(total),
-  };
-}
+export const UuidV4Schema = createUuidV4Schema();
+export const PositiveSafeIntegerSchema = createPositiveSafeIntegerSchema();
 
 export type MarkCalculableLeaf = {
   readonly id: string;
@@ -306,47 +266,4 @@ export function computeExamMarksSummaryOrThrow(exam: MarkCalculableExam): ExamMa
     sections,
     nodes,
   };
-}
-
-export function recordUniqueEntityId(
-  seenIds: Map<string, string>,
-  id: string,
-  label: string,
-  path: Array<string | number>,
-  ctx: z.RefinementCtx,
-): boolean {
-  if (typeof id !== "string") {
-    return false;
-  }
-
-  const normalized = normalizeUuid(id);
-  const existingLabel = seenIds.get(normalized);
-  if (existingLabel !== undefined) {
-    ctx.addIssue({
-      code: "custom",
-      path,
-      message: `Duplicate identifier "${id}" on ${label} collides with ${existingLabel}`,
-    });
-    return false;
-  }
-
-  seenIds.set(normalized, label);
-  return true;
-}
-
-export function formatZodPath(path: ReadonlyArray<PropertyKey>): string {
-  let formatted = "";
-
-  for (const segment of path) {
-    if (typeof segment === "number") {
-      formatted += `[${segment}]`;
-    } else if (typeof segment === "string") {
-      formatted += formatted.length === 0 ? segment : `.${segment}`;
-    } else {
-      const symbolText = String(segment);
-      formatted += formatted.length === 0 ? symbolText : `.${symbolText}`;
-    }
-  }
-
-  return formatted;
 }

@@ -26,6 +26,7 @@ import {
   computeExamMarksSummaryOrThrow,
   computeNodeMarksBigInt,
   computeSectionMarksBigInt,
+  deepClonePlain,
   formatZodPath,
   normalizeUuid,
   toBigIntMarkUnits,
@@ -136,6 +137,15 @@ function orderReasons(
   return INDETERMINATE_REASON_ORDER.filter((reason) => reasons.has(reason));
 }
 
+function toMarkValue(
+  exact: bigint | null,
+  reasons: ReadonlySet<ExamBlueprintCandidateMarksIndeterminateReason>,
+): ExamBlueprintCandidateMarkValue {
+  return exact === null
+    ? { status: "indeterminate", reasons: orderReasons(reasons) }
+    : { status: "exact", marksHundredths: Number(exact) };
+}
+
 function toNonNegativeSafeMarkUnits(total: bigint): number | null {
   if (total < 0n || total > MAX_SAFE_INTEGER_BIGINT) {
     return null;
@@ -182,166 +192,75 @@ function evaluateCandidateNodeMarks(
   nodeSummaries: ExamBlueprintCandidateNodeMarksSummary[],
 ): InternalNodeResult {
   if (node.kind === "question") {
-    if (node.marksHundredths === undefined) {
-      nodeSummaries.push({
-        nodeId: node.id,
-        kind: "question",
-        marks: { status: "indeterminate", reasons: ["missing-marks"] },
-        assignedMarksHundredths: 0,
-        leafCount: 1,
-        missingLeafCount: 1,
-        invalidLeafCount: 0,
-        emptyGroupCount: 0,
-      });
-      return {
-        exact: null,
-        assigned: 0n,
-        leafCount: 1,
-        missingLeafCount: 1,
-        invalidLeafCount: 0,
-        emptyGroupCount: 0,
-        reasons: new Set(["missing-marks"]),
-      };
-    }
-
+    const missing = node.marksHundredths === undefined;
     const units = toBigIntMarkUnits(node.marksHundredths);
+    const counts = {
+      leafCount: 1,
+      missingLeafCount: missing ? 1 : 0,
+      invalidLeafCount: units === null && !missing ? 1 : 0,
+      emptyGroupCount: 0,
+    };
+    const reasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>();
     if (units === null) {
-      nodeSummaries.push({
-        nodeId: node.id,
-        kind: "question",
-        marks: { status: "indeterminate", reasons: ["invalid-marks"] },
-        assignedMarksHundredths: 0,
-        leafCount: 1,
-        missingLeafCount: 0,
-        invalidLeafCount: 1,
-        emptyGroupCount: 0,
-      });
-      return {
-        exact: null,
-        assigned: 0n,
-        leafCount: 1,
-        missingLeafCount: 0,
-        invalidLeafCount: 1,
-        emptyGroupCount: 0,
-        reasons: new Set(["invalid-marks"]),
-      };
+      reasons.add(missing ? "missing-marks" : "invalid-marks");
     }
 
-    const safeUnits = Number(units);
     nodeSummaries.push({
       nodeId: node.id,
       kind: "question",
-      marks: { status: "exact", marksHundredths: safeUnits },
-      assignedMarksHundredths: safeUnits,
-      leafCount: 1,
-      missingLeafCount: 0,
-      invalidLeafCount: 0,
-      emptyGroupCount: 0,
+      marks: toMarkValue(units, reasons),
+      assignedMarksHundredths: Number(units ?? 0n),
+      ...counts,
     });
-    return {
-      exact: units,
-      assigned: units,
-      leafCount: 1,
-      missingLeafCount: 0,
-      invalidLeafCount: 0,
-      emptyGroupCount: 0,
-      reasons: new Set(),
-    };
+    return { exact: units, assigned: units ?? 0n, ...counts, reasons };
   }
 
-  // Reserve pre-order slot so groups precede descendants, matching `calculateExamBlueprintMarks`.
-  const slotIndex = nodeSummaries.length;
-  nodeSummaries.push({
-    nodeId: node.id,
-    kind: "group",
-    marks: { status: "indeterminate", reasons: ["empty-group"] },
-    assignedMarksHundredths: 0,
-    leafCount: 0,
-    missingLeafCount: 0,
-    invalidLeafCount: 0,
-    emptyGroupCount: 0,
-  });
+  const groupIndex = nodeSummaries.length;
+  const counts = { leafCount: 0, missingLeafCount: 0, invalidLeafCount: 0, emptyGroupCount: 0 };
+  const reasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>();
+  let assigned = 0n;
 
   if (node.children.length === 0) {
-    nodeSummaries[slotIndex] = {
-      nodeId: node.id,
-      kind: "group",
-      marks: { status: "indeterminate", reasons: ["empty-group"] },
-      assignedMarksHundredths: 0,
-      leafCount: 0,
-      missingLeafCount: 0,
-      invalidLeafCount: 0,
-      emptyGroupCount: 1,
-    };
-    return {
-      exact: null,
-      assigned: 0n,
-      leafCount: 0,
-      missingLeafCount: 0,
-      invalidLeafCount: 0,
-      emptyGroupCount: 1,
-      reasons: new Set(["empty-group"]),
-    };
+    counts.emptyGroupCount = 1;
+    reasons.add("empty-group");
   }
-
-  let assigned = 0n;
-  let leafCount = 0;
-  let missingLeafCount = 0;
-  let invalidLeafCount = 0;
-  let emptyGroupCount = 0;
-  const reasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>();
 
   for (const child of node.children) {
     const childResult = evaluateCandidateNodeMarks(child, nodeSummaries);
     assigned += childResult.assigned;
-    leafCount += childResult.leafCount;
-    missingLeafCount += childResult.missingLeafCount;
-    invalidLeafCount += childResult.invalidLeafCount;
-    emptyGroupCount += childResult.emptyGroupCount;
+    counts.leafCount += childResult.leafCount;
+    counts.missingLeafCount += childResult.missingLeafCount;
+    counts.invalidLeafCount += childResult.invalidLeafCount;
+    counts.emptyGroupCount += childResult.emptyGroupCount;
     for (const reason of childResult.reasons) {
       reasons.add(reason);
     }
   }
 
   let exact: bigint | null = null;
-  let marks: ExamBlueprintCandidateMarkValue;
-
-  if (missingLeafCount === 0 && invalidLeafCount === 0 && emptyGroupCount === 0) {
+  if (
+    counts.missingLeafCount === 0 &&
+    counts.invalidLeafCount === 0 &&
+    counts.emptyGroupCount === 0
+  ) {
     const canonical = computeNodeMarksBigInt(node as MarkCalculableNode);
     if (canonical.ok) {
       exact = canonical.total;
-      marks = { status: "exact", marksHundredths: Number(canonical.total) };
-    } else if (canonical.reason === "overflow") {
-      reasons.add("overflow");
-      marks = { status: "indeterminate", reasons: orderReasons(reasons) };
     } else {
-      reasons.add("invalid-marks");
-      marks = { status: "indeterminate", reasons: orderReasons(reasons) };
+      reasons.add(canonical.reason === "overflow" ? "overflow" : "invalid-marks");
     }
-  } else {
-    marks = { status: "indeterminate", reasons: orderReasons(reasons) };
   }
 
-  nodeSummaries[slotIndex] = {
+  // Insert before descendants to keep pre-order, matching `calculateExamBlueprintMarks`.
+  nodeSummaries.splice(groupIndex, 0, {
     nodeId: node.id,
     kind: "group",
-    marks,
+    marks: toMarkValue(exact, reasons),
     assignedMarksHundredths: toNonNegativeSafeMarkUnits(assigned),
-    leafCount,
-    missingLeafCount,
-    invalidLeafCount,
-    emptyGroupCount,
-  };
+    ...counts,
+  });
 
-  return {
-    exact,
-    assigned,
-    leafCount,
-    missingLeafCount,
-    invalidLeafCount,
-    emptyGroupCount,
-    reasons,
-  };
+  return { exact, assigned, ...counts, reasons };
 }
 
 /**
@@ -1049,22 +968,6 @@ function findTargetEntity(
   }
 
   return { found: false };
-}
-
-function deepClonePlain<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => deepClonePlain(item)) as unknown as T;
-  }
-
-  if (value !== null && typeof value === "object") {
-    const copy: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      copy[key] = deepClonePlain(entry);
-    }
-    return copy as T;
-  }
-
-  return value;
 }
 
 function buildPreservedReplacementLeaf(

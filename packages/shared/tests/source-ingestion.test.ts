@@ -37,16 +37,7 @@ import {
   readablePdfFixture,
   validSourceDocumentFixtures,
 } from "./fixtures/source-documents/index.js";
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    Object.freeze(value);
-    for (const entry of Object.values(value as Record<string, unknown>)) {
-      deepFreeze(entry);
-    }
-  }
-  return value;
-}
+import { deepFreeze } from "./fixtures/deep-freeze.js";
 
 describe("PF-04.2 Shared Ingestion Contracts", () => {
   describe("A. Legacy compatibility", () => {

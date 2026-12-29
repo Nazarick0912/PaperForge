@@ -22,16 +22,7 @@ import {
   scenarioIReplacements,
   scenarioJSectionReplacementFixture,
 } from "./fixtures/slides/index.js";
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    Object.freeze(value);
-    for (const entry of Object.values(value as Record<string, unknown>)) {
-      deepFreeze(entry);
-    }
-  }
-  return value;
-}
+import { deepFreeze } from "./fixtures/deep-freeze.js";
 
 describe("checkSlideOutlineConformity", () => {
   it("confirms Scenario C against Scenario B including case-equivalent associations and non-structural wording/theme/notes changes", () => {
