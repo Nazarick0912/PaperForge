@@ -1,20 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { migrate } from "../src/infrastructure/database/migrations.js";
 import {
   createUsageLedgerRepository,
   UsageLedgerConflictError,
 } from "../src/infrastructure/database/usage-ledger.js";
+import { BlueprintExtractionExpenditureGuard } from "../src/services/ai/blueprint-accounting.js";
+import { EducationalExamExpenditureGuard } from "../src/services/ai/exam-accounting.js";
+import { VisionExecutionCoordinator } from "../src/services/documents/vision/accounting.js";
 
 const now = "2026-12-10T10:00:00.000Z";
+type OperationKind = "exam-generation" | "slide-generation" | "blueprint-extraction";
 
-function dispatchExam(db: DatabaseSync) {
+function dispatchExam(db: DatabaseSync, kind: OperationKind = "exam-generation") {
   migrate(db);
   const ledger = createUsageLedgerRepository(db);
   const attemptId = randomUUID();
   const ownerProcessId = "exam-worker";
-  const reservation = ledger.reserveExamAttempt({
+  const input = {
     attemptId,
     ownerProcessId,
     runId: randomUUID(),
@@ -29,7 +33,11 @@ function dispatchExam(db: DatabaseSync) {
     reservedMicroMyr: 10,
     createdAt: now,
     limits: { effectiveMonthlyCapMicroMyr: 100, perRunCapMicroMyr: 100, maxAttemptsPerRun: 1 },
-  });
+  };
+  const reservation =
+    kind === "blueprint-extraction"
+      ? ledger.reserveBlueprintExtractionAttempt(input)
+      : ledger.reserveExamAttempt({ ...input, operationKind: kind });
   expect(reservation.ok).toBe(true);
   ledger.markAttemptDispatched(attemptId, ownerProcessId, now);
   const usage = {
@@ -134,6 +142,29 @@ it.each([
 });
 
 it.each([
+  "settleAttempt",
+  "settleAttemptAndCompleteTransport",
+  "reconcileLateUnsettledAttempt",
+  "reconcileLateUnsettledAttemptAndCompleteTransport",
+] as const)("%s keeps exposure as unknown when the accounting state is malformed", (method) => {
+  const malformedStates: (string | null)[] = ["reserved", "invalid", null];
+  for (const accountingState of malformedStates) {
+    using db = new DatabaseSync(":memory:");
+    const { ledger, attemptId, unknown } = dispatchExam(db);
+    if (method.startsWith("reconcile")) {
+      ledger.settleAttempt({ ...unknown, outcomeCategory: "unsettled-after-abort" });
+    }
+    ledger[method](Object.assign({}, unknown, { accountingState }));
+    expect(ledger.get(attemptId)).toMatchObject({
+      accountingState: "unknown-potentially-chargeable",
+      outcomeCategory: "provider-response-received",
+      measuredMicroMyr: null,
+      effectiveMicroMyr: 20,
+    });
+  }
+});
+
+it.each([
   ["measured", 5],
   ["reconciled", 7],
   ["reserved", 10],
@@ -176,4 +207,55 @@ it.each([
   expect(recovered.effectiveMicroMyr).toBe(state === "reconciled" ? 20 : expected);
   expect(ledger.getMonthlySummary("2026-12").committedMicroMyr).toBe(expected);
   expect(recovered.transportRecoveryAudit?.financialCommitmentPreservedMicroMyr).toBe(expected);
+});
+
+describe.each([
+  ["exam-generation", false],
+  ["slide-generation", false],
+  ["blueprint-extraction", true],
+] as const)("%s guard retry (recovers local state: %s)", (kind, recovers) => {
+  function dispatchGuarded(db: DatabaseSync) {
+    const attempt = dispatchExam(db, kind);
+    const { ownerProcessId } = attempt.measured;
+    const coordinator = new VisionExecutionCoordinator();
+    coordinator.tryBeginReservation(attempt.attemptId, ownerProcessId);
+    coordinator.markTransportStarted(attempt.attemptId, ownerProcessId);
+    const options = {
+      ledger: attempt.ledger,
+      coordinator,
+      ownerProcessId,
+      availableMonthlyBudgetMicroMyr: 100,
+    };
+    const guard =
+      kind === "blueprint-extraction"
+        ? new BlueprintExtractionExpenditureGuard(options)
+        : new EducationalExamExpenditureGuard({ ...options, operationKind: kind });
+    return { ...attempt, coordinator, guard };
+  }
+
+  it("finds a row that was already settled", () => {
+    using db = new DatabaseSync(":memory:");
+    const { ledger, attemptId, measured, coordinator, guard } = dispatchGuarded(db);
+    const record = ledger.settleAttemptAndCompleteTransport(measured);
+    coordinator.latchRecoverableAttemptFault("transient fault", attemptId);
+    expect(guard.retryPendingSettlement(attemptId)).toEqual({ ok: true, record });
+    expect(guard.getActiveAttemptId()).toBe(recovers ? null : attemptId);
+    expect(guard.isFaulted()).toBe(!recovers);
+  });
+
+  it("halts when the row cannot be inspected, until a recoverable fault settles", () => {
+    using db = new DatabaseSync(":memory:");
+    const { ledger, attemptId, measured, guard } = dispatchGuarded(db);
+    vi.spyOn(ledger, "get").mockImplementationOnce(() => {
+      throw new Error("simulated SQLite failure");
+    });
+    expect(guard.retryPendingSettlement(attemptId)).toMatchObject({
+      ok: false,
+      reason: "SETTLEMENT_PERSISTENCE_FAILED",
+    });
+    expect(guard.isFaulted()).toBe(true);
+    expect(guard.getActiveAttemptId()).toBe(attemptId);
+    expect(guard.settleAttemptAndCompleteTransport(measured).ok).toBe(true);
+    expect(guard.isFaulted()).toBe(!recovers);
+  });
 });

@@ -1,44 +1,24 @@
-import { z } from "zod";
+import type { z } from "zod";
 import { MARK_UNITS_PER_MARK, type MarkUnits } from "../assessment.js";
+import {
+  createPositiveSafeIntegerSchema,
+  createUuidV4Schema,
+  toBigIntPositiveSafeInteger,
+  toSafeMarkUnits,
+} from "../domain-helpers.js";
 import type { InlineNode } from "../portable-content.js";
 
-export const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+export {
+  MAX_SAFE_INTEGER_BIGINT,
+  deepClonePlain,
+  formatZodPath,
+  recordUniqueEntityId,
+} from "../domain-helpers.js";
+export { nonWhitespaceString, normalizeUuid } from "../source-primitives.js";
+export { toBigIntPositiveSafeInteger, toSafeMarkUnits };
 
-export function nonWhitespaceString(message: string) {
-  return z
-    .string()
-    .min(1, message)
-    .refine((value) => value.trim().length > 0, message);
-}
-
-export function normalizeUuid(id: string): string {
-  return id.toLowerCase();
-}
-
-export const UuidV4Schema = z.uuid({
-  version: "v4",
-  error: "Identifier must be a valid UUID v4",
-});
-
-export const PositiveSafeIntegerSchema = z
-  .int("Value must be a safe integer")
-  .positive("Value must be a positive safe integer");
-
-export function toBigIntPositiveSafeInteger(value: unknown): bigint | null {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    return null;
-  }
-
-  return BigInt(value);
-}
-
-export function toSafeMarkUnits(total: bigint): MarkUnits | null {
-  if (total < 1n || total > MAX_SAFE_INTEGER_BIGINT) {
-    return null;
-  }
-
-  return Number(total);
-}
+export const UuidV4Schema = createUuidV4Schema();
+export const PositiveSafeIntegerSchema = createPositiveSafeIntegerSchema();
 
 export function getEffectiveDefaultMarksHundredths(
   defaultMarksHundredths: MarkUnits | undefined,
@@ -163,63 +143,4 @@ export function computeQuizMarksSummaryOrThrow(
     questionCount: summaries.length,
     questions: summaries,
   };
-}
-
-export function recordUniqueEntityId(
-  seenIds: Map<string, string>,
-  id: string,
-  label: string,
-  path: Array<string | number>,
-  ctx: z.RefinementCtx,
-): boolean {
-  if (typeof id !== "string") {
-    return false;
-  }
-
-  const normalized = normalizeUuid(id);
-  const existingLabel = seenIds.get(normalized);
-  if (existingLabel !== undefined) {
-    ctx.addIssue({
-      code: "custom",
-      path,
-      message: `Duplicate identifier "${id}" on ${label} collides with ${existingLabel}`,
-    });
-    return false;
-  }
-
-  seenIds.set(normalized, label);
-  return true;
-}
-
-export function deepClonePlain<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => deepClonePlain(item)) as unknown as T;
-  }
-
-  if (value !== null && typeof value === "object") {
-    const copy: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      copy[key] = deepClonePlain(entry);
-    }
-    return copy as T;
-  }
-
-  return value;
-}
-
-export function formatZodPath(path: ReadonlyArray<PropertyKey>): string {
-  let formatted = "";
-
-  for (const segment of path) {
-    if (typeof segment === "number") {
-      formatted += `[${segment}]`;
-    } else if (typeof segment === "string") {
-      formatted += formatted.length === 0 ? segment : `.${segment}`;
-    } else {
-      const symbolText = String(segment);
-      formatted += formatted.length === 0 ? symbolText : `.${symbolText}`;
-    }
-  }
-
-  return formatted;
 }

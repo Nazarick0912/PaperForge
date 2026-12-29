@@ -1,10 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import path from "node:path";
-import { DatabaseSync as RawDatabaseSync } from "node:sqlite";
 import { setTimeout as realDelay } from "node:timers/promises";
 import {
   ApiErrorResponseSchema,
@@ -19,15 +15,15 @@ import {
   SourceDocumentSchema,
   type SourceDocument,
 } from "@paperforge/shared";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
-import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
 import {
   createLiveBlueprintExtractionController,
   loadOperatorBlueprintAuthorizationsFromFile,
   unicodeCompatibilityCaseFold,
   unicodeDefaultFullCaseFold,
+  type CreateLiveBlueprintExtractionControllerOptions,
 } from "../src/modules/exam/live-blueprint-extraction.js";
 import {
   createSingleUseHydrogenBlueprintPilotAuthorization,
@@ -35,7 +31,6 @@ import {
   GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
   GEMINI_BLUEPRINT_PROMPT_VERSION,
   GEMINI_BLUEPRINT_SCHEMA_VERSION,
-  type LiveBlueprintExtractionAuthorization,
 } from "../src/services/index.js";
 import {
   evaluationCorpus,
@@ -43,189 +38,23 @@ import {
 } from "./helpers/blueprint-ai-evaluation.js";
 import { examples, paper } from "./helpers/exam-structural-sources.js";
 import { asTestOwner, testAuth } from "./helpers/auth.js";
+import { createLoopbackGeminiSuite, type TestStore } from "./helpers/loopback-gemini-suite.js";
 
 const SYNTHETIC_API_KEY = "AIzaSySyntheticPf063cLoopbackOnlyKey0001";
 const FIXED_NOW = new Date("2026-12-21T09:00:00.000Z");
 
-const tempRoots: string[] = [];
-const openServers = new Set<http.Server>();
-const openStores = new Set<ReturnType<typeof openRawLocalPersistence>>();
-const openRawDbs = new Set<RawDatabaseSync>();
-const pendingReleases: (() => void)[] = [];
-const pendingIdleWaiters: (() => Promise<void>)[] = [];
+const HOST = "127.0.0.1:3000";
+const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
 
-function openLocalPersistence(root: string): ReturnType<typeof openRawLocalPersistence> {
-  const store = openRawLocalPersistence(root);
-  openStores.add(store);
-  let closed = false;
-  const originalClose = store.close.bind(store);
-  return {
-    ...store,
-    close() {
-      if (closed) return;
-      closed = true;
-      openStores.delete(store);
-      originalClose();
-    },
-  };
-}
-
-function openTrackedDatabaseSync(
-  ...args: ConstructorParameters<typeof RawDatabaseSync>
-): RawDatabaseSync {
-  const db = new RawDatabaseSync(...args);
-  openRawDbs.add(db);
-  return db;
-}
-
-function closeTrackedDatabaseSync(db: RawDatabaseSync): void {
-  if (!openRawDbs.has(db)) return;
-  openRawDbs.delete(db);
-  try {
-    db.close();
-  } catch {
-    // Already closed.
-  }
-}
-
-function createWorkspaceRoot(): string {
-  const root = mkdtempSync(path.join(tmpdir(), "paperforge-pf063c-api-"));
-  tempRoots.push(root);
-  return root;
-}
-
-async function closeHttpServer(server: http.Server): Promise<void> {
-  if (!openServers.has(server)) return;
-  openServers.delete(server);
-  await new Promise<void>((resolve) => {
-    server.close(() => resolve());
-    server.closeAllConnections();
-  });
-}
-
-afterEach(async () => {
-  while (pendingReleases.length > 0) {
-    const release = pendingReleases.pop()!;
-    try {
-      release();
-    } catch {
-      // Ignore already-settled release callbacks.
-    }
-  }
-  while (pendingIdleWaiters.length > 0) {
-    const waitIdle = pendingIdleWaiters.pop()!;
-    await Promise.race([
-      waitIdle().catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-    ]);
-  }
-  for (const server of [...openServers]) {
-    await closeHttpServer(server);
-  }
-  for (const db of [...openRawDbs]) {
-    closeTrackedDatabaseSync(db);
-  }
-  for (const store of [...openStores]) {
-    openStores.delete(store);
-    try {
-      store.close();
-    } catch {
-      // Ignore already-closed store handles.
-    }
-  }
-  while (tempRoots.length > 0) {
-    const root = tempRoots.pop()!;
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
-});
-
-interface CapturedLoopbackRequest {
-  readonly method: string;
-  readonly url: string;
-  readonly body: Record<string, unknown>;
-}
-
-async function startLoopbackGeminiServer(
-  handler: (
-    req: CapturedLoopbackRequest,
-    attemptNumber: number,
-  ) =>
-    | Promise<{ readonly status: number; readonly body: unknown }>
-    | { readonly status: number; readonly body: unknown },
-): Promise<{
-  readonly baseUrl: string;
-  readonly captured: CapturedLoopbackRequest[];
-  readonly waitForRequest: (count?: number, timeoutMs?: number) => Promise<void>;
-  readonly close: () => Promise<void>;
-}> {
-  const captured: CapturedLoopbackRequest[] = [];
-  const arrivalWaiters: { readonly targetCount: number; readonly resolve: () => void }[] = [];
-  const notifyArrival = () => {
-    for (let i = arrivalWaiters.length - 1; i >= 0; i -= 1) {
-      if (captured.length >= arrivalWaiters[i]!.targetCount) {
-        const waiter = arrivalWaiters.splice(i, 1)[0]!;
-        waiter.resolve();
-      }
-    }
-  };
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
-      const rawBody = Buffer.concat(chunks).toString("utf8");
-      const parsedBody = rawBody.length > 0 ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      const entry: CapturedLoopbackRequest = {
-        method: req.method ?? "GET",
-        url: req.url ?? "",
-        body: parsedBody,
-      };
-      captured.push(entry);
-      notifyArrival();
-      Promise.resolve(handler(entry, captured.length))
-        .then((reply) => {
-          if (res.writableEnded || res.destroyed) return;
-          res.statusCode = reply.status;
-          res.setHeader("content-type", "application/json");
-          res.end(JSON.stringify(reply.body));
-        })
-        .catch(() => {
-          if (res.writableEnded || res.destroyed) return;
-          res.statusCode = 500;
-          res.end(JSON.stringify({ error: { message: "loopback failure" } }));
-        });
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  openServers.add(server);
-  const address = server.address() as AddressInfo;
-  return {
-    baseUrl: `http://127.0.0.1:${address.port}`,
-    captured,
-    waitForRequest(count = 1, timeoutMs = 5_000) {
-      if (captured.length >= count) {
-        return Promise.resolve();
-      }
-      return new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const idx = arrivalWaiters.findIndex((w) => w.resolve === onArrive);
-          if (idx >= 0) arrivalWaiters.splice(idx, 1);
-          reject(
-            new Error(
-              `Timed out after ${timeoutMs}ms waiting for loopback request #${count} (observed ${captured.length}).`,
-            ),
-          );
-        }, timeoutMs);
-        const onArrive = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        arrivalWaiters.push({ targetCount: count, resolve: onArrive });
-      });
-    },
-    close: () => closeHttpServer(server),
-  };
-}
+const {
+  createWorkspaceRoot,
+  openLocalPersistence,
+  openTrackedDatabaseSync,
+  closeTrackedDatabaseSync,
+  startLoopbackGeminiServer,
+  pendingReleases,
+  pendingIdleWaiters,
+} = createLoopbackGeminiSuite({ rootPrefix: "paperforge-pf063c-api-" });
 
 function makeWireSuccessResponse(payload: unknown, finishReason = "STOP") {
   return {
@@ -254,10 +83,7 @@ function makeWireSuccessResponse(payload: unknown, finishReason = "STOP") {
   };
 }
 
-function saveSource(
-  local: ReturnType<typeof openLocalPersistence>,
-  template: SourceDocument,
-): SourceDocument {
+function saveSource(local: TestStore, template: SourceDocument): SourceDocument {
   const doc = SourceDocumentSchema.parse({
     ...structuredClone(template),
     id: randomUUID(),
@@ -280,6 +106,136 @@ function buildLiveEnv(overrides?: Partial<Record<string, string>>) {
   });
 }
 
+function startE9LoopbackServer() {
+  return startLoopbackGeminiServer(() => makeWireSuccessResponse(e9Expected.response));
+}
+
+function issueAuthorization(
+  local: TestStore,
+  document: SourceDocument,
+  purpose: string,
+  overrides: { readonly guidance?: string; readonly maxReservedMicroMyr?: number } = {},
+) {
+  return createSingleUseHydrogenBlueprintPilotAuthorization({
+    purpose,
+    syntheticStructuralMaterialConfirmed: true,
+    structuralReferences: [{ documentId: document.id }],
+    sources: local.repositories.sources,
+    admitSupplementalEvidence: false,
+    ...overrides,
+  });
+}
+
+function makeController(
+  local: TestStore,
+  loopback: { readonly baseUrl: string },
+  options: Omit<CreateLiveBlueprintExtractionControllerOptions, "usageLedger" | "sources">,
+) {
+  return createLiveBlueprintExtractionController({
+    usageLedger: local.usageLedger,
+    sources: local.repositories.sources,
+    testEndpointBaseUrl: loopback.baseUrl,
+    now: () => FIXED_NOW,
+    ...options,
+  });
+}
+
+type TestApp = ReturnType<typeof createApp>;
+type ExamDependencies = NonNullable<NonNullable<Parameters<typeof createApp>[1]>["exam"]>;
+
+function makeApp(
+  env: ReturnType<typeof buildLiveEnv>,
+  local: TestStore,
+  liveBlueprintExtraction: ReturnType<typeof makeController>,
+  examOverrides: Partial<ExamDependencies> = {},
+) {
+  return createApp(env, {
+    auth: testAuth(local.repositories),
+    exam: {
+      sources: local.repositories.sources,
+      blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+      liveBlueprintExtraction,
+      ...examOverrides,
+    },
+  });
+}
+
+function postExam(
+  app: TestApp,
+  route: string,
+  intent: string,
+  body: Record<string, unknown>,
+  init: RequestInit = {},
+) {
+  return app.request(`/api/v1/exams/${route}`, {
+    method: "POST",
+    headers: {
+      host: HOST,
+      origin: `http://${HOST}`,
+      "content-type": "application/json",
+      [EXAM_INTENT_HEADER]: intent,
+    },
+    body: JSON.stringify(body),
+    ...init,
+  });
+}
+
+function extractLive(
+  app: TestApp,
+  document: SourceDocument,
+  extraBody: Record<string, unknown> = {},
+  init?: RequestInit,
+) {
+  return postExam(
+    app,
+    "blueprint-candidates/extract",
+    EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+    {
+      documentId: document.id,
+      mode: "live-gemini",
+      externalProviderAcknowledged: true,
+      ...extraBody,
+    },
+    init,
+  );
+}
+
+function recoverExtraction(app: TestApp, document: SourceDocument, requestId: string) {
+  return postExam(app, "blueprint-candidates/recover", EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE, {
+    documentId: document.id,
+    requestId,
+  });
+}
+
+function saveStagedDraft(
+  app: TestApp,
+  document: SourceDocument,
+  stagedCandidateId: string | undefined,
+  extraBody: Record<string, unknown> = {},
+) {
+  return postExam(app, "blueprint-drafts", EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE, {
+    documentId: document.id,
+    mode: "live-gemini",
+    stagedCandidateId,
+    ...extraBody,
+  });
+}
+
+function confirmDraft(app: TestApp, draft: { readonly id: string; readonly revision: number }) {
+  return postExam(
+    app,
+    `blueprint-drafts/${draft.id}/confirm`,
+    EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+    { expectedRevision: draft.revision },
+  );
+}
+
+function requestCapabilities(app: TestApp, document: SourceDocument) {
+  return app.request(`/api/v1/exams/blueprint-extraction/capabilities?documentId=${document.id}`, {
+    headers: { host: HOST },
+  });
+}
+
 describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", () => {
   it("A & B: keeps deterministic extraction default and live AI disabled by default", async () => {
     const root = createWorkspaceRoot();
@@ -294,14 +250,13 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           assessments: local.repositories.assessments,
         },
       });
-      const host = `${env.HOST}:${env.PORT}`;
       const doc = saveSource(local, examples.find((e) => e.key === "S4")!.source);
 
       // Capabilities report disabled by default, with or without a chosen document
       for (const query of ["", `?documentId=${doc.id}`]) {
         const capRes = await app.request(
           `/api/v1/exams/blueprint-extraction/capabilities${query}`,
-          { headers: { host } },
+          { headers: { host: HOST } },
         );
         expect(capRes.status).toBe(200);
         const cap = ExamBlueprintExtractionCapabilitiesResponseSchema.parse(await capRes.json());
@@ -312,36 +267,19 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       }
 
       // Default extraction omits mode -> deterministic offline
-      const offlineRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        },
-        body: JSON.stringify({ documentId: doc.id }),
-      });
+      const offlineRes = await postExam(
+        app,
+        "blueprint-candidates/extract",
+        EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+        { documentId: doc.id },
+      );
       expect(offlineRes.status).toBe(200);
       const offlineBody = ExamBlueprintExtractionResponseSchema.parse(await offlineRes.json());
       expect(offlineBody.mode).toBe("offline");
       expect(offlineBody.candidate.sections).toHaveLength(2);
 
       // Explicit live-gemini request refuses fail-closed with 503 (never falls back to offline)
-      const aiRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          documentId: doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const aiRes = await extractLive(app, doc);
       expect(aiRes.status).toBe(503);
       const errBody = ApiErrorResponseSchema.parse(await aiRes.json());
       expect(errBody.error.message).toMatch(/disabled/i);
@@ -360,85 +298,34 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const e9Doc = saveSource(local, irregularInterpretablePaper);
       const unauthorizedDoc = saveSource(local, examples.find((e) => e.key === "S4")!.source);
 
-      const authForE9 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF-06.3C test synthetic E9 only",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-
-      const controller = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [authForE9],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          assessments: local.repositories.assessments,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const headers = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
+      const authForE9 = issueAuthorization(local, e9Doc, "PF-06.3C test synthetic E9 only");
+      const controller = makeController(local, loopback, { env, authorizations: [authForE9] });
+      const app = makeApp(env, local, controller, { assessments: local.repositories.assessments });
 
       // 1. Browser attempting to smuggle operator attestation / model / budget fields -> 400 strict schema rejection
-      const forgedRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          documentId: unauthorizedDoc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          syntheticStructuralMaterialConfirmed: true,
-          modelId: "gemini-4-hydrogen",
-          maxOutputTokens: 8192,
-        }),
+      const forgedRes = await extractLive(app, unauthorizedDoc, {
+        syntheticStructuralMaterialConfirmed: true,
+        modelId: "gemini-4-hydrogen",
+        maxOutputTokens: 8192,
       });
       expect(forgedRes.status).toBe(400);
 
       // 2. Missing disclosure acknowledgment -> 400
-      const noAckRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ documentId: e9Doc.id, mode: "live-gemini" }),
-      });
+      const noAckRes = await postExam(
+        app,
+        "blueprint-candidates/extract",
+        EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+        { documentId: e9Doc.id, mode: "live-gemini" },
+      );
       expect(noAckRes.status).toBe(400);
 
       // 3. Unauthorized document -> 403
-      const unauthRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          documentId: unauthorizedDoc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const unauthRes = await extractLive(app, unauthorizedDoc);
       expect(unauthRes.status).toBe(403);
 
       // 4. Guidance mismatch against bound authorization -> 403
-      const guidanceMismatchRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          guidance: "Unexpected custom guidance",
-          externalProviderAcknowledged: true,
-        }),
+      const guidanceMismatchRes = await extractLive(app, e9Doc, {
+        guidance: "Unexpected custom guidance",
       });
       expect(guidanceMismatchRes.status).toBe(403);
 
@@ -454,10 +341,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     const root = createWorkspaceRoot();
     const local = openLocalPersistence(root);
     try {
-      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-      const loopback = await startLoopbackGeminiServer(() =>
-        makeWireSuccessResponse(e9Expected.response),
-      );
+      const loopback = await startE9LoopbackServer();
       const env = buildLiveEnv();
       const e9Doc = saveSource(local, irregularInterpretablePaper);
       const lectureDoc = saveSource(
@@ -471,40 +355,17 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
 
       // Persist operator authorization to a server-local file and load via operator file loader
       const authFile = path.join(root, "operator-blueprint-auth.json");
-      const authForE9 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF-06.3C loopback synthetic E9 test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
+      const authForE9 = issueAuthorization(local, e9Doc, "PF-06.3C loopback synthetic E9 test");
       writeFileSync(authFile, JSON.stringify({ authorizations: [authForE9] }), "utf8");
 
-      const controller = createLiveBlueprintExtractionController({
+      const controller = makeController(local, loopback, {
         env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         listAuthorizations: () => loadOperatorBlueprintAuthorizationsFromFile(authFile),
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
       });
-
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          assessments: local.repositories.assessments,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
+      const app = makeApp(env, local, controller, { assessments: local.repositories.assessments });
 
       // Capabilities report available for authorized E9 without leaking authorizationId or API key
-      const capBeforeRes = await app.request(
-        `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
-        { headers: { host } },
-      );
+      const capBeforeRes = await requestCapabilities(app, e9Doc);
       expect(capBeforeRes.status).toBe(200);
       const capBeforeText = await capBeforeRes.text();
       expect(capBeforeText).not.toContain(SYNTHETIC_API_KEY);
@@ -518,20 +379,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(capBefore.maxOutputTokens).toBe(GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS);
 
       // 1. Authorized AI-assisted extraction reaches SDK loopback once
-      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const extractRes = await extractLive(app, e9Doc);
       expect(extractRes.status).toBe(200);
       const extracted = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
       expect(extracted.mode).toBe("live-gemini");
@@ -560,48 +408,20 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(local.repositories.examBlueprintLifecycle.listConfirmations(10)).toHaveLength(0);
 
       // Single-use authorization is now durably consumed: capabilities & second request refuse
-      const capAfterRes = await app.request(
-        `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
-        { headers: { host } },
-      );
+      const capAfterRes = await requestCapabilities(app, e9Doc);
       const capAfter = ExamBlueprintExtractionCapabilitiesResponseSchema.parse(
         await capAfterRes.json(),
       );
       expect(capAfter.aiAssistAvailable).toBe(false);
       expect(capAfter.unavailableCode).toBe("authorization-already-consumed");
 
-      const secondExtractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const secondExtractRes = await extractLive(app, e9Doc);
       expect(secondExtractRes.status).toBe(403);
       expect(loopback.captured).toHaveLength(1);
 
       // 2. Explicit educator action: save staged AI candidate as working draft with live-gemini provenance
-      const saveDraftRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId: extracted.stagedCandidateId,
-          title: "SYN202 Practice",
-        }),
+      const saveDraftRes = await saveStagedDraft(app, e9Doc, extracted.stagedCandidateId, {
+        title: "SYN202 Practice",
       });
       expect(saveDraftRes.status).toBe(201);
       const draftDetail = ExamBlueprintDraftDetailResponseSchema.parse(await saveDraftRes.json());
@@ -611,36 +431,15 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(loopback.captured).toHaveLength(1); // saving staged draft NEVER re-calls Gemini
 
       // 3. Explicit confirmation persists immutable snapshot, and mock exam generation remains unaffected
-      const confirmRes = await app.request(
-        `/api/v1/exams/blueprint-drafts/${draftDetail.draft.id}/confirm`,
-        {
-          method: "POST",
-          headers: {
-            host,
-            origin: `http://${host}`,
-            "content-type": "application/json",
-            [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-          },
-          body: JSON.stringify({ expectedRevision: draftDetail.draft.revision }),
-        },
-      );
+      const confirmRes = await confirmDraft(app, draftDetail.draft);
       expect(confirmRes.status).toBe(201);
       const confirmedBody = (await confirmRes.json()) as {
         confirmation: { blueprintId: string };
       };
 
-      const genRes = await app.request("/api/v1/exams/generate", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          blueprintId: confirmedBody.confirmation.blueprintId,
-          instructionalReferences: [{ documentId: lectureDoc.id }],
-        }),
+      const genRes = await postExam(app, "generate", EXAM_GENERATION_INTENT_VALUE, {
+        blueprintId: confirmedBody.confirmation.blueprintId,
+        instructionalReferences: [{ documentId: lectureDoc.id }],
       });
       expect(genRes.status).toBe(201);
       const generated = GenerateExamAssessmentResponseSchema.parse(await genRes.json());
@@ -781,86 +580,25 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       };
       const loopback = await startLoopbackGeminiServer(() => makeWireSuccessResponse(s7RawPayload));
       const env = buildLiveEnv();
-      const authForS7 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF-06.3C S7 ambiguity blocking test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: s7Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
+      const authForS7 = issueAuthorization(local, s7Doc, "PF-06.3C S7 ambiguity blocking test");
+      const controller = makeController(local, loopback, { env, authorizations: [authForS7] });
+      const app = makeApp(env, local, controller);
 
-      const controller = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [authForS7],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-
-      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          documentId: s7Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const extractRes = await extractLive(app, s7Doc);
       expect(extractRes.status).toBe(200);
       const extracted = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
       expect(extracted.candidate.extractionIssues.some((i) => i.severity === "blocking")).toBe(
         true,
       );
 
-      const draftRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-        },
-        body: JSON.stringify({
-          documentId: s7Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId: extracted.stagedCandidateId,
-        }),
-      });
+      const draftRes = await saveStagedDraft(app, s7Doc, extracted.stagedCandidateId);
       expect(draftRes.status).toBe(201);
       const draftDetail = ExamBlueprintDraftDetailResponseSchema.parse(await draftRes.json());
       expect(draftDetail.draft.extractionMode).toBe("live-gemini");
       expect(draftDetail.eligibility.eligible).toBe(false);
       expect(draftDetail.eligibility.mandatoryBlockingCount).toBeGreaterThanOrEqual(3);
 
-      const confirmRes = await app.request(
-        `/api/v1/exams/blueprint-drafts/${draftDetail.draft.id}/confirm`,
-        {
-          method: "POST",
-          headers: {
-            host,
-            origin: `http://${host}`,
-            "content-type": "application/json",
-            [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-          },
-          body: JSON.stringify({ expectedRevision: draftDetail.draft.revision }),
-        },
-      );
+      const confirmRes = await confirmDraft(app, draftDetail.draft);
       expect(confirmRes.status).toBe(422);
       expect(local.repositories.examBlueprintLifecycle.listConfirmations(10)).toHaveLength(0);
     } finally {
@@ -879,46 +617,11 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         makeWireSuccessResponse('{"title":"Truncated', "MAX_TOKENS"),
       );
       const env = buildLiveEnv();
-      const auth1 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF-06.3C truncation test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-      const ctrl1 = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [auth1],
-        testEndpointBaseUrl: truncatedServer.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const app1 = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: ctrl1,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const headers = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
+      const auth1 = issueAuthorization(local, e9Doc, "PF-06.3C truncation test");
+      const ctrl1 = makeController(local, truncatedServer, { env, authorizations: [auth1] });
+      const app1 = makeApp(env, local, ctrl1);
 
-      const truncRes = await app1.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const truncRes = await extractLive(app1, e9Doc);
       expect(truncRes.status).toBe(422);
       const truncText = await truncRes.text();
       expect(truncText).not.toContain(SYNTHETIC_API_KEY);
@@ -935,46 +638,21 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           releaseSlowResponse = resolve;
           pendingReleases.push(resolve);
         });
-        return makeWireSuccessResponse(evaluationCorpus.find((f) => f.key === "E9")!.response);
+        return makeWireSuccessResponse(e9Expected.response);
       });
-      const auth2 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF-06.3C timeout test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-      const ctrl2 = createLiveBlueprintExtractionController({
+      const auth2 = issueAuthorization(local, e9Doc, "PF-06.3C timeout test");
+      const ctrl2 = makeController(local, slowServer, {
         env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         authorizations: [auth2],
-        testEndpointBaseUrl: slowServer.baseUrl,
         maxRequestDeadlineMs: 1_500,
         postAbortSettleGraceMs: 150,
-        now: () => FIXED_NOW,
       });
       pendingIdleWaiters.push(() => ctrl2.whenIdle());
-      const app2 = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: ctrl2,
-        },
-      });
+      const app2 = makeApp(env, local, ctrl2);
       const arrivalWatchdog = new AbortController();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
-        const timeoutPromise = app2.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-          }),
-        });
+        const timeoutPromise = extractLive(app2, e9Doc);
         // Explicitly wait for the loopback request to arrive so the durable transport is active.
         const watchdog = realDelay(5_000, undefined, { signal: arrivalWatchdog.signal }).then(
           () => {
@@ -988,41 +666,12 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         expect(capBusy.aiAssistAvailable).toBe(false);
         expect(capBusy.unavailableCode).toBe("active-operation");
 
-        const authCompeting = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "PF-06.3C competing op test",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: e9Doc.id }],
-          sources: local.repositories.sources,
-          admitSupplementalEvidence: false,
-        });
-        const ctrlCompeting = createLiveBlueprintExtractionController({
+        const authCompeting = issueAuthorization(local, e9Doc, "PF-06.3C competing op test");
+        const ctrlCompeting = makeController(local, slowServer, {
           env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
           authorizations: [authCompeting],
-          testEndpointBaseUrl: slowServer.baseUrl,
-          now: () => FIXED_NOW,
         });
-        const appCompeting = createApp(env, {
-          auth: testAuth(local.repositories),
-          exam: {
-            sources: local.repositories.sources,
-            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-            liveBlueprintExtraction: ctrlCompeting,
-          },
-        });
-        const competingRes = await appCompeting.request(
-          "/api/v1/exams/blueprint-candidates/extract",
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              documentId: e9Doc.id,
-              mode: "live-gemini",
-              externalProviderAcknowledged: true,
-            }),
-          },
-        );
+        const competingRes = await extractLive(makeApp(env, local, ctrlCompeting), e9Doc);
         expect(competingRes.status).toBe(409);
         expect(slowServer.captured).toHaveLength(1);
 
@@ -1045,13 +694,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const driftLocal = openLocalPersistence(driftRoot);
       try {
         const driftBaseDoc = saveSource(driftLocal, irregularInterpretablePaper);
-        const authDrift = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "PF-06.3C drift test",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: driftBaseDoc.id }],
-          sources: driftLocal.repositories.sources,
-          admitSupplementalEvidence: false,
-        });
+        const authDrift = issueAuthorization(driftLocal, driftBaseDoc, "PF-06.3C drift test");
         const driftedDoc = SourceDocumentSchema.parse({
           ...driftBaseDoc,
           segments: driftBaseDoc.segments.map((seg, i) =>
@@ -1067,34 +710,14 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           closeTrackedDatabaseSync(driftDb);
         }
         const driftServer = await startLoopbackGeminiServer(() => makeWireSuccessResponse({}));
-        const ctrlDrift = createLiveBlueprintExtractionController({
+        const ctrlDrift = makeController(driftLocal, driftServer, {
           env,
-          usageLedger: driftLocal.usageLedger,
-          sources: driftLocal.repositories.sources,
           authorizations: [authDrift],
-          testEndpointBaseUrl: driftServer.baseUrl,
-          now: () => FIXED_NOW,
         });
         expect(ctrlDrift.getCapabilities(driftBaseDoc.id).unavailableCode).toBe(
           "source-evidence-changed",
         );
-        const appDrift = createApp(env, {
-          auth: testAuth(driftLocal.repositories),
-          exam: {
-            sources: driftLocal.repositories.sources,
-            blueprintLifecycle: driftLocal.repositories.examBlueprintLifecycle,
-            liveBlueprintExtraction: ctrlDrift,
-          },
-        });
-        const driftRes = await appDrift.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            documentId: driftBaseDoc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-          }),
-        });
+        const driftRes = await extractLive(makeApp(env, driftLocal, ctrlDrift), driftBaseDoc);
         expect(driftRes.status).toBe(403);
         expect(driftServer.captured).toHaveLength(0);
       } finally {
@@ -1106,41 +729,14 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "5000000",
         PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR: "5000000",
       });
-      const auth3: LiveBlueprintExtractionAuthorization =
-        createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "PF-06.3C low budget test",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: e9Doc.id }],
-          sources: local.repositories.sources,
-          admitSupplementalEvidence: false,
-        });
+      const auth3 = issueAuthorization(local, e9Doc, "PF-06.3C low budget test");
       const unusedServer = await startLoopbackGeminiServer(() => makeWireSuccessResponse({}));
-      const ctrl3 = createLiveBlueprintExtractionController({
+      const ctrl3 = makeController(local, unusedServer, {
         env: lowBudgetEnv,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         authorizations: [auth3],
-        testEndpointBaseUrl: unusedServer.baseUrl,
-        now: () => FIXED_NOW,
       });
       expect(ctrl3.getCapabilities(e9Doc.id).unavailableCode).toBe("insufficient-budget");
-      const app3 = createApp(lowBudgetEnv, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: ctrl3,
-        },
-      });
-      const budgetRes = await app3.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const budgetRes = await extractLive(makeApp(lowBudgetEnv, local, ctrl3), e9Doc);
       expect(budgetRes.status).toBe(503);
       expect(unusedServer.captured).toHaveLength(0);
     } finally {
@@ -1152,78 +748,26 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     const root = createWorkspaceRoot();
     const local = openLocalPersistence(root);
     try {
-      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-      const loopback = await startLoopbackGeminiServer(() =>
-        makeWireSuccessResponse(e9Expected.response),
-      );
+      const loopback = await startE9LoopbackServer();
       const env = buildLiveEnv();
       const e9Doc = saveSource(local, irregularInterpretablePaper);
       const otherDoc = saveSource(
         local,
         paper(["Other Exam", "Section A", "Answer all questions.", "Q1 Explain [10 marks]"]),
       );
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-01 staged recovery test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-      const controller = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [auth],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const extractHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
-      const lifecycleHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-      };
+      const auth = issueAuthorization(local, e9Doc, "PF063C-01 staged recovery test");
+      const controller = makeController(local, loopback, { env, authorizations: [auth] });
+      const app = makeApp(env, local, controller);
 
       // 1. Successfully extract and stage a Gemini candidate
-      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const extractRes = await extractLive(app, e9Doc);
       expect(extractRes.status).toBe(200);
       const extracted = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
       const stagedCandidateId = extracted.stagedCandidateId!;
       expect(loopback.captured).toHaveLength(1);
 
       // 2. Source substitution with stagedCandidateId is refused without destroying the staged entry
-      const wrongSourceRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: lifecycleHeaders,
-        body: JSON.stringify({
-          documentId: otherDoc.id,
-          mode: "live-gemini",
-          stagedCandidateId,
-        }),
-      });
+      const wrongSourceRes = await saveStagedDraft(app, otherDoc, stagedCandidateId);
       expect(wrongSourceRes.status).toBe(404);
 
       // 3. Force SQLite draft insert failure via BEFORE INSERT trigger
@@ -1241,15 +785,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         closeTrackedDatabaseSync(faultDb);
       }
 
-      const failedSaveRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: lifecycleHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId,
-        }),
-      });
+      const failedSaveRes = await saveStagedDraft(app, e9Doc, stagedCandidateId);
       expect(failedSaveRes.status).toBe(500);
       expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(0);
 
@@ -1262,24 +798,8 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       }
 
       const [concurrentSaveA, concurrentSaveB] = await Promise.all([
-        app.request("/api/v1/exams/blueprint-drafts", {
-          method: "POST",
-          headers: lifecycleHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            stagedCandidateId,
-          }),
-        }),
-        app.request("/api/v1/exams/blueprint-drafts", {
-          method: "POST",
-          headers: lifecycleHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            stagedCandidateId,
-          }),
-        }),
+        saveStagedDraft(app, e9Doc, stagedCandidateId),
+        saveStagedDraft(app, e9Doc, stagedCandidateId),
       ]);
       const statuses = [concurrentSaveA.status, concurrentSaveB.status].sort((a, b) => a - b);
       expect(statuses[0] === 200 || statuses[1] === 409).toBe(true);
@@ -1291,15 +811,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
 
       // 5. Post-commit exact replay (e.g., after dropped 201 response) recovers existing draft without duplicates
-      const replaySaveRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: lifecycleHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId,
-        }),
-      });
+      const replaySaveRes = await saveStagedDraft(app, e9Doc, stagedCandidateId);
       expect(replaySaveRes.status).toBe(200);
       const replayedDraft = ExamBlueprintDraftDetailResponseSchema.parse(
         await replaySaveRes.json(),
@@ -1335,70 +847,23 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         local,
         paper(["Other Exam", "Section A", "Answer all questions.", "Q1 Explain [10 marks]"]),
       );
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-02 response loss recovery test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-      const controller = createLiveBlueprintExtractionController({
+      const auth = issueAuthorization(local, e9Doc, "PF063C-02 response loss recovery test");
+      const controller = makeController(local, loopback, {
         env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         authorizations: [auth],
-        testEndpointBaseUrl: loopback.baseUrl,
         now: () => new Date(currentNowMs),
       });
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const extractHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
-      const lifecycleHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-      };
+      const app = makeApp(env, local, controller);
 
       const logicalRequestId = randomUUID();
 
       // 1. Start extraction and verify concurrent identical requestId is rejected (409) with single provider dispatch
-      const firstRequestPromise = app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: logicalRequestId,
-        }),
-      });
+      const firstRequestPromise = extractLive(app, e9Doc, { requestId: logicalRequestId });
       // Wait explicitly until provider receives call #1 (event-driven, zero timing race)
       await loopback.waitForRequest(1, 5_000);
       expect(loopback.captured).toHaveLength(1);
 
-      const concurrentRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: logicalRequestId,
-        }),
-      });
+      const concurrentRes = await extractLive(app, e9Doc, { requestId: logicalRequestId });
       expect(concurrentRes.status).toBe(409);
       expect(loopback.captured).toHaveLength(1);
 
@@ -1410,28 +875,12 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(loopback.captured).toHaveLength(1);
 
       // Capabilities never leak stagedCandidateId or requestId
-      const capAfterText = await (
-        await app.request(
-          `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
-          {
-            headers: { host },
-          },
-        )
-      ).text();
+      const capAfterText = await (await requestCapabilities(app, e9Doc)).text();
       expect(capAfterText).not.toContain(logicalRequestId);
       expect(capAfterText).not.toContain(original.stagedCandidateId!);
 
       // 2. Replaying exact same logical requestId recovers exact original candidate & stagedCandidateId with zero new Gemini dispatches
-      const recoveredRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: logicalRequestId,
-        }),
-      });
+      const recoveredRes = await extractLive(app, e9Doc, { requestId: logicalRequestId });
       expect(recoveredRes.status).toBe(200);
       const recovered = ExamBlueprintExtractionResponseSchema.parse(await recoveredRes.json());
       expect(recovered.candidate.presentationProfile?.markNotation).toBe("parentheses-marks");
@@ -1441,104 +890,40 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(loopback.captured).toHaveLength(1);
 
       // 3. Reusing logical requestId with different source or different guidance is refused (409)
-      const wrongSourceReplay = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: otherDoc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: logicalRequestId,
-        }),
+      const wrongSourceReplay = await extractLive(app, otherDoc, {
+        requestId: logicalRequestId,
       });
       expect(wrongSourceReplay.status).toBe(409);
 
-      const wrongGuidanceReplay = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          guidance: "Different guidance",
-          externalProviderAcknowledged: true,
-          requestId: logicalRequestId,
-        }),
+      const wrongGuidanceReplay = await extractLive(app, e9Doc, {
+        guidance: "Different guidance",
+        requestId: logicalRequestId,
       });
       expect(wrongGuidanceReplay.status).toBe(409);
 
       // 4. Different fresh requestId cannot bypass consumed authorization (403, zero calls)
-      const freshIdRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: randomUUID(),
-        }),
-      });
+      const freshIdRes = await extractLive(app, e9Doc, { requestId: randomUUID() });
       expect(freshIdRes.status).toBe(403);
       expect(loopback.captured).toHaveLength(1);
 
       // 5. Recovered stagedCandidateId saves as a draft cleanly without calling Gemini
-      const saveRecoveredRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: lifecycleHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId: recovered.stagedCandidateId,
-        }),
-      });
+      const saveRecoveredRes = await saveStagedDraft(app, e9Doc, recovered.stagedCandidateId);
       expect(saveRecoveredRes.status).toBe(201);
       expect(loopback.captured).toHaveLength(1);
 
       // 6. Expiry after TTL (>30 min) returns truthful refusal with zero provider dispatches
       currentNowMs += 31 * 60 * 1000;
-      const expiredReplayRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: logicalRequestId,
-        }),
-      });
+      const expiredReplayRes = await extractLive(app, e9Doc, { requestId: logicalRequestId });
       expect([403, 404]).toContain(expiredReplayRes.status);
       expect(loopback.captured).toHaveLength(1);
 
       // 7. Simulated process restart (fresh controller over same SQLite DB) returns truthful refusal without redispatching Gemini
       holdProvider = false;
-      const restartedController = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [auth],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
+      const restartedController = makeController(local, loopback, { env, authorizations: [auth] });
+      const restartedApp = makeApp(env, local, restartedController);
+      const restartReplayRes = await extractLive(restartedApp, e9Doc, {
+        requestId: logicalRequestId,
       });
-      const restartedApp = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: restartedController,
-        },
-      });
-      const restartReplayRes = await restartedApp.request(
-        "/api/v1/exams/blueprint-candidates/extract",
-        {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: logicalRequestId,
-          }),
-        },
-      );
       expect(restartReplayRes.status).toBe(403);
       expect(loopback.captured).toHaveLength(1);
 
@@ -1547,56 +932,23 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const failLocal = openLocalPersistence(failRoot);
       try {
         const failDoc = saveSource(failLocal, irregularInterpretablePaper);
-        const failAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "PF063C-02 failed non-recovery control",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: failDoc.id }],
-          sources: failLocal.repositories.sources,
-          admitSupplementalEvidence: false,
-        });
+        const failAuth = issueAuthorization(
+          failLocal,
+          failDoc,
+          "PF063C-02 failed non-recovery control",
+        );
         const failLoopback = await startLoopbackGeminiServer(() =>
           makeWireSuccessResponse('{"title":"Truncated', "MAX_TOKENS"),
         );
-        const failCtrl = createLiveBlueprintExtractionController({
+        const failCtrl = makeController(failLocal, failLoopback, {
           env,
-          usageLedger: failLocal.usageLedger,
-          sources: failLocal.repositories.sources,
           authorizations: [failAuth],
-          testEndpointBaseUrl: failLoopback.baseUrl,
-          now: () => FIXED_NOW,
         });
-        const failApp = createApp(env, {
-          auth: testAuth(failLocal.repositories),
-          exam: {
-            sources: failLocal.repositories.sources,
-            liveBlueprintExtraction: failCtrl,
-          },
-        });
+        const failApp = makeApp(env, failLocal, failCtrl, { blueprintLifecycle: undefined });
         const failedReqId = randomUUID();
-        const firstFail = await failApp.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: failDoc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: failedReqId,
-          }),
-        });
+        const firstFail = await extractLive(failApp, failDoc, { requestId: failedReqId });
         expect(firstFail.status).toBe(422);
-        const replayAfterFail = await failApp.request(
-          "/api/v1/exams/blueprint-candidates/extract",
-          {
-            method: "POST",
-            headers: extractHeaders,
-            body: JSON.stringify({
-              documentId: failDoc.id,
-              mode: "live-gemini",
-              externalProviderAcknowledged: true,
-              requestId: failedReqId,
-            }),
-          },
-        );
+        const replayAfterFail = await extractLive(failApp, failDoc, { requestId: failedReqId });
         expect(replayAfterFail.status).toBe(403);
         expect(failLoopback.captured).toHaveLength(1);
       } finally {
@@ -1612,43 +964,18 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     const local = openLocalPersistence(root);
     try {
       const PRIVATE_MARKER = "PRIVATE-OPERATOR-GUIDANCE-MARKER-98421";
-      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-      const loopback = await startLoopbackGeminiServer(() =>
-        makeWireSuccessResponse(e9Expected.response),
-      );
+      const loopback = await startE9LoopbackServer();
       const env = buildLiveEnv();
       const e9Doc = saveSource(local, irregularInterpretablePaper);
 
       // 1. Unavailable authorization (insufficient reservation ceiling) must NOT leak private guidance
-      const lowCapAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-03 low ceiling privacy test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
+      const lowCapAuth = issueAuthorization(local, e9Doc, "PF063C-03 low ceiling privacy test", {
         guidance: PRIVATE_MARKER,
         maxReservedMicroMyr: 1_000_000, // below 7,216,128 conservative reservation
       });
-      const lowCapCtrl = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [lowCapAuth],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const lowCapApp = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          liveBlueprintExtraction: lowCapCtrl,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const lowCapRes = await lowCapApp.request(
-        `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
-        { headers: { host } },
-      );
+      const lowCapCtrl = makeController(local, loopback, { env, authorizations: [lowCapAuth] });
+      const lowCapApp = makeApp(env, local, lowCapCtrl, { blueprintLifecycle: undefined });
+      const lowCapRes = await requestCapabilities(lowCapApp, e9Doc);
       expect(lowCapRes.status).toBe(200);
       const lowCapBodyText = await lowCapRes.text();
       expect(lowCapBodyText).not.toContain(PRIVATE_MARKER);
@@ -1660,34 +987,13 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(lowCapParsed.documentAuthorization?.guidanceMode).toBe("fixed");
 
       // 2. Available authorization must ALSO omit private guidance from capability responses
-      const validAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-03 available privacy test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
+      const validAuth = issueAuthorization(local, e9Doc, "PF063C-03 available privacy test", {
         guidance: PRIVATE_MARKER,
       });
-      const ctrl = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [validAuth],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          liveBlueprintExtraction: ctrl,
-        },
-      });
+      const ctrl = makeController(local, loopback, { env, authorizations: [validAuth] });
+      const app = makeApp(env, local, ctrl, { blueprintLifecycle: undefined });
 
-      const availCapRes = await app.request(
-        `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
-        { headers: { host } },
-      );
+      const availCapRes = await requestCapabilities(app, e9Doc);
       expect(availCapRes.status).toBe(200);
       const availCapText = await availCapRes.text();
       expect(availCapText).not.toContain(PRIVATE_MARKER);
@@ -1698,39 +1004,15 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(availCapParsed.aiAssistAvailable).toBe(true);
       expect(availCapParsed.documentAuthorization?.guidanceMode).toBe("fixed");
 
-      const extractHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
-
       // 3. Browser attempting to supply or override guidance is refused (403) without leaking private guidance or calling SDK
-      const overrideRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          guidance: "Browser override attempt",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const overrideRes = await extractLive(app, e9Doc, { guidance: "Browser override attempt" });
       expect(overrideRes.status).toBe(403);
       const overrideText = await overrideRes.text();
       expect(overrideText).not.toContain(PRIVATE_MARKER);
       expect(loopback.captured).toHaveLength(0);
 
       // 4. Browser omitting guidance invokes server-controlled extraction with exact private operator guidance in SDK wire payload!
-      const okRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const okRes = await extractLive(app, e9Doc);
       expect(okRes.status).toBe(200);
       const okText = await okRes.text();
       expect(okText).not.toContain(PRIVATE_MARKER);
@@ -1745,27 +1027,11 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     const root = createWorkspaceRoot();
     const local = openLocalPersistence(root);
     try {
-      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-      const loopback = await startLoopbackGeminiServer(() =>
-        makeWireSuccessResponse(e9Expected.response),
-      );
+      const loopback = await startE9LoopbackServer();
       const env = buildLiveEnv();
       const e9Doc = saveSource(local, irregularInterpretablePaper);
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-01 R2 post-commit detail fault test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-      const controller = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [auth],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
+      const auth = issueAuthorization(local, e9Doc, "PF063C-01 R2 post-commit detail fault test");
+      const controller = makeController(local, loopback, { env, authorizations: [auth] });
 
       // Inject post-commit read failure in listConfirmationsForDraft (called by buildDraftDetail AFTER createDraft commits)
       let failConfirmationRead = false;
@@ -1779,37 +1045,9 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         },
       };
 
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: wrappedLifecycle,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const extractHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
-      const lifecycleHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-      };
+      const app = makeApp(env, local, controller, { blueprintLifecycle: wrappedLifecycle });
 
-      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
+      const extractRes = await extractLive(app, e9Doc);
       expect(extractRes.status).toBe(200);
       const extracted = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
       const stagedCandidateId = extracted.stagedCandidateId!;
@@ -1817,43 +1055,19 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
 
       // 1. Draft commits to SQLite, then post-commit detail construction throws -> HTTP 500
       failConfirmationRead = true;
-      const postCommitFailRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: lifecycleHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId,
-        }),
-      });
+      const postCommitFailRes = await saveStagedDraft(app, e9Doc, stagedCandidateId);
       expect(postCommitFailRes.status).toBe(500);
       // Confirm SQLite draft genuinely committed despite 500
       expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
 
       // 2. A temporary replay read failure must NOT erase the committed mapping
-      const replayReadFailRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: lifecycleHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId,
-        }),
-      });
+      const replayReadFailRes = await saveStagedDraft(app, e9Doc, stagedCandidateId);
       expect(replayReadFailRes.status).toBe(500);
       expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
 
       // 3. Restore retrieval -> exact retry returns HTTP 200 with existing committed draft (no duplicate insert!)
       failConfirmationRead = false;
-      const replaySuccessRes = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: lifecycleHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          stagedCandidateId,
-        }),
-      });
+      const replaySuccessRes = await saveStagedDraft(app, e9Doc, stagedCandidateId);
       expect(replaySuccessRes.status).toBe(200);
       const recoveredDraft = ExamBlueprintDraftDetailResponseSchema.parse(
         await replaySuccessRes.json(),
@@ -1871,63 +1085,28 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     const root = createWorkspaceRoot();
     const local = openLocalPersistence(root);
     try {
-      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-      const loopback = await startLoopbackGeminiServer(() =>
-        makeWireSuccessResponse(e9Expected.response),
-      );
+      const loopback = await startE9LoopbackServer();
       let currentNowMs = FIXED_NOW.getTime();
       const env = buildLiveEnv();
       const e9Doc = saveSource(local, irregularInterpretablePaper);
 
-      const auth1 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-02 R2 fresh unused auth control",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-      const auth2 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-02 R2 second fresh auth for restart/expiry check",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
+      const auth1 = issueAuthorization(local, e9Doc, "PF063C-02 R2 fresh unused auth control");
+      const auth2 = issueAuthorization(
+        local,
+        e9Doc,
+        "PF063C-02 R2 second fresh auth for restart/expiry check",
+      );
 
-      const controller = createLiveBlueprintExtractionController({
+      const controller = makeController(local, loopback, {
         env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         authorizations: [auth1, auth2],
-        testEndpointBaseUrl: loopback.baseUrl,
         now: () => new Date(currentNowMs),
       });
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const extractHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
+      const app = makeApp(env, local, controller);
 
       // A. Original browser request never reached server -> recover MUST return 404 with ZERO SDK calls, ZERO reservations, ZERO auth consumption
       const neverReachedId = randomUUID();
-      const recoverNeverReached = await app.request("/api/v1/exams/blueprint-candidates/recover", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          requestId: neverReachedId,
-        }),
-      });
+      const recoverNeverReached = await recoverExtraction(app, e9Doc, neverReachedId);
       expect(recoverNeverReached.status).toBe(404);
       expect(loopback.captured).toHaveLength(0);
       expect(local.usageLedger.getMonthlySummary("2026-12").activeAttemptCount).toBe(0);
@@ -1937,56 +1116,23 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const preAborted = new AbortController();
       preAborted.abort();
       const preAbortRes = await Promise.resolve(
-        app.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers: extractHeaders,
-          signal: preAborted.signal,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: abortedId,
-          }),
-        }),
+        extractLive(app, e9Doc, { requestId: abortedId }, { signal: preAborted.signal }),
       ).catch(() => undefined);
       expect(preAbortRes === undefined || preAbortRes.status === 408).toBe(true);
-      const recoverAfterPreAbort = await app.request("/api/v1/exams/blueprint-candidates/recover", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          requestId: abortedId,
-        }),
-      });
+      const recoverAfterPreAbort = await recoverExtraction(app, e9Doc, abortedId);
       expect(recoverAfterPreAbort.status).toBe(404);
       expect(loopback.captured).toHaveLength(0);
       expect(local.usageLedger.getMonthlySummary("2026-12").activeAttemptCount).toBe(0);
 
       // Positive control: deliberate explicit extraction via /extract dispatches ONCE under auth1
       const completedId = randomUUID();
-      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: completedId,
-        }),
-      });
+      const extractRes = await extractLive(app, e9Doc, { requestId: completedId });
       expect(extractRes.status).toBe(200);
       const original = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
       expect(loopback.captured).toHaveLength(1);
 
       // Positive recovery control: /recover returns exact completed result with zero extra dispatches
-      const recoverExisting = await app.request("/api/v1/exams/blueprint-candidates/recover", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          requestId: completedId,
-        }),
-      });
+      const recoverExisting = await recoverExtraction(app, e9Doc, completedId);
       expect(recoverExisting.status).toBe(200);
       const recovered = ExamBlueprintExtractionResponseSchema.parse(await recoverExisting.json());
       expect(recovered.candidate).toEqual(original.candidate);
@@ -1997,64 +1143,21 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
 
       // C. Expired recovery record -> /recover returns 404 EVEN THOUGH auth2 is still unused!
       currentNowMs += 31 * 60 * 1000;
-      const recoverExpired = await app.request("/api/v1/exams/blueprint-candidates/recover", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          requestId: completedId,
-        }),
-      });
+      const recoverExpired = await recoverExtraction(app, e9Doc, completedId);
       expect(recoverExpired.status).toBe(404);
       expect(loopback.captured).toHaveLength(1);
       expect(local.usageLedger.listForAuthorization(auth2.authorizationId)).toHaveLength(0);
 
       // D. Restarted controller with fresh unused auth2 -> /recover returns 404 with ZERO dispatch!
-      const restartedController = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [auth2],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const restartedApp = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: restartedController,
-        },
-      });
-      const recoverAfterRestart = await restartedApp.request(
-        "/api/v1/exams/blueprint-candidates/recover",
-        {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            requestId: completedId,
-          }),
-        },
-      );
+      const restartedController = makeController(local, loopback, { env, authorizations: [auth2] });
+      const restartedApp = makeApp(env, local, restartedController);
+      const recoverAfterRestart = await recoverExtraction(restartedApp, e9Doc, completedId);
       expect(recoverAfterRestart.status).toBe(404);
       expect(loopback.captured).toHaveLength(1);
       expect(local.usageLedger.listForAuthorization(auth2.authorizationId)).toHaveLength(0);
 
       // Separate positive control: explicit NEW extraction with fresh requestId under auth2 dispatches once!
-      const newExtractRes = await restartedApp.request(
-        "/api/v1/exams/blueprint-candidates/extract",
-        {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: randomUUID(),
-          }),
-        },
-      );
+      const newExtractRes = await extractLive(restartedApp, e9Doc, { requestId: randomUUID() });
       expect(newExtractRes.status).toBe(200);
       expect(loopback.captured).toHaveLength(2);
 
@@ -2063,85 +1166,30 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const evictLocal = openLocalPersistence(evictRoot);
       try {
         const evictDoc = saveSource(evictLocal, irregularInterpretablePaper);
-        const evictAuthA = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "PF063C-02 R2 eviction A",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: evictDoc.id }],
-          sources: evictLocal.repositories.sources,
-          admitSupplementalEvidence: false,
-        });
-        const evictAuthB = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "PF063C-02 R2 eviction B",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: evictDoc.id }],
-          sources: evictLocal.repositories.sources,
-          admitSupplementalEvidence: false,
-        });
-        const evictAuthUnused = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "PF063C-02 R2 eviction unused fresh auth",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: evictDoc.id }],
-          sources: evictLocal.repositories.sources,
-          admitSupplementalEvidence: false,
-        });
-        const evictLoopback = await startLoopbackGeminiServer(() =>
-          makeWireSuccessResponse(e9Expected.response),
+        const evictAuthA = issueAuthorization(evictLocal, evictDoc, "PF063C-02 R2 eviction A");
+        const evictAuthB = issueAuthorization(evictLocal, evictDoc, "PF063C-02 R2 eviction B");
+        const evictAuthUnused = issueAuthorization(
+          evictLocal,
+          evictDoc,
+          "PF063C-02 R2 eviction unused fresh auth",
         );
-        const evictCtrl = createLiveBlueprintExtractionController({
+        const evictLoopback = await startE9LoopbackServer();
+        const evictCtrl = makeController(evictLocal, evictLoopback, {
           env,
-          usageLedger: evictLocal.usageLedger,
-          sources: evictLocal.repositories.sources,
           authorizations: [evictAuthA, evictAuthB, evictAuthUnused],
-          testEndpointBaseUrl: evictLoopback.baseUrl,
           maxStagedCandidatesForTest: 1,
-          now: () => FIXED_NOW,
         });
-        const evictApp = createApp(env, {
-          auth: testAuth(evictLocal.repositories),
-          exam: {
-            sources: evictLocal.repositories.sources,
-            blueprintLifecycle: evictLocal.repositories.examBlueprintLifecycle,
-            liveBlueprintExtraction: evictCtrl,
-          },
-        });
+        const evictApp = makeApp(env, evictLocal, evictCtrl);
         const reqA = randomUUID();
         const reqB = randomUUID();
-        const resA = await evictApp.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: evictDoc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: reqA,
-          }),
-        });
+        const resA = await extractLive(evictApp, evictDoc, { requestId: reqA });
         expect(resA.status).toBe(200);
-        const resB = await evictApp.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: evictDoc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: reqB,
-          }),
-        });
+        const resB = await extractLive(evictApp, evictDoc, { requestId: reqB });
         expect(resB.status).toBe(200);
         expect(evictLoopback.captured).toHaveLength(2);
 
         // reqA was evicted by bounded capacity 1 -> /recover returns 404 with ZERO new dispatch!
-        const recoverEvicted = await evictApp.request(
-          "/api/v1/exams/blueprint-candidates/recover",
-          {
-            method: "POST",
-            headers: extractHeaders,
-            body: JSON.stringify({
-              documentId: evictDoc.id,
-              requestId: reqA,
-            }),
-          },
-        );
+        const recoverEvicted = await recoverExtraction(evictApp, evictDoc, reqA);
         expect(recoverEvicted.status).toBe(404);
         expect(evictLoopback.captured).toHaveLength(2);
         expect(
@@ -2157,8 +1205,6 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
 
   it("PF063C-03 (R2): rejects provider outputs echoing server-private fixed guidance across title, instructions, uncertainties, and JSON-escaped strings before staging while settling usage cleanly", async () => {
     const PRIVATE_MARKER = "PRIVATE-OP-SECRET-ECHO-7731";
-    const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-
     const cases: readonly {
       readonly label: string;
       readonly mutate: (
@@ -2226,48 +1272,13 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           makeWireSuccessResponse(contaminatedPayload),
         );
         const env = buildLiveEnv();
-        const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: `PF063C-03 R2 echo test: ${testCase.label}`,
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: e9Doc.id }],
-          sources: local.repositories.sources,
-          admitSupplementalEvidence: false,
+        const auth = issueAuthorization(local, e9Doc, `PF063C-03 R2 echo test: ${testCase.label}`, {
           guidance: PRIVATE_MARKER,
         });
-        const controller = createLiveBlueprintExtractionController({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
-          authorizations: [auth],
-          testEndpointBaseUrl: loopback.baseUrl,
-          now: () => FIXED_NOW,
-        });
-        const app = createApp(env, {
-          auth: testAuth(local.repositories),
-          exam: {
-            sources: local.repositories.sources,
-            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-            liveBlueprintExtraction: controller,
-          },
-        });
-        const host = `${env.HOST}:${env.PORT}`;
-        const extractHeaders = {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        };
+        const controller = makeController(local, loopback, { env, authorizations: [auth] });
+        const app = makeApp(env, local, controller);
         const reqId = randomUUID();
-        const res = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: reqId,
-          }),
-        });
+        const res = await extractLive(app, e9Doc, { requestId: reqId });
         expect(res.status, testCase.label).toBe(422);
         const bodyText = await res.text();
         expect(bodyText, testCase.label).not.toContain(PRIVATE_MARKER);
@@ -2279,14 +1290,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         expect(attempts[0]?.accountingState, testCase.label).toBe("measured");
         expect(attempts[0]?.transportState, testCase.label).toBe("completed");
         // No staged result was registered for recovery!
-        const recoverRes = await app.request("/api/v1/exams/blueprint-candidates/recover", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            requestId: reqId,
-          }),
-        });
+        const recoverRes = await recoverExtraction(app, e9Doc, reqId);
         expect(recoverRes.status, testCase.label).toBe(404);
         expect(loopback.captured, testCase.label).toHaveLength(1);
         await loopback.close();
@@ -2297,8 +1301,6 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
   }, 20_000);
 
   it("PF063C-03 (R3): rejects Unicode case-equivalent private guidance echoes (German sharp S, Greek sigma, compatibility forms, separators, JSON escapes) while allowing non-contaminated output", async () => {
-    const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-
     type WireResponseBuilder = (
       base: ReturnType<typeof structuredClone<typeof e9Expected.response>>,
     ) => string;
@@ -2417,48 +1419,16 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         const requestStart = loopback.captured.length;
         const e9Doc = saveSource(local, irregularInterpretablePaper);
         wirePayload = testCase.buildRawJson(structuredClone(e9Expected.response));
-        const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: `PF063C-03 R3 Unicode echo test: ${testCase.label}`,
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: e9Doc.id }],
-          sources: local.repositories.sources,
-          admitSupplementalEvidence: false,
-          guidance: testCase.guidance,
-        });
-        const controller = createLiveBlueprintExtractionController({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
-          authorizations: [auth],
-          testEndpointBaseUrl: loopback.baseUrl,
-          now: () => FIXED_NOW,
-        });
-        const app = createApp(env, {
-          auth: testAuth(local.repositories),
-          exam: {
-            sources: local.repositories.sources,
-            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-            liveBlueprintExtraction: controller,
-          },
-        });
-        const host = `${env.HOST}:${env.PORT}`;
-        const extractHeaders = {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        };
+        const auth = issueAuthorization(
+          local,
+          e9Doc,
+          `PF063C-03 R3 Unicode echo test: ${testCase.label}`,
+          { guidance: testCase.guidance },
+        );
+        const controller = makeController(local, loopback, { env, authorizations: [auth] });
+        const app = makeApp(env, local, controller);
         const reqId = randomUUID();
-        const res = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: reqId,
-          }),
-        });
+        const res = await extractLive(app, e9Doc, { requestId: reqId });
 
         expect(res.status, testCase.label).toBe(422);
         const bodyText = await res.text();
@@ -2480,14 +1450,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         expect(attempts[0]?.transportState, testCase.label).toBe("completed");
 
         // Recovery returns 404 with zero redispatch
-        const recoverRes = await app.request("/api/v1/exams/blueprint-candidates/recover", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            requestId: reqId,
-          }),
-        });
+        const recoverRes = await recoverExtraction(app, e9Doc, reqId);
         expect(recoverRes.status, testCase.label).toBe(404);
         expect(loopback.captured.slice(requestStart), testCase.label).toHaveLength(1);
         await controller.whenIdle();
@@ -2500,48 +1463,15 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       const cleanDoc = saveSource(local, irregularInterpretablePaper);
       wirePayload = e9Expected.response;
       const guidance = "Prüfhinweis Straße 508819";
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-03 R3 non-contaminated positive control",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: cleanDoc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-        guidance,
-      });
-      const controller = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [auth],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const app = createApp(env, {
-        auth: testAuth(local.repositories),
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const extractHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
-      const reqId = randomUUID();
-      const okRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: cleanDoc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: reqId,
-        }),
-      });
+      const auth = issueAuthorization(
+        local,
+        cleanDoc,
+        "PF063C-03 R3 non-contaminated positive control",
+        { guidance },
+      );
+      const controller = makeController(local, loopback, { env, authorizations: [auth] });
+      const app = makeApp(env, local, controller);
+      const okRes = await extractLive(app, cleanDoc, { requestId: randomUUID() });
       expect(okRes.status).toBe(200);
       const okText = await okRes.text();
       expect(okText).not.toContain(guidance);
@@ -2626,8 +1556,6 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
   });
 
   it("PF063C-03 (R4): rejects Unicode 17.0 D146 combining-sequence echoes (Greek \\u1FB3\\u0308 vs \\u03B1\\u0308\\u03B9) while accepting non-contaminated output", async () => {
-    const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
-
     const d146Cases: readonly {
       readonly label: string;
       readonly guidance: string;
@@ -2708,48 +1636,13 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           makeWireSuccessResponse(rawWireJson),
         );
         const env = buildLiveEnv();
-        const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: `PF063C-03 R4 D146 test: ${testCase.label}`,
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: [{ documentId: e9Doc.id }],
-          sources: local.repositories.sources,
-          admitSupplementalEvidence: false,
+        const auth = issueAuthorization(local, e9Doc, `PF063C-03 R4 D146 test: ${testCase.label}`, {
           guidance: testCase.guidance,
         });
-        const controller = createLiveBlueprintExtractionController({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
-          authorizations: [auth],
-          testEndpointBaseUrl: loopback.baseUrl,
-          now: () => FIXED_NOW,
-        });
-        const app = createApp(env, {
-          auth: testAuth(local.repositories),
-          exam: {
-            sources: local.repositories.sources,
-            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-            liveBlueprintExtraction: controller,
-          },
-        });
-        const host = `${env.HOST}:${env.PORT}`;
-        const extractHeaders = {
-          host,
-          origin: `http://${host}`,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-        };
+        const controller = makeController(local, loopback, { env, authorizations: [auth] });
+        const app = makeApp(env, local, controller);
         const reqId = randomUUID();
-        const res = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            mode: "live-gemini",
-            externalProviderAcknowledged: true,
-            requestId: reqId,
-          }),
-        });
+        const res = await extractLive(app, e9Doc, { requestId: reqId });
 
         expect(res.status, testCase.label).toBe(422);
         const bodyText = await res.text();
@@ -2768,14 +1661,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         expect(attempts[0]?.accountingState, testCase.label).toBe("measured");
         expect(attempts[0]?.transportState, testCase.label).toBe("completed");
 
-        const recoverRes = await app.request("/api/v1/exams/blueprint-candidates/recover", {
-          method: "POST",
-          headers: extractHeaders,
-          body: JSON.stringify({
-            documentId: e9Doc.id,
-            requestId: reqId,
-          }),
-        });
+        const recoverRes = await recoverExtraction(app, e9Doc, reqId);
         expect(recoverRes.status, testCase.label).toBe(404);
         expect(loopback.captured, testCase.label).toHaveLength(1);
         await loopback.close();
@@ -2791,52 +1677,18 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     const cleanLocal = openLocalPersistence(cleanRoot);
     try {
       const cleanDoc = saveSource(cleanLocal, irregularInterpretablePaper);
-      const loopback = await startLoopbackGeminiServer(() =>
-        makeWireSuccessResponse(e9Expected.response),
-      );
+      const loopback = await startE9LoopbackServer();
       const env = buildLiveEnv();
       const guidance = "Greek D146 marker \u1FB3\u0308 508819";
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF063C-03 R4 non-contaminated positive control",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: cleanDoc.id }],
-        sources: cleanLocal.repositories.sources,
-        admitSupplementalEvidence: false,
-        guidance,
-      });
-      const controller = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: cleanLocal.usageLedger,
-        sources: cleanLocal.repositories.sources,
-        authorizations: [auth],
-        testEndpointBaseUrl: loopback.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const app = createApp(env, {
-        auth: testAuth(cleanLocal.repositories),
-        exam: {
-          sources: cleanLocal.repositories.sources,
-          blueprintLifecycle: cleanLocal.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: controller,
-        },
-      });
-      const host = `${env.HOST}:${env.PORT}`;
-      const extractHeaders = {
-        host,
-        origin: `http://${host}`,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-      };
-      const okRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers: extractHeaders,
-        body: JSON.stringify({
-          documentId: cleanDoc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: randomUUID(),
-        }),
-      });
+      const auth = issueAuthorization(
+        cleanLocal,
+        cleanDoc,
+        "PF063C-03 R4 non-contaminated positive control",
+        { guidance },
+      );
+      const controller = makeController(cleanLocal, loopback, { env, authorizations: [auth] });
+      const app = makeApp(env, cleanLocal, controller);
+      const okRes = await extractLive(app, cleanDoc, { requestId: randomUUID() });
       expect(okRes.status).toBe(200);
       const okText = await okRes.text();
       expect(okText).not.toContain(guidance);

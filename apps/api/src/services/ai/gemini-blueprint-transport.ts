@@ -1,25 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { performance } from "node:perf_hooks";
-import { GoogleGenAI, type GenerateContentResponse } from "@google/genai";
-import { sanitizeVisionSecrets } from "../../config/env.js";
-import type {
-  UsageAttemptRecord,
-  UsageOutcomeCategory,
-} from "../../infrastructure/database/usage-ledger.js";
-import {
-  GEMINI_API_VERSION,
-  OFFICIAL_GEMINI_API_BASE_URL,
-} from "../documents/vision/gemini-provider.js";
+import type { GoogleGenAI, GenerateContentResponse } from "@google/genai";
+import type { UsageAttemptRecord } from "../../infrastructure/database/usage-ledger.js";
 import {
   GEMINI_4_HYDROGEN_MODEL_ID,
   projectConservativeEducationalExamExpenditure,
   resolveProductionModelPricing,
   type ProductionModelPricingSpec,
 } from "../documents/vision/pricing.js";
-import {
-  classifyProviderDispatchFailure,
-  type VisionProviderFailureCategory,
-  type VisionProviderFailureSubtype,
+import type {
+  VisionProviderFailureCategory,
+  VisionProviderFailureSubtype,
 } from "../documents/vision/provider-diagnostics.js";
 import { ServiceError } from "../errors.js";
 import type {
@@ -43,26 +33,21 @@ import {
   type GeminiBlueprintTransport,
   type GeminiBlueprintTransportResponse,
 } from "./gemini-blueprint.js";
-import { evaluateGeminiResponseAccounting, type RawGeminiSdkResponseLike } from "./gemini-usage.js";
+import { createGeminiDeveloperClient } from "./gemini-client.js";
+import {
+  createGeminiTransportLifecycle,
+  readCallerAbortSignal,
+  resolveGeminiTransportBaseUrl,
+  type GeminiTransportDiagnostic,
+  type GeminiTransportProfile,
+} from "./gemini-transport-lifecycle.js";
 
 export type { LiveBlueprintExtractionAuthorization };
 
-const DEFAULT_POST_ABORT_SETTLE_GRACE_MS = 2_000;
 const BLUEPRINT_DIAGNOSTIC_LOG_PREFIX = "[paperforge:blueprint-ai-diagnostic]" as const;
 
-export interface BlueprintExtractionProviderDiagnostic {
-  readonly event: "blueprint-extraction-provider-failure";
-  readonly timestamp: string;
-  readonly attemptId: string | null;
-  readonly runId: string;
-  readonly providerName: "@google/genai";
-  readonly requestedModel: string;
-  readonly failureCategory: VisionProviderFailureCategory;
-  readonly httpStatus: number | null;
-  readonly failureSubtype: VisionProviderFailureSubtype;
-  readonly dispatchDurationMs: number | null;
-  readonly safeSummary: string;
-}
+export type BlueprintExtractionProviderDiagnostic =
+  GeminiTransportDiagnostic<"blueprint-extraction-provider-failure">;
 
 export type BlueprintExtractionProviderDiagnosticSink = (
   diagnostic: BlueprintExtractionProviderDiagnostic,
@@ -128,52 +113,8 @@ export interface GuardedHydrogenBlueprintTransportHandle {
   readonly whenIdle: () => Promise<void>;
 }
 
-function validateBaseUrl(testEndpointBaseUrl: string | undefined): string {
-  if (testEndpointBaseUrl === undefined) {
-    return OFFICIAL_GEMINI_API_BASE_URL;
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(testEndpointBaseUrl);
-  } catch {
-    throw new RangeError("testEndpointBaseUrl must be a valid loopback HTTP URL.");
-  }
-  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1" || parsed.port.length === 0) {
-    throw new RangeError(
-      'testEndpointBaseUrl is restricted strictly to loopback "http://127.0.0.1:<port>".',
-    );
-  }
-  if (
-    parsed.username.length > 0 ||
-    parsed.password.length > 0 ||
-    parsed.search.length > 0 ||
-    parsed.hash.length > 0
-  ) {
-    throw new RangeError(
-      "testEndpointBaseUrl must not include credentials, query strings, or fragments.",
-    );
-  }
-  return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
-}
-
 function emitDefaultBlueprintDiagnostic(diagnostic: BlueprintExtractionProviderDiagnostic): void {
   process.stderr.write(`${BLUEPRINT_DIAGNOSTIC_LOG_PREFIX} ${JSON.stringify(diagnostic)}\n`);
-}
-
-function emitBlueprintDiagnosticSafely(
-  diagnostic: BlueprintExtractionProviderDiagnostic,
-  sink: BlueprintExtractionProviderDiagnosticSink,
-  apiKey: string | null,
-): void {
-  try {
-    const sanitized: BlueprintExtractionProviderDiagnostic = {
-      ...diagnostic,
-      safeSummary: sanitizeVisionSecrets(diagnostic.safeSummary, apiKey),
-    };
-    sink(sanitized);
-  } catch {
-    // Diagnostic sinks must never break transport control flow or leak errors.
-  }
 }
 
 function buildBlueprintSafeSummary(
@@ -227,6 +168,38 @@ function buildBlueprintSafeSummary(
   }
 }
 
+const BLUEPRINT_TRANSPORT_PROFILE: GeminiTransportProfile<"blueprint-extraction-provider-failure"> =
+  {
+    failureEvent: "blueprint-extraction-provider-failure",
+    regionId: "blueprint-extraction",
+    isCallerDeadline: (signal) => signal.reason === BLUEPRINT_DEADLINE_ABORT_REASON,
+    buildSafeSummary: buildBlueprintSafeSummary,
+    messages: {
+      callerAbort: "Caller cancelled blueprint extraction request.",
+      deadlineAbort: (deadlineMs) =>
+        `Blueprint extraction request exceeded ${deadlineMs}ms deadline.`,
+      cancelled: "Blueprint extraction was cancelled.",
+      deadlineReached: "The Gemini blueprint extraction request reached its deadline.",
+      requestFailed: "The Gemini blueprint extraction request failed.",
+      cancelledResponseDiscarded:
+        "Blueprint extraction was cancelled after dispatch; late provider response was discarded while usage accounting settled independently.",
+      lateResponseDiscarded:
+        "Blueprint extraction exceeded its deadline; late provider response was discarded while usage accounting settled independently.",
+      lateUsageNotPersisted:
+        "Late blueprint provider usage was observed locally but failed to persist in SQLite; prior reservation and durable active-transport exclusion remain retained fail-closed pending reconciliation retry or audited recovery.",
+      lateTerminationNotPersisted:
+        "Late blueprint provider termination failed to persist conservative settlement in SQLite; prior reservation and durable active-transport exclusion remain retained fail-closed pending reconciliation retry or audited recovery.",
+      lateReconciliationFault:
+        "Unexpected error while reconciling late blueprint provider response; durable transport exclusion retained and accounting halted fail-closed.",
+      unrepresentableUsage:
+        "Gemini returned unrepresentable blueprint extraction usage metadata; conservative reservation retained and accounting halted pending operator reconciliation.",
+      unrecognizedModelVersion:
+        "Gemini returned an unrecognized or mismatched model version; blueprint extraction rejected and conservative reservation retained.",
+      settlementFault:
+        "Unexpected error while settling blueprint extraction response; conservative reservation retained and accounting halted fail-closed.",
+    },
+  };
+
 /**
  * Constructs a guarded, production-compatible Hydrogen `@google/genai` SDK transport for
  * `createGeminiBlueprintExtractor` (`PF-06.2B`).
@@ -262,82 +235,25 @@ export function createGuardedHydrogenBlueprintTransport(
   const usdToMyrRate = options.usdToMyrRate;
   const expenditureGuard = options.expenditureGuard;
   const allocateAttemptId = options.allocateAttemptId ?? randomUUID;
-  const baseUrl = validateBaseUrl(options.testEndpointBaseUrl);
-
-  const requestedDeadline = options.maxRequestDeadlineMs ?? GEMINI_BLUEPRINT_DEADLINE_MS;
-  if (
-    !Number.isSafeInteger(requestedDeadline) ||
-    requestedDeadline < 1 ||
-    requestedDeadline > GEMINI_BLUEPRINT_DEADLINE_MS
-  ) {
-    throw new RangeError(
-      `maxRequestDeadlineMs must be an integer between 1 and ${GEMINI_BLUEPRINT_DEADLINE_MS}.`,
-    );
-  }
-  const maxRequestDeadlineMs = requestedDeadline;
-  const postAbortSettleGraceMs =
-    options.postAbortSettleGraceMs ?? DEFAULT_POST_ABORT_SETTLE_GRACE_MS;
-  if (!Number.isSafeInteger(postAbortSettleGraceMs) || postAbortSettleGraceMs < 0) {
-    throw new RangeError("postAbortSettleGraceMs must be a non-negative integer.");
-  }
-
-  const onSettlement = options.onSettlement;
-  const onProviderDiagnostic = options.onProviderDiagnostic ?? emitDefaultBlueprintDiagnostic;
+  const baseUrl = resolveGeminiTransportBaseUrl(options.testEndpointBaseUrl);
+  const lifecycle = createGeminiTransportLifecycle({
+    profile: BLUEPRINT_TRANSPORT_PROFILE,
+    expenditureGuard,
+    modelId,
+    apiKey,
+    deadlineCeilingMs: GEMINI_BLUEPRINT_DEADLINE_MS,
+    maxRequestDeadlineMs: options.maxRequestDeadlineMs,
+    postAbortSettleGraceMs: options.postAbortSettleGraceMs,
+    onSettlement: options.onSettlement,
+    onProviderDiagnostic: options.onProviderDiagnostic ?? emitDefaultBlueprintDiagnostic,
+  });
 
   let client: GoogleGenAI | null = null;
   let lastAttemptId: string | null = null;
   let lastRunId: string | null = null;
-  const pendingOperations = new Set<Promise<void>>();
-
-  function trackPendingOperation(promise: Promise<unknown>): void {
-    const tracked = promise.then(
-      () => undefined,
-      () => undefined,
-    );
-    pendingOperations.add(tracked);
-    void tracked.finally(() => {
-      pendingOperations.delete(tracked);
-    });
-  }
-
-  function getOrCreateClient(): GoogleGenAI {
-    if (client !== null) {
-      return client;
-    }
-    if (!apiKey) {
-      throw new Error("GEMINI_API_KEY is required to construct GoogleGenAI client.");
-    }
-    client = new GoogleGenAI({
-      vertexai: false,
-      apiKey,
-      apiVersion: GEMINI_API_VERSION,
-      httpOptions: {
-        baseUrl,
-      },
-    });
-    return client;
-  }
-
-  function notifySettlement(record: UsageAttemptRecord): void {
-    try {
-      onSettlement?.(record);
-    } catch {
-      // Observers must never break settled accounting state.
-    }
-  }
 
   const runTransport: GeminiBlueprintTransport = async (request) => {
-    const rawConfig =
-      typeof request === "object" && request !== null && "config" in request
-        ? (request as { readonly config?: { readonly abortSignal?: unknown } }).config
-        : undefined;
-    const callerSignal =
-      rawConfig !== undefined &&
-      rawConfig !== null &&
-      typeof rawConfig === "object" &&
-      rawConfig.abortSignal instanceof AbortSignal
-        ? rawConfig.abortSignal
-        : null;
+    const callerSignal = readCallerAbortSignal(request);
     if (callerSignal === null) {
       throw new ServiceError(
         "INVALID_INPUT",
@@ -496,23 +412,12 @@ export function createGuardedHydrogenBlueprintTransport(
     lastAttemptId = attemptId;
     lastRunId = runId;
 
-    const releaseBeforeDispatch = (outcomeCategory: UsageOutcomeCategory): void => {
-      const released = expenditureGuard.settleAttempt({
-        attemptId,
-        accountingState: "confirmed-not-dispatched",
-        outcomeCategory,
-      });
-      if (released.ok) {
-        notifySettlement(released.record);
-      }
-    };
-
     // 4. Optional deterministic staging hook, client preparation, and pre-dispatch cancellation check.
     if (options.beforeDispatchForTest) {
       try {
         await options.beforeDispatchForTest(attemptId, runId);
       } catch {
-        releaseBeforeDispatch("refused-before-dispatch");
+        lifecycle.releaseBeforeDispatch(attemptId, "refused-before-dispatch");
         throw new ServiceError(
           "PROVIDER_UNAVAILABLE",
           "Blueprint extraction request was aborted before provider dispatch.",
@@ -522,22 +427,23 @@ export function createGuardedHydrogenBlueprintTransport(
 
     if (callerSignal.aborted) {
       if (callerSignal.reason === BLUEPRINT_DEADLINE_ABORT_REASON) {
-        releaseBeforeDispatch("refused-before-dispatch");
+        lifecycle.releaseBeforeDispatch(attemptId, "refused-before-dispatch");
         throw new ServiceError(
           "PROVIDER_UNAVAILABLE",
           "The Gemini blueprint extraction request reached its deadline.",
         );
       }
-      releaseBeforeDispatch("cancelled-before-dispatch");
+      lifecycle.releaseBeforeDispatch(attemptId, "cancelled-before-dispatch");
       throw new ServiceError("CANCELLED", "Blueprint extraction was cancelled.");
     }
 
     let sdkClient: GoogleGenAI | null = null;
     if (!options.transportOverrideForTest) {
       try {
-        sdkClient = getOrCreateClient();
+        client ??= createGeminiDeveloperClient(apiKey, baseUrl);
+        sdkClient = client;
       } catch {
-        releaseBeforeDispatch("refused-before-dispatch");
+        lifecycle.releaseBeforeDispatch(attemptId, "refused-before-dispatch");
         throw new ServiceError(
           "PROVIDER_UNAVAILABLE",
           "Failed to initialize Gemini SDK client before blueprint extraction dispatch.",
@@ -566,7 +472,7 @@ export function createGuardedHydrogenBlueprintTransport(
         );
       }
     } catch (error) {
-      releaseBeforeDispatch("refused-before-dispatch");
+      lifecycle.releaseBeforeDispatch(attemptId, "refused-before-dispatch");
       if (error instanceof ServiceError) {
         throw error;
       }
@@ -577,17 +483,15 @@ export function createGuardedHydrogenBlueprintTransport(
       );
     }
 
-    const finalSnapshot = finalValidated.snapshot;
-
     if (callerSignal.aborted) {
       if (callerSignal.reason === BLUEPRINT_DEADLINE_ABORT_REASON) {
-        releaseBeforeDispatch("refused-before-dispatch");
+        lifecycle.releaseBeforeDispatch(attemptId, "refused-before-dispatch");
         throw new ServiceError(
           "PROVIDER_UNAVAILABLE",
           "The Gemini blueprint extraction request reached its deadline.",
         );
       }
-      releaseBeforeDispatch("cancelled-before-dispatch");
+      lifecycle.releaseBeforeDispatch(attemptId, "cancelled-before-dispatch");
       throw new ServiceError("CANCELLED", "Blueprint extraction was cancelled.");
     }
 
@@ -647,478 +551,34 @@ export function createGuardedHydrogenBlueprintTransport(
     });
     if (!dispatchClaim.ok) {
       if (dispatchClaim.record !== null) {
-        notifySettlement(dispatchClaim.record);
+        lifecycle.notifySettlement(dispatchClaim.record);
       }
       throw new ServiceError("PROVIDER_UNAVAILABLE", dispatchClaim.message);
     }
 
     // 6. Execute ONE SDK request strictly from the application-owned, detached, deeply frozen
-    //    `finalSnapshot` while never holding a SQLite transaction open.
-    const requestedTimeout = finalSnapshot.config.httpOptions.timeout ?? maxRequestDeadlineMs;
-    const effectiveDeadlineMs = Math.max(
-      1,
-      Math.min(maxRequestDeadlineMs, Math.floor(requestedTimeout)),
-    );
-    const startedAtMs = performance.now();
-    const deadlineAtMs = startedAtMs + effectiveDeadlineMs;
-    const combinedController = new AbortController();
-    let timedOutLocally = false;
-    let cancelledByCaller = false;
-
-    const onCallerAbort = (): void => {
-      if (callerSignal.reason === BLUEPRINT_DEADLINE_ABORT_REASON) {
-        timedOutLocally = true;
-        combinedController.abort(
-          new Error(`Blueprint extraction request exceeded ${effectiveDeadlineMs}ms deadline.`),
-        );
-        return;
-      }
-      cancelledByCaller = true;
-      combinedController.abort(new Error("Caller cancelled blueprint extraction request."));
-    };
-    if (callerSignal.aborted) {
-      onCallerAbort();
-    } else {
-      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-    }
-
-    const deadlineTimer = setTimeout(() => {
-      timedOutLocally = true;
-      combinedController.abort(
-        new Error(`Blueprint extraction request exceeded ${effectiveDeadlineMs}ms deadline.`),
-      );
-    }, effectiveDeadlineMs);
-    deadlineTimer.unref();
-
-    let underlyingSettled = false;
-    let rawResponse: RawGeminiSdkResponseLike | null = null;
-    let dispatchError: unknown = null;
-    let hungAfterAbort = false;
-
-    const detachedSdkConfig = {
-      systemInstruction: finalSnapshot.config.systemInstruction,
-      responseMimeType: finalSnapshot.config.responseMimeType,
-      responseJsonSchema: structuredClone(finalSnapshot.config.responseJsonSchema),
-      candidateCount: finalSnapshot.config.candidateCount,
-      maxOutputTokens: finalSnapshot.config.maxOutputTokens,
-      thinkingConfig: {
-        thinkingLevel: finalSnapshot.config.thinkingConfig.thinkingLevel,
-      },
-      abortSignal: combinedController.signal,
-      httpOptions: {
-        timeout: effectiveDeadlineMs,
-        retryOptions: { attempts: 1 as const },
-      },
-    };
-
-    const underlyingPromise: Promise<unknown> = (async () => {
-      if (options.transportOverrideForTest) {
-        return await options.transportOverrideForTest({
-          request: {
-            model: finalSnapshot.model,
-            contents: finalSnapshot.contents,
-            config: detachedSdkConfig,
-          } as Parameters<GeminiBlueprintTransport>[0],
-          abortSignal: combinedController.signal,
-          timeoutMs: effectiveDeadlineMs,
-        });
-      }
-      return await sdkClient!.models.generateContent({
-        model: finalSnapshot.model,
-        contents: finalSnapshot.contents,
-        config: detachedSdkConfig,
-      });
-    })();
-
-    let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const postAbortGuardPromise = new Promise<"HUNG_AFTER_ABORT">((resolve) => {
-      const startGrace = (): void => {
-        graceTimer = setTimeout(() => {
-          if (!underlyingSettled) {
-            resolve("HUNG_AFTER_ABORT");
-          }
-        }, postAbortSettleGraceMs);
-        graceTimer.unref();
-      };
-      if (combinedController.signal.aborted) {
-        startGrace();
-      } else {
-        combinedController.signal.addEventListener("abort", startGrace, { once: true });
-      }
+    //    final snapshot. Nothing may be awaited between the claim above and this call.
+    const rawResponse = await lifecycle.dispatchAndSettle({
+      attemptId,
+      runId,
+      callerSignal,
+      snapshot: finalValidated.snapshot,
+      pricing,
+      usdToMyrRate,
+      reservedMicroMyr: projection.reservedMicroMyr,
+      send: (detachedRequest) =>
+        options.transportOverrideForTest
+          ? options.transportOverrideForTest({
+              request: detachedRequest as Parameters<GeminiBlueprintTransport>[0],
+              abortSignal: detachedRequest.config.abortSignal,
+              timeoutMs: detachedRequest.config.httpOptions.timeout,
+            })
+          : sdkClient!.models.generateContent(detachedRequest),
     });
-
-    // Decoupled durable transport lifecycle: NEVER release SQLite `transport_state = 'active'`
-    // merely because a caller deadline or abort grace expired. Release durable + local transport
-    // ownership ONLY after `underlyingOutcomePromise` authoritatively settles AND financial
-    // settlement / late usage reconciliation has been durably persisted in SQLite.
-    const underlyingOutcomePromise = underlyingPromise.then(
-      (value) => {
-        underlyingSettled = true;
-        return { kind: "resolved" as const, value };
-      },
-      (error) => {
-        underlyingSettled = true;
-        return { kind: "rejected" as const, error };
-      },
-    );
-
-    try {
-      const outcome = await Promise.race([
-        underlyingOutcomePromise,
-        postAbortGuardPromise.then(() => ({ kind: "hung" as const })),
-      ]);
-
-      if (outcome.kind === "resolved") {
-        rawResponse = outcome.value as RawGeminiSdkResponseLike;
-      } else if (outcome.kind === "rejected") {
-        dispatchError = outcome.error;
-      } else {
-        hungAfterAbort = true;
-      }
-    } finally {
-      clearTimeout(deadlineTimer);
-      if (graceTimer !== null) {
-        clearTimeout(graceTimer);
-      }
-      callerSignal.removeEventListener("abort", onCallerAbort);
-    }
-
-    const completedAtMs = performance.now();
-    const durationMs = Number((completedAtMs - startedAtMs).toFixed(2));
-    const callerCancelled =
-      cancelledByCaller ||
-      (callerSignal.aborted && callerSignal.reason !== BLUEPRINT_DEADLINE_ABORT_REASON);
-    const deadlineExceeded =
-      timedOutLocally ||
-      (callerSignal.aborted && callerSignal.reason === BLUEPRINT_DEADLINE_ABORT_REASON) ||
-      completedAtMs >= deadlineAtMs;
-
-    // 7. Settle hung, failed, or missing-response dispatches conservatively without releasing reserve.
-    if (hungAfterAbort || dispatchError !== null || rawResponse === null) {
-      let classified: ReturnType<typeof classifyProviderDispatchFailure> | null;
-      try {
-        classified = classifyProviderDispatchFailure({
-          error: dispatchError,
-          hungAfterAbort,
-          callerCancelled,
-          deadlineExceeded,
-          attemptId,
-          jobId: runId,
-          prospectiveSourceId: runId,
-          regionId: "blueprint-extraction",
-          visualAssetId: runId,
-          providerName: "@google/genai",
-          requestedModel: modelId,
-          dispatchDurationMs: durationMs,
-        });
-      } catch {
-        classified = null;
-      }
-
-      const outcomeCategory: UsageOutcomeCategory =
-        classified?.outcomeCategory ??
-        (hungAfterAbort
-          ? "unsettled-after-abort"
-          : callerCancelled
-            ? "cancelled-after-dispatch"
-            : deadlineExceeded
-              ? "timeout"
-              : "provider-error");
-
-      let settled: SettleBlueprintExtractionExecutionResult;
-      if (hungAfterAbort) {
-        settled = expenditureGuard.settleAttempt({
-          attemptId,
-          accountingState: "unknown-potentially-chargeable",
-          returnedModelVersion: null,
-          inputTokenCount: null,
-          cachedInputTokenCount: null,
-          outputTokenCount: null,
-          thinkingTokenCount: null,
-          totalTokenCount: null,
-          modalityDetails: null,
-          knownLowerBoundMicroMyr: 0,
-          outcomeCategory,
-        });
-        if (settled.ok) {
-          notifySettlement(settled.record);
-        }
-        // Keep SQLite `transport_state = 'active'` and local transport lock HELD until the
-        // underlying SDK request genuinely completes AND durable late usage reconciliation
-        // commits atomically with transport release.
-        const lateCompletionPromise = underlyingOutcomePromise.then((lateOutcome) => {
-          if (
-            lateOutcome.kind === "resolved" &&
-            typeof lateOutcome.value === "object" &&
-            lateOutcome.value !== null
-          ) {
-            try {
-              const lateEval = evaluateGeminiResponseAccounting({
-                rawResponse: lateOutcome.value as RawGeminiSdkResponseLike,
-                modelId,
-                pricingSpec: pricing,
-                fxRate: usdToMyrRate,
-                reservedMicroMyr: projection.reservedMicroMyr,
-                isLate: true,
-                callerCancelled,
-              });
-              const lateSettled = expenditureGuard.settleLateCompletionAndCompleteTransport({
-                attemptId,
-                ...lateEval.settlement,
-              });
-              if (lateSettled.ok) {
-                notifySettlement(lateSettled.record);
-              } else {
-                emitBlueprintDiagnosticSafely(
-                  {
-                    event: "blueprint-extraction-provider-failure",
-                    timestamp: new Date().toISOString(),
-                    attemptId,
-                    runId,
-                    providerName: "@google/genai",
-                    requestedModel: modelId,
-                    failureCategory: "unknown-provider-failure",
-                    httpStatus: null,
-                    failureSubtype: "none",
-                    dispatchDurationMs: durationMs,
-                    safeSummary:
-                      "Late blueprint provider usage was observed locally but failed to persist in SQLite; prior reservation and durable active-transport exclusion remain retained fail-closed pending reconciliation retry or audited recovery.",
-                  },
-                  onProviderDiagnostic,
-                  apiKey,
-                );
-              }
-            } catch {
-              expenditureGuard.latchAccountingFault(
-                "Unexpected error while reconciling late blueprint provider response; durable transport exclusion retained and accounting halted fail-closed.",
-              );
-            }
-            return;
-          }
-
-          const lateRejectionSettled = expenditureGuard.settleLateCompletionAndCompleteTransport({
-            attemptId,
-            accountingState: "unknown-potentially-chargeable",
-            returnedModelVersion: null,
-            inputTokenCount: null,
-            cachedInputTokenCount: null,
-            outputTokenCount: null,
-            thinkingTokenCount: null,
-            totalTokenCount: null,
-            modalityDetails: null,
-            knownLowerBoundMicroMyr: 0,
-            outcomeCategory: callerCancelled ? "cancelled-after-dispatch" : "timeout",
-          });
-          if (lateRejectionSettled.ok) {
-            notifySettlement(lateRejectionSettled.record);
-          } else {
-            emitBlueprintDiagnosticSafely(
-              {
-                event: "blueprint-extraction-provider-failure",
-                timestamp: new Date().toISOString(),
-                attemptId,
-                runId,
-                providerName: "@google/genai",
-                requestedModel: modelId,
-                failureCategory: "unknown-provider-failure",
-                httpStatus: null,
-                failureSubtype: "none",
-                dispatchDurationMs: durationMs,
-                safeSummary:
-                  "Late blueprint provider termination failed to persist conservative settlement in SQLite; prior reservation and durable active-transport exclusion remain retained fail-closed pending reconciliation retry or audited recovery.",
-              },
-              onProviderDiagnostic,
-              apiKey,
-            );
-          }
-        });
-        trackPendingOperation(lateCompletionPromise);
-      } else {
-        settled = expenditureGuard.settleAttemptAndCompleteTransport({
-          attemptId,
-          accountingState: "unknown-potentially-chargeable",
-          returnedModelVersion: null,
-          inputTokenCount: null,
-          cachedInputTokenCount: null,
-          outputTokenCount: null,
-          thinkingTokenCount: null,
-          totalTokenCount: null,
-          modalityDetails: null,
-          knownLowerBoundMicroMyr: 0,
-          outcomeCategory,
-        });
-        if (settled.ok) {
-          notifySettlement(settled.record);
-        }
-      }
-
-      if (classified !== null) {
-        emitBlueprintDiagnosticSafely(
-          {
-            event: "blueprint-extraction-provider-failure",
-            timestamp: classified.diagnostic.timestamp,
-            attemptId,
-            runId,
-            providerName: "@google/genai",
-            requestedModel: modelId,
-            failureCategory: classified.failureCategory,
-            httpStatus: classified.httpStatus,
-            failureSubtype: classified.failureSubtype,
-            dispatchDurationMs: durationMs,
-            safeSummary: buildBlueprintSafeSummary(
-              classified.failureCategory,
-              classified.failureSubtype,
-              classified.httpStatus,
-            ),
-          },
-          onProviderDiagnostic,
-          apiKey,
-        );
-      }
-
-      if (!settled.ok) {
-        throw new ServiceError("PROVIDER_UNAVAILABLE", settled.message);
-      }
-      if (callerCancelled) {
-        throw new ServiceError("CANCELLED", "Blueprint extraction was cancelled.");
-      }
-      if (deadlineExceeded || classified?.failureCategory === "timeout") {
-        throw new ServiceError(
-          "PROVIDER_UNAVAILABLE",
-          "The Gemini blueprint extraction request reached its deadline.",
-        );
-      }
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        classified !== null
-          ? buildBlueprintSafeSummary(
-              classified.failureCategory,
-              classified.failureSubtype,
-              classified.httpStatus,
-            )
-          : "The Gemini blueprint extraction request failed.",
-      );
-    }
-
-    // 8. Provider returned a response (underlying transport has authoritatively completed): evaluate
-    //    model attribution & usage, and atomically commit financial accounting + transport completion
-    //    inside one SQLite transaction independently of downstream blueprint validation.
-    try {
-      const isLate = callerCancelled || deadlineExceeded;
-      const evaluated = evaluateGeminiResponseAccounting({
-        rawResponse,
-        modelId,
-        pricingSpec: pricing,
-        fxRate: usdToMyrRate,
-        reservedMicroMyr: projection.reservedMicroMyr,
-        isLate,
-        callerCancelled,
-      });
-
-      const settled = expenditureGuard.settleAttemptAndCompleteTransport({
-        attemptId,
-        ...evaluated.settlement,
-      });
-
-      if (!settled.ok) {
-        throw new ServiceError("PROVIDER_UNAVAILABLE", settled.message);
-      }
-      notifySettlement(settled.record);
-
-      if (evaluated.usageUnrepresentable) {
-        throw new ServiceError(
-          "PROVIDER_UNAVAILABLE",
-          "Gemini returned unrepresentable blueprint extraction usage metadata; conservative reservation retained and accounting halted pending operator reconciliation.",
-        );
-      }
-
-      if (callerCancelled) {
-        emitBlueprintDiagnosticSafely(
-          {
-            event: "blueprint-extraction-provider-failure",
-            timestamp: new Date().toISOString(),
-            attemptId,
-            runId,
-            providerName: "@google/genai",
-            requestedModel: modelId,
-            failureCategory: "cancelled",
-            httpStatus: null,
-            failureSubtype: "caller-cancelled",
-            dispatchDurationMs: durationMs,
-            safeSummary:
-              "Blueprint extraction was cancelled after dispatch; late provider response was discarded while usage accounting settled independently.",
-          },
-          onProviderDiagnostic,
-          apiKey,
-        );
-        throw new ServiceError("CANCELLED", "Blueprint extraction was cancelled.");
-      }
-
-      if (deadlineExceeded) {
-        emitBlueprintDiagnosticSafely(
-          {
-            event: "blueprint-extraction-provider-failure",
-            timestamp: new Date().toISOString(),
-            attemptId,
-            runId,
-            providerName: "@google/genai",
-            requestedModel: modelId,
-            failureCategory: "timeout",
-            httpStatus: null,
-            failureSubtype: "local-deadline-exceeded",
-            dispatchDurationMs: durationMs,
-            safeSummary:
-              "Blueprint extraction exceeded its deadline; late provider response was discarded while usage accounting settled independently.",
-          },
-          onProviderDiagnostic,
-          apiKey,
-        );
-        throw new ServiceError(
-          "PROVIDER_UNAVAILABLE",
-          "The Gemini blueprint extraction request reached its deadline.",
-        );
-      }
-
-      if (evaluated.modelVersionUnrecognized) {
-        throw new ServiceError(
-          "INVALID_OUTPUT",
-          "Gemini returned an unrecognized or mismatched model version; blueprint extraction rejected and conservative reservation retained.",
-        );
-      }
-
-      return rawResponse as GenerateContentResponse as GeminiBlueprintTransportResponse;
-    } catch (error) {
-      if (error instanceof ServiceError) {
-        throw error;
-      }
-      const safeFaultMsg =
-        "Unexpected error while settling blueprint extraction response; conservative reservation retained and accounting halted fail-closed.";
-      const fallback = expenditureGuard.settleAttemptAndCompleteTransport({
-        attemptId,
-        accountingState: "unknown-potentially-chargeable",
-        returnedModelVersion: null,
-        inputTokenCount: null,
-        cachedInputTokenCount: null,
-        outputTokenCount: null,
-        thinkingTokenCount: null,
-        totalTokenCount: null,
-        modalityDetails: null,
-        knownLowerBoundMicroMyr: 0,
-        outcomeCategory: "unrepresentable-usage",
-      });
-      if (fallback.ok) {
-        notifySettlement(fallback.record);
-      }
-      expenditureGuard.latchAccountingFault(safeFaultMsg);
-      throw new ServiceError("PROVIDER_UNAVAILABLE", safeFaultMsg);
-    }
+    return rawResponse as GenerateContentResponse as GeminiBlueprintTransportResponse;
   };
 
-  const transport: GeminiBlueprintTransport = (request) => {
-    const invocation = runTransport(request);
-    trackPendingOperation(invocation);
-    return invocation;
-  };
+  const transport: GeminiBlueprintTransport = (request) => lifecycle.track(runTransport(request));
 
   return {
     transport,
@@ -1131,10 +591,6 @@ export function createGuardedHydrogenBlueprintTransport(
       expenditureGuard.retryPendingSettlement(attemptId),
     getPendingSettlementSummary: (attemptId: string) =>
       expenditureGuard.getPendingSettlementSummary(attemptId),
-    whenIdle: async () => {
-      while (pendingOperations.size > 0) {
-        await Promise.allSettled([...pendingOperations]);
-      }
-    },
+    whenIdle: lifecycle.whenIdle,
   };
 }

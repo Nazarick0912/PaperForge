@@ -32,16 +32,7 @@ import {
   scenarioLDepth2ReplacementLeafFixture,
   scenarioLDepth3ReplacementLeafFixture,
 } from "./fixtures/exams/index.js";
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    Object.freeze(value);
-    for (const entry of Object.values(value as Record<string, unknown>)) {
-      deepFreeze(entry);
-    }
-  }
-  return value;
-}
+import { deepFreeze } from "./fixtures/deep-freeze.js";
 
 describe("checkExamBlueprintConformity", () => {
   const conformingPairs: ReadonlyArray<readonly [string, ExamAssessment, ExamBlueprint]> = [

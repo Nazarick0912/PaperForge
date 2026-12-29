@@ -17,16 +17,7 @@ import {
   scenarioFBlueprintFixture,
   scenarioGBlueprintFixture,
 } from "./fixtures/exams/index.js";
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    Object.freeze(value);
-    for (const entry of Object.values(value as Record<string, unknown>)) {
-      deepFreeze(entry);
-    }
-  }
-  return value;
-}
+import { deepFreeze } from "./fixtures/deep-freeze.js";
 
 const INVALID_UUID_V4_SAMPLES: ReadonlyArray<readonly [string, unknown]> = [
   ["non-uuid", "slot-1"],

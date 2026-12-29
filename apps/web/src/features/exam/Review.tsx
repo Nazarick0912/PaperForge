@@ -60,8 +60,7 @@ import {
   updateDraftSection,
   DIFFICULTY_LEVEL_OPTIONS,
   type BlueprintWorkingDraft,
-  type DraftItem,
-  type DraftSubItem,
+  type DraftNode,
   type LeafMarkParseState,
   type LocalReviewDecision,
   type WorkingDraftEvaluation,
@@ -104,53 +103,29 @@ function summarizeDraftLeafMarkIssues(
 } {
   const bySectionId = new Map<string, LeafMarkIssueCounts>();
   const byNodeId = new Map<string, LeafMarkIssueCounts>();
-  let paperMissing = 0;
-  let paperInvalid = 0;
+  const sum = (list: readonly LeafMarkIssueCounts[]): LeafMarkIssueCounts => ({
+    missingLeafCount: list.reduce((total, counts) => total + counts.missingLeafCount, 0),
+    invalidLeafCount: list.reduce((total, counts) => total + counts.invalidLeafCount, 0),
+  });
 
-  function walkNode(node: DraftItem | DraftSubItem): LeafMarkIssueCounts {
+  function walkNode(node: DraftNode): LeafMarkIssueCounts {
     const key = normalizeId(node.id);
-    if (node.kind === "question") {
-      const state = leafMarkStates.get(key);
-      const counts: LeafMarkIssueCounts = {
-        missingLeafCount: state?.kind === "missing" ? 1 : 0,
-        invalidLeafCount: state?.kind === "invalid" ? 1 : 0,
-      };
-      byNodeId.set(key, counts);
-      return counts;
-    }
-    let missingLeafCount = 0;
-    let invalidLeafCount = 0;
-    for (const child of node.children) {
-      const childCounts = walkNode(child);
-      missingLeafCount += childCounts.missingLeafCount;
-      invalidLeafCount += childCounts.invalidLeafCount;
-    }
-    const counts: LeafMarkIssueCounts = { missingLeafCount, invalidLeafCount };
+    const state = leafMarkStates.get(key)?.kind;
+    const counts =
+      node.kind === "group"
+        ? sum(node.children.map(walkNode))
+        : {
+            missingLeafCount: state === "missing" ? 1 : 0,
+            invalidLeafCount: state === "invalid" ? 1 : 0,
+          };
     byNodeId.set(key, counts);
     return counts;
   }
 
   for (const section of draft.sections) {
-    let secMissing = 0;
-    let secInvalid = 0;
-    for (const item of section.items) {
-      const itemCounts = walkNode(item);
-      secMissing += itemCounts.missingLeafCount;
-      secInvalid += itemCounts.invalidLeafCount;
-    }
-    bySectionId.set(normalizeId(section.id), {
-      missingLeafCount: secMissing,
-      invalidLeafCount: secInvalid,
-    });
-    paperMissing += secMissing;
-    paperInvalid += secInvalid;
+    bySectionId.set(normalizeId(section.id), sum(section.items.map(walkNode)));
   }
-
-  return {
-    paper: { missingLeafCount: paperMissing, invalidLeafCount: paperInvalid },
-    bySectionId,
-    byNodeId,
-  };
+  return { paper: sum([...bySectionId.values()]), bySectionId, byNodeId };
 }
 
 function resolveNextJumpTarget(
@@ -208,43 +183,36 @@ function sectionName(title: string, index: number) {
   return title.trim() || `Section ${index + 1}`;
 }
 
-function formatSectionMarks(
-  summary: ExamBlueprintCandidateSectionMarksSummary | undefined,
+function formatTotalMarks(
+  summary:
+    ExamBlueprintCandidateSectionMarksSummary | ExamBlueprintCandidateNodeMarksSummary | undefined,
   counts?: LeafMarkIssueCounts,
 ): MarkSummaryBadge {
   if (!summary) return { label: "Marks incomplete", tone: "warn" };
   const invalidCount = counts?.invalidLeafCount ?? summary.invalidLeafCount;
   const missingCount = counts?.missingLeafCount ?? summary.missingLeafCount;
-  if (invalidCount === 0 && missingCount === 0 && summary.required.status === "exact") {
-    return { label: countMarks(summary.required.marksHundredths), tone: "normal" };
-  }
   const assigned = summary.assignedMarksHundredths;
   const assignedText = assigned && assigned > 0 ? countMarks(assigned) : "";
-  if (invalidCount > 0 && missingCount > 0) {
+  if (invalidCount > 0 || missingCount > 0) {
+    const tone = invalidCount > 0 ? "danger" : "warn";
+    if (!assignedText && missingCount === 0) {
+      return { label: describeCount(invalidCount, "invalid mark"), tone };
+    }
+    if (!assignedText && invalidCount === 0) {
+      return { label: `Marks incomplete (${missingCount} missing)`, tone };
+    }
     const parts = [
-      ...(assignedText ? [assignedText] : []),
-      `${invalidCount} invalid`,
-      `${missingCount} missing`,
+      assignedText,
+      invalidCount > 0 && `${invalidCount} invalid`,
+      missingCount > 0 && `${missingCount} missing`,
     ];
-    return { label: parts.join(" · "), tone: "danger" };
+    return { label: parts.filter(Boolean).join(" · "), tone };
   }
-  if (invalidCount > 0) {
-    return {
-      label: assignedText
-        ? `${assignedText} · ${invalidCount} invalid`
-        : describeCount(invalidCount, "invalid mark"),
-      tone: "danger",
-    };
+  const total = "required" in summary ? summary.required : summary.marks;
+  if (total.status === "exact") {
+    return { label: countMarks(total.marksHundredths), tone: "normal" };
   }
-  if (missingCount > 0) {
-    return {
-      label: assignedText
-        ? `${assignedText} · ${missingCount} missing`
-        : `Marks incomplete (${missingCount} missing)`,
-      tone: "warn",
-    };
-  }
-  if (summary.offered.status === "exact") {
+  if ("offered" in summary && summary.offered.status === "exact") {
     return {
       label: `${formatMarks(summary.offered.marksHundredths)} offered · Check rule`,
       tone: "warn",
@@ -256,73 +224,28 @@ function formatSectionMarks(
   };
 }
 
-function formatNodeMarks(
-  summary: ExamBlueprintCandidateNodeMarksSummary | undefined,
-  leafState: LeafMarkParseState | undefined,
-  isGroup: boolean,
-  counts?: LeafMarkIssueCounts,
-): MarkSummaryBadge {
-  if (!isGroup) {
-    if (leafState?.kind === "valid") {
-      return { label: countMarks(leafState.units), tone: "normal" };
-    }
-    if (leafState?.kind === "invalid") {
-      return { label: "Invalid mark", tone: "danger" };
-    }
-    return { label: "Mark missing", tone: "warn" };
+function formatLeafMarks(leafState: LeafMarkParseState | undefined): MarkSummaryBadge {
+  if (leafState?.kind === "valid") {
+    return { label: countMarks(leafState.units), tone: "normal" };
   }
-  if (!summary) return { label: "Marks incomplete", tone: "warn" };
-  const invalidCount = counts?.invalidLeafCount ?? summary.invalidLeafCount;
-  const missingCount = counts?.missingLeafCount ?? summary.missingLeafCount;
-  if (invalidCount === 0 && missingCount === 0 && summary.marks.status === "exact") {
-    return { label: countMarks(summary.marks.marksHundredths), tone: "normal" };
+  if (leafState?.kind === "invalid") {
+    return { label: "Invalid mark", tone: "danger" };
   }
-  const assigned = summary.assignedMarksHundredths;
-  const assignedText = assigned && assigned > 0 ? countMarks(assigned) : "";
-  if (invalidCount > 0 && missingCount > 0) {
-    const parts = [
-      ...(assignedText ? [assignedText] : []),
-      `${invalidCount} invalid`,
-      `${missingCount} missing`,
-    ];
-    return { label: parts.join(" · "), tone: "danger" };
-  }
-  if (invalidCount > 0) {
-    return {
-      label: assignedText
-        ? `${assignedText} · ${invalidCount} invalid`
-        : describeCount(invalidCount, "invalid mark"),
-      tone: "danger",
-    };
-  }
-  if (missingCount > 0) {
-    return {
-      label: assignedText
-        ? `${assignedText} · ${missingCount} missing`
-        : `Marks incomplete (${missingCount} missing)`,
-      tone: "warn",
-    };
-  }
-  return {
-    label: assignedText ? `${assignedText} · Incomplete` : "Marks incomplete",
-    tone: "warn",
-  };
+  return { label: "Mark missing", tone: "warn" };
 }
 
-function collectLeafAncestors(draft: BlueprintWorkingDraft) {
-  const leafAncestors = new Map<string, readonly string[]>();
-  const leafOrder: { id: string; ancestors: readonly string[] }[] = [];
+interface LeafPosition {
+  readonly key: string;
+  readonly ancestors: readonly string[];
+}
 
-  function walkNode(
-    node: DraftItem | DraftSubItem,
-    ancestors: readonly string[],
-    isTopLevel: boolean,
-  ): void {
+function collectLeafOrder(draft: BlueprintWorkingDraft): LeafPosition[] {
+  const leafOrder: LeafPosition[] = [];
+
+  function walkNode(node: DraftNode, ancestors: readonly string[], isTopLevel: boolean): void {
     const key = normalizeId(node.id);
     if (node.kind === "question") {
-      const expandIds = isTopLevel ? [...ancestors, key] : ancestors;
-      leafAncestors.set(key, expandIds);
-      leafOrder.push({ id: node.id, ancestors: expandIds });
+      leafOrder.push({ key, ancestors: isTopLevel ? [...ancestors, key] : ancestors });
       return;
     }
     const nextAncestors = [...ancestors, key];
@@ -337,7 +260,7 @@ function collectLeafAncestors(draft: BlueprintWorkingDraft) {
       walkNode(item, [secKey], true);
     }
   }
-  return { leafAncestors, leafOrder };
+  return leafOrder;
 }
 
 export function useReview(detail: Detail, title: string, carriedNotes?: CarriedNotes) {
@@ -451,12 +374,9 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
   const findingByKey = new Map(findings.map((entry) => [entry.findingKey, entry]));
 
   function markFindingInspected(findingKey: string, fingerprint: string) {
-    setInspectedFingerprints((prev) => {
-      if (prev.get(findingKey) === fingerprint) return prev;
-      const next = new Map(prev);
-      next.set(findingKey, fingerprint);
-      return next;
-    });
+    setInspectedFingerprints((prev) =>
+      prev.get(findingKey) === fingerprint ? prev : new Map(prev).set(findingKey, fingerprint),
+    );
   }
 
   const hasIncompleteExplanations = findings.some(
@@ -488,24 +408,33 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
   const findingCardId = (findingKey: string) => `${scopeId}-finding-${findingKey}`;
   const findingInputId = (findingKey: string) => `${scopeId}-finding-input-${findingKey}`;
 
-  const { leafAncestors, leafOrder } = collectLeafAncestors(draft);
+  const markTarget = ({ key, ancestors }: LeafPosition): JumpTarget => ({
+    key: `mark:${key}`,
+    kind: "mark",
+    elementId: markInputId(key),
+    ancestorIds: ancestors,
+    label: evaluation.labelsById.get(key)?.shortLabel ?? "Question",
+  });
+  const findingTarget = (findingKey: string, label = "Finding"): JumpTarget => ({
+    key: `finding:${findingKey}`,
+    kind: "finding",
+    elementId: findingInputId(findingKey),
+    fallbackId: findingCardId(findingKey),
+    ancestorIds: [],
+    label,
+  });
+
+  const leafOrder = collectLeafOrder(draft);
   const leafMarkIssueCounts = summarizeDraftLeafMarkIssues(draft, evaluation.leafMarkStates);
 
   const unresolvedTargets: JumpTarget[] = [];
   const seenMarkIds = new Set<string>();
 
   for (const leaf of leafOrder) {
-    const leafKey = normalizeId(leaf.id);
-    const leafState = evaluation.leafMarkStates.get(leafKey);
+    const leafState = evaluation.leafMarkStates.get(leaf.key);
     if (leafState?.kind === "missing" || leafState?.kind === "invalid") {
-      seenMarkIds.add(leafKey);
-      unresolvedTargets.push({
-        key: `mark:${leafKey}`,
-        kind: "mark",
-        elementId: `${scopeId}-mark-${leafKey}`,
-        ancestorIds: leaf.ancestors,
-        label: evaluation.labelsById.get(leafKey)?.shortLabel ?? "Question",
-      });
+      seenMarkIds.add(leaf.key);
+      unresolvedTargets.push(markTarget(leaf));
     }
   }
 
@@ -518,10 +447,7 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
       // Group-level missing-mark findings are already represented by their missing descendant leaves.
       if (
         targetKey &&
-        leafOrder.some((leaf) => {
-          const k = normalizeId(leaf.id);
-          return seenMarkIds.has(k) && leaf.ancestors.includes(targetKey);
-        })
+        leafOrder.some((leaf) => seenMarkIds.has(leaf.key) && leaf.ancestors.includes(targetKey))
       ) {
         continue;
       }
@@ -529,14 +455,7 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
     const targetLabel = issue.targetId
       ? evaluation.labelsById.get(normalizeId(issue.targetId))?.shortLabel
       : undefined;
-    unresolvedTargets.push({
-      key: `finding:${findingKey}`,
-      kind: "finding",
-      elementId: `${scopeId}-finding-input-${findingKey}`,
-      fallbackId: `${scopeId}-finding-${findingKey}`,
-      ancestorIds: [],
-      label: targetLabel ?? "Finding",
-    });
+    unresolvedTargets.push(findingTarget(findingKey, targetLabel));
   }
 
   useEffect(() => {
@@ -589,12 +508,7 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
   const nextJumpTarget = resolveNextJumpTarget(unresolvedTargets, lastJump);
 
   function keepOptionalFieldOpen(fieldKey: string) {
-    setOpenOptionalFields((prev) => {
-      if (prev.has(fieldKey)) return prev;
-      const next = new Set(prev);
-      next.add(fieldKey);
-      return next;
-    });
+    setOpenOptionalFields((prev) => (prev.has(fieldKey) ? prev : new Set(prev).add(fieldKey)));
   }
 
   function openOptionalField(fieldKey: string) {
@@ -623,46 +537,14 @@ export function useReview(detail: Detail, title: string, carriedNotes?: CarriedN
 
   function jumpToMark(targetId: string) {
     const targetKey = normalizeId(targetId);
-    const directAncestors = leafAncestors.get(targetKey);
-    if (directAncestors) {
-      jumpToTarget({
-        key: `mark:${targetKey}`,
-        kind: "mark",
-        elementId: markInputId(targetId),
-        ancestorIds: directAncestors,
-        label: evaluation.labelsById.get(targetKey)?.shortLabel ?? "Question",
-      });
-      return;
-    }
-    const descendant = leafOrder.find((leaf) => {
-      const leafKey = normalizeId(leaf.id);
-      const state = evaluation.leafMarkStates.get(leafKey);
-      return (
-        leaf.ancestors.includes(targetKey) &&
-        (state?.kind === "missing" || state?.kind === "invalid")
-      );
-    });
-    if (descendant) {
-      const leafKey = normalizeId(descendant.id);
-      jumpToTarget({
-        key: `mark:${leafKey}`,
-        kind: "mark",
-        elementId: markInputId(descendant.id),
-        ancestorIds: descendant.ancestors,
-        label: evaluation.labelsById.get(leafKey)?.shortLabel ?? "Question",
-      });
-    }
+    const leaf =
+      leafOrder.find(({ key }) => key === targetKey) ??
+      leafOrder.find(({ key, ancestors }) => ancestors.includes(targetKey) && seenMarkIds.has(key));
+    if (leaf) jumpToTarget(markTarget(leaf));
   }
 
   function jumpToFinding(findingKey: string) {
-    jumpToTarget({
-      key: `finding:${findingKey}`,
-      kind: "finding",
-      elementId: findingInputId(findingKey),
-      fallbackId: findingCardId(findingKey),
-      ancestorIds: [],
-      label: "Finding",
-    });
+    jumpToTarget(findingTarget(findingKey));
   }
 
   function applyMarkFill(
@@ -1068,7 +950,7 @@ export function Structure({ state }: { state: ReviewState }) {
     draft.sections.every((section) => collapsed.has(normalizeId(section.id)));
 
   function renderItems(
-    list: readonly (DraftItem | DraftSubItem)[],
+    list: readonly DraftNode[],
     sid: string,
     parent?: string,
     depth = 0,
@@ -1084,12 +966,9 @@ export function Structure({ state }: { state: ReviewState }) {
       const isCollapsible = depth === 0 || isGroup;
       const isCollapsed = isCollapsible && collapsed.has(key);
       const bodyId = `${scopeId}-node-${key}`;
-      const nodeSummary = formatNodeMarks(
-        evaluation.marksByNodeId.get(key),
-        evaluation.leafMarkStates.get(key),
-        isGroup,
-        leafMarkIssueCounts.byNodeId.get(key),
-      );
+      const nodeSummary = isGroup
+        ? formatTotalMarks(evaluation.marksByNodeId.get(key), leafMarkIssueCounts.byNodeId.get(key))
+        : formatLeafMarks(evaluation.leafMarkStates.get(key));
 
       const guidanceKey = `guidance:${key}`;
       const showGuidance = item.guidance.length > 0 || openOptionalFields.has(guidanceKey);
@@ -1163,6 +1042,37 @@ export function Structure({ state }: { state: ReviewState }) {
       const calculatedForLeaf = !isGroup ? markFill.calculatedByLeafId.get(key) : undefined;
       const appliedSource = !isGroup ? getAppliedMarkSource(id, item.rawMarks) : undefined;
 
+      const guidanceField = showGuidance && (
+        <TextField
+          id={optionalFieldId(guidanceKey)}
+          label={isGroup ? "Group guidance" : "Question guidance"}
+          aria-label={fullName + " guidance"}
+          value={item.guidance}
+          onFocus={() => keepOptionalFieldOpen(guidanceKey)}
+          onChange={(e) => {
+            const guidance = e.target.value;
+            keepOptionalFieldOpen(guidanceKey);
+            change(
+              isGroup
+                ? updateDraftGroupGuidance(draft, sid, id, guidance)
+                : updateDraftLeaf(draft, sid, id, (x) => ({ ...x, guidance })),
+            );
+          }}
+        />
+      );
+      const addGuidanceButton = !showGuidance && (
+        <Button
+          compact
+          variant="ghost"
+          className={isGroup ? "justify-self-start text-ed-ink-2" : "text-ed-ink-2"}
+          aria-label={`Add guidance for ${shortName}`}
+          onClick={() => openOptionalField(guidanceKey)}
+        >
+          <Plus aria-hidden="true" />
+          Add guidance
+        </Button>
+      );
+
       return (
         <div key={id} className={cardClass}>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1222,30 +1132,7 @@ export function Structure({ state }: { state: ReviewState }) {
                   {ownerPlan?.kind === "suggested" && (
                     <SuggestedSplitPanel plan={ownerPlan} onApply={applyMarkFill} />
                   )}
-                  {showGuidance ? (
-                    <TextField
-                      id={optionalFieldId(guidanceKey)}
-                      label="Group guidance"
-                      aria-label={fullName + " guidance"}
-                      value={item.guidance}
-                      onFocus={() => keepOptionalFieldOpen(guidanceKey)}
-                      onChange={(e) => {
-                        keepOptionalFieldOpen(guidanceKey);
-                        change(updateDraftGroupGuidance(draft, sid, id, e.target.value));
-                      }}
-                    />
-                  ) : (
-                    <Button
-                      compact
-                      variant="ghost"
-                      className="justify-self-start text-ed-ink-2"
-                      aria-label={`Add guidance for ${shortName}`}
-                      onClick={() => openOptionalField(guidanceKey)}
-                    >
-                      <Plus aria-hidden="true" />
-                      Add guidance
-                    </Button>
-                  )}
+                  {guidanceField || addGuidanceButton}
                   <div
                     className={
                       depth === 0
@@ -1350,37 +1237,9 @@ export function Structure({ state }: { state: ReviewState }) {
                       </Button>
                     </div>
                   )}
-                  {showGuidance && (
-                    <TextField
-                      id={optionalFieldId(guidanceKey)}
-                      label="Question guidance"
-                      aria-label={fullName + " guidance"}
-                      value={item.guidance}
-                      onFocus={() => keepOptionalFieldOpen(guidanceKey)}
-                      onChange={(e) => {
-                        keepOptionalFieldOpen(guidanceKey);
-                        change(
-                          updateDraftLeaf(draft, sid, id, (x) => ({
-                            ...x,
-                            guidance: e.target.value,
-                          })),
-                        );
-                      }}
-                    />
-                  )}
+                  {guidanceField}
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {!showGuidance && (
-                      <Button
-                        compact
-                        variant="ghost"
-                        className="text-ed-ink-2"
-                        aria-label={`Add guidance for ${shortName}`}
-                        onClick={() => openOptionalField(guidanceKey)}
-                      >
-                        <Plus aria-hidden="true" />
-                        Add guidance
-                      </Button>
-                    )}
+                    {addGuidanceButton}
                     {depth < 2 && (
                       <Button
                         compact
@@ -1440,7 +1299,7 @@ export function Structure({ state }: { state: ReviewState }) {
           const instructionsKey = `instructions:${secKey}`;
           const showInstructions =
             s.instructions.length > 0 || openOptionalFields.has(instructionsKey);
-          const sectionMarks = formatSectionMarks(
+          const sectionMarks = formatTotalMarks(
             evaluation.marksBySectionId.get(secKey),
             leafMarkIssueCounts.bySectionId.get(secKey),
           );
@@ -1734,9 +1593,10 @@ export function Findings({ state }: { state: ReviewState }) {
           const currentNote = draftNotes.get(findingKey) ?? decision?.note ?? "";
           const showOptionalNote = openNoteKeys.has(findingKey) || currentNote.length > 0;
 
-          function recordNote(note: string) {
+          /** Records the finding as checked with this note, or withdraws the decision without one. */
+          function saveDecision(note: string | undefined) {
             const next = new Map(decisions);
-            if (!note) next.delete(findingKey);
+            if (note === undefined) next.delete(findingKey);
             else
               next.set(findingKey, {
                 findingKey,
@@ -1749,18 +1609,7 @@ export function Findings({ state }: { state: ReviewState }) {
 
           function toggleCheckbox(checked: boolean) {
             markFindingInspected(findingKey, currentFingerprint);
-            const next = new Map(decisions);
-            if (checked) {
-              next.set(findingKey, {
-                findingKey,
-                status: blocking ? "resolved" : "acknowledged",
-                contextFingerprint: currentFingerprint,
-                note: currentNote,
-              });
-            } else {
-              next.delete(findingKey);
-            }
-            change(draft, next);
+            saveDecision(checked ? currentNote : undefined);
           }
 
           const markSatisfied =
@@ -1769,27 +1618,10 @@ export function Findings({ state }: { state: ReviewState }) {
             evaluation.markReviews.get(normalizeId(issue.targetId))?.status === "mark-entered";
 
           function updateOptionalNote(note: string) {
-            setDraftNotes((prev) => {
-              const next = new Map(prev);
-              next.set(findingKey, note);
-              return next;
-            });
-            if (isConfirmed) {
-              const next = new Map(decisions);
-              if (markSatisfied && !note) next.delete(findingKey);
-              else
-                next.set(findingKey, {
-                  findingKey,
-                  status: blocking ? "resolved" : "acknowledged",
-                  contextFingerprint: currentFingerprint,
-                  note,
-                });
-              change(draft, next);
-            } else if (markSatisfied && decision && !note) {
-              const next = new Map(decisions);
-              next.delete(findingKey);
-              change(draft, next);
-            }
+            setDraftNotes((prev) => new Map(prev).set(findingKey, note));
+            if (markSatisfied && !note) {
+              if (isConfirmed || decision) saveDecision(undefined);
+            } else if (isConfirmed) saveDecision(note);
           }
 
           const cardId = findingCardId(findingKey);
@@ -1852,10 +1684,10 @@ export function Findings({ state }: { state: ReviewState }) {
                       label="Explain why you are keeping this difference (at least 3 characters)"
                       value={decision?.note ?? ""}
                       maxLength={limits.maxReviewNoteLength}
-                      onChange={(e) => recordNote(e.target.value)}
+                      onChange={(e) => saveDecision(e.target.value || undefined)}
                     />
                     {review === "outdated" && decision && (
-                      <Button compact onClick={() => recordNote(decision.note)}>
+                      <Button compact onClick={() => saveDecision(decision.note || undefined)}>
                         Confirm note still applies
                       </Button>
                     )}
@@ -1891,13 +1723,7 @@ export function Findings({ state }: { state: ReviewState }) {
                         compact
                         variant="ghost"
                         className="justify-self-start text-ed-ink-2"
-                        onClick={() =>
-                          setOpenNoteKeys((prev) => {
-                            const next = new Set(prev);
-                            next.add(findingKey);
-                            return next;
-                          })
-                        }
+                        onClick={() => setOpenNoteKeys((prev) => new Set(prev).add(findingKey))}
                       >
                         Add optional note
                       </Button>

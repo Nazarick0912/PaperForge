@@ -1,14 +1,19 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
-import { isSensitiveCredentialEnvKey } from "../../../config/env.js";
 import type { ServiceCallOptions } from "../../errors.js";
 import { PdfExtractionServiceError, type PdfExtractionFailureReason } from "../errors.js";
 import type { DocumentExtractionInput, DocumentExtractor } from "../index.js";
-import { resolveDefaultPdfWorkerCommand, type WorkerCommandSpec } from "../pdf/supervisor.js";
+import {
+  appendBoundedDiagnostic,
+  assertWorkerEntriesExist,
+  buildSanitizedWatchdogEnv,
+  isChildTerminated,
+  resolveEntryCommand,
+  type ObservedWorkerExit,
+  type WorkerCommandSpec,
+} from "../worker-supervision.js";
+import { resolveDefaultPdfWorkerCommand } from "../pdf/supervisor.js";
 import { createOwnedVisualStagingSession } from "../pdf/visual-staging.js";
 import { readPreparedOfficeVisuals, type PreparedOfficeVisuals } from "./visual-staging.js";
 import { WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS } from "../pdf/watchdog-status.js";
@@ -57,68 +62,7 @@ export interface NativeOfficeExtractorOptions {
  * JavaScript production execution (`node dist/.../office/worker-entry.js`).
  */
 export function resolveInnerOfficeWorkerCommand(): WorkerCommandSpec {
-  const currentFile = fileURLToPath(import.meta.url);
-  if (currentFile.endsWith(".ts")) {
-    const entryPath = fileURLToPath(new URL("./worker-entry.ts", import.meta.url));
-    const tsxLoaderUrl = import.meta.resolve("tsx");
-    return {
-      command: process.execPath,
-      args: ["--import", tsxLoaderUrl, entryPath],
-    };
-  }
-
-  const entryPath = fileURLToPath(new URL("./worker-entry.js", import.meta.url));
-  return {
-    command: process.execPath,
-    args: [entryPath],
-  };
-}
-
-function buildSanitizedOfficeWatchdogEnv(
-  jobId: string,
-  limits: NativeOfficeExtractionLimits,
-  innerWorkerCommand: WorkerCommandSpec,
-): NodeJS.ProcessEnv {
-  const cleanEnv: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.startsWith("NODE_CHANNEL_") || isSensitiveCredentialEnvKey(key)) {
-      continue;
-    }
-    cleanEnv[key] = value;
-  }
-  cleanEnv.PAPERFORGE_PDF_WORKER_JOB_ID = jobId;
-  cleanEnv.PAPERFORGE_PDF_DEADLINE_MS = String(limits.nativeExtractionDeadlineMs);
-  cleanEnv.PAPERFORGE_PDF_GRACE_MS = String(limits.cooperativeShutdownGraceMs);
-  cleanEnv.PAPERFORGE_PDF_INNER_WORKER_CMD = JSON.stringify(innerWorkerCommand);
-  return cleanEnv;
-}
-
-function appendBoundedDiagnostic(
-  current: string,
-  chunk: Buffer | string,
-  maxBytes: number,
-): string {
-  const currentBytes = Buffer.byteLength(current, "utf8");
-  if (currentBytes >= maxBytes) {
-    return current;
-  }
-  const piece = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-  const remaining = maxBytes - currentBytes;
-  if (Buffer.byteLength(piece, "utf8") <= remaining) {
-    return current + piece;
-  }
-  return current + Buffer.from(piece, "utf8").subarray(0, remaining).toString("utf8");
-}
-
-function isChildTerminated(child: ChildProcess): boolean {
-  return child.exitCode !== null || child.signalCode !== null;
-}
-
-interface ObservedWorkerExit {
-  readonly workerPid?: number;
-  readonly exitCode: number | null;
-  readonly exitSignal: NodeJS.Signals | null;
-  readonly forcedKill: boolean;
+  return resolveEntryCommand("worker-entry", import.meta.url);
 }
 
 const WATCHDOG_EXIT_BACKSTOP_MS = 750;
@@ -252,20 +196,7 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
     const jobId = randomUUID();
     const watchdogCmd = resolveDefaultPdfWorkerCommand();
     const innerCmd = this.workerCommand ?? resolveInnerOfficeWorkerCommand();
-
-    for (const [label, cmd] of [
-      ["watchdog", watchdogCmd],
-      ["worker", innerCmd],
-    ] as const) {
-      const entryCandidate = cmd.args[cmd.args.length - 1];
-      if (entryCandidate && path.isAbsolute(entryCandidate) && !existsSync(entryCandidate)) {
-        throw new PdfExtractionServiceError(
-          "INTERNAL_ERROR",
-          `Native Office ${label} entry file does not exist: ${entryCandidate}`,
-          { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
-        );
-      }
-    }
+    assertWorkerEntriesExist("Office", watchdogCmd, innerCmd);
 
     const staging =
       stagingRootDir === undefined
@@ -525,7 +456,7 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
       try {
         watchdog = spawn(watchdogCmd.command, [...watchdogCmd.args], {
           stdio: ["pipe", "pipe", "pipe", "ipc"],
-          env: buildSanitizedOfficeWatchdogEnv(jobId, this.limits, innerCmd),
+          env: buildSanitizedWatchdogEnv(jobId, this.limits, innerCmd),
           windowsHide: true,
         });
       } catch (spawnError) {
@@ -553,21 +484,15 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
 
       spawnedWatchdog.stdin?.on("error", () => {});
 
-      spawnedWatchdog.stdout?.on("data", (chunk: Buffer) => {
+      const captureDiagnostic = (chunk: Buffer): void => {
         diagnosticOutput = appendBoundedDiagnostic(
           diagnosticOutput,
           chunk,
           this.limits.maxWorkerDiagnosticBytes,
         );
-      });
-
-      spawnedWatchdog.stderr?.on("data", (chunk: Buffer) => {
-        diagnosticOutput = appendBoundedDiagnostic(
-          diagnosticOutput,
-          chunk,
-          this.limits.maxWorkerDiagnosticBytes,
-        );
-      });
+      };
+      spawnedWatchdog.stdout?.on("data", captureDiagnostic);
+      spawnedWatchdog.stderr?.on("data", captureDiagnostic);
 
       const notifyWorkerExitOnce = (exitInfo: ObservedWorkerExit): void => {
         if (workerExitNotified) {

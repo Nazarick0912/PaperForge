@@ -24,6 +24,7 @@ import {
   unusableScannedPdfFixture,
   validSourceDocumentFixtures,
 } from "./fixtures/source-documents/index.js";
+import { deepFreeze } from "./fixtures/deep-freeze.js";
 
 const VALID_UUID_V4_SAMPLES = [
   "550e8400-e29b-41d4-8716-446655440000", // variant 8
@@ -43,16 +44,6 @@ const WHITESPACE_ONLY_SAMPLES: ReadonlyArray<[string, string]> = [
   ["empty string", ""],
   ["unicode whitespace", "\u00A0\u2003\uFEFF"],
 ];
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    Object.freeze(value);
-    for (const entry of Object.values(value as Record<string, unknown>)) {
-      deepFreeze(entry);
-    }
-  }
-  return value;
-}
 
 describe("SourceDocumentFormatSchema", () => {
   it.each(["txt", "doc", "ppt", "PDF", 1])(

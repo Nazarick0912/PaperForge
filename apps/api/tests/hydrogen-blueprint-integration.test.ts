@@ -1,19 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { DatabaseSync as RawDatabaseSync } from "node:sqlite";
 import { FinishReason, ThinkingLevel } from "@google/genai";
 import {
   ExamBlueprintCandidateSchema,
   SourceDocumentSchema,
   type SourceDocument,
 } from "@paperforge/shared";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseEnv } from "../src/config/env.js";
-import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { buildGeminiBlueprintPrompt } from "../src/services/ai/gemini-blueprint-prompt.js";
@@ -49,50 +43,25 @@ import {
   topLeaf,
 } from "./helpers/blueprint-ai-evaluation.js";
 import { paper } from "./helpers/exam-structural-sources.js";
+import {
+  createLoopbackGeminiSuite,
+  type CapturedLoopbackRequest,
+  type LoopbackHandler,
+  type TestStore,
+} from "./helpers/loopback-gemini-suite.js";
 
 const SYNTHETIC_API_KEY = "AIzaSySyntheticBlueprintLoopbackOnlyKey0001";
 const FIXED_NOW = new Date("2026-12-20T06:00:00.000Z");
 
-const tempRoots: string[] = [];
-const openServers = new Set<http.Server>();
-const openStores = new Set<ReturnType<typeof openRawLocalPersistence>>();
-const openRawDbs = new Set<RawDatabaseSync>();
-const pendingReleases: (() => void)[] = [];
-const pendingIdleWaiters: (() => Promise<void>)[] = [];
-
-function openLocalPersistence(root: string): ReturnType<typeof openRawLocalPersistence> {
-  const store = openRawLocalPersistence(root);
-  openStores.add(store);
-  let closed = false;
-  const originalClose = store.close.bind(store);
-  return {
-    ...store,
-    close() {
-      if (closed) return;
-      closed = true;
-      openStores.delete(store);
-      originalClose();
-    },
-  };
-}
-
-function openTrackedDatabaseSync(
-  ...args: ConstructorParameters<typeof RawDatabaseSync>
-): RawDatabaseSync {
-  const db = new RawDatabaseSync(...args);
-  openRawDbs.add(db);
-  return db;
-}
-
-function closeTrackedDatabaseSync(db: RawDatabaseSync): void {
-  if (!openRawDbs.has(db)) return;
-  openRawDbs.delete(db);
-  try {
-    db.close();
-  } catch {
-    // Already closed.
-  }
-}
+const {
+  createWorkspaceRoot,
+  openLocalPersistence,
+  openTrackedDatabaseSync,
+  closeTrackedDatabaseSync,
+  listenOnLoopback,
+  pendingReleases,
+  pendingIdleWaiters,
+} = createLoopbackGeminiSuite({ rootPrefix: "paperforge-pf062b-" });
 
 function dispatchSignal() {
   let resolve!: () => void;
@@ -133,76 +102,7 @@ async function expectDeadline(
   }
 }
 
-function createWorkspaceRoot(): string {
-  const root = mkdtempSync(path.join(tmpdir(), "paperforge-pf062b-"));
-  tempRoots.push(root);
-  return root;
-}
-
-async function closeHttpServer(server: http.Server): Promise<void> {
-  if (!openServers.has(server)) return;
-  openServers.delete(server);
-  await new Promise<void>((resolve) => {
-    server.close(() => resolve());
-    server.closeAllConnections();
-  });
-}
-
-afterEach(async () => {
-  while (pendingReleases.length > 0) {
-    const release = pendingReleases.pop()!;
-    try {
-      release();
-    } catch {
-      // Ignore already-settled release callbacks.
-    }
-  }
-  while (pendingIdleWaiters.length > 0) {
-    const waitIdle = pendingIdleWaiters.pop()!;
-    await Promise.race([
-      waitIdle().catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-    ]);
-  }
-  for (const server of [...openServers]) {
-    await closeHttpServer(server);
-  }
-  for (const db of [...openRawDbs]) {
-    closeTrackedDatabaseSync(db);
-  }
-  for (const store of [...openStores]) {
-    openStores.delete(store);
-    try {
-      store.close();
-    } catch {
-      // Ignore already-closed store handles.
-    }
-  }
-  while (tempRoots.length > 0) {
-    const root = tempRoots.pop()!;
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
-});
-
-interface CapturedLoopbackRequest {
-  readonly method: string;
-  readonly url: string;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: Record<string, unknown>;
-}
-
-async function startLoopbackGeminiServer(
-  handler: (
-    req: CapturedLoopbackRequest,
-    attemptNumber: number,
-  ) =>
-    | Promise<{ readonly status: number; readonly body: unknown }>
-    | { readonly status: number; readonly body: unknown },
-): Promise<{
-  readonly baseUrl: string;
-  readonly captured: CapturedLoopbackRequest[];
-  readonly close: () => Promise<void>;
-}> {
+async function startLoopbackGeminiServer(handler: LoopbackHandler) {
   const captured: CapturedLoopbackRequest[] = [];
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -239,14 +139,8 @@ async function startLoopbackGeminiServer(
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  openServers.add(server);
-  const address = server.address() as AddressInfo;
-  return {
-    baseUrl: `http://127.0.0.1:${address.port}`,
-    captured,
-    close: () => closeHttpServer(server),
-  };
+  const { baseUrl } = await listenOnLoopback(server);
+  return { baseUrl, captured };
 }
 
 // Minimal valid 1x1 RGB PNG (67 bytes) for persisting hybrid synthetic fixtures into disposable SQLite.
@@ -362,7 +256,7 @@ function makeRichPastPaperPayload() {
   });
 }
 
-function makeLiveBlueprintEnv(overrides: Record<string, string | undefined> = {}) {
+function makeLiveBlueprintEnv() {
   return parseEnv({
     PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true",
     PAPERFORGE_BLUEPRINT_GEMINI_MODEL: GEMINI_4_HYDROGEN_MODEL_ID,
@@ -370,8 +264,193 @@ function makeLiveBlueprintEnv(overrides: Record<string, string | undefined> = {}
     GEMINI_API_KEY: SYNTHETIC_API_KEY,
     PAPERFORGE_AI_USD_TO_MYR: "4.50",
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+  });
+}
+
+function guardOptions(store: TestStore, ownerProcessId?: string) {
+  return {
+    ledger: store.usageLedger,
+    availableMonthlyBudgetMicroMyr: 25_000_000,
+    ownerProcessId,
+    coordinator: new VisionExecutionCoordinator(),
+    now: () => FIXED_NOW,
+  };
+}
+
+type BlueprintAuthorizationInput = Parameters<
+  typeof createSingleUseHydrogenBlueprintPilotAuthorization
+>[0];
+
+function issueAuth(
+  store: TestStore,
+  structuralReferences: BlueprintAuthorizationInput["structuralReferences"],
+  purpose: string,
+  overrides: Partial<BlueprintAuthorizationInput> = {},
+) {
+  return createSingleUseHydrogenBlueprintPilotAuthorization({
+    purpose,
+    syntheticStructuralMaterialConfirmed: true,
+    structuralReferences,
+    sources: store.repositories.sources,
     ...overrides,
   });
+}
+
+function makeRuntime(
+  store: TestStore,
+  overrides: Partial<Parameters<typeof createBlueprintExtractionServiceRuntime>[0]>,
+) {
+  return createBlueprintExtractionServiceRuntime({
+    env: makeLiveBlueprintEnv(),
+    usageLedger: store.usageLedger,
+    sources: store.repositories.sources,
+    coordinator: new VisionExecutionCoordinator(),
+    now: () => FIXED_NOW,
+    ...overrides,
+  });
+}
+
+type DirectTransportOptions = Parameters<typeof createGuardedHydrogenBlueprintTransport>[0];
+
+function makeDirectTransport(
+  store: TestStore,
+  options: Pick<DirectTransportOptions, "authorization" | "expenditureGuard"> &
+    Partial<DirectTransportOptions>,
+) {
+  return createGuardedHydrogenBlueprintTransport({
+    liveEnabled: true,
+    sources: store.repositories.sources,
+    apiKey: SYNTHETIC_API_KEY,
+    usdToMyrRate: 4.5,
+    ...options,
+  });
+}
+
+interface PilotRun {
+  readonly runId: string;
+  readonly authorizationId: string;
+}
+
+function blueprintReservation(
+  { runId, authorizationId }: PilotRun,
+  authorizationBindingSha256: string,
+  attemptId: string = randomUUID(),
+) {
+  return {
+    attemptId,
+    runId,
+    authorizationId,
+    authorizationBindingSha256,
+    requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+    promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
+    responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
+    pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+    usdToMyrRate: 4.5,
+    reservedMicroMyr: 7_216_128,
+  };
+}
+
+function examReservation(
+  run: PilotRun,
+  authorizationBindingSha256: string,
+  attemptId: string = randomUUID(),
+) {
+  return {
+    ...blueprintReservation(run, authorizationBindingSha256, attemptId),
+    promptVersion: "exam-prompt-v1",
+    responseSchemaVersion: "exam-leaves-v1",
+  };
+}
+
+function visionReservation(regionId: string, attemptId: string = randomUUID()) {
+  return {
+    attemptId,
+    jobId: randomUUID(),
+    prospectiveSourceId: randomUUID(),
+    regionId,
+    visualAssetId: randomUUID(),
+    requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+    promptVersion: "vision-v2",
+    responseSchemaVersion: "exp07-response-v2",
+    pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+    usdToMyrRate: 4.5,
+    reservedMicroMyr: 50_000,
+  };
+}
+
+function readerFor(document: SourceDocument) {
+  return {
+    get: (id: string) =>
+      id.toLowerCase() === document.id.toLowerCase()
+        ? { document, originalFileKey: null }
+        : undefined,
+  };
+}
+
+function openSecondConnection(root: string, timeout = 5_000) {
+  return openTrackedDatabaseSync(openPrivateStorage(root).databasePath, { timeout });
+}
+
+function makeLoopbackSuccessBody(
+  usage: Record<string, number> = {},
+  payload = makeRichPastPaperPayload(),
+) {
+  return {
+    candidates: [
+      {
+        index: 0,
+        finishReason: FinishReason.STOP,
+        content: { role: "model", parts: [{ text: JSON.stringify(payload) }] },
+      },
+    ],
+    modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+    usageMetadata: {
+      promptTokenCount: 1_200,
+      cachedContentTokenCount: 0,
+      candidatesTokenCount: 400,
+      thoughtsTokenCount: 80,
+      totalTokenCount: 1_680,
+      ...usage,
+    },
+  };
+}
+
+function startSuccessLoopback(...body: Parameters<typeof makeLoopbackSuccessBody>) {
+  return startLoopbackGeminiServer(() => ({
+    status: 200,
+    body: makeLoopbackSuccessBody(...body),
+  }));
+}
+
+function buildDirectRequest(
+  source: SourceDocument,
+  reader: Parameters<typeof resolveStructuralContext>[1],
+  options: {
+    readonly guidance?: string;
+    readonly admitSupplementalEvidence?: boolean;
+    readonly signal?: AbortSignal;
+  } = {},
+) {
+  const { guidance, admitSupplementalEvidence = false, signal } = options;
+  const context = resolveStructuralContext([{ documentId: source.id }], reader);
+  const plan = buildGeminiBlueprintPrompt(
+    { structuralSources: context, ...(guidance !== undefined ? { guidance } : {}) },
+    { admitSupplementalEvidence },
+  );
+  return {
+    model: GEMINI_4_HYDROGEN_MODEL_ID,
+    contents: plan.contents,
+    config: {
+      systemInstruction: plan.systemInstruction,
+      responseMimeType: "application/json" as const,
+      responseJsonSchema: buildGeminiBlueprintResponseSchema(),
+      candidateCount: 1 as const,
+      maxOutputTokens: GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      httpOptions: { timeout: 15_000, retryOptions: { attempts: 1 as const } },
+      abortSignal: signal ?? new AbortController().signal,
+    },
+  };
 }
 
 describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & fault injection)", () => {
@@ -410,6 +489,10 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
 
       // 2. Live runtime without authorization refuses before reserving or dispatching.
       let overrideCalls = 0;
+      const countedReply = async () => {
+        overrideCalls += 1;
+        return makeReply(makeRichPastPaperPayload());
+      };
       await expect(
         createExamBlueprintExtraction(
           store.repositories.sources,
@@ -430,24 +513,12 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       expect(store.usageLedger.listForMonth("2026-12")).toHaveLength(0);
 
       // 3. Insufficient authorized maxReservedMicroMyr (< 7,216,128 at RM4.50/USD) is rejected without lowering reservation.
-      const lowCapAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-low-cap-check",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
+      const lowCapAuth = issueAuth(store, refs, "pf062b-low-cap-check", {
         maxReservedMicroMyr: 1_000_000,
       });
-      const lowCapRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const lowCapRuntime = makeRuntime(store, {
         liveAuthorization: lowCapAuth,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-        transportOverrideForTest: async () => {
-          overrideCalls += 1;
-          return makeReply(makeRichPastPaperPayload());
-        },
+        transportOverrideForTest: countedReply,
       });
       await expect(
         createExamBlueprintExtraction(store.repositories.sources, lowCapRuntime.extractor)(refs),
@@ -455,25 +526,13 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       expect(overrideCalls).toBe(0);
 
       // 4. Changed guidance, changed supplemental admission, changed source evidence, and tampered outbound material are all rejected before dispatch.
-      const guidanceAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-guidance-and-material-check",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
+      const guidanceAuth = issueAuth(store, refs, "pf062b-guidance-and-material-check", {
         guidance: "Preserve exact fractional marks.",
         admitSupplementalEvidence: false,
       });
-      const guidanceRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const guidanceRuntime = makeRuntime(store, {
         liveAuthorization: guidanceAuth,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-        transportOverrideForTest: async () => {
-          overrideCalls += 1;
-          return makeReply(makeRichPastPaperPayload());
-        },
+        transportOverrideForTest: countedReply,
       });
       // Changed guidance
       await expect(
@@ -507,23 +566,11 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
           idx === 0 ? { ...seg, text: `${seg.text} TAMPERED` } : seg,
         ),
       });
-      const tamperedReader = {
-        get: (id: string) =>
-          id.toLowerCase() === source.id.toLowerCase()
-            ? { document: mutatedSource, originalFileKey: null }
-            : undefined,
-      };
-      const mutatedEvidenceRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
+      const tamperedReader = readerFor(mutatedSource);
+      const mutatedEvidenceRuntime = makeRuntime(store, {
         sources: tamperedReader,
         liveAuthorization: guidanceAuth,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-        transportOverrideForTest: async () => {
-          overrideCalls += 1;
-          return makeReply(makeRichPastPaperPayload());
-        },
+        transportOverrideForTest: countedReply,
       });
       await expect(
         createExamBlueprintExtraction(tamperedReader, mutatedEvidenceRuntime.extractor)(refs, {
@@ -553,45 +600,19 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       // 5. Real loopback HTTP @google/genai SDK transport: permits EXACTLY ONE dispatch, verifies
       //    protocol fields (v1beta, gemini-4-hydrogen, LOW, 4096, candidateCount=1, blueprint-extract-v1),
       //    records operation_kind = 'blueprint-extraction', and rejects authorization reuse!
-      const loopback = await startLoopbackGeminiServer((_req) => ({
-        status: 200,
-        body: {
-          modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
-          candidates: [
-            {
-              index: 0,
-              finishReason: FinishReason.STOP,
-              content: {
-                role: "model",
-                parts: [{ text: JSON.stringify(makeRichPastPaperPayload()) }],
-              },
-            },
-          ],
-          usageMetadata: {
-            promptTokenCount: 1_500,
-            cachedContentTokenCount: 0,
-            candidatesTokenCount: 620,
-            thoughtsTokenCount: 180,
-            totalTokenCount: 2_300,
-          },
-        },
-      }));
+      const loopback = await startSuccessLoopback({
+        promptTokenCount: 1_500,
+        candidatesTokenCount: 620,
+        thoughtsTokenCount: 180,
+        totalTokenCount: 2_300,
+      });
 
-      const pilotAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-loopback-single-dispatch",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
+      const pilotAuth = issueAuth(store, refs, "pf062b-loopback-single-dispatch", {
         guidance: "Preserve exact fractional marks.",
       });
-      const liveRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const liveRuntime = makeRuntime(store, {
         liveAuthorization: pilotAuth,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
 
       const candidate = await createExamBlueprintExtraction(
@@ -629,14 +650,9 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       expect(attempt.effectiveMicroMyr).toBe(expectedCost.microMyr);
 
       // Reusing the SAME single-use authorization fails durably even in a fresh runtime instance!
-      const replayRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const replayRuntime = makeRuntime(store, {
         liveAuthorization: pilotAuth,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
       await expect(
         createExamBlueprintExtraction(store.repositories.sources, replayRuntime.extractor)(refs, {
@@ -651,20 +667,10 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         body: { error: { code: 503, status: "UNAVAILABLE", message: "Service unavailable" } },
       }));
       const diagnostics: BlueprintExtractionProviderDiagnostic[] = [];
-      const retryCheckAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-zero-hidden-retries",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const retryCheckRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const retryCheckAuth = issueAuth(store, refs, "pf062b-zero-hidden-retries");
+      const retryCheckRuntime = makeRuntime(store, {
         liveAuthorization: retryCheckAuth,
         testEndpointBaseUrl: failingLoopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
         onProviderDiagnostic: (diag) => diagnostics.push(diag),
       });
       await expect(
@@ -699,19 +705,9 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
 
       // 1. Pre-aborted request does not invoke transport and leaves zero expenditure.
       let dispatchCount = 0;
-      const preAbortAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-pre-abort",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const preAbortRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const preAbortAuth = issueAuth(store, refs, "pf062b-pre-abort");
+      const preAbortRuntime = makeRuntime(store, {
         liveAuthorization: preAbortAuth,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
         transportOverrideForTest: async () => {
           dispatchCount += 1;
           return makeReply(makeRichPastPaperPayload());
@@ -729,25 +725,15 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
 
       // 1b. Post-dispatch cancellation retains conservative exposure and consumes authorization irreversibly.
       let releaseCancelTransport!: () => void;
-      const postCancelAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-post-dispatch-cancel",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
+      const postCancelAuth = issueAuth(store, refs, "pf062b-post-dispatch-cancel");
       const postCancelController = new AbortController();
       let signalDispatchEntered!: () => void;
       const dispatchEntered = new Promise<void>((resolve) => {
         signalDispatchEntered = resolve;
       });
-      const postCancelRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const postCancelRuntime = makeRuntime(store, {
         liveAuthorization: postCancelAuth,
-        coordinator: new VisionExecutionCoordinator(),
         postAbortSettleGraceMs: 200,
-        now: () => FIXED_NOW,
         transportOverrideForTest: async ({ abortSignal }) => {
           signalDispatchEntered();
           await new Promise<void>((_resolve, reject) => {
@@ -784,22 +770,13 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       const lateSuccessDispatched = dispatchSignal();
       let releaseLateSuccess!: () => void;
       let onUsageCalled = false;
-      const lateSuccessAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-late-success-after-timeout",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
+      const lateSuccessAuth = issueAuth(store, refs, "pf062b-late-success-after-timeout");
       const sharedCoord = new VisionExecutionCoordinator();
-      const lateSuccessRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const lateSuccessRuntime = makeRuntime(store, {
         liveAuthorization: lateSuccessAuth,
         coordinator: sharedCoord,
         maxRequestDeadlineMs: 250,
         postAbortSettleGraceMs: 30,
-        now: () => FIXED_NOW,
         onUsage: () => {
           onUsageCalled = true;
         },
@@ -842,19 +819,10 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       expect(lateSuccessRuntime.transportHandle!.isOperationInFlight()).toBe(true);
 
       // While hung transport is active, a second attempt MUST be blocked by durable exclusion!
-      const blockedConcurrentAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-concurrent-blocked-while-hung",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const blockedRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const blockedConcurrentAuth = issueAuth(store, refs, "pf062b-concurrent-blocked-while-hung");
+      const blockedRuntime = makeRuntime(store, {
         liveAuthorization: blockedConcurrentAuth,
         coordinator: new VisionExecutionCoordinator(), // even a separate coordinator hits SQLite!
-        now: () => FIXED_NOW,
         transportOverrideForTest: async () => {
           dispatchCount += 1;
           return makeReply(makeRichPastPaperPayload());
@@ -914,21 +882,11 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       // 3. Timeout followed by LATE FAILURE retains conservative reserve and releases transport!
       const lateFailDispatched = dispatchSignal();
       let rejectLateFailure!: (err: Error) => void;
-      const lateFailAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-late-failure-after-timeout",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const lateFailRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const lateFailAuth = issueAuth(store, refs, "pf062b-late-failure-after-timeout");
+      const lateFailRuntime = makeRuntime(store, {
         liveAuthorization: lateFailAuth,
-        coordinator: new VisionExecutionCoordinator(),
         maxRequestDeadlineMs: 250,
         postAbortSettleGraceMs: 30,
-        now: () => FIXED_NOW,
         transportOverrideForTest: async () => {
           await new Promise<void>((_resolve, reject) => {
             rejectLateFailure = reject;
@@ -964,19 +922,9 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
 
       // 4. Successful provider transport with INVALID blueprint output (hallucinated alias) STILL
       //    records exact measured provider usage in SQLite!
-      const invalidOutputAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-invalid-output-records-usage",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const invalidOutputRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const invalidOutputAuth = issueAuth(store, refs, "pf062b-invalid-output-records-usage");
+      const invalidOutputRuntime = makeRuntime(store, {
         liveAuthorization: invalidOutputAuth,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
         transportOverrideForTest: async () => ({
           ...makeReply(
             makePayload({
@@ -1025,19 +973,9 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       expect(invalidOutputAttempt.measuredMicroMyr).toBeGreaterThan(0);
 
       // 5. Missing usageMetadata retains conservative reserve (never fabricates zero cost).
-      const missingUsageAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-missing-usage",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const missingUsageRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const missingUsageAuth = issueAuth(store, refs, "pf062b-missing-usage");
+      const missingUsageRuntime = makeRuntime(store, {
         liveAuthorization: missingUsageAuth,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
         transportOverrideForTest: async () => ({
           modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
           candidates: [
@@ -1078,19 +1016,10 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
             return settleFailStore.usageLedger.settleAttemptAndCompleteTransport(input);
           },
         };
-        const settleFailAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "pf062b-settlement-failure-retry",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: refs,
-          sources: settleFailStore.repositories.sources,
-        });
-        const settleFailRuntime = createBlueprintExtractionServiceRuntime({
-          env: makeLiveBlueprintEnv(),
+        const settleFailAuth = issueAuth(settleFailStore, refs, "pf062b-settlement-failure-retry");
+        const settleFailRuntime = makeRuntime(settleFailStore, {
           usageLedger: faultyLedger,
-          sources: settleFailStore.repositories.sources,
           liveAuthorization: settleFailAuth,
-          coordinator: new VisionExecutionCoordinator(),
-          now: () => FIXED_NOW,
           transportOverrideForTest: async () => ({
             ...makeReply(makeRichPastPaperPayload(), {
               promptTokenCount: 900,
@@ -1144,70 +1073,27 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       store.repositories.sources.save(fixtures.sources.instructional);
 
       // 1. Active blueprint-extraction transport blocks BOTH vision AND exam-generation!
-      const bpGuard = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        ownerProcessId: "pid-bp-owner",
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const bpAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-cross-op-from-bp",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: source.id }],
-        sources: store.repositories.sources,
-      });
+      const bpGuard = new BlueprintExtractionExpenditureGuard(guardOptions(store, "pid-bp-owner"));
+      const refs = [{ documentId: source.id }];
+      const bpAuth = issueAuth(store, refs, "pf062b-cross-op-from-bp");
       const bpAttemptId = randomUUID();
-      const bpRes = bpGuard.reserveBeforeDispatch({
-        attemptId: bpAttemptId,
-        runId: bpAuth.runId,
-        authorizationId: bpAuth.authorizationId,
-        authorizationBindingSha256: "c".repeat(64),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
-        responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 7_216_128,
-      });
+      const bpRes = bpGuard.reserveBeforeDispatch(
+        blueprintReservation(bpAuth, "c".repeat(64), bpAttemptId),
+      );
       expect(bpRes.ok).toBe(true);
       const bpClaim = bpGuard.claimDispatch(bpAttemptId, { trackTransport: true });
       expect(bpClaim.ok).toBe(true);
 
       // Vision blocked while blueprint-extraction is active!
-      const visionGuard = new VisionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        ownerProcessId: "pid-vision-owner",
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const visionBlocked = visionGuard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        jobId: randomUUID(),
-        prospectiveSourceId: randomUUID(),
-        regionId: "p1-r1",
-        visualAssetId: randomUUID(),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "vision-v2",
-        responseSchemaVersion: "exp07-response-v2",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 50_000,
-      });
+      const visionGuard = new VisionExpenditureGuard(guardOptions(store, "pid-vision-owner"));
+      const visionBlocked = visionGuard.reserveBeforeDispatch(visionReservation("p1-r1"));
       expect(visionBlocked.ok).toBe(false);
       if (!visionBlocked.ok) {
         expect(visionBlocked.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
       }
 
       // Exam-generation blocked while blueprint-extraction is active!
-      const examGuard = new EducationalExamExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        ownerProcessId: "pid-exam-owner",
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
+      const examGuard = new EducationalExamExpenditureGuard(guardOptions(store, "pid-exam-owner"));
       const examAuth = createSingleUseHydrogenExamPilotAuthorization({
         purpose: "pf062b-cross-op-exam-blocked",
         syntheticInstructionalMaterialConfirmed: true,
@@ -1215,31 +1101,18 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         instructionalReferences: [{ documentId: fixtures.sources.instructional.id }],
         sources: store.repositories.sources,
       });
-      const examBlocked = examGuard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        runId: examAuth.runId,
-        authorizationId: examAuth.authorizationId,
-        authorizationBindingSha256: "d".repeat(64),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "exam-prompt-v1",
-        responseSchemaVersion: "exam-leaves-v1",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 7_216_128,
-      });
+      const examBlocked = examGuard.reserveBeforeDispatch(
+        examReservation(examAuth, "d".repeat(64)),
+      );
       expect(examBlocked.ok).toBe(false);
       if (!examBlocked.ok) {
         expect(examBlocked.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
       }
 
       // Restart recovery preserves unresolved exposure AND retains durable active transport exclusion!
-      const restartGuard = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        ownerProcessId: "pid-restarted",
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
+      const restartGuard = new BlueprintExtractionExpenditureGuard(
+        guardOptions(store, "pid-restarted"),
+      );
       const recovery = restartGuard.recoverAbandonedReservations(
         (owner) => owner === "pid-bp-owner",
       );
@@ -1249,19 +1122,7 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       expect(recovery.activeTransportsPendingOperatorRecovery).toHaveLength(1);
 
       // Unsettled active blueprint-extraction halts vision with DURABLE_ACCOUNTING_FAULT!
-      const visionHalted = visionGuard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        jobId: randomUUID(),
-        prospectiveSourceId: randomUUID(),
-        regionId: "p1-r2",
-        visualAssetId: randomUUID(),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "vision-v2",
-        responseSchemaVersion: "exp07-response-v2",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 50_000,
-      });
+      const visionHalted = visionGuard.reserveBeforeDispatch(visionReservation("p1-r2"));
       expect(visionHalted.ok).toBe(false);
       if (!visionHalted.ok) {
         expect(visionHalted.reason).toBe("ACCOUNTING_FAULTED");
@@ -1283,40 +1144,14 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
 
       // 2. Reverse direction: Active VISION transport blocks blueprint-extraction!
       const visionAttemptId = randomUUID();
-      const vRes = visionGuard.reserveBeforeDispatch({
-        attemptId: visionAttemptId,
-        jobId: randomUUID(),
-        prospectiveSourceId: randomUUID(),
-        regionId: "p1-r3",
-        visualAssetId: randomUUID(),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "vision-v2",
-        responseSchemaVersion: "exp07-response-v2",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 50_000,
-      });
+      const vRes = visionGuard.reserveBeforeDispatch(visionReservation("p1-r3", visionAttemptId));
       expect(vRes.ok).toBe(true);
       expect(visionGuard.claimDispatch(visionAttemptId, { trackTransport: true }).ok).toBe(true);
 
-      const bpAuth2 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-blocked-by-vision",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: source.id }],
-        sources: store.repositories.sources,
-      });
-      const bpBlockedByVision = restartGuard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        runId: bpAuth2.runId,
-        authorizationId: bpAuth2.authorizationId,
-        authorizationBindingSha256: "e".repeat(64),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
-        responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 7_216_128,
-      });
+      const bpAuth2 = issueAuth(store, refs, "pf062b-blocked-by-vision");
+      const bpBlockedByVision = restartGuard.reserveBeforeDispatch(
+        blueprintReservation(bpAuth2, "e".repeat(64)),
+      );
       expect(bpBlockedByVision.ok).toBe(false);
       if (!bpBlockedByVision.ok) {
         expect(bpBlockedByVision.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -1357,18 +1192,9 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       ).toBe(true);
       expect(examGuard.claimDispatch(examAttemptId, { trackTransport: true }).ok).toBe(true);
 
-      const bpBlockedByExam = restartGuard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        runId: bpAuth2.runId,
-        authorizationId: bpAuth2.authorizationId,
-        authorizationBindingSha256: "e".repeat(64),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
-        responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 7_216_128,
-      });
+      const bpBlockedByExam = restartGuard.reserveBeforeDispatch(
+        blueprintReservation(bpAuth2, "e".repeat(64)),
+      );
       expect(bpBlockedByExam.ok).toBe(false);
       if (!bpBlockedByExam.ok) {
         expect(bpBlockedByExam.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -1387,20 +1213,11 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       const refs = [{ documentId: hybridSource.id }];
 
       // 1. Default native-only mode rejects a provider response that attempts to cite supplemental alias `r1`!
-      const nativeOnlyAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-native-only-rejects-r1",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
+      const nativeOnlyAuth = issueAuth(store, refs, "pf062b-native-only-rejects-r1", {
         admitSupplementalEvidence: false,
       });
-      const nativeOnlyRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const nativeOnlyRuntime = makeRuntime(store, {
         liveAuthorization: nativeOnlyAuth,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
         transportOverrideForTest: async () => ({
           ...makeReply(
             makePayload({
@@ -1443,21 +1260,15 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       ]);
       store.repositories.sources.save(unsupportedPaper);
       const unsupportedRefs = [{ documentId: unsupportedPaper.id }];
-      const unsupportedAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-unsupported-policy-and-missing-marks",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: unsupportedRefs,
-        sources: store.repositories.sources,
-        admitSupplementalEvidence: true,
-      });
-      const unsupportedRuntime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const unsupportedAuth = issueAuth(
+        store,
+        unsupportedRefs,
+        "pf062b-unsupported-policy-and-missing-marks",
+        { admitSupplementalEvidence: true },
+      );
+      const unsupportedRuntime = makeRuntime(store, {
         liveAuthorization: unsupportedAuth,
         admitSupplementalEvidence: true,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
         transportOverrideForTest: async () => ({
           ...makeReply(
             makePayload({
@@ -1508,69 +1319,6 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
 });
 
 describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () => {
-  function buildDirectAuthorizedRequest(params: {
-    readonly source: SourceDocument;
-    readonly sources: ReturnType<typeof openLocalPersistence>["repositories"]["sources"];
-    readonly guidance?: string;
-    readonly admitSupplementalEvidence?: boolean;
-    readonly timeoutMs?: number;
-    readonly signal?: AbortSignal;
-  }) {
-    const context = resolveStructuralContext([{ documentId: params.source.id }], params.sources);
-    const plan = buildGeminiBlueprintPrompt(
-      {
-        structuralSources: context,
-        ...(params.guidance !== undefined ? { guidance: params.guidance } : {}),
-      },
-      { admitSupplementalEvidence: params.admitSupplementalEvidence === true },
-    );
-    return {
-      model: GEMINI_4_HYDROGEN_MODEL_ID,
-      contents: plan.contents,
-      config: {
-        systemInstruction: plan.systemInstruction,
-        responseMimeType: "application/json" as const,
-        responseJsonSchema: buildGeminiBlueprintResponseSchema(),
-        candidateCount: 1 as const,
-        maxOutputTokens: GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        httpOptions: {
-          timeout: params.timeoutMs ?? 15_000,
-          retryOptions: { attempts: 1 as const },
-        },
-        abortSignal: params.signal ?? new AbortController().signal,
-      },
-    };
-  }
-
-  function makeLoopbackSuccessBody(usage?: {
-    readonly promptTokenCount: number;
-    readonly candidatesTokenCount: number;
-    readonly thoughtsTokenCount?: number;
-    readonly totalTokenCount: number;
-  }) {
-    return {
-      candidates: [
-        {
-          index: 0,
-          finishReason: FinishReason.STOP,
-          content: {
-            role: "model",
-            parts: [{ text: JSON.stringify(makeRichPastPaperPayload()) }],
-          },
-        },
-      ],
-      modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
-      usageMetadata: {
-        promptTokenCount: usage?.promptTokenCount ?? 1_200,
-        cachedContentTokenCount: 0,
-        candidatesTokenCount: usage?.candidatesTokenCount ?? 400,
-        thoughtsTokenCount: usage?.thoughtsTokenCount ?? 80,
-        totalTokenCount: usage?.totalTokenCount ?? 1_680,
-      },
-    };
-  }
-
   const detailedUsage = {
     promptTokenCount: 10,
     cachedContentTokenCount: 4,
@@ -1626,19 +1374,9 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
       const store = openLocalPersistence(createWorkspaceRoot());
       const source = makeRichPastPaper();
       store.repositories.sources.save(source);
-      const sources = store.repositories.sources;
-      const authorization = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "synthetic-usage-parity",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: source.id }],
-        sources,
-      });
-      const guard = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
+      const refs = [{ documentId: source.id }];
+      const authorization = issueAuth(store, refs, "synthetic-usage-parity");
+      const guard = new BlueprintExtractionExpenditureGuard(guardOptions(store));
       const isLate = timing !== "normal";
       const callerCancelled = timing === "cancelled";
       const settle = vi.spyOn(
@@ -1651,18 +1389,16 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
       const reply = new Promise((resolve) => {
         finish = () => resolve(rawResponse);
       });
-      const handle = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const handle = makeDirectTransport(store, {
         authorization,
-        sources,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: guard,
         transportOverrideForTest: () => reply,
         onProviderDiagnostic: vi.fn(),
       });
       const controller = new AbortController();
-      const request = buildDirectAuthorizedRequest({ source, sources, signal: controller.signal });
+      const request = buildDirectRequest(source, store.repositories.sources, {
+        signal: controller.signal,
+      });
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         const result = handle.transport(request);
@@ -1720,67 +1456,38 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
       store.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackSuccessBody(),
-      }));
+      const loopback = await startSuccessLoopback();
 
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r1-strict-schema-rejection",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
+      const auth = issueAuth(store, refs, "pf062b-r1-strict-schema-rejection");
 
-      const guard = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
+      const guard = new BlueprintExtractionExpenditureGuard(guardOptions(store));
 
-      const transportHandle = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const transportHandle = makeDirectTransport(store, {
         authorization: auth,
-        sources: store.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: guard,
         testEndpointBaseUrl: loopback.baseUrl,
       });
 
       // 1. Unauthorized thinkingConfig.includeThoughts
-      const includeThoughtsRequest = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
-      });
+      const includeThoughtsRequest = buildDirectRequest(source, store.repositories.sources);
       (includeThoughtsRequest.config.thinkingConfig as Record<string, unknown>).includeThoughts =
         true;
       await expect(transportHandle.transport(includeThoughtsRequest)).rejects.toThrow(ServiceError);
 
       // 2. Unauthorized generation-affecting config field (temperature / topP)
-      const tempRequest = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
-      });
+      const tempRequest = buildDirectRequest(source, store.repositories.sources);
       (tempRequest.config as Record<string, unknown>).temperature = 0.9;
       await expect(transportHandle.transport(tempRequest)).rejects.toThrow(ServiceError);
 
       // 3. Unauthorized nested httpOptions field (extraBody / headers)
-      const httpOptionsRequest = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
-      });
+      const httpOptionsRequest = buildDirectRequest(source, store.repositories.sources);
       (httpOptionsRequest.config.httpOptions as Record<string, unknown>).headers = {
         "x-custom": "injected",
       };
       await expect(transportHandle.transport(httpOptionsRequest)).rejects.toThrow(ServiceError);
 
       // 4. Unauthorized top-level request field
-      const extraTopLevel = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
-      });
+      const extraTopLevel = buildDirectRequest(source, store.repositories.sources);
       (extraTopLevel as Record<string, unknown>).extraField = "unexpected";
       await expect(transportHandle.transport(extraTopLevel)).rejects.toThrow(ServiceError);
 
@@ -1800,34 +1507,14 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
       store.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackSuccessBody(),
-      }));
+      const loopback = await startSuccessLoopback();
 
       // Scenario B1: Staging hook mutates nested responseJsonSchema AND raises maxOutputTokens to 8192
-      const authB1 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r1-post-reserve-schema-and-tokens-mutation",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const guardB1 = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const requestB1 = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
-      });
-      const transportB1 = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const authB1 = issueAuth(store, refs, "pf062b-r1-post-reserve-schema-and-tokens-mutation");
+      const guardB1 = new BlueprintExtractionExpenditureGuard(guardOptions(store));
+      const requestB1 = buildDirectRequest(source, store.repositories.sources);
+      const transportB1 = makeDirectTransport(store, {
         authorization: authB1,
-        sources: store.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: guardB1,
         testEndpointBaseUrl: loopback.baseUrl,
         beforeDispatchForTest: () => {
@@ -1851,30 +1538,18 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
       expect(transportB1.isOperationInFlight()).toBe(false);
 
       // Scenario B2: Staging hook mutates contents, systemInstruction, and embedded educator guidance
-      const authB2 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r1-post-reserve-content-and-guidance-mutation",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
+      const authB2 = issueAuth(
+        store,
+        refs,
+        "pf062b-r1-post-reserve-content-and-guidance-mutation",
+        { guidance: "Preserve Section A and Section B marks strictly." },
+      );
+      const guardB2 = new BlueprintExtractionExpenditureGuard(guardOptions(store));
+      const requestB2 = buildDirectRequest(source, store.repositories.sources, {
         guidance: "Preserve Section A and Section B marks strictly.",
       });
-      const guardB2 = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const requestB2 = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
-        guidance: "Preserve Section A and Section B marks strictly.",
-      });
-      const transportB2 = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const transportB2 = makeDirectTransport(store, {
         authorization: authB2,
-        sources: store.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: guardB2,
         testEndpointBaseUrl: loopback.baseUrl,
         beforeDispatchForTest: () => {
@@ -1903,32 +1578,18 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
       store.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackSuccessBody(),
-      }));
+      const loopback = await startSuccessLoopback();
 
       const guidance = "Keep fractional mark splits intact.";
-      const authControl = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r1-unchanged-authorized-wire-check",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
+      const authControl = issueAuth(store, refs, "pf062b-r1-unchanged-authorized-wire-check", {
         guidance,
       });
-      const expectedRequest = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
+      const expectedRequest = buildDirectRequest(source, store.repositories.sources, {
         guidance,
       });
-      const runtimeControl = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const runtimeControl = makeRuntime(store, {
         liveAuthorization: authControl,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
       const candidate = await createExamBlueprintExtraction(
         store.repositories.sources,
@@ -1972,31 +1633,14 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
 
       // Direct transport invocation control: unchanged authorized request succeeds once with exact wire payload,
       // and subsequent reuse of the consumed authorization produces zero additional HTTP requests.
-      const authDirect = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r1-direct-transport-unchanged-control",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const guardDirect = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const directHandle = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const authDirect = issueAuth(store, refs, "pf062b-r1-direct-transport-unchanged-control");
+      const guardDirect = new BlueprintExtractionExpenditureGuard(guardOptions(store));
+      const directHandle = makeDirectTransport(store, {
         authorization: authDirect,
-        sources: store.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: guardDirect,
         testEndpointBaseUrl: loopback.baseUrl,
       });
-      const directReq = buildDirectAuthorizedRequest({
-        source,
-        sources: store.repositories.sources,
-      });
+      const directReq = buildDirectRequest(source, store.repositories.sources);
       const directRes = await directHandle.transport(directReq);
       expect(directRes.modelVersion).toBe(GEMINI_4_HYDROGEN_MODEL_ID);
       expect(loopback.captured).toHaveLength(2);
@@ -2029,9 +1673,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     {
       const root = createWorkspaceRoot();
       const store = openLocalPersistence(root);
-      const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
-        timeout: 5000,
-      });
+      const faultDb = openSecondConnection(root);
       try {
         const fixtures = createServiceFixtures();
         const source = makeRichPastPaper();
@@ -2052,20 +1694,12 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         const dispatchedA = dispatchSignal();
         let resolveLateProvider!: (value: unknown) => void;
         let dispatchCount = 0;
-        const authA = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "pf062b-r1-matrix-a-interim-fail-then-late-valid",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: refs,
-          sources: store.repositories.sources,
-        });
-        const runtimeA = createBlueprintExtractionServiceRuntime({
-          env: makeLiveBlueprintEnv(),
-          usageLedger: store.usageLedger,
-          sources: store.repositories.sources,
+        const authA = issueAuth(store, refs, "pf062b-r1-matrix-a-interim-fail-then-late-valid");
+        const runtimeA = makeRuntime(store, {
           liveAuthorization: authA,
+          coordinator: undefined, // use the process-shared coordinator
           maxRequestDeadlineMs: 250,
           postAbortSettleGraceMs: 30,
-          now: () => FIXED_NOW,
           transportOverrideForTest: () => {
             dispatchCount += 1;
             return new Promise((resolve) => {
@@ -2093,26 +1727,8 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         expect(runtimeA.transportHandle!.isServiceFaulted()).toBe(true);
 
         // Matrix F (while unresolved): BOTH vision AND exam-generation are blocked!
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: store.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          ownerProcessId: "pid-matrix-f-vision",
-          coordinator: new VisionExecutionCoordinator(),
-          now: () => FIXED_NOW,
-        });
-        const visionBlocked = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r1",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "vision-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 50_000,
-        });
+        const visionGuard = new VisionExpenditureGuard(guardOptions(store, "pid-matrix-f-vision"));
+        const visionBlocked = visionGuard.reserveBeforeDispatch(visionReservation("p1-r1"));
         expect(visionBlocked.ok).toBe(false);
 
         const examAuth = createSingleUseHydrogenExamPilotAuthorization({
@@ -2123,23 +1739,12 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
           sources: store.repositories.sources,
         });
         const examGuard = new EducationalExamExpenditureGuard({
-          ledger: store.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          ownerProcessId: "pid-matrix-f-exam",
-          now: () => FIXED_NOW,
+          ...guardOptions(store, "pid-matrix-f-exam"),
+          coordinator: undefined, // use the process-shared coordinator
         });
-        const examBlocked = examGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          runId: examAuth.runId,
-          authorizationId: examAuth.authorizationId,
-          authorizationBindingSha256: "f".repeat(64),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exam-prompt-v1",
-          responseSchemaVersion: "exam-leaves-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 7_216_128,
-        });
+        const examBlocked = examGuard.reserveBeforeDispatch(
+          examReservation(examAuth, "f".repeat(64)),
+        );
         expect(examBlocked.ok).toBe(false);
 
         // Remove SQLite fault and deliver valid measured late usage
@@ -2208,18 +1813,9 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
 
         // Matrix F (after completion): Separately authorized vision AND exam-generation operations can proceed!
         const examAllowedAttemptId = randomUUID();
-        const examAllowed = examGuard.reserveBeforeDispatch({
-          attemptId: examAllowedAttemptId,
-          runId: examAuth.runId,
-          authorizationId: examAuth.authorizationId,
-          authorizationBindingSha256: "f".repeat(64),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exam-prompt-v1",
-          responseSchemaVersion: "exam-leaves-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 7_216_128,
-        });
+        const examAllowed = examGuard.reserveBeforeDispatch(
+          examReservation(examAuth, "f".repeat(64), examAllowedAttemptId),
+        );
         expect(examAllowed.ok).toBe(true);
         expect(
           examGuard.settleAttempt({
@@ -2228,19 +1824,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
             outcomeCategory: "cancelled-before-dispatch",
           }).ok,
         ).toBe(true);
-        const visionAllowed = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r2",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "vision-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 50_000,
-        });
+        const visionAllowed = visionGuard.reserveBeforeDispatch(visionReservation("p1-r2"));
         expect(visionAllowed.ok).toBe(true);
       } finally {
         closeTrackedDatabaseSync(faultDb);
@@ -2252,9 +1836,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     {
       const root = createWorkspaceRoot();
       const store = openLocalPersistence(root);
-      const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
-        timeout: 5000,
-      });
+      const faultDb = openSecondConnection(root);
       try {
         const source = makeRichPastPaper();
         store.repositories.sources.save(source);
@@ -2273,21 +1855,11 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         const dispatchedB = dispatchSignal();
         let resolveLateB!: (value: unknown) => void;
         let dispatchCountB = 0;
-        const authB = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "pf062b-r1-matrix-b-dual-fail-then-retry",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: refs,
-          sources: store.repositories.sources,
-        });
-        const runtimeB = createBlueprintExtractionServiceRuntime({
-          env: makeLiveBlueprintEnv(),
-          usageLedger: store.usageLedger,
-          sources: store.repositories.sources,
+        const authB = issueAuth(store, refs, "pf062b-r1-matrix-b-dual-fail-then-retry");
+        const runtimeB = makeRuntime(store, {
           liveAuthorization: authB,
           maxRequestDeadlineMs: 250,
           postAbortSettleGraceMs: 30,
-          coordinator: new VisionExecutionCoordinator(),
-          now: () => FIXED_NOW,
           transportOverrideForTest: () => {
             dispatchCountB += 1;
             return new Promise((resolve) => {
@@ -2365,9 +1937,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     {
       const root = createWorkspaceRoot();
       const store = openLocalPersistence(root);
-      const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
-        timeout: 5000,
-      });
+      const faultDb = openSecondConnection(root);
       try {
         const source = makeRichPastPaper();
         store.repositories.sources.save(source);
@@ -2384,21 +1954,11 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
 
         const dispatchedC = dispatchSignal();
         let resolveLateC!: (value: unknown) => void;
-        const authC = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "pf062b-r1-matrix-c-interim-fail-then-missing-usage",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: refs,
-          sources: store.repositories.sources,
-        });
-        const runtimeC = createBlueprintExtractionServiceRuntime({
-          env: makeLiveBlueprintEnv(),
-          usageLedger: store.usageLedger,
-          sources: store.repositories.sources,
+        const authC = issueAuth(store, refs, "pf062b-r1-matrix-c-interim-fail-then-missing-usage");
+        const runtimeC = makeRuntime(store, {
           liveAuthorization: authC,
           maxRequestDeadlineMs: 250,
           postAbortSettleGraceMs: 30,
-          coordinator: new VisionExecutionCoordinator(),
-          now: () => FIXED_NOW,
           transportOverrideForTest: () =>
             new Promise((resolve) => {
               resolveLateC = resolve;
@@ -2451,21 +2011,15 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         `);
         const dispatchedC2 = dispatchSignal();
         let rejectLateC2!: (err: Error) => void;
-        const authC2 = createSingleUseHydrogenBlueprintPilotAuthorization({
-          purpose: "pf062b-r1-matrix-c2-interim-fail-then-late-rejection",
-          syntheticStructuralMaterialConfirmed: true,
-          structuralReferences: refs,
-          sources: store.repositories.sources,
-        });
-        const runtimeC2 = createBlueprintExtractionServiceRuntime({
-          env: makeLiveBlueprintEnv(),
-          usageLedger: store.usageLedger,
-          sources: store.repositories.sources,
+        const authC2 = issueAuth(
+          store,
+          refs,
+          "pf062b-r1-matrix-c2-interim-fail-then-late-rejection",
+        );
+        const runtimeC2 = makeRuntime(store, {
           liveAuthorization: authC2,
           maxRequestDeadlineMs: 250,
           postAbortSettleGraceMs: 30,
-          coordinator: new VisionExecutionCoordinator(),
-          now: () => FIXED_NOW,
           transportOverrideForTest: () =>
             new Promise((_resolve, reject) => {
               rejectLateC2 = reject;
@@ -2501,29 +2055,6 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
 });
 
 describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
-  function makeLoopbackSuccessBody() {
-    return {
-      candidates: [
-        {
-          index: 0,
-          finishReason: FinishReason.STOP,
-          content: {
-            role: "model",
-            parts: [{ text: JSON.stringify(makeRichPastPaperPayload()) }],
-          },
-        },
-      ],
-      modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
-      usageMetadata: {
-        promptTokenCount: 1_200,
-        cachedContentTokenCount: 0,
-        candidatesTokenCount: 400,
-        thoughtsTokenCount: 80,
-        totalTokenCount: 1_680,
-      },
-    };
-  }
-
   it("Case A: refuses dispatch when a second SQLite connection deletes the authoritative source right before the real transactional dispatch claim", async () => {
     const root = createWorkspaceRoot();
     const store1 = openLocalPersistence(root);
@@ -2533,17 +2064,9 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
       store1.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackSuccessBody(),
-      }));
+      const loopback = await startSuccessLoopback();
 
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r2-case-a-cross-conn-delete",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store1.repositories.sources,
-      });
+      const auth = issueAuth(store1, refs, "pf062b-r2-case-a-cross-conn-delete");
 
       let deletedBeforeClaim = false;
       let conn1SawMissing = false;
@@ -2558,14 +2081,10 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
         },
       };
 
-      const runtime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
+      const runtime = makeRuntime(store1, {
         usageLedger: interceptedLedger,
-        sources: store1.repositories.sources,
         liveAuthorization: auth,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
 
       await expect(
@@ -2595,25 +2114,15 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
   it("Case B: refuses dispatch when a second SQLite connection amends authoritative structural evidence right before the real transactional dispatch claim", async () => {
     const root = createWorkspaceRoot();
     const store1 = openLocalPersistence(root);
-    const conn2Db = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
-      timeout: 5000,
-    });
+    const conn2Db = openSecondConnection(root);
     try {
       const source = makeRichPastPaper();
       store1.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackSuccessBody(),
-      }));
+      const loopback = await startSuccessLoopback();
 
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r2-case-b-cross-conn-amend",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store1.repositories.sources,
-      });
+      const auth = issueAuth(store1, refs, "pf062b-r2-case-b-cross-conn-amend");
 
       let amendedBeforeClaim = false;
       const interceptedLedger: typeof store1.usageLedger = {
@@ -2633,14 +2142,10 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
         },
       };
 
-      const runtime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
+      const runtime = makeRuntime(store1, {
         usageLedger: interceptedLedger,
-        sources: store1.repositories.sources,
         liveAuthorization: auth,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
 
       await expect(
@@ -2669,9 +2174,7 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
     const root = createWorkspaceRoot();
     const store1 = openLocalPersistence(root);
     const store2 = openLocalPersistence(root);
-    const zeroWaitConn2 = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
-      timeout: 0,
-    });
+    const zeroWaitConn2 = openSecondConnection(root, 0);
     try {
       const source = makeRichPastPaper();
       store1.repositories.sources.save(source);
@@ -2679,12 +2182,11 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
 
       // C1: Real SQLite BEGIN IMMEDIATE write lock prevents a separate SQLite connection from
       //     modifying source_documents between transactional authority verification and dispatch claim.
-      const authLockCheck = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r2-case-c1-sqlite-write-lock-serialization",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store1.repositories.sources,
-      });
+      const authLockCheck = issueAuth(
+        store1,
+        refs,
+        "pf062b-r2-case-c1-sqlite-write-lock-serialization",
+      );
       const lockAttemptId = randomUUID();
       const reserved = store1.usageLedger.reserveBlueprintExtractionAttempt({
         attemptId: lockAttemptId,
@@ -2768,25 +2270,12 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
       const loopbackOrder2 = await startLoopbackGeminiServer(() => {
         // Dispatch commitment has already committed; now connection 2 deletes the source during HTTP I/O.
         deletedWhileHttpInFlight = store2.repositories.sources.delete(source.id);
-        return {
-          status: 200,
-          body: makeLoopbackSuccessBody(),
-        };
+        return { status: 200, body: makeLoopbackSuccessBody() };
       });
-      const authOrder2 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r2-case-c2-claim-wins-before-delete",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store1.repositories.sources,
-      });
-      const runtimeOrder2 = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store1.usageLedger,
-        sources: store1.repositories.sources,
+      const authOrder2 = issueAuth(store1, refs, "pf062b-r2-case-c2-claim-wins-before-delete");
+      const runtimeOrder2 = makeRuntime(store1, {
         liveAuthorization: authOrder2,
         testEndpointBaseUrl: loopbackOrder2.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
       const candidateOrder2 = await createExamBlueprintExtraction(
         store1.repositories.sources,
@@ -2817,25 +2306,12 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
       // C3: Ordering 1 (unmocked real ledger) — connection 2 deletes source and commits BEFORE
       //     atomic dispatch commitment acquires BEGIN IMMEDIATE -> refused with 0 HTTP calls.
       store1.repositories.sources.save(source);
-      const loopbackOrder1 = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackSuccessBody(),
-      }));
-      const authOrder1 = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r2-case-c3-delete-wins-before-claim",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store1.repositories.sources,
-      });
+      const loopbackOrder1 = await startSuccessLoopback();
+      const authOrder1 = issueAuth(store1, refs, "pf062b-r2-case-c3-delete-wins-before-claim");
       let deletedBeforeClaim = false;
-      const runtimeOrder1 = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store1.usageLedger,
-        sources: store1.repositories.sources,
+      const runtimeOrder1 = makeRuntime(store1, {
         liveAuthorization: authOrder1,
         testEndpointBaseUrl: loopbackOrder1.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
         beforeDispatchForTest: () => {
           deletedBeforeClaim = store2.repositories.sources.delete(source.id);
         },
@@ -2864,18 +2340,13 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
   it("Case E: rolls back cleanly with zero HTTP dispatch and fail-closed state when SQLite fails during atomic dispatch claim", async () => {
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
-    const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
-      timeout: 5000,
-    });
+    const faultDb = openSecondConnection(root);
     try {
       const source = makeRichPastPaper();
       store.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackSuccessBody(),
-      }));
+      const loopback = await startSuccessLoopback();
 
       // Real SQLite trigger forcing atomic dispatch-claim transaction rollback
       faultDb.exec(`
@@ -2887,20 +2358,10 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
         END;
       `);
 
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r2-case-e-claim-sqlite-fault",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const runtime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const auth = issueAuth(store, refs, "pf062b-r2-case-e-claim-sqlite-fault");
+      const runtime = makeRuntime(store, {
         liveAuthorization: auth,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
 
       await expect(
@@ -2923,58 +2384,6 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
 });
 
 describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
-  function makeLoopbackBodyFor(payload = makeRichPastPaperPayload()) {
-    return {
-      candidates: [
-        {
-          index: 0,
-          finishReason: FinishReason.STOP,
-          content: {
-            role: "model",
-            parts: [{ text: JSON.stringify(payload) }],
-          },
-        },
-      ],
-      modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
-      usageMetadata: {
-        promptTokenCount: 1_200,
-        cachedContentTokenCount: 0,
-        candidatesTokenCount: 400,
-        thoughtsTokenCount: 80,
-        totalTokenCount: 1_680,
-      },
-    };
-  }
-
-  function buildDirectRequest(
-    source: SourceDocument,
-    reader: Parameters<typeof resolveStructuralContext>[1],
-    admitSupplementalEvidence = false,
-  ) {
-    const context = resolveStructuralContext([{ documentId: source.id }], reader);
-    const plan = buildGeminiBlueprintPrompt(
-      { structuralSources: context },
-      { admitSupplementalEvidence },
-    );
-    return {
-      model: GEMINI_4_HYDROGEN_MODEL_ID,
-      contents: plan.contents,
-      config: {
-        systemInstruction: plan.systemInstruction,
-        responseMimeType: "application/json" as const,
-        responseJsonSchema: buildGeminiBlueprintResponseSchema(),
-        candidateCount: 1 as const,
-        maxOutputTokens: GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        httpOptions: {
-          timeout: 15_000,
-          retryOptions: { attempts: 1 as const },
-        },
-        abortSignal: new AbortController().signal,
-      },
-    };
-  }
-
   it("Case B: refuses previously deleted source retained in an external reader through both guarded runtime and direct guarded transport", async () => {
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
@@ -2983,61 +2392,31 @@ describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
       store.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const authRuntime = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r3-case-b1-deleted-retained-runtime",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
-      const authDirect = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r3-case-b2-deleted-retained-direct",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store.repositories.sources,
-      });
+      const authRuntime = issueAuth(store, refs, "pf062b-r3-case-b1-deleted-retained-runtime");
+      const authDirect = issueAuth(store, refs, "pf062b-r3-case-b2-deleted-retained-direct");
 
       // Delete from authoritative SQLite while external reader retains cached snapshot
       expect(store.repositories.sources.delete(source.id)).toBe(true);
       expect(store.repositories.sources.get(source.id)).toBeUndefined();
-      const staleExternalReader = {
-        get: (id: string) =>
-          id.toLowerCase() === source.id.toLowerCase()
-            ? { document: source, originalFileKey: null }
-            : undefined,
-      };
+      const staleExternalReader = readerFor(source);
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackBodyFor(),
-      }));
+      const loopback = await startSuccessLoopback();
 
       // B1: Guarded runtime
-      const runtime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
+      const runtime = makeRuntime(store, {
         sources: staleExternalReader,
         liveAuthorization: authRuntime,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
       await expect(
         createExamBlueprintExtraction(staleExternalReader, runtime.extractor)(refs),
       ).rejects.toThrow(ServiceError);
 
       // B2: Direct guarded transport
-      const directGuard = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const directTransport = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const directGuard = new BlueprintExtractionExpenditureGuard(guardOptions(store));
+      const directTransport = makeDirectTransport(store, {
         authorization: authDirect,
         sources: staleExternalReader,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: directGuard,
         testEndpointBaseUrl: loopback.baseUrl,
       });
@@ -3062,23 +2441,10 @@ describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
       store1.repositories.sources.save(source);
       const refs = [{ documentId: source.id }];
 
-      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r3-case-c-deleted-before-lookup",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: store1.repositories.sources,
-      });
+      const auth = issueAuth(store1, refs, "pf062b-r3-case-c-deleted-before-lookup");
 
-      const cachedReader = {
-        get: (id: string) =>
-          id.toLowerCase() === source.id.toLowerCase()
-            ? { document: source, originalFileKey: null }
-            : undefined,
-      };
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackBodyFor(),
-      }));
+      const cachedReader = readerFor(source);
+      const loopback = await startSuccessLoopback();
 
       let deletedBeforeLookup = false;
       const interceptedLedger: typeof store1.usageLedger = {
@@ -3091,14 +2457,11 @@ describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
         },
       };
 
-      const runtime = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
+      const runtime = makeRuntime(store1, {
         usageLedger: interceptedLedger,
         sources: cachedReader,
         liveAuthorization: auth,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
 
       await expect(
@@ -3123,10 +2486,7 @@ describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
       store1.repositories.sources.save(persistedSource);
       const refs = [{ documentId: persistedSource.id }];
 
-      const loopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackBodyFor(),
-      }));
+      const loopback = await startSuccessLoopback();
 
       // Case E: External reader supplies materially different evidence under the SAME source.id
       const conflictingExternal = SourceDocumentSchema.parse({
@@ -3135,43 +2495,26 @@ describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
           idx === 0 ? { ...seg, text: `${seg.text} [CONFLICTING EXTERNAL READER]` } : seg,
         ),
       });
-      const conflictingReader = {
-        get: (id: string) =>
-          id.toLowerCase() === persistedSource.id.toLowerCase()
-            ? { document: conflictingExternal, originalFileKey: null }
-            : undefined,
-      };
-      const authForExternal = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r3-case-e-conflicting-external-evidence",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: refs,
-        sources: conflictingReader,
-      });
-      const runtimeE = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store1.usageLedger,
+      const conflictingReader = readerFor(conflictingExternal);
+      const authForExternal = issueAuth(
+        store1,
+        refs,
+        "pf062b-r3-case-e-conflicting-external-evidence",
+        { sources: conflictingReader },
+      );
+      const runtimeE = makeRuntime(store1, {
         sources: conflictingReader,
         liveAuthorization: authForExternal,
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
       await expect(
         createExamBlueprintExtraction(conflictingReader, runtimeE.extractor)(refs),
       ).rejects.toThrow(ServiceError);
 
-      const directGuardE = new BlueprintExtractionExpenditureGuard({
-        ledger: store1.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const directTransportE = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const directGuardE = new BlueprintExtractionExpenditureGuard(guardOptions(store1));
+      const directTransportE = makeDirectTransport(store1, {
         authorization: authForExternal,
         sources: conflictingReader,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: directGuardE,
         testEndpointBaseUrl: loopback.baseUrl,
       });
@@ -3217,27 +2560,18 @@ describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
           },
         ],
       });
-      const hybridLoopback = await startLoopbackGeminiServer(() => ({
-        status: 200,
-        body: makeLoopbackBodyFor(hybridPayload),
-      }));
+      const hybridLoopback = await startSuccessLoopback(undefined, hybridPayload);
 
-      const authHybridRuntime = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r3-case-f2-hybrid-persisted-runtime",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: hybridRefs,
-        sources: store.repositories.sources,
-        admitSupplementalEvidence: true,
-      });
-      const runtimeHybrid = createBlueprintExtractionServiceRuntime({
-        env: makeLiveBlueprintEnv(),
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
+      const authHybridRuntime = issueAuth(
+        store,
+        hybridRefs,
+        "pf062b-r3-case-f2-hybrid-persisted-runtime",
+        { admitSupplementalEvidence: true },
+      );
+      const runtimeHybrid = makeRuntime(store, {
         liveAuthorization: authHybridRuntime,
         admitSupplementalEvidence: true,
         testEndpointBaseUrl: hybridLoopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
       const candidateHybrid = await createExamBlueprintExtraction(
         store.repositories.sources,
@@ -3252,29 +2586,21 @@ describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
       expect(attemptHybrid1.transportState).toBe("completed");
 
       // Direct guarded transport on persisted hybrid fixture
-      const authHybridDirect = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "pf062b-r3-case-f3-hybrid-persisted-direct",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: hybridRefs,
-        sources: store.repositories.sources,
-        admitSupplementalEvidence: true,
-      });
-      const directHybridGuard = new BlueprintExtractionExpenditureGuard({
-        ledger: store.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
-      });
-      const directHybridTransport = createGuardedHydrogenBlueprintTransport({
-        liveEnabled: true,
+      const authHybridDirect = issueAuth(
+        store,
+        hybridRefs,
+        "pf062b-r3-case-f3-hybrid-persisted-direct",
+        { admitSupplementalEvidence: true },
+      );
+      const directHybridGuard = new BlueprintExtractionExpenditureGuard(guardOptions(store));
+      const directHybridTransport = makeDirectTransport(store, {
         authorization: authHybridDirect,
-        sources: store.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        usdToMyrRate: 4.5,
         expenditureGuard: directHybridGuard,
         testEndpointBaseUrl: hybridLoopback.baseUrl,
       });
-      const directHybridReq = buildDirectRequest(persistedHybrid, store.repositories.sources, true);
+      const directHybridReq = buildDirectRequest(persistedHybrid, store.repositories.sources, {
+        admitSupplementalEvidence: true,
+      });
       const directHybridRes = await directHybridTransport.transport(directHybridReq);
       expect(directHybridRes.modelVersion).toBe(GEMINI_4_HYDROGEN_MODEL_ID);
       expect(hybridLoopback.captured).toHaveLength(2);

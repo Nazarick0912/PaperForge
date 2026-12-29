@@ -689,6 +689,9 @@ const SumRowSchema = z.object({
   committed: z.number().int().nonnegative(),
   attempt_count: z.number().int().nonnegative(),
 });
+type SpendTotals = z.infer<typeof SumRowSchema>;
+
+const CountRowSchema = z.object({ count: NonNegIntSchema });
 
 const RawReconciliationRowSchema = z.object({
   attempt_id: UuidV4Schema,
@@ -1009,6 +1012,65 @@ function settlementMatchesExisting(
     : existing.effectiveMicroMyr === expectedEffective;
 }
 
+/**
+ * Values for the 13 leading placeholders shared by every settlement statement, in SQL order.
+ * Measured usage is charged as reported. Unknown usage never drops below `floorMicroMyr`.
+ */
+function settlementBindings(
+  input: ReconcileLateUnsettledAttemptInput,
+  returnedModelVersion: string | null,
+  outcomeCategory: UsageOutcomeCategory,
+  reservedMicroMyr: number,
+  floorMicroMyr: number,
+) {
+  const measured = input.accountingState === "measured";
+  const reportedMicroMyr = RepresentableMicroMyrSchema.parse(
+    measured ? input.measuredMicroMyr : input.knownLowerBoundMicroMyr,
+  );
+  const effectiveMicroMyr = measured ? reportedMicroMyr : Math.max(floorMicroMyr, reportedMicroMyr);
+  // Only unknown usage may omit individual token counts.
+  const tokenCountSchema = measured
+    ? RepresentableTokenCountSchema
+    : RepresentableTokenCountSchema.nullable();
+  return [
+    returnedModelVersion,
+    // Bind a literal so a malformed runtime state is retained as unknown exposure.
+    measured ? "measured" : "unknown-potentially-chargeable",
+    tokenCountSchema.parse(input.inputTokenCount),
+    tokenCountSchema.parse(input.cachedInputTokenCount),
+    tokenCountSchema.parse(input.outputTokenCount),
+    tokenCountSchema.parse(input.thinkingTokenCount),
+    RepresentableTokenCountSchema.nullable().parse(input.totalTokenCount),
+    serializeModalityDetails(input.modalityDetails),
+    measured ? reportedMicroMyr : null,
+    effectiveMicroMyr,
+    Math.max(0, effectiveMicroMyr - reservedMicroMyr),
+    outcomeCategory,
+    input.settledAt,
+  ] as const;
+}
+
+function assertAttemptAccess(
+  attemptId: string,
+  existing: UsageAttemptRecord,
+  input: { readonly ownerProcessId: string; readonly expectedOperationKind?: UsageOperationKind },
+  action: string,
+): void {
+  if (
+    input.expectedOperationKind !== undefined &&
+    existing.operationKind !== input.expectedOperationKind
+  ) {
+    throw new UsageLedgerOwnershipError(
+      `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
+    );
+  }
+  if (existing.ownerProcessId !== input.ownerProcessId) {
+    throw new UsageLedgerOwnershipError(
+      `Foreign owner is not authorized to ${action} usage attempt "${attemptId}".`,
+    );
+  }
+}
+
 function inImmediateTransaction<T>(database: DatabaseSync, fn: () => T): T {
   database.exec("BEGIN IMMEDIATE");
   try {
@@ -1261,23 +1323,62 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       reconciliation: parseReconciliationRow(recRaw),
     };
   };
-  const countUnresolvedFaults = (): number => {
-    const row = z
-      .object({ count: NonNegIntSchema })
-      .parse(countUnresolvedExceptionalFaultsStmt.get());
-    return row.count;
+  const countUnresolvedFaults = (): number =>
+    CountRowSchema.parse(countUnresolvedExceptionalFaultsStmt.get()).count;
+  const describeUnresolvedFaults = (): string | undefined => {
+    const count = countUnresolvedFaults();
+    return count > 0
+      ? `AI expenditure accounting is halted due to ${count} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`
+      : undefined;
   };
-  const countUnsettledActiveExamTransports = (): number => {
-    const row = z
-      .object({ count: NonNegIntSchema })
-      .parse(countUnsettledActiveExamTransportsStmt.get());
-    return row.count;
+  const findVisionBlocker = (phase: "admission" | "dispatch") => {
+    const raw = queryActiveNonVisionTransport.get();
+    if (raw === undefined) {
+      return undefined;
+    }
+    const active = InFlightExamRowSchema.parse(raw);
+    const operationLabel = formatEducationalOperationLabel(active.operation_kind);
+    return active.accounting_state === "unknown-potentially-chargeable"
+      ? ({
+          reason: "DURABLE_ACCOUNTING_FAULT",
+          message: `AI expenditure accounting is halted across live operations while ${operationLabel} attempt "${active.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
+        } as const)
+      : ({
+          reason: "CONCURRENT_OPERATION_ACTIVE",
+          message: `Visual extraction ${phase} is temporarily paused while ${operationLabel} transport "${active.attempt_id}" is active in SQLite.`,
+        } as const);
   };
-  const countUnsettledActiveBlueprintExtractionTransports = (): number => {
-    const row = z
-      .object({ count: NonNegIntSchema })
-      .parse(countUnsettledActiveBlueprintExtractionTransportsStmt.get());
-    return row.count;
+  /**
+   * Checks the durable 1:1 jobId <-> prospectiveSourceId binding, case-insensitively across all
+   * months and states. A job bound elsewhere reports the totals of its established source.
+   */
+  const findJobSourceConflict = (
+    jobId: string,
+    prospectiveSourceId: string,
+  ):
+    | { readonly bound: "job"; readonly establishedDocTotals: SpendTotals }
+    | { readonly bound: "source" }
+    | undefined => {
+    const sources = listDistinctSourcesForJob
+      .all(jobId)
+      .map((row) => DistinctSourceRowSchema.parse(row).prospective_source_id.toLowerCase());
+    const [boundSource] = sources;
+    if (
+      boundSource !== undefined &&
+      (sources.length > 1 || boundSource !== prospectiveSourceId.toLowerCase())
+    ) {
+      return {
+        bound: "job",
+        establishedDocTotals: SumRowSchema.parse(queryDocumentTotals.get(boundSource)),
+      };
+    }
+    const jobs = listDistinctJobsForSource
+      .all(prospectiveSourceId)
+      .map((row) => DistinctJobRowSchema.parse(row).job_id.toLowerCase());
+    if (jobs.length > 1 || (jobs[0] !== undefined && jobs[0] !== jobId.toLowerCase())) {
+      return { bound: "source" };
+    }
+    return undefined;
   };
   const isUnresolvedDispatchedAccounting = (record: UsageAttemptRecord): boolean => {
     if (record.dispatchedAt === null) {
@@ -1544,6 +1645,19 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND dispatched_at IS NOT NULL
       AND transport_state = 'active'
   `);
+  const completeOwnedTransport = (
+    attemptId: string,
+    ownerProcessId: string,
+    completedAt: string,
+  ): UsageAttemptRecord => {
+    const result = completeOwnedTransportStmt.run(completedAt, attemptId, ownerProcessId);
+    if (result.changes !== 1) {
+      throw new UsageLedgerConflictError(
+        `Failed to complete durable transport ownership for usage attempt "${attemptId}".`,
+      );
+    }
+    return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+  };
   const recoverActiveTransportOnlyStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET
@@ -1821,39 +1935,35 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       );
       const monthTotals = SumRowSchema.parse(queryMonthTotals.get(accountingMonth));
       const runTotals = SumRowSchema.parse(queryRunTotalsByOperation.get(operationKind, runId));
+      const refuse = (
+        reason: Extract<ReserveExamUsageAttemptResult, { ok: false }>["reason"],
+        message: string,
+      ): ReserveExamUsageAttemptResult => ({
+        ok: false,
+        reason,
+        message,
+        monthlyCommittedMicroMyr: monthTotals.committed,
+        runCommittedMicroMyr: runTotals.committed,
+        runAttempts: runTotals.attempt_count,
+      });
 
-      const unresolvedFaultCount = countUnresolvedFaults();
-      if (unresolvedFaultCount > 0) {
-        return {
-          ok: false,
-          reason: "DURABLE_ACCOUNTING_FAULT",
-          message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+      const unresolvedFaults = describeUnresolvedFaults();
+      if (unresolvedFaults !== undefined) {
+        return refuse("DURABLE_ACCOUNTING_FAULT", unresolvedFaults);
       }
 
       if (getByAttemptId.get(attemptId) !== undefined) {
-        return {
-          ok: false,
-          reason: "DUPLICATE_ATTEMPT_ID",
-          message: `Usage attempt "${attemptId}" has already been reserved or settled.`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "DUPLICATE_ATTEMPT_ID",
+          `Usage attempt "${attemptId}" has already been reserved or settled.`,
+        );
       }
 
       if (hasConflictingOperationForJob(runId, operationKind)) {
-        return {
-          ok: false,
-          reason: "JOB_OPERATION_MISMATCH",
-          message: `Run identity is already durably bound to a different AI operation (expected ${operationKind}).`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "JOB_OPERATION_MISMATCH",
+          `Run identity is already durably bound to a different AI operation (expected ${operationKind}).`,
+        );
       }
 
       // Durable 1:1 authorizationId <-> (runId, authorizationBindingSha256, operationKind) binding across ALL
@@ -1871,14 +1981,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           priorAuth !== authorizationId ||
           priorBinding !== authorizationBindingSha256
         ) {
-          return {
-            ok: false,
-            reason: "AUTHORIZATION_BINDING_MISMATCH",
-            message: `${opLabel} pilot authorization "${authorizationId}" or run "${runId}" is already durably bound to a different run or material fingerprint.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "AUTHORIZATION_BINDING_MISMATCH",
+            `${opLabel} pilot authorization "${authorizationId}" or run "${runId}" is already durably bound to a different run or material fingerprint.`,
+          );
         }
       }
 
@@ -1886,14 +1992,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       const consumedRaw = queryConsumedAuthorizationAttempt.get(authorizationId);
       if (consumedRaw !== undefined) {
         const consumed = ConsumedAuthorizationRowSchema.parse(consumedRaw);
-        return {
-          ok: false,
-          reason: "AUTHORIZATION_ALREADY_CONSUMED",
-          message: `Single-use ${opLabel.toLowerCase()} pilot authorization "${authorizationId}" has already been consumed by attempt "${consumed.attempt_id}" (${consumed.accounting_state}/${consumed.transport_state}); issue a new pilot authorization for any subsequent request.`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "AUTHORIZATION_ALREADY_CONSUMED",
+          `Single-use ${opLabel.toLowerCase()} pilot authorization "${authorizationId}" has already been consumed by attempt "${consumed.attempt_id}" (${consumed.accounting_state}/${consumed.transport_state}); issue a new pilot authorization for any subsequent request.`,
+        );
       }
 
       // Durable single-in-flight protection across both pending reservations AND active provider
@@ -1906,60 +2008,40 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           active.transport_state === "active"
             ? `underlying provider transport is still active (accounting=${active.accounting_state})`
             : `reservation is pending dispatch`;
-        return {
-          ok: false,
-          reason: "CONCURRENT_OPERATION_ACTIVE",
-          message: `An active ${active.operation_kind} attempt ("${active.attempt_id}") is already in flight in SQLite (${detail}); only one live pilot attempt may be active at a time.`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "CONCURRENT_OPERATION_ACTIVE",
+          `An active ${active.operation_kind} attempt ("${active.attempt_id}") is already in flight in SQLite (${detail}); only one live pilot attempt may be active at a time.`,
+        );
       }
 
       const activeVisionRaw = queryActiveVisionTransport.get();
       if (activeVisionRaw !== undefined) {
         const activeVision = InFlightExamRowSchema.parse(activeVisionRaw);
-        return {
-          ok: false,
-          reason: "CONCURRENT_OPERATION_ACTIVE",
-          message: `${opLabel} admission is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "CONCURRENT_OPERATION_ACTIVE",
+          `${opLabel} admission is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
+        );
       }
 
       if (runTotals.attempt_count + 1 > maxAttemptsPerRun) {
-        return {
-          ok: false,
-          reason: "RUN_ATTEMPT_LIMIT_EXCEEDED",
-          message: `${opLabel} run attempt cap reached (${runTotals.attempt_count}/${maxAttemptsPerRun} attempts used).`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "RUN_ATTEMPT_LIMIT_EXCEEDED",
+          `${opLabel} run attempt cap reached (${runTotals.attempt_count}/${maxAttemptsPerRun} attempts used).`,
+        );
       }
 
       if (runTotals.committed + reservedMicroMyr > perRunCapMicroMyr) {
-        return {
-          ok: false,
-          reason: "RUN_BUDGET_EXCEEDED",
-          message: `${opLabel} run expenditure cap exceeded (${runTotals.committed} + ${reservedMicroMyr} > ${perRunCapMicroMyr} micro-MYR).`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "RUN_BUDGET_EXCEEDED",
+          `${opLabel} run expenditure cap exceeded (${runTotals.committed} + ${reservedMicroMyr} > ${perRunCapMicroMyr} micro-MYR).`,
+        );
       }
 
       if (monthTotals.committed + reservedMicroMyr > effectiveMonthlyCap) {
-        return {
-          ok: false,
-          reason: "MONTHLY_BUDGET_EXCEEDED",
-          message: `Monthly expenditure cap exceeded (${monthTotals.committed} + ${reservedMicroMyr} > ${effectiveMonthlyCap} micro-MYR for ${accountingMonth}).`,
-          monthlyCommittedMicroMyr: monthTotals.committed,
-          runCommittedMicroMyr: runTotals.committed,
-          runAttempts: runTotals.attempt_count,
-        };
+        return refuse(
+          "MONTHLY_BUDGET_EXCEEDED",
+          `Monthly expenditure cap exceeded (${monthTotals.committed} + ${reservedMicroMyr} > ${effectiveMonthlyCap} micro-MYR for ${accountingMonth}).`,
+        );
       }
 
       insertEducationalRunReservation.run(
@@ -2138,11 +2220,13 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     },
 
     hasUnsettledActiveExamTransport(): boolean {
-      return countUnsettledActiveExamTransports() > 0;
+      return CountRowSchema.parse(countUnsettledActiveExamTransportsStmt.get()).count > 0;
     },
 
     hasUnsettledActiveBlueprintExtractionTransport(): boolean {
-      return countUnsettledActiveBlueprintExtractionTransports() > 0;
+      return (
+        CountRowSchema.parse(countUnsettledActiveBlueprintExtractionTransportsStmt.get()).count > 0
+      );
     },
 
     hasActiveExamTransport(): boolean {
@@ -2224,145 +2308,79 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         );
         const monthTotals = SumRowSchema.parse(queryMonthTotals.get(accountingMonth));
         const docTotals = SumRowSchema.parse(queryDocumentTotals.get(prospectiveSourceId));
+        const refuse = (
+          reason: Extract<ReserveUsageAttemptResult, { ok: false }>["reason"],
+          message: string,
+          documentTotals: SpendTotals = docTotals,
+        ): ReserveUsageAttemptResult => ({
+          ok: false,
+          reason,
+          message,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          documentCommittedMicroMyr: documentTotals.committed,
+          documentAttempts: documentTotals.attempt_count,
+        });
 
         // Authoritative durable halt check inside BEGIN IMMEDIATE: prevents bypass across
         // restarts, guard/connection replacement, operations, month rollover, or unrelated jobs.
-        const unresolvedFaultCount = countUnresolvedFaults();
-        if (unresolvedFaultCount > 0) {
-          return {
-            ok: false,
-            reason: "DURABLE_ACCOUNTING_FAULT",
-            message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+        const unresolvedFaults = describeUnresolvedFaults();
+        if (unresolvedFaults !== undefined) {
+          return refuse("DURABLE_ACCOUNTING_FAULT", unresolvedFaults);
         }
 
-        const activeNonVisionRaw = queryActiveNonVisionTransport.get();
-        if (activeNonVisionRaw !== undefined) {
-          const activeNonVision = InFlightExamRowSchema.parse(activeNonVisionRaw);
-          const operationLabel = formatEducationalOperationLabel(activeNonVision.operation_kind);
-          if (activeNonVision.accounting_state === "unknown-potentially-chargeable") {
-            return {
-              ok: false,
-              reason: "DURABLE_ACCOUNTING_FAULT",
-              message: `AI expenditure accounting is halted across live operations while ${operationLabel} attempt "${activeNonVision.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-            };
-          }
-          return {
-            ok: false,
-            reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `Visual extraction admission is temporarily paused while ${operationLabel} transport "${activeNonVision.attempt_id}" is active in SQLite.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+        const blocker = findVisionBlocker("admission");
+        if (blocker !== undefined) {
+          return refuse(blocker.reason, blocker.message);
         }
 
         if (getByAttemptId.get(attemptId) !== undefined) {
-          return {
-            ok: false,
-            reason: "DUPLICATE_ATTEMPT_ID",
-            message: `Usage attempt "${attemptId}" has already been reserved or settled.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+          return refuse(
+            "DUPLICATE_ATTEMPT_ID",
+            `Usage attempt "${attemptId}" has already been reserved or settled.`,
+          );
         }
 
         if (hasConflictingOperationForJob(jobId, "vision")) {
-          return {
-            ok: false,
-            reason: "JOB_OPERATION_MISMATCH",
-            message: "Job identity is already durably bound to a non-vision AI operation.",
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+          return refuse(
+            "JOB_OPERATION_MISMATCH",
+            "Job identity is already durably bound to a non-vision AI operation.",
+          );
         }
 
-        // Durable 1:1 jobId <-> prospectiveSourceId identity binding (case-insensitive across all months/states).
-        const existingSourcesForJob = listDistinctSourcesForJob
-          .all(jobId)
-          .map((row) => DistinctSourceRowSchema.parse(row));
-        const boundSourceForJob =
-          existingSourcesForJob.length > 0
-            ? existingSourcesForJob[0]!.prospective_source_id.toLowerCase()
-            : null;
-        if (
-          existingSourcesForJob.length > 1 ||
-          (boundSourceForJob !== null && boundSourceForJob !== prospectiveSourceId)
-        ) {
-          const establishedDocTotals =
-            boundSourceForJob !== null
-              ? SumRowSchema.parse(queryDocumentTotals.get(boundSourceForJob))
-              : docTotals;
-          return {
-            ok: false,
-            reason: "JOB_SOURCE_MISMATCH",
-            message:
-              "Ingestion job is already durably bound to a different prospective source identity.",
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: establishedDocTotals.committed,
-            documentAttempts: establishedDocTotals.attempt_count,
-          };
+        const conflict = findJobSourceConflict(jobId, prospectiveSourceId);
+        if (conflict?.bound === "job") {
+          return refuse(
+            "JOB_SOURCE_MISMATCH",
+            "Ingestion job is already durably bound to a different prospective source identity.",
+            conflict.establishedDocTotals,
+          );
         }
-
-        const existingJobsForSource = listDistinctJobsForSource
-          .all(prospectiveSourceId)
-          .map((row) => DistinctJobRowSchema.parse(row));
-        const boundJobForSource =
-          existingJobsForSource.length > 0 ? existingJobsForSource[0]!.job_id.toLowerCase() : null;
-        if (
-          existingJobsForSource.length > 1 ||
-          (boundJobForSource !== null && boundJobForSource !== jobId)
-        ) {
-          return {
-            ok: false,
-            reason: "JOB_SOURCE_MISMATCH",
-            message:
-              "Prospective source identity is already durably bound to a different ingestion job.",
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+        if (conflict !== undefined) {
+          return refuse(
+            "JOB_SOURCE_MISMATCH",
+            "Prospective source identity is already durably bound to a different ingestion job.",
+          );
         }
 
         if (docTotals.attempt_count + 1 > maxAttemptsPerDocument) {
-          return {
-            ok: false,
-            reason: "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED",
-            message: `Document attempt cap reached (${docTotals.attempt_count}/${maxAttemptsPerDocument} attempts used).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+          return refuse(
+            "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED",
+            `Document attempt cap reached (${docTotals.attempt_count}/${maxAttemptsPerDocument} attempts used).`,
+          );
         }
 
         if (docTotals.committed + reservedMicroMyr > perDocumentCap) {
-          return {
-            ok: false,
-            reason: "DOCUMENT_BUDGET_EXCEEDED",
-            message: `Per-document expenditure cap exceeded (${docTotals.committed} + ${reservedMicroMyr} > ${perDocumentCap} micro-MYR).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+          return refuse(
+            "DOCUMENT_BUDGET_EXCEEDED",
+            `Per-document expenditure cap exceeded (${docTotals.committed} + ${reservedMicroMyr} > ${perDocumentCap} micro-MYR).`,
+          );
         }
 
         if (monthTotals.committed + reservedMicroMyr > effectiveMonthlyCap) {
-          return {
-            ok: false,
-            reason: "MONTHLY_BUDGET_EXCEEDED",
-            message: `Monthly expenditure cap exceeded (${monthTotals.committed} + ${reservedMicroMyr} > ${effectiveMonthlyCap} micro-MYR for ${accountingMonth}).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-          };
+          return refuse(
+            "MONTHLY_BUDGET_EXCEEDED",
+            `Monthly expenditure cap exceeded (${monthTotals.committed} + ${reservedMicroMyr} > ${effectiveMonthlyCap} micro-MYR for ${accountingMonth}).`,
+          );
         }
 
         insertVisionReservation.run(
@@ -2459,19 +2477,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot mark unknown usage attempt "${validId}" as dispatched.`);
         }
         const existing = parseRow(existingRaw);
-        if (
-          input.expectedOperationKind !== undefined &&
-          existing.operationKind !== input.expectedOperationKind
-        ) {
-          throw new UsageLedgerOwnershipError(
-            `Usage attempt "${validId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
-          );
-        }
-        if (existing.ownerProcessId !== input.ownerProcessId) {
-          throw new UsageLedgerOwnershipError(
-            `Foreign owner is not authorized to claim dispatch for usage attempt "${validId}".`,
-          );
-        }
+        assertAttemptAccess(validId, existing, input, "claim dispatch for");
         if (existing.accountingState !== "reserved") {
           throw new UsageLedgerConflictError(
             `Cannot mark settled usage attempt "${validId}" (${existing.accountingState}) as dispatched.`,
@@ -2506,216 +2512,111 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
               queryRunTotalsByOperation.get(existing.operationKind, existing.jobId),
             )
           : { committed: 0, attempt_count: 0 };
+        const refuse = (
+          reason: ClaimAttemptDispatchRefusalReason,
+          message: string,
+          documentTotals: SpendTotals = docTotals,
+        ): ClaimAttemptDispatchResult => ({
+          ok: false,
+          reason,
+          message,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          documentCommittedMicroMyr: documentTotals.committed,
+          documentAttempts: documentTotals.attempt_count,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        });
 
         const persistedPolicyRaw = getMonthlyPolicyStmt.get(existing.accountingMonth);
         const persistedMonthlyCap =
           persistedPolicyRaw === undefined
-            ? null
+            ? undefined
             : parseMonthlyPolicyRow(persistedPolicyRaw).authorizedMonthlyCapMicroMyr;
 
         if (existing.accountingMonth !== dispatchMonth) {
-          return {
-            ok: false,
-            reason: "ACCOUNTING_MONTH_ROLLOVER",
-            message: `Usage attempt "${validId}" was reserved in UTC month ${existing.accountingMonth} and cannot authorize a new dispatch in ${dispatchMonth} without fresh re-admission.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: docTotals.committed,
-            documentAttempts: docTotals.attempt_count,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "ACCOUNTING_MONTH_ROLLOVER",
+            `Usage attempt "${validId}" was reserved in UTC month ${existing.accountingMonth} and cannot authorize a new dispatch in ${dispatchMonth} without fresh re-admission.`,
+          );
         }
 
         if (existing.operationKind === "vision") {
           // Legacy historical reservations from pre-v5 databases without stored admission-limit
           // metadata must never automatically receive dispatch authorization under permissive defaults.
           if (existing.authorizedLimits === null || existing.prospectiveSourceId === null) {
-            return {
-              ok: false,
-              reason: "MISSING_AUTHORIZED_LIMITS",
-              message: `Usage attempt "${validId}" lacks recorded reservation admission limits and cannot be authorized for dispatch.`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+            return refuse(
+              "MISSING_AUTHORIZED_LIMITS",
+              `Usage attempt "${validId}" lacks recorded reservation admission limits and cannot be authorized for dispatch.`,
+            );
           }
 
           const storedLimits = existing.authorizedLimits;
-          let effectiveMonthlyCapMicroMyr =
-            suppliedVisionLimits !== undefined
-              ? Math.min(
-                  storedLimits.effectiveMonthlyCapMicroMyr,
-                  suppliedVisionLimits.effectiveMonthlyCapMicroMyr,
-                )
-              : storedLimits.effectiveMonthlyCapMicroMyr;
-          if (persistedMonthlyCap !== null) {
-            effectiveMonthlyCapMicroMyr = Math.min(
-              effectiveMonthlyCapMicroMyr,
-              persistedMonthlyCap,
-            );
-          }
-          const perDocumentCapMicroMyr =
-            suppliedVisionLimits !== undefined
-              ? Math.min(
-                  storedLimits.perDocumentCapMicroMyr,
-                  suppliedVisionLimits.perDocumentCapMicroMyr,
-                )
-              : storedLimits.perDocumentCapMicroMyr;
-          const maxAttemptsPerDocument =
-            suppliedVisionLimits !== undefined
-              ? Math.min(
-                  storedLimits.maxAttemptsPerDocument,
-                  suppliedVisionLimits.maxAttemptsPerDocument,
-                )
-              : storedLimits.maxAttemptsPerDocument;
+          const suppliedLimits = suppliedVisionLimits ?? storedLimits;
+          const effectiveMonthlyCapMicroMyr = Math.min(
+            storedLimits.effectiveMonthlyCapMicroMyr,
+            suppliedLimits.effectiveMonthlyCapMicroMyr,
+            persistedMonthlyCap ?? Infinity,
+          );
+          const perDocumentCapMicroMyr = Math.min(
+            storedLimits.perDocumentCapMicroMyr,
+            suppliedLimits.perDocumentCapMicroMyr,
+          );
+          const maxAttemptsPerDocument = Math.min(
+            storedLimits.maxAttemptsPerDocument,
+            suppliedLimits.maxAttemptsPerDocument,
+          );
 
-          const unresolvedFaultCount = countUnresolvedFaults();
-          if (unresolvedFaultCount > 0) {
-            return {
-              ok: false,
-              reason: "DURABLE_ACCOUNTING_FAULT",
-              message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+          const unresolvedFaults = describeUnresolvedFaults();
+          if (unresolvedFaults !== undefined) {
+            return refuse("DURABLE_ACCOUNTING_FAULT", unresolvedFaults);
           }
 
-          const activeNonVisionRaw = queryActiveNonVisionTransport.get();
-          if (activeNonVisionRaw !== undefined) {
-            const activeNonVision = InFlightExamRowSchema.parse(activeNonVisionRaw);
-            const operationLabel = formatEducationalOperationLabel(activeNonVision.operation_kind);
-            if (activeNonVision.accounting_state === "unknown-potentially-chargeable") {
-              return {
-                ok: false,
-                reason: "DURABLE_ACCOUNTING_FAULT",
-                message: `AI expenditure accounting is halted across live operations while ${operationLabel} attempt "${activeNonVision.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
-                monthlyCommittedMicroMyr: monthTotals.committed,
-                documentCommittedMicroMyr: docTotals.committed,
-                documentAttempts: docTotals.attempt_count,
-                runCommittedMicroMyr: 0,
-                runAttempts: 0,
-              };
-            }
-            return {
-              ok: false,
-              reason: "CONCURRENT_OPERATION_ACTIVE",
-              message: `Visual extraction dispatch is temporarily paused while ${operationLabel} transport "${activeNonVision.attempt_id}" is active in SQLite.`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+          const blocker = findVisionBlocker("dispatch");
+          if (blocker !== undefined) {
+            return refuse(blocker.reason, blocker.message);
           }
 
           if (hasConflictingOperationForJob(existing.jobId, "vision")) {
-            return {
-              ok: false,
-              reason: "JOB_OPERATION_MISMATCH",
-              message: "Ingestion job is durably bound to a conflicting AI operation.",
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+            return refuse(
+              "JOB_OPERATION_MISMATCH",
+              "Ingestion job is durably bound to a conflicting AI operation.",
+            );
           }
 
-          const existingSourcesForJob = listDistinctSourcesForJob
-            .all(existing.jobId)
-            .map((row) => DistinctSourceRowSchema.parse(row));
-          const boundSourceForJob =
-            existingSourcesForJob.length > 0
-              ? existingSourcesForJob[0]!.prospective_source_id.toLowerCase()
-              : null;
-          if (
-            existingSourcesForJob.length > 1 ||
-            (boundSourceForJob !== null &&
-              boundSourceForJob !== existing.prospectiveSourceId.toLowerCase())
-          ) {
-            const establishedDocTotals =
-              boundSourceForJob !== null
-                ? SumRowSchema.parse(queryDocumentTotals.get(boundSourceForJob))
-                : docTotals;
-            return {
-              ok: false,
-              reason: "JOB_SOURCE_MISMATCH",
-              message:
-                "Ingestion job is durably bound to a conflicting prospective source identity.",
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: establishedDocTotals.committed,
-              documentAttempts: establishedDocTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+          const conflict = findJobSourceConflict(existing.jobId, existing.prospectiveSourceId);
+          if (conflict?.bound === "job") {
+            return refuse(
+              "JOB_SOURCE_MISMATCH",
+              "Ingestion job is durably bound to a conflicting prospective source identity.",
+              conflict.establishedDocTotals,
+            );
           }
-
-          const existingJobsForSource = listDistinctJobsForSource
-            .all(existing.prospectiveSourceId)
-            .map((row) => DistinctJobRowSchema.parse(row));
-          const boundJobForSource =
-            existingJobsForSource.length > 0
-              ? existingJobsForSource[0]!.job_id.toLowerCase()
-              : null;
-          if (
-            existingJobsForSource.length > 1 ||
-            (boundJobForSource !== null && boundJobForSource !== existing.jobId.toLowerCase())
-          ) {
-            return {
-              ok: false,
-              reason: "JOB_SOURCE_MISMATCH",
-              message:
-                "Prospective source identity is durably bound to a conflicting ingestion job.",
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+          if (conflict !== undefined) {
+            return refuse(
+              "JOB_SOURCE_MISMATCH",
+              "Prospective source identity is durably bound to a conflicting ingestion job.",
+            );
           }
 
           if (docTotals.attempt_count > maxAttemptsPerDocument) {
-            return {
-              ok: false,
-              reason: "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED",
-              message: `Document attempt cap exceeded at dispatch (${docTotals.attempt_count}/${maxAttemptsPerDocument} attempts committed).`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+            return refuse(
+              "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED",
+              `Document attempt cap exceeded at dispatch (${docTotals.attempt_count}/${maxAttemptsPerDocument} attempts committed).`,
+            );
           }
 
           if (docTotals.committed > perDocumentCapMicroMyr) {
-            return {
-              ok: false,
-              reason: "DOCUMENT_BUDGET_EXCEEDED",
-              message: `Per-document expenditure cap exceeded at dispatch (${docTotals.committed} > ${perDocumentCapMicroMyr} micro-MYR including this reservation).`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+            return refuse(
+              "DOCUMENT_BUDGET_EXCEEDED",
+              `Per-document expenditure cap exceeded at dispatch (${docTotals.committed} > ${perDocumentCapMicroMyr} micro-MYR including this reservation).`,
+            );
           }
 
           if (monthTotals.committed > effectiveMonthlyCapMicroMyr) {
-            return {
-              ok: false,
-              reason: "MONTHLY_BUDGET_EXCEEDED",
-              message: `Monthly expenditure cap exceeded at dispatch (${monthTotals.committed} > ${effectiveMonthlyCapMicroMyr} micro-MYR for ${existing.accountingMonth} including this reservation).`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: docTotals.committed,
-              documentAttempts: docTotals.attempt_count,
-              runCommittedMicroMyr: 0,
-              runAttempts: 0,
-            };
+            return refuse(
+              "MONTHLY_BUDGET_EXCEEDED",
+              `Monthly expenditure cap exceeded at dispatch (${monthTotals.committed} > ${effectiveMonthlyCapMicroMyr} micro-MYR for ${existing.accountingMonth} including this reservation).`,
+            );
           }
 
           const updateResult = markVisionDispatchedStmt.run(
@@ -2746,16 +2647,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           existing.authorizationId === null ||
           existing.authorizationBindingSha256 === null
         ) {
-          return {
-            ok: false,
-            reason: "MISSING_AUTHORIZED_LIMITS",
-            message: `Educational usage attempt "${validId}" lacks recorded run admission limits or immutable pilot authorization binding and cannot be authorized for dispatch.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "MISSING_AUTHORIZED_LIMITS",
+            `Educational usage attempt "${validId}" lacks recorded run admission limits or immutable pilot authorization binding and cannot be authorized for dispatch.`,
+          );
         }
 
         if (
@@ -2765,16 +2660,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             existing.authorizationBindingSha256.toLowerCase() !==
               expectedAuthorizationBindingSha256)
         ) {
-          return {
-            ok: false,
-            reason: "AUTHORIZATION_BINDING_MISMATCH",
-            message: `Educational usage attempt "${validId}" does not match the expected single-use pilot authorization binding.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "AUTHORIZATION_BINDING_MISMATCH",
+            `Educational usage attempt "${validId}" does not match the expected single-use pilot authorization binding.`,
+          );
         }
 
         const otherConsumedRaw = queryOtherConsumedAuthorizationAttempt.get(
@@ -2783,132 +2672,77 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         );
         if (otherConsumedRaw !== undefined) {
           const consumed = ConsumedAuthorizationRowSchema.parse(otherConsumedRaw);
-          return {
-            ok: false,
-            reason: "AUTHORIZATION_ALREADY_CONSUMED",
-            message: `Single-use educational pilot authorization "${existing.authorizationId}" is already consumed by attempt "${consumed.attempt_id}".`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "AUTHORIZATION_ALREADY_CONSUMED",
+            `Single-use educational pilot authorization "${existing.authorizationId}" is already consumed by attempt "${consumed.attempt_id}".`,
+          );
         }
 
         const otherInFlightRaw = queryOtherInFlightEducationalAttempt.get(validId);
         if (otherInFlightRaw !== undefined) {
           const active = InFlightExamRowSchema.parse(otherInFlightRaw);
-          return {
-            ok: false,
-            reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `Another ${active.operation_kind} attempt ("${active.attempt_id}") is already active in SQLite (${active.accounting_state}/${active.transport_state}).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "CONCURRENT_OPERATION_ACTIVE",
+            `Another ${active.operation_kind} attempt ("${active.attempt_id}") is already active in SQLite (${active.accounting_state}/${active.transport_state}).`,
+          );
         }
 
         const activeVisionRaw = queryActiveVisionTransport.get();
         if (activeVisionRaw !== undefined) {
           const activeVision = InFlightExamRowSchema.parse(activeVisionRaw);
-          return {
-            ok: false,
-            reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `${formatEducationalOperationLabel(existing.operationKind, true)} dispatch is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "CONCURRENT_OPERATION_ACTIVE",
+            `${formatEducationalOperationLabel(existing.operationKind, true)} dispatch is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
+          );
         }
 
-        const storedRunLimits = existing.authorizedRunLimits;
-        let effectiveMonthlyCapMicroMyr =
-          suppliedRunLimits !== undefined
-            ? Math.min(
-                storedRunLimits.effectiveMonthlyCapMicroMyr,
-                suppliedRunLimits.effectiveMonthlyCapMicroMyr,
-              )
-            : storedRunLimits.effectiveMonthlyCapMicroMyr;
-        if (persistedMonthlyCap !== null) {
-          effectiveMonthlyCapMicroMyr = Math.min(effectiveMonthlyCapMicroMyr, persistedMonthlyCap);
-        }
-        const perRunCapMicroMyr =
-          suppliedRunLimits !== undefined
-            ? Math.min(storedRunLimits.perRunCapMicroMyr, suppliedRunLimits.perRunCapMicroMyr)
-            : storedRunLimits.perRunCapMicroMyr;
-        const maxAttemptsPerRun =
-          suppliedRunLimits !== undefined
-            ? Math.min(storedRunLimits.maxAttemptsPerRun, suppliedRunLimits.maxAttemptsPerRun)
-            : storedRunLimits.maxAttemptsPerRun;
+        const storedLimits = existing.authorizedRunLimits;
+        const suppliedLimits = suppliedRunLimits ?? storedLimits;
+        const effectiveMonthlyCapMicroMyr = Math.min(
+          storedLimits.effectiveMonthlyCapMicroMyr,
+          suppliedLimits.effectiveMonthlyCapMicroMyr,
+          persistedMonthlyCap ?? Infinity,
+        );
+        const perRunCapMicroMyr = Math.min(
+          storedLimits.perRunCapMicroMyr,
+          suppliedLimits.perRunCapMicroMyr,
+        );
+        const maxAttemptsPerRun = Math.min(
+          storedLimits.maxAttemptsPerRun,
+          suppliedLimits.maxAttemptsPerRun,
+        );
 
-        const unresolvedFaultCount = countUnresolvedFaults();
-        if (unresolvedFaultCount > 0) {
-          return {
-            ok: false,
-            reason: "DURABLE_ACCOUNTING_FAULT",
-            message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+        const unresolvedFaults = describeUnresolvedFaults();
+        if (unresolvedFaults !== undefined) {
+          return refuse("DURABLE_ACCOUNTING_FAULT", unresolvedFaults);
         }
 
         if (hasConflictingOperationForJob(existing.jobId, existing.operationKind)) {
-          return {
-            ok: false,
-            reason: "JOB_OPERATION_MISMATCH",
-            message: `Run is durably bound to a conflicting AI operation (expected ${existing.operationKind}).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "JOB_OPERATION_MISMATCH",
+            `Run is durably bound to a conflicting AI operation (expected ${existing.operationKind}).`,
+          );
         }
 
         if (runTotals.attempt_count > maxAttemptsPerRun) {
-          return {
-            ok: false,
-            reason: "RUN_ATTEMPT_LIMIT_EXCEEDED",
-            message: `Educational generation run attempt cap exceeded at dispatch (${runTotals.attempt_count}/${maxAttemptsPerRun} attempts committed).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "RUN_ATTEMPT_LIMIT_EXCEEDED",
+            `Educational generation run attempt cap exceeded at dispatch (${runTotals.attempt_count}/${maxAttemptsPerRun} attempts committed).`,
+          );
         }
 
         if (runTotals.committed > perRunCapMicroMyr) {
-          return {
-            ok: false,
-            reason: "RUN_BUDGET_EXCEEDED",
-            message: `Educational generation run expenditure cap exceeded at dispatch (${runTotals.committed} > ${perRunCapMicroMyr} micro-MYR including this reservation).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "RUN_BUDGET_EXCEEDED",
+            `Educational generation run expenditure cap exceeded at dispatch (${runTotals.committed} > ${perRunCapMicroMyr} micro-MYR including this reservation).`,
+          );
         }
 
         if (monthTotals.committed > effectiveMonthlyCapMicroMyr) {
-          return {
-            ok: false,
-            reason: "MONTHLY_BUDGET_EXCEEDED",
-            message: `Monthly expenditure cap exceeded at dispatch (${monthTotals.committed} > ${effectiveMonthlyCapMicroMyr} micro-MYR for ${existing.accountingMonth} including this reservation).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            documentCommittedMicroMyr: 0,
-            documentAttempts: 0,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
+          return refuse(
+            "MONTHLY_BUDGET_EXCEEDED",
+            `Monthly expenditure cap exceeded at dispatch (${monthTotals.committed} > ${effectiveMonthlyCapMicroMyr} micro-MYR for ${existing.accountingMonth} including this reservation).`,
+          );
         }
 
         // Execute any transactional source-authority verification INSIDE this exact BEGIN IMMEDIATE
@@ -2919,16 +2753,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             getPersistedSourceDocument: getPersistedSourceDocumentInTx,
           });
           if (!authorityCheck.ok) {
-            return {
-              ok: false,
-              reason: "SOURCE_AUTHORITY_INVALID",
-              message: authorityCheck.message,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              documentCommittedMicroMyr: 0,
-              documentAttempts: 0,
-              runCommittedMicroMyr: runTotals.committed,
-              runAttempts: runTotals.attempt_count,
-            };
+            return refuse("SOURCE_AUTHORITY_INVALID", authorityCheck.message);
           }
         }
 
@@ -2996,21 +2821,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot settle unknown usage attempt "${attemptId}".`);
         }
         const existing = parseRow(existingRaw);
-
-        if (
-          input.expectedOperationKind !== undefined &&
-          existing.operationKind !== input.expectedOperationKind
-        ) {
-          throw new UsageLedgerOwnershipError(
-            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
-          );
-        }
-
-        if (existing.ownerProcessId !== input.ownerProcessId) {
-          throw new UsageLedgerOwnershipError(
-            `Foreign owner is not authorized to settle or release usage attempt "${attemptId}".`,
-          );
-        }
+        assertAttemptAccess(attemptId, existing, input, "settle or release");
 
         const validatedReturnedModelVersion =
           input.accountingState === "confirmed-not-dispatched"
@@ -3058,116 +2869,21 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           existing.transportState === "active" &&
           outcomeCategory !== "unsettled-after-abort";
 
-        if (input.accountingState === "measured") {
-          const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
-          const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
-          const updateResult = autoCompleteVisionTransport
-            ? settleOwnedVisionCompletedTransportStmt.run(
-                validatedReturnedModelVersion,
-                "measured",
-                RepresentableTokenCountSchema.parse(input.inputTokenCount),
-                RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-                RepresentableTokenCountSchema.parse(input.outputTokenCount),
-                RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-                input.totalTokenCount === null
-                  ? null
-                  : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-                serializeModalityDetails(input.modalityDetails),
-                measuredMicroMyr,
-                measuredMicroMyr,
-                overageMicroMyr,
-                outcomeCategory,
-                input.settledAt,
-                input.settledAt,
-                attemptId,
-                input.ownerProcessId,
-              )
-            : settleOwnedStmt.run(
-                validatedReturnedModelVersion,
-                "measured",
-                RepresentableTokenCountSchema.parse(input.inputTokenCount),
-                RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-                RepresentableTokenCountSchema.parse(input.outputTokenCount),
-                RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-                input.totalTokenCount === null
-                  ? null
-                  : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-                serializeModalityDetails(input.modalityDetails),
-                measuredMicroMyr,
-                measuredMicroMyr,
-                overageMicroMyr,
-                outcomeCategory,
-                input.settledAt,
-                attemptId,
-                input.ownerProcessId,
-              );
-          if (updateResult.changes !== 1) {
-            throw new UsageLedgerConflictError(
-              `Failed to settle usage attempt "${attemptId}" under owner qualification.`,
-            );
-          }
-          return parseRow(getByAttemptId.get(attemptId));
-        }
-
-        const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
-        const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
-        const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
+        const bindings = settlementBindings(
+          input,
+          validatedReturnedModelVersion,
+          outcomeCategory,
+          existing.reservedMicroMyr,
+          existing.reservedMicroMyr,
+        );
         const updateResult = autoCompleteVisionTransport
           ? settleOwnedVisionCompletedTransportStmt.run(
-              validatedReturnedModelVersion,
-              "unknown-potentially-chargeable",
-              input.inputTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.inputTokenCount),
-              input.cachedInputTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-              input.outputTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.outputTokenCount),
-              input.thinkingTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-              input.totalTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-              serializeModalityDetails(input.modalityDetails),
-              null,
-              effectiveMicroMyr,
-              overageMicroMyr,
-              outcomeCategory,
-              input.settledAt,
+              ...bindings,
               input.settledAt,
               attemptId,
               input.ownerProcessId,
             )
-          : settleOwnedStmt.run(
-              validatedReturnedModelVersion,
-              "unknown-potentially-chargeable",
-              input.inputTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.inputTokenCount),
-              input.cachedInputTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-              input.outputTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.outputTokenCount),
-              input.thinkingTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-              input.totalTokenCount === null
-                ? null
-                : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-              serializeModalityDetails(input.modalityDetails),
-              null,
-              effectiveMicroMyr,
-              overageMicroMyr,
-              outcomeCategory,
-              input.settledAt,
-              attemptId,
-              input.ownerProcessId,
-            );
+          : settleOwnedStmt.run(...bindings, attemptId, input.ownerProcessId);
         if (updateResult.changes !== 1) {
           throw new UsageLedgerConflictError(
             `Failed to settle usage attempt "${attemptId}" under owner qualification.`,
@@ -3201,20 +2917,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot settle unknown usage attempt "${attemptId}".`);
         }
         const existing = parseAttemptWithReconciliation(existingRaw);
-
-        if (
-          input.expectedOperationKind !== undefined &&
-          existing.operationKind !== input.expectedOperationKind
-        ) {
-          throw new UsageLedgerOwnershipError(
-            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
-          );
-        }
-        if (existing.ownerProcessId !== input.ownerProcessId) {
-          throw new UsageLedgerOwnershipError(
-            `Foreign owner is not authorized to settle or release usage attempt "${attemptId}".`,
-          );
-        }
+        assertAttemptAccess(attemptId, existing, input, "settle or release");
 
         const validatedReturnedModelVersion = assertValidPersistedReturnedModelVersion(
           input.returnedModelVersion,
@@ -3235,17 +2938,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
               `Cannot complete transport ownership for settled usage attempt "${attemptId}" from state "${existing.transportState}".`,
             );
           }
-          const completeResult = completeOwnedTransportStmt.run(
-            completedAt,
-            attemptId,
-            input.ownerProcessId,
-          );
-          if (completeResult.changes !== 1) {
-            throw new UsageLedgerConflictError(
-              `Failed to complete durable transport ownership for usage attempt "${attemptId}".`,
-            );
-          }
-          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+          return completeOwnedTransport(attemptId, input.ownerProcessId, completedAt);
         }
 
         if (existing.dispatchedAt === null || existing.transportState !== "active") {
@@ -3254,64 +2947,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
-        if (input.accountingState === "measured") {
-          const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
-          const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
-          const updateResult = settleOwnedAndCompleteTransportStmt.run(
-            validatedReturnedModelVersion,
-            "measured",
-            RepresentableTokenCountSchema.parse(input.inputTokenCount),
-            RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-            RepresentableTokenCountSchema.parse(input.outputTokenCount),
-            RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-            input.totalTokenCount === null
-              ? null
-              : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-            serializeModalityDetails(input.modalityDetails),
-            measuredMicroMyr,
-            measuredMicroMyr,
-            overageMicroMyr,
-            outcomeCategory,
-            input.settledAt,
-            completedAt,
-            attemptId,
-            input.ownerProcessId,
-          );
-          if (updateResult.changes !== 1) {
-            throw new UsageLedgerConflictError(
-              `Failed to atomically settle and complete usage attempt "${attemptId}".`,
-            );
-          }
-          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
-        }
-
-        const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
-        const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
-        const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
         const updateResult = settleOwnedAndCompleteTransportStmt.run(
-          validatedReturnedModelVersion,
-          "unknown-potentially-chargeable",
-          input.inputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.inputTokenCount),
-          input.cachedInputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-          input.outputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.outputTokenCount),
-          input.thinkingTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-          input.totalTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-          serializeModalityDetails(input.modalityDetails),
-          null,
-          effectiveMicroMyr,
-          overageMicroMyr,
-          outcomeCategory,
-          input.settledAt,
+          ...settlementBindings(
+            input,
+            validatedReturnedModelVersion,
+            outcomeCategory,
+            existing.reservedMicroMyr,
+            existing.reservedMicroMyr,
+          ),
           completedAt,
           attemptId,
           input.ownerProcessId,
@@ -3346,20 +2989,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot complete transport for unknown usage attempt "${attemptId}".`);
         }
         const existing = parseAttemptWithReconciliation(existingRaw);
-
-        if (
-          input.expectedOperationKind !== undefined &&
-          existing.operationKind !== input.expectedOperationKind
-        ) {
-          throw new UsageLedgerOwnershipError(
-            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
-          );
-        }
-        if (existing.ownerProcessId !== input.ownerProcessId) {
-          throw new UsageLedgerOwnershipError(
-            `Foreign owner is not authorized to release transport ownership for usage attempt "${attemptId}".`,
-          );
-        }
+        assertAttemptAccess(attemptId, existing, input, "release transport ownership for");
         if (existing.transportState === "completed") {
           return existing;
         }
@@ -3374,17 +3004,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
-        const updateResult = completeOwnedTransportStmt.run(
-          input.completedAt,
-          attemptId,
-          input.ownerProcessId,
-        );
-        if (updateResult.changes !== 1) {
-          throw new UsageLedgerConflictError(
-            `Failed to complete durable transport ownership for usage attempt "${attemptId}".`,
-          );
-        }
-        return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+        return completeOwnedTransport(attemptId, input.ownerProcessId, input.completedAt);
       });
     },
 
@@ -3558,32 +3178,21 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         };
         const auditJson = JSON.stringify(TransportRecoveryAuditJsonSchema.parse(auditRecord));
 
+        const accountingBindings = [
+          conservativeEffectiveMicroMyr,
+          recoveredAt,
+          recoveredAt,
+          auditJson,
+          attemptId,
+        ];
         const updateResult =
           unresolvedDispatchedAccounting && unsettledAccountingAction === "retain-exceptional-halt"
-            ? recoverActiveTransportRetainHaltStmt.run(
-                conservativeEffectiveMicroMyr,
-                recoveredAt,
-                recoveredAt,
-                auditJson,
-                attemptId,
-              )
+            ? recoverActiveTransportRetainHaltStmt.run(...accountingBindings)
             : existing.accountingState === "reserved"
-              ? recoverActiveTransportAndReservedStmt.run(
-                  conservativeEffectiveMicroMyr,
-                  recoveredAt,
-                  recoveredAt,
-                  auditJson,
-                  attemptId,
-                )
+              ? recoverActiveTransportAndReservedStmt.run(...accountingBindings)
               : unresolvedDispatchedAccounting &&
                   unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve"
-                ? recoverActiveTransportPreserveReserveStmt.run(
-                    conservativeEffectiveMicroMyr,
-                    recoveredAt,
-                    recoveredAt,
-                    auditJson,
-                    attemptId,
-                  )
+                ? recoverActiveTransportPreserveReserveStmt.run(...accountingBindings)
                 : recoverActiveTransportOnlyStmt.run(recoveredAt, auditJson, attemptId);
 
         if (updateResult.changes !== 1) {
@@ -3651,20 +3260,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot reconcile unknown usage attempt "${attemptId}".`);
         }
         const existing = parseAttemptWithReconciliation(existingRaw);
-
-        if (
-          input.expectedOperationKind !== undefined &&
-          existing.operationKind !== input.expectedOperationKind
-        ) {
-          throw new UsageLedgerOwnershipError(
-            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
-          );
-        }
-        if (existing.ownerProcessId !== input.ownerProcessId) {
-          throw new UsageLedgerOwnershipError(
-            `Foreign owner is not authorized to reconcile late usage attempt "${attemptId}".`,
-          );
-        }
+        assertAttemptAccess(attemptId, existing, input, "reconcile late");
 
         const validatedReturnedModelVersion = assertValidPersistedReturnedModelVersion(
           input.returnedModelVersion,
@@ -3688,17 +3284,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
               `Cannot complete transport ownership for reconciled usage attempt "${attemptId}" from state "${existing.transportState}".`,
             );
           }
-          const completeResult = completeOwnedTransportStmt.run(
-            completedAt,
-            attemptId,
-            input.ownerProcessId,
-          );
-          if (completeResult.changes !== 1) {
-            throw new UsageLedgerConflictError(
-              `Failed to complete durable transport ownership for usage attempt "${attemptId}".`,
-            );
-          }
-          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+          return completeOwnedTransport(attemptId, input.ownerProcessId, completedAt);
         }
 
         if (existing.dispatchedAt === null || existing.transportState !== "active") {
@@ -3707,68 +3293,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
-        if (input.accountingState === "measured") {
-          const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
-          const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
-          const updateResult = reconcileLateUnsettledAndCompleteTransportStmt.run(
-            validatedReturnedModelVersion,
-            "measured",
-            RepresentableTokenCountSchema.parse(input.inputTokenCount),
-            RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-            RepresentableTokenCountSchema.parse(input.outputTokenCount),
-            RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-            input.totalTokenCount === null
-              ? null
-              : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-            serializeModalityDetails(input.modalityDetails),
-            measuredMicroMyr,
-            measuredMicroMyr,
-            overageMicroMyr,
-            outcomeCategory,
-            input.settledAt,
-            completedAt,
-            attemptId,
-            input.ownerProcessId,
-          );
-          if (updateResult.changes !== 1) {
-            throw new UsageLedgerConflictError(
-              `Failed to atomically reconcile and complete late unsettled usage attempt "${attemptId}".`,
-            );
-          }
-          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
-        }
-
-        const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
-        const effectiveMicroMyr = Math.max(
-          existing.reservedMicroMyr,
-          existing.effectiveMicroMyr,
-          lowerBound,
-        );
-        const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
         const updateResult = reconcileLateUnsettledAndCompleteTransportStmt.run(
-          validatedReturnedModelVersion,
-          "unknown-potentially-chargeable",
-          input.inputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.inputTokenCount),
-          input.cachedInputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-          input.outputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.outputTokenCount),
-          input.thinkingTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-          input.totalTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-          serializeModalityDetails(input.modalityDetails),
-          null,
-          effectiveMicroMyr,
-          overageMicroMyr,
-          outcomeCategory,
-          input.settledAt,
+          ...settlementBindings(
+            input,
+            validatedReturnedModelVersion,
+            outcomeCategory,
+            existing.reservedMicroMyr,
+            Math.max(existing.reservedMicroMyr, existing.effectiveMicroMyr),
+          ),
           completedAt,
           attemptId,
           input.ownerProcessId,
@@ -3801,20 +3333,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot reconcile unknown usage attempt "${attemptId}".`);
         }
         const existing = parseRow(existingRaw);
-
-        if (
-          input.expectedOperationKind !== undefined &&
-          existing.operationKind !== input.expectedOperationKind
-        ) {
-          throw new UsageLedgerOwnershipError(
-            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
-          );
-        }
-        if (existing.ownerProcessId !== input.ownerProcessId) {
-          throw new UsageLedgerOwnershipError(
-            `Foreign owner is not authorized to reconcile late usage attempt "${attemptId}".`,
-          );
-        }
+        assertAttemptAccess(attemptId, existing, input, "reconcile late");
 
         const validatedReturnedModelVersion = assertValidPersistedReturnedModelVersion(
           input.returnedModelVersion,
@@ -3833,67 +3352,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
-        if (input.accountingState === "measured") {
-          const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
-          const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
-          const updateResult = reconcileLateUnsettledStmt.run(
-            validatedReturnedModelVersion,
-            "measured",
-            RepresentableTokenCountSchema.parse(input.inputTokenCount),
-            RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-            RepresentableTokenCountSchema.parse(input.outputTokenCount),
-            RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-            input.totalTokenCount === null
-              ? null
-              : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-            serializeModalityDetails(input.modalityDetails),
-            measuredMicroMyr,
-            measuredMicroMyr,
-            overageMicroMyr,
-            outcomeCategory,
-            input.settledAt,
-            attemptId,
-            input.ownerProcessId,
-          );
-          if (updateResult.changes !== 1) {
-            throw new UsageLedgerConflictError(
-              `Failed to reconcile late unsettled usage attempt "${attemptId}".`,
-            );
-          }
-          return parseRow(getByAttemptId.get(attemptId));
-        }
-
-        const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
-        const effectiveMicroMyr = Math.max(
-          existing.reservedMicroMyr,
-          existing.effectiveMicroMyr,
-          lowerBound,
-        );
-        const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
         const updateResult = reconcileLateUnsettledStmt.run(
-          validatedReturnedModelVersion,
-          "unknown-potentially-chargeable",
-          input.inputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.inputTokenCount),
-          input.cachedInputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-          input.outputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.outputTokenCount),
-          input.thinkingTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-          input.totalTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-          serializeModalityDetails(input.modalityDetails),
-          null,
-          effectiveMicroMyr,
-          overageMicroMyr,
-          outcomeCategory,
-          input.settledAt,
+          ...settlementBindings(
+            input,
+            validatedReturnedModelVersion,
+            outcomeCategory,
+            existing.reservedMicroMyr,
+            Math.max(existing.reservedMicroMyr, existing.effectiveMicroMyr),
+          ),
           attemptId,
           input.ownerProcessId,
         );

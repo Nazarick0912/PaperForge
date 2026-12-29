@@ -40,6 +40,51 @@ describe("splitMarkUnits", () => {
 
 describe("computeMarkFillPlans", () => {
   it.each([
+    ["paper", [0, 1, 2, 3, 4]],
+    ["section", [1, 2, 3, 4]],
+    ["choose", [1, 2, 3, 4]],
+    ["group", [2, 3, 4]],
+    ["subgroup", [3, 4]],
+  ] as const)("names the section of every part under a %s total", (owner, expected) => {
+    const sectionIds = [uid(), uid().toUpperCase()] as const;
+    const questions = Array.from({ length: 5 }, () => ({ id: uid(), kind: "question" }));
+    const total = (...owners: string[]) =>
+      owners.includes(owner)
+        ? { statedTotals: [{ basis: "required", marksHundredths: 1200 }] }
+        : {};
+    const group = (level: string, children: unknown[]) => ({
+      id: uid(),
+      kind: "group",
+      children,
+      ...total(level),
+    });
+    const nested = group("group", [questions[2], group("subgroup", questions.slice(3))]);
+    const { candidate, draft, evaluation } = buildFixture({
+      id: uid(),
+      title: "Synthetic Section Allocation Exam",
+      structuralSourceReferences: [{ documentId: uid() }],
+      ...total("paper"),
+      sections: [
+        { id: sectionIds[0], answeringPolicy: { mode: "all" }, items: [questions[0]] },
+        {
+          id: sectionIds[1],
+          answeringPolicy:
+            owner === "choose" ? { mode: "choose", requiredCount: 1 } : { mode: "all" },
+          ...total("section", "choose"),
+          items: [questions[1], nested],
+        },
+      ],
+      extractionIssues: [],
+    });
+    const { plansByOwnerId } = computeMarkFillPlans(draft, candidate, evaluation);
+    expect(
+      [...plansByOwnerId.values()].map(({ allocations }) =>
+        allocations.map(({ leafId, sectionId }) => [leafId, sectionId]),
+      ),
+    ).toEqual([expected.map((n) => [questions[n]!.id, sectionIds[n === 0 ? 0 : 1]])]);
+  });
+
+  it.each([
     [300, "Calculated: 1 mark (printed total 3 − 2 assigned)"],
     [250, "Calculated: 0.5 marks (printed total 2.5 − 2 assigned)"],
   ])("counts a calculated mark in words for a printed total of %i hundredths", (total, text) => {

@@ -303,20 +303,19 @@ type Options<T extends string> = {
   onChange: (value: T) => void;
   options: readonly { value: T; label: ReactNode; disabled?: boolean }[];
 };
-function OptionGroup<T extends string>({
+export function SegmentedControl<T extends string>({
   label,
   value,
   onChange,
   options,
-  tabs,
-}: Options<T> & { tabs?: boolean }) {
+}: Options<T>) {
   const group = useRef<HTMLDivElement>(null);
   return (
     <div
       ref={group}
-      role={tabs ? "tablist" : "radiogroup"}
+      role="radiogroup"
       aria-label={label}
-      className={tabs ? "ed-tabs" : "ed-segments"}
+      className="ed-segments"
       onKeyDown={(e) => {
         const buttons = Array.from(
           group.current?.querySelectorAll<HTMLButtonElement>("button:enabled") ?? [],
@@ -343,9 +342,8 @@ function OptionGroup<T extends string>({
         <button
           key={item.value}
           type="button"
-          role={tabs ? "tab" : "radio"}
-          aria-selected={tabs ? value === item.value : undefined}
-          aria-checked={tabs ? undefined : value === item.value}
+          role="radio"
+          aria-checked={value === item.value}
           disabled={item.disabled}
           tabIndex={item.value === value ? 0 : -1}
           onClick={() => onChange(item.value)}
@@ -355,10 +353,4 @@ function OptionGroup<T extends string>({
       ))}
     </div>
   );
-}
-export function Tabs<T extends string>(props: Options<T>) {
-  return <OptionGroup {...props} tabs />;
-}
-export function SegmentedControl<T extends string>(props: Options<T>) {
-  return <OptionGroup {...props} />;
 }

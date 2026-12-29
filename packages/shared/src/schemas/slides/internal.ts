@@ -1,59 +1,17 @@
 import { SlideBoxesSchema, type SlideBoxes } from "./boxes.js";
 import { z } from "zod";
 import { SourceReferenceListSchema } from "../assessment.js";
+import { createUuidV4Schema } from "../domain-helpers.js";
 import type { TextInlineNode } from "../portable-content.js";
+import { nonWhitespaceString, normalizeUuid } from "../source-primitives.js";
 
-export const UuidV4Schema = z.uuid({
-  version: "v4",
-  error: "Identifier must be a valid UUID v4",
-});
+export { deepClonePlain, formatZodPath } from "../domain-helpers.js";
+export { nonWhitespaceString, normalizeUuid };
 
-export function normalizeUuid(id: string): string {
-  return id.toLowerCase();
-}
-
-export function nonWhitespaceString(message: string) {
-  return z
-    .string()
-    .min(1, message)
-    .refine((value) => value.trim().length > 0, message);
-}
+export const UuidV4Schema = createUuidV4Schema();
 
 export function hasMeaningfulTextInlines(inlines: readonly TextInlineNode[]): boolean {
   return inlines.some((node) => node.text.trim().length > 0);
-}
-
-export function formatZodPath(path: ReadonlyArray<PropertyKey>): string {
-  let formatted = "";
-
-  for (const segment of path) {
-    if (typeof segment === "number") {
-      formatted += `[${segment}]`;
-    } else if (typeof segment === "string") {
-      formatted += formatted.length > 0 ? `.${segment}` : segment;
-    } else {
-      const symbolText = String(segment);
-      formatted += formatted.length > 0 ? `.${symbolText}` : symbolText;
-    }
-  }
-
-  return formatted;
-}
-
-export function deepClonePlain<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => deepClonePlain(item)) as unknown as T;
-  }
-
-  if (value !== null && typeof value === "object") {
-    const cloned: Record<string, unknown> = {};
-    for (const [key, entryValue] of Object.entries(value as Record<string, unknown>)) {
-      cloned[key] = deepClonePlain(entryValue);
-    }
-    return cloned as T;
-  }
-
-  return value;
 }
 
 export function copyOptionalAssociation(

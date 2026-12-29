@@ -59,6 +59,15 @@ import { SlideStrip } from "./SlideStrip";
 import { useRefineSelection } from "./refineSelection";
 import { DeckExport } from "./Export";
 
+const visualTypes = [
+  { kind: "chart", label: "Chart", Icon: ChartColumn },
+  { kind: "table", label: "Table", Icon: Table2 },
+  { kind: "diagram", label: "Diagram", Icon: Network },
+  { kind: "code", label: "Code", Icon: Code2 },
+  { kind: "maths", label: "Maths", Icon: Sigma },
+  { kind: "figure", label: "Figure", Icon: Image },
+] as const;
+
 function refreshReferences(deck: SlidesDoc) {
   for (const section of deck.sections)
     section.sourceReferences = unique(section.slides.flatMap((slide) => slide.sourceReferences));
@@ -510,36 +519,11 @@ function Studio({ id }: { id: string }) {
               </Button>
             }
             items={[
-              {
-                label: "Chart",
-                icon: currentVisualKind === "chart" ? <Check /> : <ChartColumn />,
-                onSelect: () => chooseVisual("chart"),
-              },
-              {
-                label: "Table",
-                icon: currentVisualKind === "table" ? <Check /> : <Table2 />,
-                onSelect: () => chooseVisual("table"),
-              },
-              {
-                label: "Diagram",
-                icon: currentVisualKind === "diagram" ? <Check /> : <Network />,
-                onSelect: () => chooseVisual("diagram"),
-              },
-              {
-                label: "Code",
-                icon: currentVisualKind === "code" ? <Check /> : <Code2 />,
-                onSelect: () => chooseVisual("code"),
-              },
-              {
-                label: "Maths",
-                icon: currentVisualKind === "maths" ? <Check /> : <Sigma />,
-                onSelect: () => chooseVisual("maths"),
-              },
-              {
-                label: "Figure",
-                icon: currentVisualKind === "figure" ? <Check /> : <Image />,
-                onSelect: () => chooseVisual("figure"),
-              },
+              ...visualTypes.map(({ kind, label, Icon }) => ({
+                label,
+                icon: currentVisualKind === kind ? <Check /> : <Icon />,
+                onSelect: () => chooseVisual(kind),
+              })),
               ...(hasVisual
                 ? [
                     {

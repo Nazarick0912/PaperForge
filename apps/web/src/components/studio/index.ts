@@ -7,7 +7,6 @@ export {
   TextField,
   Select,
   Stepper,
-  Tabs,
   SegmentedControl,
   PageHeader,
   EmptyState,
@@ -41,7 +40,6 @@ export {
   useSourceDetails,
   useGenerationTask,
 } from "./Composer";
-export { durationText } from "./format";
 export { Metadata } from "./Metadata";
 
 export * from "./StudioHub";
