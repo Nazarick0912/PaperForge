@@ -1,12 +1,10 @@
 @layer components {
   .ed-button,
   .ed-input,
-  .ed-tabs button,
   .ed-segments button {
     @apply rounded-ed-control min-h-11 sm:min-h-9;
   }
   .ed-button,
-  .ed-tabs button,
   .ed-segments button {
     @apply inline-flex items-center justify-center gap-2 px-3 font-medium leading-tight;
   }
@@ -51,18 +49,8 @@
   .ed-number::-webkit-outer-spin-button {
     appearance: none;
   }
-  .ed-tabs,
   .ed-segments {
-    @apply inline-flex items-stretch max-w-full flex-wrap text-ed-ink-2;
-  }
-  .ed-tabs {
-    @apply gap-1 border-b border-ed-line;
-  }
-  .ed-tabs button {
-    @apply rounded-none border-b-2 border-transparent aria-selected:border-ed-accent aria-selected:text-ed-accent hover:enabled:bg-ed-sunken;
-  }
-  .ed-segments {
-    @apply bg-ed-sunken rounded-lg p-0.5 text-[13px];
+    @apply inline-flex items-stretch max-w-full flex-wrap text-ed-ink-2 bg-ed-sunken rounded-lg p-0.5 text-[13px];
   }
   .ed-segments button {
     @apply sm:min-h-8 border border-transparent hover:enabled:text-ed-ink aria-checked:text-ed-ink aria-checked:bg-ed-surface aria-checked:border-ed-line;

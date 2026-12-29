@@ -130,6 +130,14 @@ const structureNames: Record<SlideDiagram["structure"], string> = {
   timeline: "Timeline",
   comparison: "Comparison",
 };
+const editTitles: Record<SlideVisual["kind"], string> = {
+  table: "Edit table",
+  chart: "Edit chart",
+  diagram: "Edit diagram",
+  code: "Edit code",
+  maths: "Edit equation",
+  figure: "Edit figure",
+};
 function StructureOptions() {
   return Object.entries(structureNames).map(([value, name]) => (
     <option key={value} value={value}>
@@ -211,21 +219,13 @@ export function VisualCanvasOverlay({
   }, [focusRequest, narrow, active, visual.kind, activeCell.row, activeCell.col, activeNode]);
 
   if (narrow) {
-    const labelMap: Record<SlideVisual["kind"], string> = {
-      table: "Edit table",
-      chart: "Edit chart",
-      diagram: "Edit diagram",
-      code: "Edit code",
-      maths: "Edit equation",
-      figure: "Edit figure",
-    };
     return (
       <button
         ref={tapRef}
         type="button"
         className="slide-visual-tap"
         data-active={active || undefined}
-        aria-label={labelMap[visual.kind]}
+        aria-label={editTitles[visual.kind]}
         aria-pressed={active}
         style={{
           ...box(area),
@@ -892,17 +892,24 @@ function TableControls({
   const colCount = value.header.length;
   const row = Math.min(activeCell.row, rowCount);
   const col = Math.min(activeCell.col, colCount - 1);
+  function apply(
+    {
+      table,
+      nextRow = row,
+      nextCol = col,
+    }: { table: SlideTable; nextRow?: number; nextCol?: number },
+    focus = false,
+  ) {
+    onChange(table);
+    onSelectCell(nextRow, nextCol, focus);
+  }
   return (
     <>
       <Button
         compact
         variant="secondary"
         disabled={rowCount >= 8}
-        onClick={() => {
-          const { table, nextRow } = addTableRow(value);
-          onChange(table);
-          onSelectCell(nextRow, col, true);
-        }}
+        onClick={() => apply(addTableRow(value), true)}
       >
         <Plus size={14} />
         Add row
@@ -911,11 +918,7 @@ function TableControls({
         compact
         variant="secondary"
         disabled={colCount >= 5}
-        onClick={() => {
-          const { table, nextCol } = addTableColumn(value);
-          onChange(table);
-          onSelectCell(row, nextCol, true);
-        }}
+        onClick={() => apply(addTableColumn(value), true)}
       >
         <Plus size={14} />
         Add column
@@ -925,11 +928,7 @@ function TableControls({
         compact
         label={row > 0 ? `Move row ${row} up` : "Move row up"}
         disabled={row <= 1}
-        onClick={() => {
-          const { table, nextRow } = moveTableRow(value, row, -1);
-          onChange(table);
-          onSelectCell(nextRow, col, false);
-        }}
+        onClick={() => apply(moveTableRow(value, row, -1))}
       >
         <ArrowUp size={15} />
       </IconButton>
@@ -937,11 +936,7 @@ function TableControls({
         compact
         label={row > 0 ? `Move row ${row} down` : "Move row down"}
         disabled={row < 1 || row >= rowCount}
-        onClick={() => {
-          const { table, nextRow } = moveTableRow(value, row, 1);
-          onChange(table);
-          onSelectCell(nextRow, col, false);
-        }}
+        onClick={() => apply(moveTableRow(value, row, 1))}
       >
         <ArrowDown size={15} />
       </IconButton>
@@ -949,11 +944,7 @@ function TableControls({
         compact
         label={row > 0 ? `Remove row ${row}` : "Remove row"}
         disabled={row < 1 || rowCount <= 1}
-        onClick={() => {
-          const { table, nextRow } = removeTableRow(value, row);
-          onChange(table);
-          onSelectCell(nextRow, col, false);
-        }}
+        onClick={() => apply(removeTableRow(value, row))}
       >
         <Trash2 size={15} />
       </IconButton>
@@ -962,11 +953,7 @@ function TableControls({
         compact
         label={`Move column ${col + 1} left`}
         disabled={col <= 0}
-        onClick={() => {
-          const { table, nextCol } = moveTableColumn(value, col, -1);
-          onChange(table);
-          onSelectCell(row, nextCol, false);
-        }}
+        onClick={() => apply(moveTableColumn(value, col, -1))}
       >
         <ArrowLeft size={15} />
       </IconButton>
@@ -974,11 +961,7 @@ function TableControls({
         compact
         label={`Move column ${col + 1} right`}
         disabled={col >= colCount - 1}
-        onClick={() => {
-          const { table, nextCol } = moveTableColumn(value, col, 1);
-          onChange(table);
-          onSelectCell(row, nextCol, false);
-        }}
+        onClick={() => apply(moveTableColumn(value, col, 1))}
       >
         <ArrowRight size={15} />
       </IconButton>
@@ -986,11 +969,7 @@ function TableControls({
         compact
         label={`Remove column ${col + 1}`}
         disabled={colCount <= 2}
-        onClick={() => {
-          const { table, nextCol } = removeTableColumn(value, col);
-          onChange(table);
-          onSelectCell(row, nextCol, false);
-        }}
+        onClick={() => apply(removeTableColumn(value, col))}
       >
         <Trash2 size={15} />
       </IconButton>
@@ -1101,6 +1080,99 @@ function Arrows({
   );
 }
 
+type LabelProps = {
+  value: SlideDiagram;
+  node: number;
+  onChange: (next: SlideDiagram) => void;
+  onSelect: (index: number) => void;
+};
+
+function AddLabel({ value, node, onChange, onSelect }: LabelProps) {
+  return (
+    <Button
+      compact
+      variant="secondary"
+      disabled={!canAddNode(value)}
+      onClick={() => {
+        const { diagram, nextIndex } = addDiagramNode(value, node);
+        onChange(diagram);
+        onSelect(nextIndex);
+      }}
+    >
+      <Plus size={14} />
+      Add label
+    </Button>
+  );
+}
+
+function LabelActions({ value, node, onChange, onSelect }: LabelProps) {
+  const { position, up, down } = diagramMoves(value, node);
+  // Without a position, the label is removed.
+  function reorder(to?: number) {
+    const { diagram, nextIndex } = reorderDiagram(value, node, to);
+    onChange(diagram);
+    onSelect(nextIndex);
+  }
+  return (
+    <>
+      <IconButton
+        compact
+        label={`Move label ${node + 1} up`}
+        disabled={!up}
+        onClick={() => reorder(position - 1)}
+      >
+        <ArrowUp size={15} />
+      </IconButton>
+      <IconButton
+        compact
+        label={`Move label ${node + 1} down`}
+        disabled={!down}
+        onClick={() => reorder(position + 1)}
+      >
+        <ArrowDown size={15} />
+      </IconButton>
+      <IconButton
+        compact
+        label={`Remove label ${node + 1}`}
+        disabled={!canRemoveNode(value)}
+        onClick={() => reorder()}
+      >
+        <Trash2 size={15} />
+      </IconButton>
+    </>
+  );
+}
+
+function ParentSelect({
+  value,
+  node,
+  className,
+  onChange,
+}: {
+  value: SlideDiagram;
+  node: number;
+  className: string;
+  onChange: (next: SlideDiagram) => void;
+}) {
+  return (
+    <select
+      aria-label={`Parent of label ${node + 1}`}
+      className={"ed-input " + className}
+      value={diagramParent(value, node)}
+      onChange={(e) => onChange(setDiagramParent(value, node, Number(e.target.value)))}
+    >
+      {value.labels.map(
+        (label, i) =>
+          !diagramAncestor(value, node, i) && (
+            <option key={i} value={i}>
+              Parent · {i + 1} {label}
+            </option>
+          ),
+      )}
+    </select>
+  );
+}
+
 function DiagramControls({
   value,
   activeNode,
@@ -1120,8 +1192,6 @@ function DiagramControls({
   const tree = structure === "hierarchy";
   const node = Math.max(0, Math.min(labels.length - 1, activeNode));
   const root = tree ? diagramRoot(value) : 0;
-  const { position: pos, up, down } = diagramMoves(value, node);
-  const parent = diagramParent(value, node);
   const link = Math.max(0, Math.min(value.links.length - 1, activeLink));
   const compact = "h-8 min-h-8 w-auto py-0.5 text-[13px] ";
   return (
@@ -1136,71 +1206,25 @@ function DiagramControls({
       >
         <StructureOptions />
       </select>
-      <Button
-        compact
-        variant="secondary"
-        disabled={!canAddNode(value)}
-        onClick={() => {
-          const { diagram, nextIndex } = addDiagramNode(value, node);
-          onChange(diagram);
-          onSelectNode(nextIndex, true);
-        }}
-      >
-        <Plus size={14} />
-        Add label
-      </Button>
-      <IconButton
-        compact
-        label={`Move label ${node + 1} up`}
-        disabled={!up}
-        onClick={() => {
-          const { diagram, nextIndex } = reorderDiagram(value, node, pos - 1);
-          onChange(diagram);
-          onSelectNode(nextIndex, false);
-        }}
-      >
-        <ArrowUp size={15} />
-      </IconButton>
-      <IconButton
-        compact
-        label={`Move label ${node + 1} down`}
-        disabled={!down}
-        onClick={() => {
-          const { diagram, nextIndex } = reorderDiagram(value, node, pos + 1);
-          onChange(diagram);
-          onSelectNode(nextIndex, false);
-        }}
-      >
-        <ArrowDown size={15} />
-      </IconButton>
-      <IconButton
-        compact
-        label={`Remove label ${node + 1}`}
-        disabled={!canRemoveNode(value)}
-        onClick={() => {
-          const { diagram, nextIndex } = reorderDiagram(value, node);
-          onChange(diagram);
-          onSelectNode(nextIndex, false);
-        }}
-      >
-        <Trash2 size={15} />
-      </IconButton>
+      <AddLabel
+        value={value}
+        node={node}
+        onChange={onChange}
+        onSelect={(index) => onSelectNode(index, true)}
+      />
+      <LabelActions
+        value={value}
+        node={node}
+        onChange={onChange}
+        onSelect={(index) => onSelectNode(index, false)}
+      />
       {tree && node !== root && (
-        <select
-          aria-label={`Parent of label ${node + 1}`}
-          className="ed-input h-8 min-h-8 w-auto max-w-44 py-0.5 text-[13px]"
-          value={parent}
-          onChange={(e) => onChange(setDiagramParent(value, node, Number(e.target.value)))}
-        >
-          {labels.map(
-            (l, j) =>
-              !diagramAncestor(value, node, j) && (
-                <option key={j} value={j}>
-                  Parent · {j + 1} {l}
-                </option>
-              ),
-          )}
-        </select>
+        <ParentSelect
+          value={value}
+          node={node}
+          className="h-8 min-h-8 w-auto max-w-44 py-0.5 text-[13px]"
+          onChange={onChange}
+        />
       )}
       <span className="h-5 w-px bg-ed-line" aria-hidden="true" />
       <select
@@ -1321,24 +1345,16 @@ export function VisualMobileSheet({
   onRemove: () => void;
   onClose: () => void;
 }) {
-  const titles: Record<SlideVisual["kind"], string> = {
-    table: "Edit table",
-    chart: "Edit chart",
-    diagram: "Edit diagram",
-    code: "Edit code",
-    maths: "Edit equation",
-    figure: "Edit figure",
-  };
   return (
     <section
       ref={ref}
       role="region"
-      aria-label={titles[visual.kind]}
+      aria-label={editTitles[visual.kind]}
       data-visual-panel=""
       className="mt-2 grid gap-1.5 rounded-ed-control border border-ed-line bg-ed-surface px-3 py-2 text-sm shadow-sm"
     >
       <div className="flex flex-wrap items-center justify-between gap-x-2">
-        <strong className="text-ed-ink">{titles[visual.kind]}</strong>
+        <strong className="text-ed-ink">{editTitles[visual.kind]}</strong>
         <div className="flex items-center gap-1.5">
           <Button compact variant="ghost" className="text-ed-danger" onClick={onRemove}>
             <Trash2 size={15} />
@@ -1541,79 +1557,29 @@ function MobileDiagramEditor({
         >
           <StructureOptions />
         </Select>
-        <Button
-          compact
-          variant="secondary"
-          disabled={!canAddNode(value)}
-          onClick={() => {
-            const { diagram, nextIndex } = addDiagramNode(value, activeNode);
-            onChange(diagram);
-            onFocusNode(nextIndex);
-          }}
-        >
-          <Plus size={14} />
-          Add label
-        </Button>
+        <AddLabel value={value} node={activeNode} onChange={onChange} onSelect={onFocusNode} />
       </div>
-      {labels.map((label, i) => {
-        const { position, up, down } = diagramMoves(value, i);
-        return (
-          <div key={i} className="flex items-center gap-1.5">
-            <span className="w-4 text-xs text-ed-ink-3">{i + 1}</span>
-            <input
-              className="ed-input min-w-0 flex-1"
-              aria-label={`Label ${i + 1}`}
-              placeholder={tree && i === root ? "Root" : "Label"}
-              maxLength={40}
-              value={label}
-              onFocus={() => onFocusNode(i)}
-              onChange={(e) => {
-                const nextLabel = singleLine(e.target.value, 40);
-                onChange(
-                  { ...value, labels: labels.map((l, idx) => (idx === i ? nextLabel : l)) },
-                  `visual:diagram:${i}`,
-                );
-              }}
-            />
-            <IconButton
-              compact
-              label={`Move label ${i + 1} up`}
-              disabled={!up}
-              onClick={() => {
-                const { diagram, nextIndex } = reorderDiagram(value, i, position - 1);
-                onChange(diagram);
-                onFocusNode(nextIndex);
-              }}
-            >
-              <ArrowUp size={15} />
-            </IconButton>
-            <IconButton
-              compact
-              label={`Move label ${i + 1} down`}
-              disabled={!down}
-              onClick={() => {
-                const { diagram, nextIndex } = reorderDiagram(value, i, position + 1);
-                onChange(diagram);
-                onFocusNode(nextIndex);
-              }}
-            >
-              <ArrowDown size={15} />
-            </IconButton>
-            <IconButton
-              compact
-              label={`Remove label ${i + 1}`}
-              disabled={!canRemoveNode(value)}
-              onClick={() => {
-                const { diagram, nextIndex } = reorderDiagram(value, i);
-                onChange(diagram);
-                onFocusNode(nextIndex);
-              }}
-            >
-              <Trash2 size={15} />
-            </IconButton>
-          </div>
-        );
-      })}
+      {labels.map((label, i) => (
+        <div key={i} className="flex items-center gap-1.5">
+          <span className="w-4 text-xs text-ed-ink-3">{i + 1}</span>
+          <input
+            className="ed-input min-w-0 flex-1"
+            aria-label={`Label ${i + 1}`}
+            placeholder={tree && i === root ? "Root" : "Label"}
+            maxLength={40}
+            value={label}
+            onFocus={() => onFocusNode(i)}
+            onChange={(e) => {
+              const nextLabel = singleLine(e.target.value, 40);
+              onChange(
+                { ...value, labels: labels.map((l, idx) => (idx === i ? nextLabel : l)) },
+                `visual:diagram:${i}`,
+              );
+            }}
+          />
+          <LabelActions value={value} node={i} onChange={onChange} onSelect={onFocusNode} />
+        </div>
+      ))}
       {/* Links are the point of a network. The other structures draw their own. */}
       <SheetDetails
         label={tree ? "Parents, links and arrows" : "Links and arrows"}
@@ -1625,21 +1591,12 @@ function MobileDiagramEditor({
               {tree ? `${to + 1} ${labels[to]}` : linkName(value, i)}
             </span>
             {tree && (
-              <select
-                aria-label={`Parent of label ${to + 1}`}
-                className="ed-input min-w-0 flex-[2]"
-                value={diagramParent(value, to)}
-                onChange={(e) => onChange(setDiagramParent(value, to, Number(e.target.value)))}
-              >
-                {labels.map(
-                  (l, j) =>
-                    !diagramAncestor(value, to, j) && (
-                      <option key={j} value={j}>
-                        Parent · {j + 1} {l}
-                      </option>
-                    ),
-                )}
-              </select>
+              <ParentSelect
+                value={value}
+                node={to}
+                className="min-w-0 flex-[2]"
+                onChange={onChange}
+              />
             )}
             <LinkLabelInput
               value={value}
