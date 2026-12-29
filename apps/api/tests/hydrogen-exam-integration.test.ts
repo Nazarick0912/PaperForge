@@ -181,6 +181,103 @@ function makeValidWireResponse(overrides: Record<string, unknown> = {}) {
   };
 }
 
+type TestStore = ReturnType<typeof openLocalPersistence>;
+
+function makeLiveEnv(overrides: Record<string, string> = {}) {
+  return parseEnv({
+    NODE_ENV: "test",
+    AI_PROVIDER: "gemini",
+    PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+    PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+    GEMINI_API_KEY: SYNTHETIC_API_KEY,
+    PAPERFORGE_AI_USD_TO_MYR: "4.50",
+    PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+    PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+    ...overrides,
+  });
+}
+
+function guardOptions(
+  store: TestStore,
+  now?: () => Date,
+  availableMonthlyBudgetMicroMyr = 25_000_000,
+) {
+  return {
+    ledger: store.usageLedger,
+    availableMonthlyBudgetMicroMyr,
+    coordinator: new VisionExecutionCoordinator(),
+    now,
+  };
+}
+
+function makeRuntime(
+  store: TestStore,
+  overrides: Partial<Parameters<typeof createEducationalExamServiceRuntime>[0]>,
+) {
+  return createEducationalExamServiceRuntime({
+    env: makeLiveEnv(),
+    usageLedger: store.usageLedger,
+    sources: store.repositories.sources,
+    coordinator: new VisionExecutionCoordinator(),
+    ...overrides,
+  });
+}
+
+type EducationalReservation = Parameters<
+  EducationalExamExpenditureGuard["reserveBeforeDispatch"]
+>[0];
+
+function educationalReservation(
+  overrides: Partial<EducationalReservation> = {},
+): EducationalReservation {
+  const {
+    attemptId = randomUUID(),
+    runId = randomUUID(),
+    authorizationId = randomUUID(),
+    ...rest
+  } = overrides;
+  return {
+    attemptId,
+    runId,
+    authorizationId,
+    authorizationBindingSha256: TEST_BINDING_SHA256,
+    requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+    promptVersion: "exam-prompt-v1",
+    responseSchemaVersion: "exam-leaves-v1",
+    pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+    usdToMyrRate: 4.5,
+    reservedMicroMyr: 7_216_128,
+    ...rest,
+  };
+}
+
+type VisionReservation = Parameters<VisionExpenditureGuard["reserveBeforeDispatch"]>[0];
+
+function visionReservation(
+  overrides: Partial<VisionReservation> & Pick<VisionReservation, "regionId">,
+): VisionReservation {
+  const {
+    attemptId = randomUUID(),
+    jobId = randomUUID(),
+    prospectiveSourceId = randomUUID(),
+    visualAssetId = randomUUID(),
+    ...rest
+  } = overrides;
+  return {
+    attemptId,
+    jobId,
+    prospectiveSourceId,
+    visualAssetId,
+    requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+    promptVersion: "exp07-prompt-v2",
+    responseSchemaVersion: "exp07-response-v2",
+    pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+    usdToMyrRate: 4.5,
+    reservedMicroMyr: 100_000,
+    ...rest,
+  };
+}
+
 interface CapturedLoopbackRequest {
   readonly method: string;
   readonly url: string;
@@ -298,6 +395,52 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     });
   }
 
+  type TransportOptions = Parameters<typeof createGuardedHydrogenExamTransport>[0];
+
+  function makeTransport(
+    options: Pick<TransportOptions, "authorization" | "expenditureGuard"> &
+      Partial<TransportOptions>,
+  ) {
+    return createGuardedHydrogenExamTransport({
+      liveEnabled: true,
+      sources: local.repositories.sources,
+      apiKey: SYNTHETIC_API_KEY,
+      modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+      usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+      ...options,
+    });
+  }
+
+  function startWireResponseServer() {
+    return startLoopbackGeminiServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(makeValidWireResponse()));
+    });
+  }
+
+  function countSavedAssessments(): number {
+    const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      return Number(
+        (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number }).count,
+      );
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Runs SQL on a separate connection, for example to add or drop a fault trigger. */
+  function execSql(sql: string) {
+    const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+  }
+
   describe("Pricing, conservative reservation policy, and Hydrogen model compatibility", () => {
     it("refuses dispatch without lowering reservation when RM5.00/USD conservative reserve exceeds RM8 run cap, and refuses unpriced models", async () => {
       const guard = new EducationalExamExpenditureGuard({
@@ -308,18 +451,15 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
 
       let sdkCalled = 0;
-      const fx5Handle = createGuardedHydrogenExamTransport({
-        liveEnabled: true,
+      const countedReply = async () => {
+        sdkCalled += 1;
+        return makeValidWireResponse();
+      };
+      const fx5Handle = makeTransport({
         authorization: issuePilotAuth(),
-        sources: local.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
-        transportOverrideForTest: async () => {
-          sdkCalled += 1;
-          return makeValidWireResponse();
-        },
+        transportOverrideForTest: countedReply,
       });
       const generateFx5 = createExamDraftGenerator(
         local.repositories,
@@ -335,36 +475,20 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       expect(local.usageLedger.listForMonth("2026-12")).toHaveLength(0);
 
       // Direct ledger reserve at RM5.00/USD (8,017,920 micro-MYR) also refuses RM8 run cap without lowering reserve
-      const directOverRunCap = guard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        runId: randomUUID(),
-        authorizationId: randomUUID(),
-        authorizationBindingSha256: TEST_BINDING_SHA256,
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "exam-prompt-v1",
-        responseSchemaVersion: "exam-leaves-v1",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 5.0,
-        reservedMicroMyr: 8_017_920,
-      });
+      const directOverRunCap = guard.reserveBeforeDispatch(
+        educationalReservation({ usdToMyrRate: 5.0, reservedMicroMyr: 8_017_920 }),
+      );
       expect(directOverRunCap.ok).toBe(false);
       if (!directOverRunCap.ok) {
         expect(directOverRunCap.reason).toBe("RUN_BUDGET_EXCEEDED");
       }
 
       // Refuses unpriced gemini-3.5-flash-lite in guarded live transport without silent substitution
-      const unpricedHandle = createGuardedHydrogenExamTransport({
-        liveEnabled: true,
+      const unpricedHandle = makeTransport({
         authorization: issuePilotAuth(),
-        sources: local.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
         modelId: GEMINI_EXAM_FLASH_LITE_MODEL,
-        usdToMyrRate: 4.5,
         expenditureGuard: guard,
-        transportOverrideForTest: async () => {
-          sdkCalled += 1;
-          return makeValidWireResponse();
-        },
+        transportOverrideForTest: countedReply,
       });
       const generateUnpriced = createExamDraftGenerator(
         local.repositories,
@@ -399,27 +523,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         res.end(JSON.stringify(makeValidWireResponse()));
       });
 
-      const env = parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-      });
-
       const fixedNow = () => new Date("2026-12-13T12:00:00.000Z");
       const confirmed = makeFourLeafBlueprint();
       const pilotAuth = issuePilotAuth({
         blueprint: confirmed,
         instructionalReferences: [{ documentId: enriched.id }],
       });
-      const runtime = createEducationalExamServiceRuntime({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
+      const runtime = makeRuntime(local, {
+        coordinator: undefined, // use the process-shared coordinator
         liveAuthorization: pilotAuth,
         testEndpointBaseUrl: loopback.baseUrl,
         now: fixedNow,
@@ -604,36 +715,25 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       try {
         // Vision process configures RM8.50 funded ceiling; Exam process has stale higher RM25.00 config.
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: connVision.usageLedger,
-          availableMonthlyBudgetMicroMyr: 8_500_000, // RM8.50
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const visionGuard = new VisionExpenditureGuard(
+          guardOptions(connVision, fixedNow, 8_500_000), // RM8.50
+        );
         const examGuard = new EducationalExamExpenditureGuard({
-          ledger: connExam.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000, // Higher inconsistent ceiling!
+          ...guardOptions(connExam, fixedNow, 25_000_000), // Higher inconsistent ceiling!
           perRunCapMicroMyr: 8_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
         });
 
         // 1. Vision reserves RM1.50 -> persists authoritative RM8.50 monthly policy in SQLite
         const visionJobId = randomUUID();
         const visionDocId = randomUUID();
-        const v1 = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: visionJobId,
-          prospectiveSourceId: visionDocId,
-          regionId: "p1-r1",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 1_500_000,
-        });
+        const v1 = visionGuard.reserveBeforeDispatch(
+          visionReservation({
+            jobId: visionJobId,
+            prospectiveSourceId: visionDocId,
+            regionId: "p1-r1",
+            reservedMicroMyr: 1_500_000,
+          }),
+        );
         expect(v1.ok).toBe(true);
         expect(
           connExam.usageLedger.getMonthlyBudgetPolicy("2026-12")?.authorizedMonthlyCapMicroMyr,
@@ -641,18 +741,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 2. Exam connection tries to reserve RM7.216128:
         //    1,500,000 + 7,216,128 = 8,716,128 > converged RM8.50 policy -> REFUSED despite exam's RM25 config!
-        const eBlocked = examGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          runId: randomUUID(),
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: TEST_BINDING_SHA256,
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exam-prompt-v1",
-          responseSchemaVersion: "exam-leaves-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 7_216_128,
-        });
+        const eBlocked = examGuard.reserveBeforeDispatch(educationalReservation());
         expect(eBlocked.ok).toBe(false);
         if (!eBlocked.ok) {
           expect(eBlocked.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
@@ -679,18 +768,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         // 4. Exam now fits cleanly: 500,000 + 7,216,128 = 7,716,128 <= 8,500,000!
         const examRunId = randomUUID();
         const examAuthId = randomUUID();
-        const e1 = examGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          runId: examRunId,
-          authorizationId: examAuthId,
-          authorizationBindingSha256: TEST_BINDING_SHA256,
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exam-prompt-v1",
-          responseSchemaVersion: "exam-leaves-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 7_216_128,
-        });
+        const e1 = examGuard.reserveBeforeDispatch(
+          educationalReservation({ runId: examRunId, authorizationId: examAuthId }),
+        );
         expect(e1.ok).toBe(true);
         if (e1.ok) {
           expect(e1.monthlyCommittedAfterMicroMyr).toBe(7_716_128);
@@ -700,24 +780,15 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         // 5. Second independent exam connection CANNOT reserve a concurrent in-flight exam attempt (DB-level!)
         const connExam2 = openLocalPersistence(root);
         try {
-          const examGuard2 = new EducationalExamExpenditureGuard({
-            ledger: connExam2.usageLedger,
-            availableMonthlyBudgetMicroMyr: 25_000_000,
-            coordinator: new VisionExecutionCoordinator(), // Distinct process-local coordinator!
-            now: fixedNow,
-          });
-          const concurrentExam = examGuard2.reserveBeforeDispatch({
-            attemptId: randomUUID(),
-            runId: randomUUID(),
-            authorizationId: randomUUID(),
-            authorizationBindingSha256: TEST_BINDING_SHA256_B,
-            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-            promptVersion: "exam-prompt-v1",
-            responseSchemaVersion: "exam-leaves-v1",
-            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-            usdToMyrRate: 4.5,
-            reservedMicroMyr: 100_000,
-          });
+          const examGuard2 = new EducationalExamExpenditureGuard(
+            guardOptions(connExam2, fixedNow), // Distinct process-local coordinator!
+          );
+          const concurrentExam = examGuard2.reserveBeforeDispatch(
+            educationalReservation({
+              authorizationBindingSha256: TEST_BINDING_SHA256_B,
+              reservedMicroMyr: 100_000,
+            }),
+          );
           expect(concurrentExam.ok).toBe(false);
           if (!concurrentExam.ok) {
             expect(concurrentExam.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -797,36 +868,26 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           }
 
           // Attempting to rebind the same runId to a different authorizationId hits AUTHORIZATION_BINDING_MISMATCH
-          const reboundRun = examGuard.reserveBeforeDispatch({
-            attemptId: randomUUID(),
-            runId: examRunId,
-            authorizationId: randomUUID(),
-            authorizationBindingSha256: TEST_BINDING_SHA256_B,
-            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-            promptVersion: "exam-prompt-v1",
-            responseSchemaVersion: "exam-leaves-v1",
-            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-            usdToMyrRate: 4.5,
-            reservedMicroMyr: 100_000,
-          });
+          const reboundRun = examGuard.reserveBeforeDispatch(
+            educationalReservation({
+              runId: examRunId,
+              authorizationBindingSha256: TEST_BINDING_SHA256_B,
+              reservedMicroMyr: 100_000,
+            }),
+          );
           expect(reboundRun.ok).toBe(false);
           if (!reboundRun.ok) {
             expect(reboundRun.reason).toBe("AUTHORIZATION_BINDING_MISMATCH");
           }
 
           // Reusing visionJobId for exam fails with JOB_OPERATION_MISMATCH
-          const crossOpJob = examGuard.reserveBeforeDispatch({
-            attemptId: randomUUID(),
-            runId: visionJobId,
-            authorizationId: randomUUID(),
-            authorizationBindingSha256: TEST_BINDING_SHA256_B,
-            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-            promptVersion: "exam-prompt-v1",
-            responseSchemaVersion: "exam-leaves-v1",
-            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-            usdToMyrRate: 4.5,
-            reservedMicroMyr: 100_000,
-          });
+          const crossOpJob = examGuard.reserveBeforeDispatch(
+            educationalReservation({
+              runId: visionJobId,
+              authorizationBindingSha256: TEST_BINDING_SHA256_B,
+              reservedMicroMyr: 100_000,
+            }),
+          );
           expect(crossOpJob.ok).toBe(false);
           if (!crossOpJob.ok) {
             expect(crossOpJob.reason).toBe("JOB_OPERATION_MISMATCH");
@@ -836,19 +897,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         }
 
         // 6. Vision per-document RM2.00 cap still enforced strictly on visionDocId (already spent 500,000)
-        const overVisionDoc = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: visionJobId,
-          prospectiveSourceId: visionDocId,
-          regionId: "p1-r2",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 1_500_001,
-        });
+        const overVisionDoc = visionGuard.reserveBeforeDispatch(
+          visionReservation({
+            jobId: visionJobId,
+            prospectiveSourceId: visionDocId,
+            regionId: "p1-r2",
+            reservedMicroMyr: 1_500_001,
+          }),
+        );
         expect(overVisionDoc.ok).toBe(false);
         if (!overVisionDoc.ok) {
           expect(overVisionDoc.reason).toBe("DOCUMENT_BUDGET_EXCEEDED");
@@ -870,27 +926,11 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
     it("refuses dispatch when UTC month rolls over after reservation and requires fresh re-admission, while preserving dispatch month for in-flight rollovers and recovering dead owners on restart", () => {
       let now = new Date("2026-12-31T23:59:58.000Z");
-      const guard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => now,
-      });
+      const guard = new EducationalExamExpenditureGuard(guardOptions(local, () => now));
 
       // 1. Reserve in 2026-12, roll clock into 2027-01 BEFORE claimDispatch -> refused & released!
       const staleId = randomUUID();
-      const res = guard.reserveBeforeDispatch({
-        attemptId: staleId,
-        runId: randomUUID(),
-        authorizationId: randomUUID(),
-        authorizationBindingSha256: TEST_BINDING_SHA256,
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "exam-prompt-v1",
-        responseSchemaVersion: "exam-leaves-v1",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 7_216_128,
-      });
+      const res = guard.reserveBeforeDispatch(educationalReservation({ attemptId: staleId }));
       expect(res.ok).toBe(true);
 
       now = new Date("2027-01-01T00:00:02.000Z");
@@ -947,11 +987,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const deadOwner = `pid:999998:${randomUUID()}`;
       const abandonedId = randomUUID();
       const deadGuard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
+        ...guardOptions(local, () => now),
         ownerProcessId: deadOwner,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => now,
       });
       expect(
         deadGuard.reserveBeforeDispatch({
@@ -968,25 +1005,11 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         }).ok,
       ).toBe(true);
 
-      const restartedGuard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => now,
-      });
+      const restartedGuard = new EducationalExamExpenditureGuard(guardOptions(local, () => now));
       // Before recovery, single-in-flight blocks new exam attempt
-      const blockedBeforeRecovery = restartedGuard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        runId: randomUUID(),
-        authorizationId: randomUUID(),
-        authorizationBindingSha256: TEST_BINDING_SHA256_B,
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "exam-prompt-v1",
-        responseSchemaVersion: "exam-leaves-v1",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 7_216_128,
-      });
+      const blockedBeforeRecovery = restartedGuard.reserveBeforeDispatch(
+        educationalReservation({ authorizationBindingSha256: TEST_BINDING_SHA256_B }),
+      );
       expect(blockedBeforeRecovery.ok).toBe(false);
       if (!blockedBeforeRecovery.ok) {
         expect(blockedBeforeRecovery.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -1002,18 +1025,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       // After recovery of a pre-dispatch crash, new separately authorized exam attempt succeeds
       // while abandoned reserve remains committed in Feb 2027
-      const afterRecovery = restartedGuard.reserveBeforeDispatch({
-        attemptId: randomUUID(),
-        runId: randomUUID(),
-        authorizationId: randomUUID(),
-        authorizationBindingSha256: TEST_BINDING_SHA256_B,
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "exam-prompt-v1",
-        responseSchemaVersion: "exam-leaves-v1",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 7_216_128,
-      });
+      const afterRecovery = restartedGuard.reserveBeforeDispatch(
+        educationalReservation({ authorizationBindingSha256: TEST_BINDING_SHA256_B }),
+      );
       expect(afterRecovery.ok).toBe(true);
       if (afterRecovery.ok) {
         expect(afterRecovery.monthlyCommittedAfterMicroMyr).toBe(7_216_128 * 2);
@@ -1030,20 +1044,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       adapterOverrides: Partial<Parameters<typeof createGeminiExamGeneration>[0]> = {},
     ) {
       const guard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => new Date("2026-12-13T15:00:00.000Z"),
+        ...guardOptions(local, () => new Date("2026-12-13T15:00:00.000Z")),
         ...guardOverrides,
       });
       const diagnostics: EducationalExamProviderDiagnostic[] = [];
-      const handle = createGuardedHydrogenExamTransport({
-        liveEnabled: true,
+      const handle = makeTransport({
         authorization: issuePilotAuth(),
-        sources: local.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-        usdToMyrRate: 4.5,
         expenditureGuard: guard,
         onProviderDiagnostic: (d) => diagnostics.push(d),
         ...overrides,
@@ -1172,25 +1178,11 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(guard.isFaulted()).toBe(true);
 
         // Vision guard on same ledger is ALSO halted by the educational exceptional fault
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: local.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-        });
+        const visionGuard = new VisionExpenditureGuard(guardOptions(local));
         expect(visionGuard.isFaulted()).toBe(true);
-        const blockedVision = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r1",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const blockedVision = visionGuard.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r1" }),
+        );
         expect(blockedVision.ok).toBe(false);
         if (!blockedVision.ok) expect(blockedVision.reason).toBe("ACCOUNTING_FAULTED");
 
@@ -1274,20 +1266,6 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         await loopback.close();
       }
     });
-
-    function countSavedAssessments(): number {
-      const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
-        readOnly: true,
-      });
-      try {
-        return Number(
-          (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number })
-            .count,
-        );
-      } finally {
-        db.close();
-      }
-    }
 
     it("settles a late response within grace after caller cancellation without saving an exam", async () => {
       let entered!: () => void;
@@ -1404,40 +1382,18 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
   });
 
   describe("OBS-54-02 — Single-use, material-bound pilot authorization", () => {
-    function makeLiveEnv(budgetMicroMyr = "25000000") {
-      return parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: budgetMicroMyr,
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-      });
-    }
-
     it("dispatches exactly one loopback request for a valid authorization and blocks sequential reuse, runtime reconstruction, database reopen, and mutable-object tampering", async () => {
       const confirmed = makeFourLeafBlueprint();
-      const loopback = await startLoopbackGeminiServer((_req, res) => {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(makeValidWireResponse()));
-      });
+      const loopback = await startWireResponseServer();
 
       try {
-        const env = makeLiveEnv();
         const fixedNow = () => new Date("2026-12-13T16:00:00.000Z");
-        const pilotAuth = issuePilotAuth({
-          blueprint: confirmed,
-          instructionalReferences: [firstRef],
-        });
+        const pilotAuth = issuePilotAuth({ blueprint: confirmed });
         // Clone into a mutable JS object to verify construction-time freezing blocks post-hoc mutation
         const mutableCopy = structuredClone(pilotAuth) as unknown as Record<string, unknown>;
 
-        const runtime = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const runtime = makeRuntime(local, {
+          coordinator: undefined, // use the process-shared coordinator
           liveAuthorization: mutableCopy as unknown as LiveEducationalExamAuthorization,
           testEndpointBaseUrl: loopback.baseUrl,
           now: fixedNow,
@@ -1471,13 +1427,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(loopback.requests).toHaveLength(1);
 
         // 4. Reconstructing a brand-new runtime with the SAME authorization -> still refused!
-        const runtimeReconstructed = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const runtimeReconstructed = makeRuntime(local, {
           liveAuthorization: pilotAuth,
           testEndpointBaseUrl: loopback.baseUrl,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
         });
         await expect(
@@ -1497,13 +1449,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         // 5. Reopening the SQLite database completely -> authorization remains durably consumed!
         const reopened = openLocalPersistence(root);
         try {
-          const runtimeReopened = createEducationalExamServiceRuntime({
-            env,
-            usageLedger: reopened.usageLedger,
-            sources: reopened.repositories.sources,
+          const runtimeReopened = makeRuntime(reopened, {
             liveAuthorization: pilotAuth,
             testEndpointBaseUrl: loopback.baseUrl,
-            coordinator: new VisionExecutionCoordinator(),
             now: fixedNow,
           });
           await expect(
@@ -1531,11 +1479,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const conn1 = openLocalPersistence(root);
       const conn2 = openLocalPersistence(root);
       const confirmed = makeFourLeafBlueprint();
-      const pilotAuth = issuePilotAuth({
-        blueprint: confirmed,
-        instructionalReferences: [firstRef],
-      });
-      const env = makeLiveEnv();
+      const pilotAuth = issuePilotAuth({ blueprint: confirmed });
       const fixedNow = () => new Date("2026-12-13T16:10:00.000Z");
 
       let enteredFirst!: () => void;
@@ -1549,12 +1493,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       let sdkCalls = 0;
 
       try {
-        const runtime1 = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: conn1.usageLedger,
-          sources: conn1.repositories.sources,
+        const runtime1 = makeRuntime(conn1, {
           liveAuthorization: pilotAuth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCalls += 1;
@@ -1563,12 +1503,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             return makeValidWireResponse();
           },
         });
-        const runtime2 = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: conn2.usageLedger,
-          sources: conn2.repositories.sources,
+        const runtime2 = makeRuntime(conn2, {
           liveAuthorization: pilotAuth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCalls += 1;
@@ -1610,45 +1546,27 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
     it("refuses dispatch before SDK when persisted evidence content or expenditure/model configuration changes", async () => {
       const confirmed = makeFourLeafBlueprint();
-      const pilotAuth = issuePilotAuth({
-        blueprint: confirmed,
-        instructionalReferences: [firstRef],
-      });
-      const env = makeLiveEnv();
+      const pilotAuth = issuePilotAuth({ blueprint: confirmed });
       const fixedNow = () => new Date("2026-12-13T16:20:00.000Z");
 
       let sdkCalls = 0;
-      const runtime = createEducationalExamServiceRuntime({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
+      const countedReply = async () => {
+        sdkCalls += 1;
+        return makeValidWireResponse();
+      };
+      const runtime = makeRuntime(local, {
         liveAuthorization: pilotAuth,
-        coordinator: new VisionExecutionCoordinator(),
         now: fixedNow,
-        transportOverrideForTest: async () => {
-          sdkCalls += 1;
-          return makeValidWireResponse();
-        },
+        transportOverrideForTest: countedReply,
       });
       const generate = createExamDraftGenerator(local.repositories, runtime.generation);
 
       // 3. Lower authorized maxReservedMicroMyr than required RM7.216128 -> rejected without lowering reserve
-      const tightAuth = issuePilotAuth({
-        blueprint: confirmed,
-        instructionalReferences: [firstRef],
-        maxReservedMicroMyr: 7_000_000,
-      });
-      const tightRuntime = createEducationalExamServiceRuntime({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
+      const tightAuth = issuePilotAuth({ blueprint: confirmed, maxReservedMicroMyr: 7_000_000 });
+      const tightRuntime = makeRuntime(local, {
         liveAuthorization: tightAuth,
-        coordinator: new VisionExecutionCoordinator(),
         now: fixedNow,
-        transportOverrideForTest: async () => {
-          sdkCalls += 1;
-          return makeValidWireResponse();
-        },
+        transportOverrideForTest: countedReply,
       });
       await expect(
         createExamDraftGenerator(
@@ -1664,24 +1582,10 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
 
       // 3b. Changed model configuration (attempting to execute with flash-lite under a Hydrogen authorization) -> rejected before SDK
-      const wrongModelGuard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
-        coordinator: new VisionExecutionCoordinator(),
-        now: fixedNow,
-      });
-      const wrongModelTransport = createGuardedHydrogenExamTransport({
-        liveEnabled: true,
+      const wrongModelTransport = makeTransport({
         authorization: pilotAuth,
-        sources: local.repositories.sources,
-        apiKey: SYNTHETIC_API_KEY,
-        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-        usdToMyrRate: 4.5,
-        expenditureGuard: wrongModelGuard,
-        transportOverrideForTest: async () => {
-          sdkCalls += 1;
-          return makeValidWireResponse();
-        },
+        expenditureGuard: new EducationalExamExpenditureGuard(guardOptions(local, fixedNow)),
+        transportOverrideForTest: countedReply,
       });
       await expect(
         createExamDraftGenerator(
@@ -1749,27 +1653,19 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
     it("keeps authorization irreversibly consumed after post-dispatch cancellation, timeout, invalid output, and provider failure; handles proven pre-dispatch failure safely", async () => {
       const confirmed = makeFourLeafBlueprint();
-      const env = makeLiveEnv();
       const fixedNow = () => new Date("2026-12-13T16:30:00.000Z");
 
       // A. Post-dispatch cancellation -> permanently consumed!
       {
-        const auth = issuePilotAuth({
-          blueprint: confirmed,
-          instructionalReferences: [firstRef],
-        });
+        const auth = issuePilotAuth({ blueprint: confirmed });
         let entered!: () => void;
         const dispatched = new Promise<void>((r) => {
           entered = r;
         });
         let sdkCalls = 0;
         const controller = new AbortController();
-        const rt = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const rt = makeRuntime(local, {
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async ({ abortSignal }) => {
             sdkCalls += 1;
@@ -1808,19 +1704,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       // B. Post-dispatch timeout -> permanently consumed!
       {
-        const auth = issuePilotAuth({
-          blueprint: confirmed,
-          instructionalReferences: [firstRef],
-        });
+        const auth = issuePilotAuth({ blueprint: confirmed });
         let sdkCalls = 0;
-        const rt = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const rt = makeRuntime(local, {
           liveAuthorization: auth,
           maxRequestDeadlineMs: 25,
           postAbortSettleGraceMs: 200,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async ({ abortSignal }) => {
             sdkCalls += 1;
@@ -1860,17 +1749,10 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       // C. Post-dispatch invalid provider JSON -> permanently consumed!
       {
-        const auth = issuePilotAuth({
-          blueprint: confirmed,
-          instructionalReferences: [firstRef],
-        });
+        const auth = issuePilotAuth({ blueprint: confirmed });
         let sdkCalls = 0;
-        const rt = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const rt = makeRuntime(local, {
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCalls += 1;
@@ -1917,17 +1799,10 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           res.end(JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "down" } }));
         });
         try {
-          const auth = issuePilotAuth({
-            blueprint: confirmed,
-            instructionalReferences: [firstRef],
-          });
-          const rt = createEducationalExamServiceRuntime({
-            env,
-            usageLedger: local.usageLedger,
-            sources: local.repositories.sources,
+          const auth = issuePilotAuth({ blueprint: confirmed });
+          const rt = makeRuntime(local, {
             liveAuthorization: auth,
             testEndpointBaseUrl: loopback.baseUrl,
-            coordinator: new VisionExecutionCoordinator(),
             now: fixedNow,
           });
           await expect(
@@ -1963,18 +1838,11 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       //    at RM0, blocks rebinding the same authorizationId to a different run/material, allows ONE
       //    retry of the exact same immutable authorization, and permanently consumes it on dispatch.
       {
-        const auth = issuePilotAuth({
-          blueprint: confirmed,
-          instructionalReferences: [firstRef],
-        });
+        const auth = issuePilotAuth({ blueprint: confirmed });
         let sdkCalls = 0;
         const controller = new AbortController();
-        const rtPreCancel = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const rtPreCancel = makeRuntime(local, {
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: () => new Date("2027-03-01T10:00:00.000Z"),
           beforeDispatchForTest: () => {
             controller.abort();
@@ -2025,12 +1893,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         }
 
         // Retrying the exact same immutable authorization succeeds once, then permanently consumes it!
-        const rtRetry = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const rtRetry = makeRuntime(local, {
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: () => new Date("2027-03-01T10:02:00.000Z"),
           transportOverrideForTest: async () => {
             sdkCalls += 1;
@@ -2066,36 +1930,13 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
   });
 
   describe("OBS-54-03 — Durable cross-connection in-flight dispatch protection & recovery", () => {
-    function makeLiveEnv() {
-      return parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-      });
-    }
-
     it("maintains cross-connection durable exclusion past deadline and abort grace until authoritative transport completion, reconciles late usage, enforces owner-qualified idempotent completion, and allows ordinary subsequent authorized requests", async () => {
       const connA = openLocalPersistence(root);
       const connB = openLocalPersistence(root);
       const confirmed = makeFourLeafBlueprint();
-      const authA = issuePilotAuth({
-        blueprint: confirmed,
-        instructionalReferences: [firstRef],
-      });
-      const authB = issuePilotAuth({
-        blueprint: confirmed,
-        instructionalReferences: [firstRef],
-      });
-      const authC = issuePilotAuth({
-        blueprint: confirmed,
-        instructionalReferences: [firstRef],
-      });
-      const env = makeLiveEnv();
+      const authA = issuePilotAuth({ blueprint: confirmed });
+      const authB = issuePilotAuth({ blueprint: confirmed });
+      const authC = issuePilotAuth({ blueprint: confirmed });
       const fixedNow = () => new Date("2026-12-13T17:00:00.000Z");
 
       let enteredA!: () => void;
@@ -2109,26 +1950,18 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       let sdkCallsB = 0;
 
       try {
-        const runtimeA = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: connA.usageLedger,
-          sources: connA.repositories.sources,
+        const runtimeA = makeRuntime(connA, {
           liveAuthorization: authA,
           maxRequestDeadlineMs: 25,
           postAbortSettleGraceMs: 20,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             enteredA();
             return hungPromiseA;
           },
         });
-        const runtimeB = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: connB.usageLedger,
-          sources: connB.repositories.sources,
+        const runtimeB = makeRuntime(connB, {
           liveAuthorization: authB,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCallsB += 1;
@@ -2253,12 +2086,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         const gatedB = new Promise<unknown>((r) => {
           finishB = r;
         });
-        const runtimeBGated = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: connB.usageLedger,
-          sources: connB.repositories.sources,
+        const runtimeBGated = makeRuntime(connB, {
           liveAuthorization: authB,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCallsB += 1;
@@ -2287,12 +2116,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(connB.usageLedger.get(attemptBId)!.transportState).toBe("completed");
 
         // 7. Ordinary completed request B did NOT permanently block subsequent separately authorized pilot C!
-        const runtimeC = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: connB.usageLedger,
-          sources: connB.repositories.sources,
+        const runtimeC = makeRuntime(connB, {
           liveAuthorization: authC,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => makeValidWireResponse(),
         });
@@ -2319,11 +2144,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       // 1. Dead process reserves AND claims dispatch (transport_state = 'active'), then crashes
       const deadGuard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
+        ...guardOptions(local, fixedNow),
         ownerProcessId: deadOwner,
-        coordinator: new VisionExecutionCoordinator(),
-        now: fixedNow,
       });
       expect(
         deadGuard.reserveBeforeDispatch({
@@ -2344,12 +2166,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       // 2. Restarted process reopens database and runs automatic abandoned-reservation recovery
       const restarted = openLocalPersistence(root);
       try {
-        const restartedGuard = new EducationalExamExpenditureGuard({
-          ledger: restarted.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: () => new Date("2026-12-13T20:00:00.000Z"), // 2 hours later: elapsed time must NOT auto-expire exclusion!
-        });
+        const restartedGuard = new EducationalExamExpenditureGuard(
+          guardOptions(restarted, () => new Date("2026-12-13T20:00:00.000Z")), // 2 hours later: elapsed time must NOT auto-expire exclusion!
+        );
 
         const rec = restartedGuard.recoverAbandonedReservations((ownerId) => ownerId === deadOwner);
         expect(rec.recovered.map((r) => r.attemptId)).toEqual([crashedAttemptId]);
@@ -2364,18 +2183,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(crashedRow.transportState).toBe("active"); // Restart does NOT prove remote completion!
 
         // New separately authorized attempt is STILL blocked across restart!
-        const blockedAfterRestart = restartedGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          runId: randomUUID(),
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: TEST_BINDING_SHA256_B,
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exam-prompt-v1",
-          responseSchemaVersion: "exam-leaves-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 7_216_128,
-        });
+        const blockedAfterRestart = restartedGuard.reserveBeforeDispatch(
+          educationalReservation({ authorizationBindingSha256: TEST_BINDING_SHA256_B }),
+        );
         expect(blockedAfterRestart.ok).toBe(false);
         if (!blockedAfterRestart.ok) {
           expect(blockedAfterRestart.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -2472,18 +2282,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         ).toThrow(UsageLedgerConflictError);
 
         // 4. Subsequent separately authorized operation now succeeds while RM7.216128 commitment stays intact!
-        const admittedAfterRecovery = restartedGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          runId: randomUUID(),
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: TEST_BINDING_SHA256_B,
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exam-prompt-v1",
-          responseSchemaVersion: "exam-leaves-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 7_216_128,
-        });
+        const admittedAfterRecovery = restartedGuard.reserveBeforeDispatch(
+          educationalReservation({ authorizationBindingSha256: TEST_BINDING_SHA256_B }),
+        );
         expect(admittedAfterRecovery.ok).toBe(true);
         if (admittedAfterRecovery.ok) {
           expect(admittedAfterRecovery.monthlyCommittedAfterMicroMyr).toBe(7_216_128 * 2);
@@ -2500,26 +2301,17 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const confirmed = makeFourLeafBlueprint();
 
       // Seed RM2.00 (2,000,000 micro-MYR) of existing measured vision expenditure in 2026-12
-      const visionGuard = new VisionExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 8_000_000, // Initial persisted policy = RM8 total ceiling
-        coordinator: new VisionExecutionCoordinator(),
-        now: fixedNow,
-      });
+      const visionGuard = new VisionExpenditureGuard(
+        guardOptions(local, fixedNow, 8_000_000), // Initial persisted policy = RM8 total ceiling
+      );
       const vAttemptId = randomUUID();
-      const vRes = visionGuard.reserveBeforeDispatch({
-        attemptId: vAttemptId,
-        jobId: randomUUID(),
-        prospectiveSourceId: randomUUID(),
-        regionId: "p1-r1",
-        visualAssetId: randomUUID(),
-        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-        promptVersion: "exp07-prompt-v2",
-        responseSchemaVersion: "exp07-response-v2",
-        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-        usdToMyrRate: 4.5,
-        reservedMicroMyr: 2_000_000,
-      });
+      const vRes = visionGuard.reserveBeforeDispatch(
+        visionReservation({
+          attemptId: vAttemptId,
+          regionId: "p1-r1",
+          reservedMicroMyr: 2_000_000,
+        }),
+      );
       expect(vRes.ok).toBe(true);
       expect(visionGuard.claimDispatch(vAttemptId).ok).toBe(true);
       expect(
@@ -2541,31 +2333,17 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       // 1. Misconfigured RM8 total ceiling -> remaining headroom = RM6.00 < RM7.216128 -> REFUSED!
       let sdkCalls = 0;
-      const envRm8 = parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "8000000",
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-      });
-      const auth = issuePilotAuth({
-        blueprint: confirmed,
-        instructionalReferences: [firstRef],
-      });
-      const rtRm8 = createEducationalExamServiceRuntime({
+      const countedReply = async () => {
+        sdkCalls += 1;
+        return makeValidWireResponse();
+      };
+      const envRm8 = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "8000000" });
+      const auth = issuePilotAuth({ blueprint: confirmed });
+      const rtRm8 = makeRuntime(local, {
         env: envRm8,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         liveAuthorization: auth,
-        coordinator: new VisionExecutionCoordinator(),
         now: fixedNow,
-        transportOverrideForTest: async () => {
-          sdkCalls += 1;
-          return makeValidWireResponse();
-        },
+        transportOverrideForTest: countedReply,
       });
       await expect(
         createExamDraftGenerator(
@@ -2582,27 +2360,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       expect(sdkCalls).toBe(0);
 
       // 2. Raising env to RM10 WITHOUT explicit operator policy update does NOT auto-raise persisted RM8!
-      const envRm10 = parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000",
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-      });
-      const rtStillCappedAtRm8 = createEducationalExamServiceRuntime({
+      const envRm10 = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000" });
+      const rtStillCappedAtRm8 = makeRuntime(local, {
         env: envRm10,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         liveAuthorization: auth,
-        coordinator: new VisionExecutionCoordinator(),
         now: fixedNow,
-        transportOverrideForTest: async () => {
-          sdkCalls += 1;
-          return makeValidWireResponse();
-        },
+        transportOverrideForTest: countedReply,
       });
       expect(
         local.usageLedger.getMonthlyBudgetPolicy("2026-12")?.authorizedMonthlyCapMicroMyr,
@@ -2628,17 +2391,11 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         authorizedByOperator: true,
         updatedAt: fixedNow().toISOString(),
       });
-      const rtRm10Authorized = createEducationalExamServiceRuntime({
+      const rtRm10Authorized = makeRuntime(local, {
         env: envRm10,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
         liveAuthorization: auth,
-        coordinator: new VisionExecutionCoordinator(),
         now: fixedNow,
-        transportOverrideForTest: async () => {
-          sdkCalls += 1;
-          return makeValidWireResponse();
-        },
+        transportOverrideForTest: countedReply,
       });
       const draft = await createExamDraftGenerator(
         local.repositories,
@@ -2653,33 +2410,6 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
   });
 
   describe("PF-05.4-B-R2 — Exact original selection binding (OBS-54-02) & fail-closed late settlement (OBS-54-03)", () => {
-    function makeLiveEnv() {
-      return parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-      });
-    }
-
-    function countSavedAssessments(): number {
-      const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
-        readOnly: true,
-      });
-      try {
-        return Number(
-          (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number })
-            .count,
-        );
-      } finally {
-        db.close();
-      }
-    }
-
     it("OBS-54-02 (R2): rejects native-segment+chart, whole-document, different-source-same-text, and forged contexts without consuming authorization, then succeeds on exact approved selection", async () => {
       const enriched = persistEnrichedSource(local);
       const nativeRef = { documentId: enriched.id, segmentId: enriched.segments[0]!.id };
@@ -2710,19 +2440,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         instructionalReferences: [nativeRef],
       });
 
-      const loopback = await startLoopbackGeminiServer((_req, res) => {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(makeValidWireResponse()));
-      });
+      const loopback = await startWireResponseServer();
 
       try {
-        const runtime = createEducationalExamServiceRuntime({
-          env: makeLiveEnv(),
-          usageLedger: local.usageLedger,
-          sources: local.repositories.sources,
+        const runtime = makeRuntime(local, {
           liveAuthorization: pilotAuth,
           testEndpointBaseUrl: loopback.baseUrl,
-          coordinator: new VisionExecutionCoordinator(),
           now: () => new Date("2026-12-13T20:00:00.000Z"),
         });
         const generate = createExamDraftGenerator(local.repositories, runtime.generation);
@@ -2853,11 +2576,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const connA = openLocalPersistence(root);
       const connB = openLocalPersistence(root);
       const connVision = openLocalPersistence(root);
-      const dbPath = path.join(root, ".data", "paperforge.sqlite");
       const confirmed = makeFourLeafBlueprint();
-      const authA = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
-      const authB = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
-      const env = makeLiveEnv();
+      const authA = issuePilotAuth({ blueprint: confirmed });
+      const authB = issuePilotAuth({ blueprint: confirmed });
       const fixedNow = () => new Date("2026-12-13T21:00:00.000Z");
 
       // Exact reviewer usage producing 9,487,125 micro-MYR at RM4.50/USD:
@@ -2882,14 +2603,10 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const diagnosticsA: EducationalExamProviderDiagnostic[] = [];
 
       try {
-        const runtimeA = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: connA.usageLedger,
-          sources: connA.repositories.sources,
+        const runtimeA = makeRuntime(connA, {
           liveAuthorization: authA,
           maxRequestDeadlineMs: 25,
           postAbortSettleGraceMs: 20,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           onProviderDiagnostic: (d) => diagnosticsA.push(d),
           transportOverrideForTest: async () => {
@@ -2897,24 +2614,15 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             return hungPromise;
           },
         });
-        const runtimeB = createEducationalExamServiceRuntime({
-          env,
-          usageLedger: connB.usageLedger,
-          sources: connB.repositories.sources,
+        const runtimeB = makeRuntime(connB, {
           liveAuthorization: authB,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCallsB += 1;
             return makeValidWireResponse();
           },
         });
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: connVision.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const visionGuard = new VisionExpenditureGuard(guardOptions(connVision, fixedNow));
 
         // 1. Request A times out past deadline and post-abort grace -> unsettled-after-abort, transport_state='active'
         await expect(
@@ -2934,19 +2642,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(connA.usageLedger.get(attemptAId)?.transportState).toBe("active");
 
         // 2. Inject SQLite failure specifically rejecting the late reconciliation write!
-        const faultDb = new DatabaseSync(dbPath);
-        try {
-          faultDb.exec(`
-            CREATE TRIGGER trg_test_reject_late_overage_reconcile
-            BEFORE UPDATE ON ai_usage_attempts
-            WHEN NEW.outcome_category = 'reservation-overage'
-            BEGIN
-              SELECT RAISE(ABORT, 'injected SQLite rejection on late reconciliation');
-            END;
-          `);
-        } finally {
-          faultDb.close();
-        }
+        execSql(`
+          CREATE TRIGGER trg_test_reject_late_overage_reconcile
+          BEFORE UPDATE ON ai_usage_attempts
+          WHEN NEW.outcome_category = 'reservation-overage'
+          BEGIN
+            SELECT RAISE(ABORT, 'injected SQLite rejection on late reconciliation');
+          END;
+        `);
 
         // 3. Late overage response arrives while SQLite rejects reconciliation
         finishLate(lateOverageResponse);
@@ -3008,19 +2711,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 5. Shared Vision guard on connVision ALSO CANNOT bypass the unsettled educational halt!
         expect(visionGuard.isFaulted()).toBe(true);
-        const blockedVision = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r1",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const blockedVision = visionGuard.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r1" }),
+        );
         expect(blockedVision.ok).toBe(false);
         if (!blockedVision.ok) {
           expect(blockedVision.reason).toBe("ACCOUNTING_FAULTED");
@@ -3062,12 +2755,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         }
 
         // 8. Clear the injected SQLite fault and perform owner-qualified idempotent retry (ZERO new provider calls!)
-        const clearDb = new DatabaseSync(dbPath);
-        try {
-          clearDb.exec("DROP TRIGGER trg_test_reject_late_overage_reconcile;");
-        } finally {
-          clearDb.close();
-        }
+        execSql("DROP TRIGGER trg_test_reject_late_overage_reconcile;");
 
         const retry1 = runtimeA.transportHandle!.retryPendingSettlement(attemptAId);
         expect(retry1.ok).toBe(true);
@@ -3096,19 +2784,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         // 9. Durable reservation-overage halt is NOW active across ALL connections for BOTH exam AND vision!
         expect(connB.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
         expect(visionGuard.isFaulted()).toBe(true);
-        const visionStillHalted = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r2",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const visionStillHalted = visionGuard.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r2" }),
+        );
         expect(visionStillHalted.ok).toBe(false);
         if (!visionStillHalted.ok) {
           expect(visionStillHalted.reason).toBe("ACCOUNTING_FAULTED");
@@ -3139,11 +2817,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const fixedNow = () => new Date("2026-12-13T21:30:00.000Z");
 
       const deadGuard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 25_000_000,
+        ...guardOptions(local, fixedNow),
         ownerProcessId: deadOwner,
-        coordinator: new VisionExecutionCoordinator(),
-        now: fixedNow,
       });
       expect(
         deadGuard.reserveBeforeDispatch({
@@ -3211,12 +2886,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
 
         // Shared vision guard remains halted until audited reconcileExceptionalFault() records invoice!
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: restarted.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const visionGuard = new VisionExpenditureGuard(guardOptions(restarted, fixedNow));
         expect(visionGuard.isFaulted()).toBe(true);
 
         restarted.usageLedger.reconcileExceptionalFault({
@@ -3239,41 +2909,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
   });
 
   describe("PF-05.4-B-R3 — Conservative shared dispatch interlock & audited recovery (OBS-54-03A / OBS-54-03B)", () => {
-    function countSavedAssessments(): number {
-      const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
-        readOnly: true,
-      });
-      try {
-        return Number(
-          (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number })
-            .count,
-        );
-      } finally {
-        db.close();
-      }
-    }
-    const makeLiveEnv = (overrides: Record<string, string> = {}) =>
-      parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-        ...overrides,
-      });
-
     it("OBS-54-03A (Suite A): normal settlement double-write failure under RM10 ceiling blocks exam, new vision, and pre-reserved vision dispatch across connections and restarts until settlement retries", async () => {
-      const dbPath = path.join(root, ".data", "paperforge.sqlite");
       const connA = openLocalPersistence(root);
       const connB = openLocalPersistence(root);
       const connVisionNew = openLocalPersistence(root);
       const connVisionPre = openLocalPersistence(root);
       const confirmed = makeFourLeafBlueprint();
-      const authA = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
-      const authB = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const authA = issuePilotAuth({ blueprint: confirmed });
+      const authB = issuePilotAuth({ blueprint: confirmed });
       const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000" }); // RM10 total monthly ceiling
       const fixedNow = () => new Date("2026-12-14T08:00:00.000Z");
 
@@ -3293,51 +2936,30 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       try {
         // Pre-reserve a vision attempt BEFORE exam claims dispatch (100,000 + 7,216,128 <= 10,000,000)
-        const preVisionGuard = new VisionExpenditureGuard({
-          ledger: connVisionPre.usageLedger,
-          availableMonthlyBudgetMicroMyr: 10_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const preVisionGuard = new VisionExpenditureGuard(
+          guardOptions(connVisionPre, fixedNow, 10_000_000),
+        );
         const preVisionAttemptId = randomUUID();
-        const preVisionRes = preVisionGuard.reserveBeforeDispatch({
-          attemptId: preVisionAttemptId,
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r-pre",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const preVisionRes = preVisionGuard.reserveBeforeDispatch(
+          visionReservation({ attemptId: preVisionAttemptId, regionId: "p1-r-pre" }),
+        );
         expect(preVisionRes.ok).toBe(true);
 
-        const runtimeA = createEducationalExamServiceRuntime({
+        const runtimeA = makeRuntime(connA, {
           env,
-          usageLedger: connA.usageLedger,
-          sources: connA.repositories.sources,
           liveAuthorization: authA,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCallsA += 1;
             // Inject SQLite fault rejecting ALL exam-generation updates (BOTH measured settlement AND any fallback write!)
-            const faultDb = new DatabaseSync(dbPath);
-            try {
-              faultDb.exec(`
-                CREATE TRIGGER trg_test_reject_all_exam_settlement_writes
-                BEFORE UPDATE ON ai_usage_attempts
-                WHEN OLD.operation_kind = 'exam-generation'
-                BEGIN
-                  SELECT RAISE(ABORT, 'injected SQLite double-write rejection on exam settlement');
-                END;
-              `);
-            } finally {
-              faultDb.close();
-            }
+            execSql(`
+              CREATE TRIGGER trg_test_reject_all_exam_settlement_writes
+              BEFORE UPDATE ON ai_usage_attempts
+              WHEN OLD.operation_kind = 'exam-generation'
+              BEGIN
+                SELECT RAISE(ABORT, 'injected SQLite double-write rejection on exam settlement');
+              END;
+            `);
             return normalOverageResponse;
           },
         });
@@ -3372,12 +2994,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         });
 
         // 2. Second educational runtime on independent SQLite connection connB is REFUSED
-        const runtimeB = createEducationalExamServiceRuntime({
+        const runtimeB = makeRuntime(connB, {
           env,
-          usageLedger: connB.usageLedger,
-          sources: connB.repositories.sources,
           liveAuthorization: authB,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             sdkCallsB += 1;
@@ -3399,25 +3018,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(sdkCallsB).toBe(0);
 
         // 3. New vision reservation on independent SQLite connection connVisionNew is REFUSED (OBS-54-03A!)
-        const newVisionGuard = new VisionExpenditureGuard({
-          ledger: connVisionNew.usageLedger,
-          availableMonthlyBudgetMicroMyr: 10_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const refusedNewVision = newVisionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r-new",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 1_500_000,
-        });
+        const newVisionGuard = new VisionExpenditureGuard(
+          guardOptions(connVisionNew, fixedNow, 10_000_000),
+        );
+        const refusedNewVision = newVisionGuard.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r-new", reservedMicroMyr: 1_500_000 }),
+        );
         expect(refusedNewVision.ok).toBe(false);
         if (!refusedNewVision.ok) {
           expect(refusedNewVision.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -3440,25 +3046,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         const reopened = openLocalPersistence(root);
         try {
           expect(reopened.usageLedger.hasActiveExamTransport()).toBe(true);
-          const reconstructedVision = new VisionExpenditureGuard({
-            ledger: reopened.usageLedger,
-            availableMonthlyBudgetMicroMyr: 10_000_000,
-            coordinator: new VisionExecutionCoordinator(),
-            now: fixedNow,
-          });
-          const blockedAfterReconstruction = reconstructedVision.reserveBeforeDispatch({
-            attemptId: randomUUID(),
-            jobId: randomUUID(),
-            prospectiveSourceId: randomUUID(),
-            regionId: "p1-r-reopen",
-            visualAssetId: randomUUID(),
-            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-            promptVersion: "exp07-prompt-v2",
-            responseSchemaVersion: "exp07-response-v2",
-            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-            usdToMyrRate: 4.5,
-            reservedMicroMyr: 500_000,
-          });
+          const reconstructedVision = new VisionExpenditureGuard(
+            guardOptions(reopened, fixedNow, 10_000_000),
+          );
+          const blockedAfterReconstruction = reconstructedVision.reserveBeforeDispatch(
+            visionReservation({ regionId: "p1-r-reopen", reservedMicroMyr: 500_000 }),
+          );
           expect(blockedAfterReconstruction.ok).toBe(false);
           if (!blockedAfterReconstruction.ok) {
             expect(blockedAfterReconstruction.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -3469,12 +3062,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 6. Drop SQLite fault trigger and retry pending settlement -> commits 9,487,125 + reservation-overage
         //    durable halt + transport_state='completed' with ZERO additional provider call!
-        const clearDb = new DatabaseSync(dbPath);
-        try {
-          clearDb.exec("DROP TRIGGER trg_test_reject_all_exam_settlement_writes;");
-        } finally {
-          clearDb.close();
-        }
+        execSql("DROP TRIGGER trg_test_reject_all_exam_settlement_writes;");
 
         const retried = runtimeA.transportHandle!.retryPendingSettlement(attemptAId);
         expect(retried.ok).toBe(true);
@@ -3493,19 +3081,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(newVisionGuard.isFaulted()).toBe(true);
 
         // Durable reservation-overage halt now refuses both vision and exam across all connections!
-        const haltedVision = newVisionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r-post-halt",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const haltedVision = newVisionGuard.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r-post-halt" }),
+        );
         expect(haltedVision.ok).toBe(false);
         if (!haltedVision.ok) {
           expect(haltedVision.reason).toBe("ACCOUNTING_FAULTED");
@@ -3522,7 +3100,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const connExam = openLocalPersistence(root);
       const connVision = openLocalPersistence(root);
       const confirmed = makeFourLeafBlueprint();
-      const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const auth = issuePilotAuth({ blueprint: confirmed });
       const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "15000000" });
       const fixedNow = () => new Date("2026-12-14T08:10:00.000Z");
 
@@ -3536,19 +3114,13 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
 
       try {
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: connVision.usageLedger,
-          availableMonthlyBudgetMicroMyr: 15_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const visionGuard = new VisionExpenditureGuard(
+          guardOptions(connVision, fixedNow, 15_000_000),
+        );
 
-        const runtimeExam = createEducationalExamServiceRuntime({
+        const runtimeExam = makeRuntime(connExam, {
           env,
-          usageLedger: connExam.usageLedger,
-          sources: connExam.repositories.sources,
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             notifyEnteredTransport();
@@ -3572,19 +3144,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(connVision.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
         expect(visionGuard.isFaulted()).toBe(false);
 
-        const pausedVision = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r-paused",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const pausedVision = visionGuard.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r-paused" }),
+        );
         expect(pausedVision.ok).toBe(false);
         if (!pausedVision.ok) {
           expect(pausedVision.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -3601,19 +3163,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // Vision now reserves, dispatches, and settles cleanly under remaining monthly budget!
         const resumedVisionId = randomUUID();
-        const resumedRes = visionGuard.reserveBeforeDispatch({
-          attemptId: resumedVisionId,
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r-resumed",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const resumedRes = visionGuard.reserveBeforeDispatch(
+          visionReservation({ attemptId: resumedVisionId, regionId: "p1-r-resumed" }),
+        );
         expect(resumedRes.ok).toBe(true);
         const resumedClaim = visionGuard.claimDispatch(resumedVisionId, { trackTransport: true });
         expect(resumedClaim.ok).toBe(true);
@@ -3647,18 +3199,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const fixedNow = () => new Date("2026-12-14T08:20:00.000Z");
 
       try {
-        const examGuard = new EducationalExamExpenditureGuard({
-          ledger: connExam.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: connVision.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const examGuard = new EducationalExamExpenditureGuard(guardOptions(connExam, fixedNow));
+        const visionGuard = new VisionExpenditureGuard(guardOptions(connVision, fixedNow));
 
         // Ordering 1: Vision claims dispatch BEFORE educational reserve/dispatch
         const visId1 = randomUUID();
@@ -3680,18 +3222,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(visionGuard.claimDispatch(visId1, { trackTransport: true }).ok).toBe(true);
         expect(connExam.usageLedger.hasActiveVisionTransport()).toBe(true);
 
-        const examBlockedByVision = examGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          runId: randomUUID(),
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: TEST_BINDING_SHA256,
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exam-prompt-v1",
-          responseSchemaVersion: "exam-leaves-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 7_216_128,
-        });
+        const examBlockedByVision = examGuard.reserveBeforeDispatch(educationalReservation());
         expect(examBlockedByVision.ok).toBe(false);
         if (!examBlockedByVision.ok) {
           expect(examBlockedByVision.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
@@ -3790,7 +3321,6 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     });
 
     it("OBS-54-03B (Suite D): restart after failed normal settlement enforces audited recovery dispositions consistently on recovered-abandoned-reservation and raw reserved rows, and rolls back failed recovery writes", () => {
-      const dbPath = path.join(root, ".data", "paperforge.sqlite");
       const deadOwner = `pid:888881:${randomUUID()}`;
       const fixedNow = () => new Date("2026-12-14T08:30:00.000Z");
 
@@ -3799,11 +3329,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       //              MUST actually write outcome_category='unrepresentable-usage' and block shared admission!
       const attemptId1 = randomUUID();
       const deadGuard = new EducationalExamExpenditureGuard({
-        ledger: local.usageLedger,
-        availableMonthlyBudgetMicroMyr: 20_000_000,
+        ...guardOptions(local, fixedNow, 20_000_000),
         ownerProcessId: deadOwner,
-        coordinator: new VisionExecutionCoordinator(),
-        now: fixedNow,
       });
       expect(
         deadGuard.reserveBeforeDispatch({
@@ -3822,19 +3349,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       expect(deadGuard.claimDispatch(attemptId1, { trackTransport: true }).ok).toBe(true);
 
       // Simulate failed normal settlement retaining pendingSettlements in deadGuard:
-      const faultDb = new DatabaseSync(dbPath);
-      try {
-        faultDb.exec(`
-          CREATE TRIGGER trg_test_fail_d1_settle
-          BEFORE UPDATE ON ai_usage_attempts
-          WHEN OLD.attempt_id = '${attemptId1}'
-          BEGIN
-            SELECT RAISE(ABORT, 'injected SQLite failure on D1 normal settlement');
-          END;
-        `);
-      } finally {
-        faultDb.close();
-      }
+      execSql(`
+        CREATE TRIGGER trg_test_fail_d1_settle
+        BEFORE UPDATE ON ai_usage_attempts
+        WHEN OLD.attempt_id = '${attemptId1}'
+        BEGIN
+          SELECT RAISE(ABORT, 'injected SQLite failure on D1 normal settlement');
+        END;
+      `);
       const failedSettle = deadGuard.settleAttemptAndCompleteTransport({
         attemptId: attemptId1,
         accountingState: "measured",
@@ -3864,12 +3386,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       ).toThrow(UsageLedgerConflictError);
 
       // Clear settlement trigger; simulate process termination and restart on reopened DB
-      const clearSettleDb = new DatabaseSync(dbPath);
-      try {
-        clearSettleDb.exec("DROP TRIGGER trg_test_fail_d1_settle;");
-      } finally {
-        clearSettleDb.close();
-      }
+      execSql("DROP TRIGGER trg_test_fail_d1_settle;");
 
       const restarted = openLocalPersistence(root);
       try {
@@ -3900,19 +3417,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         ).toThrow(UsageLedgerConflictError);
 
         // Failed recovery transaction MUST roll back cleanly without releasing transport_state='active'!
-        const failRecoveryDb = new DatabaseSync(dbPath);
-        try {
-          failRecoveryDb.exec(`
-            CREATE TRIGGER trg_test_fail_recovery_tx
-            BEFORE UPDATE ON ai_usage_attempts
-            WHEN OLD.attempt_id = '${attemptId1}'
-            BEGIN
-              SELECT RAISE(ABORT, 'injected SQLite failure during recovery transaction');
-            END;
-          `);
-        } finally {
-          failRecoveryDb.close();
-        }
+        execSql(`
+          CREATE TRIGGER trg_test_fail_recovery_tx
+          BEFORE UPDATE ON ai_usage_attempts
+          WHEN OLD.attempt_id = '${attemptId1}'
+          BEGIN
+            SELECT RAISE(ABORT, 'injected SQLite failure during recovery transaction');
+          END;
+        `);
         expect(() =>
           restarted.usageLedger.recoverAbandonedActiveTransport({
             attemptId: attemptId1,
@@ -3929,12 +3441,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(afterRollback.outcomeCategory).toBe("recovered-abandoned-reservation");
         expect(afterRollback.transportRecoveryAudit).toBeNull();
 
-        const clearRecoveryDb = new DatabaseSync(dbPath);
-        try {
-          clearRecoveryDb.exec("DROP TRIGGER trg_test_fail_recovery_tx;");
-        } finally {
-          clearRecoveryDb.close();
-        }
+        execSql("DROP TRIGGER trg_test_fail_recovery_tx;");
 
         // Explicit retain-exceptional-halt on recovered-abandoned-reservation MUST ACTUALLY write
         // durable outcome_category='unrepresentable-usage' and block shared exam + vision admission!
@@ -3962,26 +3469,13 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
 
         // Shared vision + exam admission remain blocked by the real durable halt!
-        const visionAfterHalt = new VisionExpenditureGuard({
-          ledger: restarted.usageLedger,
-          availableMonthlyBudgetMicroMyr: 20_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const visionAfterHalt = new VisionExpenditureGuard(
+          guardOptions(restarted, fixedNow, 20_000_000),
+        );
         expect(visionAfterHalt.isFaulted()).toBe(true);
-        const visBlocked = visionAfterHalt.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r-halt",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const visBlocked = visionAfterHalt.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r-halt" }),
+        );
         expect(visBlocked.ok).toBe(false);
         if (!visBlocked.ok) {
           expect(visBlocked.reason).toBe("ACCOUNTING_FAULTED");
@@ -4002,11 +3496,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         const deadOwner2 = `pid:888883:${randomUUID()}`;
         const attemptId2 = randomUUID();
         const deadGuard2 = new EducationalExamExpenditureGuard({
-          ledger: restarted.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
+          ...guardOptions(restarted, fixedNow),
           ownerProcessId: deadOwner2,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
         });
         expect(
           deadGuard2.reserveBeforeDispatch({
@@ -4060,33 +3551,6 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
   });
 
   describe("PF-05.4-B-R4 — Atomic vision post-grace late settlement & cross-operation interlock (OBS-54-03C)", () => {
-    function countSavedAssessments(): number {
-      const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
-        readOnly: true,
-      });
-      try {
-        return Number(
-          (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number })
-            .count,
-        );
-      } finally {
-        db.close();
-      }
-    }
-
-    const makeLiveEnv = (overrides: Record<string, string> = {}) =>
-      parseEnv({
-        NODE_ENV: "test",
-        AI_PROVIDER: "gemini",
-        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
-        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
-        GEMINI_API_KEY: SYNTHETIC_API_KEY,
-        PAPERFORGE_AI_USD_TO_MYR: "4.50",
-        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000",
-        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
-        ...overrides,
-      });
-
     function makeSyntheticVisionPng(width = 48, height = 36) {
       const canvas = createCanvas(width, height);
       const ctx = canvas.getContext("2d");
@@ -4156,24 +3620,28 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       chartObservations: [],
     });
 
+    function visionWireBody(usageMetadata?: Record<string, number>) {
+      return JSON.stringify({
+        candidates: [
+          {
+            content: { role: "model", parts: [{ text: VALID_VISION_PAYLOAD_TEXT }] },
+            finishReason: "STOP",
+          },
+        ],
+        modelVersion: "gemini-4-hydrogen-2026-12",
+        usageMetadata,
+      });
+    }
+
     // Exact usage yielding 5,437,125 micro-MYR at RM4.50/USD:
     // 800,000 * $1.50/1M = $1.200000 (5,400,000 micro-MYR)
     // (900 + 200) * $7.50/1M = $0.008250 (37,125 micro-MYR) -> total = 5,437,125 micro-MYR
-    const LATE_MEASURED_5_437_125_BODY = JSON.stringify({
-      candidates: [
-        {
-          content: { role: "model", parts: [{ text: VALID_VISION_PAYLOAD_TEXT }] },
-          finishReason: "STOP",
-        },
-      ],
-      modelVersion: "gemini-4-hydrogen-2026-12",
-      usageMetadata: {
-        promptTokenCount: 800_000,
-        cachedContentTokenCount: 0,
-        candidatesTokenCount: 900,
-        thoughtsTokenCount: 200,
-        totalTokenCount: 801_100,
-      },
+    const LATE_MEASURED_5_437_125_BODY = visionWireBody({
+      promptTokenCount: 800_000,
+      cachedContentTokenCount: 0,
+      candidatesTokenCount: 900,
+      thoughtsTokenCount: 200,
+      totalTokenCount: 801_100,
     });
 
     function createGatedLoopbackSdkTransport(baseUrl: string, onAbort?: () => void) {
@@ -4198,12 +3666,24 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       };
     }
 
+    function makeGatedVisionService(expenditureGuard: VisionExpenditureGuard, baseUrl: string) {
+      return new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard,
+        maxRequestDeadlineMs: 1_000,
+        postAbortSettleGraceMs: 20,
+        transportOverrideForTest: createGatedLoopbackSdkTransport(baseUrl),
+      });
+    }
+
     it("OBS-54-03C (Suite A): reconciles 5,437,125 micro-MYR post-grace vision usage atomically before transport release and refuses 7,216,128 micro-MYR exam under RM10 ceiling", async () => {
       const connVision = openLocalPersistence(root);
       const connExam = openLocalPersistence(root);
       const png = makeSyntheticVisionPng();
       const confirmed = makeFourLeafBlueprint();
-      const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const auth = issuePilotAuth({ blueprint: confirmed });
       const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000" }); // RM10 ceiling
       const fixedNow = () => new Date("2026-12-14T10:00:00.000Z");
 
@@ -4222,28 +3702,14 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
 
       try {
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: connVision.usageLedger,
-          availableMonthlyBudgetMicroMyr: 10_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const visionService = new GeminiVisualExtractionService({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          usdToMyrRate: 4.5,
-          expenditureGuard: visionGuard,
-          maxRequestDeadlineMs: 1_000,
-          postAbortSettleGraceMs: 20,
-          transportOverrideForTest: createGatedLoopbackSdkTransport(visionLoopback.baseUrl),
-        });
+        const visionGuard = new VisionExpenditureGuard(
+          guardOptions(connVision, fixedNow, 10_000_000),
+        );
+        const visionService = makeGatedVisionService(visionGuard, visionLoopback.baseUrl);
 
-        const examRuntime = createEducationalExamServiceRuntime({
+        const examRuntime = makeRuntime(connExam, {
           env,
-          usageLedger: connExam.usageLedger,
-          sources: connExam.repositories.sources,
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             examSdkCalls += 1;
@@ -4342,21 +3808,10 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const connLateExam = openLocalPersistence(root);
 
       try {
-        const lateGuard = new VisionExpenditureGuard({
-          ledger: connLateVision.usageLedger,
-          availableMonthlyBudgetMicroMyr: 10_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const lateService = new GeminiVisualExtractionService({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          usdToMyrRate: 4.5,
-          expenditureGuard: lateGuard,
-          maxRequestDeadlineMs: 1_000,
-          postAbortSettleGraceMs: 20,
-          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
-        });
+        const lateGuard = new VisionExpenditureGuard(
+          guardOptions(connLateVision, fixedNow, 10_000_000),
+        );
+        const lateService = makeGatedVisionService(lateGuard, loopback.baseUrl);
         const lateAttemptId = randomUUID();
         const lateOut = await lateService.extractVisual(
           makeVisionInput(png, { attemptId: lateAttemptId }),
@@ -4376,13 +3831,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // Durable halt blocks subsequent educational dispatch on independent connection!
         const confirmed = makeFourLeafBlueprint();
-        const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
-        const examRuntime = createEducationalExamServiceRuntime({
-          env: makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000" }),
-          usageLedger: connLateExam.usageLedger,
-          sources: connLateExam.repositories.sources,
+        const auth = issuePilotAuth({ blueprint: confirmed });
+        const examRuntime = makeRuntime(connLateExam, {
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => makeValidWireResponse(),
         });
@@ -4406,13 +3857,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     });
 
     it("OBS-54-03C (Suite C): retains active vision transport when SQLite rejects late settlement, blocks exam across connections and restarts, and resolves idempotently via retry without re-dispatch", async () => {
-      const dbPath = path.join(root, ".data", "paperforge.sqlite");
       const connVision = openLocalPersistence(root);
       const connForeign = openLocalPersistence(root);
       const connExam = openLocalPersistence(root);
       const png = makeSyntheticVisionPng();
       const confirmed = makeFourLeafBlueprint();
-      const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const auth = issuePilotAuth({ blueprint: confirmed });
       const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000" });
       const fixedNow = () => new Date("2026-12-14T10:20:00.000Z");
 
@@ -4430,46 +3880,27 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
 
       try {
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: connVision.usageLedger,
-          availableMonthlyBudgetMicroMyr: 10_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const foreignVisionGuard = new VisionExpenditureGuard({
-          ledger: connForeign.usageLedger,
-          availableMonthlyBudgetMicroMyr: 10_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const visionService = new GeminiVisualExtractionService({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          usdToMyrRate: 4.5,
-          expenditureGuard: visionGuard,
-          maxRequestDeadlineMs: 1_000,
-          postAbortSettleGraceMs: 20,
-          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
-        });
+        const visionGuard = new VisionExpenditureGuard(
+          guardOptions(connVision, fixedNow, 10_000_000),
+        );
+        const foreignVisionGuard = new VisionExpenditureGuard(
+          guardOptions(connForeign, fixedNow, 10_000_000),
+        );
+        const visionService = makeGatedVisionService(visionGuard, loopback.baseUrl);
 
         const visionAttemptId = randomUUID();
         await visionService.extractVisual(makeVisionInput(png, { attemptId: visionAttemptId }));
         const reservedBeforeFail = connExam.usageLedger.get(visionAttemptId)!.reservedMicroMyr;
 
         // Inject SQLite fault rejecting late measured settlement on this vision attempt!
-        const faultDb = new DatabaseSync(dbPath);
-        try {
-          faultDb.exec(`
-            CREATE TRIGGER trg_test_reject_late_vision_reconcile
-            BEFORE UPDATE ON ai_usage_attempts
-            WHEN OLD.attempt_id = '${visionAttemptId}' AND NEW.accounting_state = 'measured'
-            BEGIN
-              SELECT RAISE(ABORT, 'injected SQLite failure on late vision reconciliation');
-            END;
-          `);
-        } finally {
-          faultDb.close();
-        }
+        execSql(`
+          CREATE TRIGGER trg_test_reject_late_vision_reconcile
+          BEFORE UPDATE ON ai_usage_attempts
+          WHEN OLD.attempt_id = '${visionAttemptId}' AND NEW.accounting_state = 'measured'
+          BEGIN
+            SELECT RAISE(ABORT, 'injected SQLite failure on late vision reconciliation');
+          END;
+        `);
 
         // Release late response -> SQLite rejects reconciliation -> durable transport MUST STAY ACTIVE!
         releaseLate();
@@ -4508,12 +3939,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         }
 
         // Educational dispatch across independent SQLite connection AND after DB reopening stays BLOCKED!
-        const examRuntime = createEducationalExamServiceRuntime({
+        const examRuntime = makeRuntime(connExam, {
           env,
-          usageLedger: connExam.usageLedger,
-          sources: connExam.repositories.sources,
           liveAuthorization: auth,
-          coordinator: new VisionExecutionCoordinator(),
           now: fixedNow,
           transportOverrideForTest: async () => {
             examSdkCalls += 1;
@@ -4537,12 +3965,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         try {
           expect(reopened.usageLedger.hasActiveVisionTransport()).toBe(true);
           // Reconstructed runtime cannot bypass active vision transport protection
-          const reconstructedExam = createEducationalExamServiceRuntime({
+          const reconstructedExam = makeRuntime(reopened, {
             env,
-            usageLedger: reopened.usageLedger,
-            sources: reopened.repositories.sources,
             liveAuthorization: auth,
-            coordinator: new VisionExecutionCoordinator(),
             now: fixedNow,
             transportOverrideForTest: async () => {
               examSdkCalls += 1;
@@ -4579,12 +4004,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(examSdkCalls).toBe(0);
 
         // Remove SQLite fault and retry settlement -> commits 5,437,125 + completed with ZERO new SDK call!
-        const clearDb = new DatabaseSync(dbPath);
-        try {
-          clearDb.exec("DROP TRIGGER trg_test_reject_late_vision_reconcile;");
-        } finally {
-          clearDb.close();
-        }
+        execSql("DROP TRIGGER trg_test_reject_late_vision_reconcile;");
 
         const retry1 = visionService.retryPendingSettlement(visionAttemptId);
         expect(retry1.ok).toBe(true);
@@ -4647,53 +4067,23 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         if (mode === "post-grace-missing-usage") {
-          res.end(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: { role: "model", parts: [{ text: VALID_VISION_PAYLOAD_TEXT }] },
-                  finishReason: "STOP",
-                },
-              ],
-              modelVersion: "gemini-4-hydrogen-2026-12",
-              // Intentionally omit usageMetadata!
-            }),
-          );
+          res.end(visionWireBody()); // Intentionally omit usageMetadata!
           return;
         }
         res.end(
-          JSON.stringify({
-            candidates: [
-              {
-                content: { role: "model", parts: [{ text: VALID_VISION_PAYLOAD_TEXT }] },
-                finishReason: "STOP",
-              },
-            ],
-            modelVersion: "gemini-4-hydrogen-2026-12",
-            usageMetadata: {
-              promptTokenCount: 1_000,
-              cachedContentTokenCount: 0,
-              candidatesTokenCount: 200,
-              thoughtsTokenCount: 50,
-              totalTokenCount: 1_250,
-            },
+          visionWireBody({
+            promptTokenCount: 1_000,
+            cachedContentTokenCount: 0,
+            candidatesTokenCount: 200,
+            thoughtsTokenCount: 50,
+            totalTokenCount: 1_250,
           }),
         );
       });
 
       try {
-        const guard1 = new VisionExpenditureGuard({
-          ledger: connVision1.usageLedger,
-          availableMonthlyBudgetMicroMyr: 20_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const guard2 = new VisionExpenditureGuard({
-          ledger: connVision2.usageLedger,
-          availableMonthlyBudgetMicroMyr: 20_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
+        const guard1 = new VisionExpenditureGuard(guardOptions(connVision1, fixedNow, 20_000_000));
+        const guard2 = new VisionExpenditureGuard(guardOptions(connVision2, fixedNow, 20_000_000));
 
         // 1. Normal successful vision request settles measured + completed atomically
         const normalSvc = new GeminiVisualExtractionService({
@@ -4740,15 +4130,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 3. Post-grace late response with MISSING usage preserves conservative reserve (NEVER measured) and never applies visual content
         mode = "post-grace-missing-usage";
-        const postGraceSvc = new GeminiVisualExtractionService({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          usdToMyrRate: 4.5,
-          expenditureGuard: guard1,
-          maxRequestDeadlineMs: 1_000,
-          postAbortSettleGraceMs: 20,
-          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
-        });
+        const postGraceSvc = makeGatedVisionService(guard1, loopback.baseUrl);
         const missingUsageId = randomUUID();
         const missingOut = await postGraceSvc.extractVisual(
           makeVisionInput(png, { attemptId: missingUsageId }),
@@ -4756,19 +4138,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(missingOut.status).toBe("accounting-or-operational-failure");
 
         // Same-operation vision request on separate connection remains permitted under document/monthly caps
-        const peerVisionRes = guard2.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r-peer",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: 4.5,
-          reservedMicroMyr: 100_000,
-        });
+        const peerVisionRes = guard2.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r-peer" }),
+        );
         expect(peerVisionRes.ok).toBe(true);
         if (peerVisionRes.ok) {
           guard2.settleAttempt({
@@ -4830,10 +4202,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     it("rejects unauthorized outbound request config fields, getters, schema tampering, and pre-dispatch mutation with zero HTTP dispatch", async () => {
       const blueprint = makeFourLeafBlueprint();
       const auth = issuePilotAuth({ blueprint });
-      const loopback = await startLoopbackGeminiServer((_req, res) => {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(makeValidWireResponse()));
-      });
+      const loopback = await startWireResponseServer();
 
       try {
         const guard = new EducationalExamExpenditureGuard({
@@ -4842,13 +4211,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           perRunCapMicroMyr: 8_000_000,
           now: () => new Date("2026-12-22T09:00:00.000Z"),
         });
-        const handle = createGuardedHydrogenExamTransport({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+        const handle = makeTransport({
           expenditureGuard: guard,
-          sources: local.repositories.sources,
           authorization: auth,
           testEndpointBaseUrl: loopback.baseUrl,
         });
@@ -4916,13 +4280,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 1e. Caller mutates request object AFTER reservation, BEFORE dispatch commitment.
         const mutableReq = buildAuthorizedOutboundRequest(blueprint, new AbortController().signal);
-        const mutateHandle = createGuardedHydrogenExamTransport({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+        const mutateHandle = makeTransport({
           expenditureGuard: guard,
-          sources: local.repositories.sources,
           authorization: auth,
           testEndpointBaseUrl: loopback.baseUrl,
           beforeDispatchForTest: () => {
@@ -4950,10 +4309,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const auth = issuePilotAuth({ blueprint });
       const tamperedNotes = structuredClone(notes);
       tamperedNotes.segments[0]!.text += " [MUTATED_BEFORE_DISPATCH]";
-      const loopback = await startLoopbackGeminiServer((_req, res) => {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(makeValidWireResponse()));
-      });
+      const loopback = await startWireResponseServer();
 
       try {
         const guard = new EducationalExamExpenditureGuard({
@@ -4962,13 +4318,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           perRunCapMicroMyr: 8_000_000,
           now: () => new Date("2026-12-22T09:05:00.000Z"),
         });
-        const handle = createGuardedHydrogenExamTransport({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+        const handle = makeTransport({
           expenditureGuard: guard,
-          sources: local.repositories.sources,
           authorization: auth,
           testEndpointBaseUrl: loopback.baseUrl,
           beforeDispatchForTest: () => {
@@ -5022,13 +4373,9 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const faultDb = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
       const triggerName = "pf064c2_block_interim_unsettled_write";
       try {
-        const coordinator = new VisionExecutionCoordinator();
         const guard = new EducationalExamExpenditureGuard({
-          ledger: local.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
+          ...guardOptions(local, () => new Date("2026-12-22T09:10:00.000Z")),
           perRunCapMicroMyr: 8_000_000,
-          coordinator,
-          now: () => new Date("2026-12-22T09:10:00.000Z"),
         });
 
         // Inject a SQLite trigger that fails ONLY the interim `unsettled-after-abort` write.
@@ -5072,13 +4419,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           });
         };
 
-        const handle1 = createGuardedHydrogenExamTransport({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+        const handle1 = makeTransport({
           expenditureGuard: guard,
-          sources: local.repositories.sources,
           authorization: auth1,
           maxRequestDeadlineMs: 25,
           postAbortSettleGraceMs: 25,
@@ -5116,13 +4458,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         // Subsequent authorized exam generation succeeds immediately with zero operator recovery.
         serverMode = "fast";
         const auth2 = issuePilotAuth({ blueprint });
-        const handle2 = createGuardedHydrogenExamTransport({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+        const handle2 = makeTransport({
           expenditureGuard: guard,
-          sources: local.repositories.sources,
           authorization: auth2,
           testEndpointBaseUrl: loopback.baseUrl,
         });
@@ -5146,53 +4483,36 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     it("enforces bidirectional cross-operation exclusion across exam-generation, blueprint-extraction, vision, and slide-generation", async () => {
       const blueprint = makeFourLeafBlueprint();
       const fixedNow = () => new Date("2026-12-22T09:15:00.000Z");
-      const loopback = await startLoopbackGeminiServer((_req, res) => {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(makeValidWireResponse()));
-      });
+      const loopback = await startWireResponseServer();
 
       try {
         // Case A: Durably active blueprint-extraction transport blocks exam-generation pre-reservation
         const bpGuard = new BlueprintExtractionExpenditureGuard({
-          ledger: local.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
+          ...guardOptions(local, fixedNow),
           perRunCapMicroMyr: 8_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
         });
         const bpAttemptId = randomUUID();
         const bpRunId = randomUUID();
-        const bpRes = bpGuard.reserveBeforeDispatch({
-          attemptId: bpAttemptId,
-          runId: bpRunId,
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: TEST_BINDING_SHA256,
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "bp-prompt-v1",
-          responseSchemaVersion: "bp-schema-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
-          reservedMicroMyr: 1_000_000,
-        });
+        const bpRes = bpGuard.reserveBeforeDispatch(
+          educationalReservation({
+            attemptId: bpAttemptId,
+            runId: bpRunId,
+            promptVersion: "bp-prompt-v1",
+            responseSchemaVersion: "bp-schema-v1",
+            reservedMicroMyr: 1_000_000,
+          }),
+        );
         expect(bpRes.ok).toBe(true);
         const bpClaim = bpGuard.claimDispatch(bpAttemptId, { trackTransport: true });
         expect(bpClaim.ok).toBe(true);
 
         const examGuard = new EducationalExamExpenditureGuard({
-          ledger: local.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
+          ...guardOptions(local, fixedNow),
           perRunCapMicroMyr: 8_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
         });
         const auth = issuePilotAuth({ blueprint });
-        const examHandle = createGuardedHydrogenExamTransport({
-          liveEnabled: true,
-          apiKey: SYNTHETIC_API_KEY,
-          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+        const examHandle = makeTransport({
           expenditureGuard: examGuard,
-          sources: local.repositories.sources,
           authorization: auth,
           testEndpointBaseUrl: loopback.baseUrl,
         });
@@ -5226,26 +4546,20 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // Case B: Durably active slide-generation transport also blocks exam-generation pre-reservation
         const slideGuard = new EducationalExamExpenditureGuard({
-          ledger: local.usageLedger,
+          ...guardOptions(local, fixedNow),
           operationKind: "slide-generation",
-          availableMonthlyBudgetMicroMyr: 25_000_000,
           perRunCapMicroMyr: 8_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
         });
         const slideAttemptId = randomUUID();
-        const slideRes = slideGuard.reserveBeforeDispatch({
-          attemptId: slideAttemptId,
-          runId: randomUUID(),
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: TEST_BINDING_SHA256_B,
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "slide-prompt-v1",
-          responseSchemaVersion: "slide-schema-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
-          reservedMicroMyr: 1_000_000,
-        });
+        const slideRes = slideGuard.reserveBeforeDispatch(
+          educationalReservation({
+            attemptId: slideAttemptId,
+            authorizationBindingSha256: TEST_BINDING_SHA256_B,
+            promptVersion: "slide-prompt-v1",
+            responseSchemaVersion: "slide-schema-v1",
+            reservedMicroMyr: 1_000_000,
+          }),
+        );
         expect(slideRes.ok).toBe(true);
         expect(slideGuard.claimDispatch(slideAttemptId, { trackTransport: true }).ok).toBe(true);
 
@@ -5278,56 +4592,33 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // Case C: Durably active exam-generation transport blocks BOTH blueprint-extraction AND vision
         const activeExamAttemptId = randomUUID();
-        const examRes = examGuard.reserveBeforeDispatch({
-          attemptId: activeExamAttemptId,
-          runId: randomUUID(),
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: "c".repeat(64),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: GEMINI_EXAM_PROMPT_VERSION,
-          responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
-          reservedMicroMyr: 7_216_128,
-        });
+        const examRes = examGuard.reserveBeforeDispatch(
+          educationalReservation({
+            attemptId: activeExamAttemptId,
+            authorizationBindingSha256: "c".repeat(64),
+            promptVersion: GEMINI_EXAM_PROMPT_VERSION,
+            responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
+          }),
+        );
         expect(examRes.ok).toBe(true);
         expect(examGuard.claimDispatch(activeExamAttemptId, { trackTransport: true }).ok).toBe(
           true,
         );
 
-        const blockedBp = bpGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          runId: randomUUID(),
-          authorizationId: randomUUID(),
-          authorizationBindingSha256: "d".repeat(64),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "bp-prompt-v1",
-          responseSchemaVersion: "bp-schema-v1",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
-          reservedMicroMyr: 1_000_000,
-        });
+        const blockedBp = bpGuard.reserveBeforeDispatch(
+          educationalReservation({
+            authorizationBindingSha256: "d".repeat(64),
+            promptVersion: "bp-prompt-v1",
+            responseSchemaVersion: "bp-schema-v1",
+            reservedMicroMyr: 1_000_000,
+          }),
+        );
         expect(blockedBp.ok).toBe(false);
 
-        const visionGuard = new VisionExpenditureGuard({
-          ledger: local.usageLedger,
-          availableMonthlyBudgetMicroMyr: 25_000_000,
-          coordinator: new VisionExecutionCoordinator(),
-          now: fixedNow,
-        });
-        const blockedVision = visionGuard.reserveBeforeDispatch({
-          attemptId: randomUUID(),
-          jobId: randomUUID(),
-          prospectiveSourceId: randomUUID(),
-          regionId: "p1-r1",
-          visualAssetId: randomUUID(),
-          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
-          promptVersion: "exp07-prompt-v2",
-          responseSchemaVersion: "exp07-response-v2",
-          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
-          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
-          reservedMicroMyr: 100_000,
-        });
+        const visionGuard = new VisionExpenditureGuard(guardOptions(local, fixedNow));
+        const blockedVision = visionGuard.reserveBeforeDispatch(
+          visionReservation({ regionId: "p1-r1" }),
+        );
         expect(blockedVision.ok).toBe(false);
 
         // Settle exam transport -> authorized live exam request now succeeds cleanly!

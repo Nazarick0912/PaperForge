@@ -1,8 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { FinishReason, GoogleGenAI } from "@google/genai";
@@ -26,14 +23,14 @@ import {
   type SourceDocument,
   type SourceReference,
 } from "@paperforge/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
-import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
 import { MAX_GENERATION_REQUEST_BYTES } from "../src/modules/exam/generate-exam-draft.js";
 import {
   createLiveExamGenerationController,
   loadOperatorExamAuthorizationsFromFile,
+  type CreateLiveExamGenerationControllerOptions,
 } from "../src/modules/exam/live-exam-generation.js";
 import {
   BlueprintExtractionExpenditureGuard,
@@ -48,174 +45,23 @@ import {
   type LiveEducationalExamAuthorization,
 } from "../src/services/index.js";
 import { asTestOwner, testAuth } from "./helpers/auth.js";
+import { createLoopbackGeminiSuite, type TestStore } from "./helpers/loopback-gemini-suite.js";
 
 const HOST = "127.0.0.1:3000";
 const ORIGIN = `http://${HOST}`;
 const SYNTHETIC_API_KEY = "AIzaSySyntheticPf064c2LoopbackOnlyKey001";
 const FIXED_NOW = new Date("2026-12-22T09:00:00.000Z");
 
-const tempRoots: string[] = [];
-const openServers = new Set<http.Server>();
-const openStores = new Set<ReturnType<typeof openRawLocalPersistence>>();
-const pendingReleases: (() => void)[] = [];
-const pendingIdleWaiters: (() => Promise<void>)[] = [];
-
-function createWorkspaceRoot(): string {
-  const root = mkdtempSync(path.join(tmpdir(), "paperforge-pf064c2-api-"));
-  tempRoots.push(root);
-  return root;
-}
-
-function openLocalPersistence(
-  root: string,
-  dataDir = ".data/test-live-exam",
-): ReturnType<typeof openRawLocalPersistence> {
-  const store = openRawLocalPersistence(root, dataDir);
-  openStores.add(store);
-  let closed = false;
-  const originalClose = store.close.bind(store);
-  return {
-    ...store,
-    close() {
-      if (closed) return;
-      closed = true;
-      openStores.delete(store);
-      originalClose();
-    },
-  };
-}
-
-async function closeHttpServer(server: http.Server): Promise<void> {
-  if (!openServers.has(server)) return;
-  openServers.delete(server);
-  await new Promise<void>((resolve) => {
-    server.close(() => resolve());
-    server.closeAllConnections();
-  });
-}
-
-afterEach(async () => {
-  while (pendingReleases.length > 0) {
-    const release = pendingReleases.pop()!;
-    try {
-      release();
-    } catch {
-      // Ignore already-settled release callbacks.
-    }
-  }
-  while (pendingIdleWaiters.length > 0) {
-    const waitIdle = pendingIdleWaiters.pop()!;
-    await Promise.race([
-      waitIdle().catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-    ]);
-  }
-  for (const server of [...openServers]) {
-    await closeHttpServer(server);
-  }
-  for (const store of [...openStores]) {
-    openStores.delete(store);
-    try {
-      store.close();
-    } catch {
-      // Ignore already-closed store handles.
-    }
-  }
-  while (tempRoots.length > 0) {
-    const root = tempRoots.pop()!;
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
+const {
+  createWorkspaceRoot,
+  openLocalPersistence,
+  startLoopbackGeminiServer,
+  pendingReleases,
+  pendingIdleWaiters,
+} = createLoopbackGeminiSuite({
+  rootPrefix: "paperforge-pf064c2-api-",
+  dataDir: ".data/test-live-exam",
 });
-
-interface CapturedLoopbackRequest {
-  readonly method: string;
-  readonly url: string;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: Record<string, unknown>;
-}
-
-async function startLoopbackGeminiServer(
-  handler: (
-    req: CapturedLoopbackRequest,
-    attemptNumber: number,
-  ) =>
-    | Promise<{ readonly status: number; readonly body: unknown }>
-    | { readonly status: number; readonly body: unknown },
-): Promise<{
-  readonly baseUrl: string;
-  readonly captured: CapturedLoopbackRequest[];
-  readonly waitForRequest: (count?: number, timeoutMs?: number) => Promise<void>;
-  readonly close: () => Promise<void>;
-}> {
-  const captured: CapturedLoopbackRequest[] = [];
-  const arrivalWaiters: { readonly targetCount: number; readonly resolve: () => void }[] = [];
-  const notifyArrival = () => {
-    for (let i = arrivalWaiters.length - 1; i >= 0; i -= 1) {
-      if (captured.length >= arrivalWaiters[i]!.targetCount) {
-        const waiter = arrivalWaiters.splice(i, 1)[0]!;
-        waiter.resolve();
-      }
-    }
-  };
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
-      const rawBody = Buffer.concat(chunks).toString("utf8");
-      const parsedBody = rawBody.length > 0 ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      const entry: CapturedLoopbackRequest = {
-        method: req.method ?? "GET",
-        url: req.url ?? "",
-        headers: req.headers,
-        body: parsedBody,
-      };
-      captured.push(entry);
-      notifyArrival();
-      Promise.resolve(handler(entry, captured.length))
-        .then((reply) => {
-          if (res.writableEnded || res.destroyed) return;
-          res.statusCode = reply.status;
-          res.setHeader("content-type", "application/json");
-          res.end(JSON.stringify(reply.body));
-        })
-        .catch(() => {
-          if (res.writableEnded || res.destroyed) return;
-          res.statusCode = 500;
-          res.end(JSON.stringify({ error: { message: "loopback failure" } }));
-        });
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  openServers.add(server);
-  const address = server.address() as AddressInfo;
-  return {
-    baseUrl: `http://127.0.0.1:${address.port}`,
-    captured,
-    waitForRequest(count = 1, timeoutMs = 5_000) {
-      if (captured.length >= count) {
-        return Promise.resolve();
-      }
-      return new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const idx = arrivalWaiters.findIndex((w) => w.resolve === onArrive);
-          if (idx >= 0) arrivalWaiters.splice(idx, 1);
-          reject(
-            new Error(
-              `Timed out after ${timeoutMs}ms waiting for loopback request #${count} (observed ${captured.length}).`,
-            ),
-          );
-        }, timeoutMs);
-        const onArrive = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        arrivalWaiters.push({ targetCount: count, resolve: onArrive });
-      });
-    },
-    close: () => closeHttpServer(server),
-  };
-}
 
 function makeLiveEnv(overrides: Record<string, string | undefined> = {}) {
   return parseEnv({
@@ -342,30 +188,22 @@ function makeValidWireResponse(
   };
 }
 
-function generateRequest(body: Record<string, unknown>, signal?: AbortSignal): Request {
-  return new Request(`${ORIGIN}/api/v1/exams/generate`, {
+function examPostRequest(
+  route: string,
+  intent: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Request {
+  return new Request(`${ORIGIN}/api/v1/exams/${route}`, {
     method: "POST",
     headers: {
       host: HOST,
       origin: ORIGIN,
       "content-type": "application/json",
-      [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
+      [EXAM_INTENT_HEADER]: intent,
     },
     body: JSON.stringify(body),
     ...(signal !== undefined ? { signal } : {}),
-  });
-}
-
-function recoverRequest(body: Record<string, unknown>): Request {
-  return new Request(`${ORIGIN}/api/v1/exams/generate/recover`, {
-    method: "POST",
-    headers: {
-      host: HOST,
-      origin: ORIGIN,
-      "content-type": "application/json",
-      [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
-    },
-    body: JSON.stringify(body),
   });
 }
 
@@ -378,7 +216,112 @@ function capabilitiesRequest(query = ""): Request {
   });
 }
 
-async function seedConfirmedWorkspace(store: ReturnType<typeof openRawLocalPersistence>) {
+type TestApp = ReturnType<typeof createApp>;
+
+async function fetchCapabilities(app: TestApp, blueprintId?: string, ref?: string) {
+  const query =
+    blueprintId === undefined
+      ? ""
+      : `?blueprintId=${blueprintId}${ref === undefined ? "" : `&ref=${ref}`}`;
+  return ExamGenerationCapabilitiesResponseSchema.parse(
+    await (await app.request(capabilitiesRequest(query))).json(),
+  );
+}
+
+function generateLive(
+  app: TestApp,
+  blueprintId: string,
+  instructionalReferences: readonly SourceReference[],
+  requestId: string,
+  signal?: AbortSignal,
+) {
+  return app.request(
+    examPostRequest(
+      "generate",
+      EXAM_GENERATION_INTENT_VALUE,
+      {
+        blueprintId,
+        instructionalReferences,
+        mode: "live-gemini",
+        externalProviderAcknowledged: true,
+        requestId,
+      },
+      signal,
+    ),
+  );
+}
+
+function recoverGeneration(
+  app: TestApp,
+  blueprintId: string,
+  instructionalReferences: readonly SourceReference[],
+  requestId: string,
+) {
+  return app.request(
+    examPostRequest("generate/recover", EXAM_GENERATION_INTENT_VALUE, {
+      blueprintId,
+      instructionalReferences,
+      requestId,
+    }),
+  );
+}
+
+type ControllerOptions = CreateLiveExamGenerationControllerOptions;
+
+function makeController(
+  store: TestStore,
+  options: Pick<ControllerOptions, "env"> & Partial<ControllerOptions>,
+) {
+  return createLiveExamGenerationController({
+    usageLedger: store.usageLedger,
+    sources: store.repositories.sources,
+    blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+    assessments: store.repositories.assessments,
+    coordinator: new VisionExecutionCoordinator(),
+    now: () => FIXED_NOW,
+    ...options,
+  });
+}
+
+function makeApp(
+  env: ReturnType<typeof makeLiveEnv>,
+  store: TestStore,
+  liveExamGeneration?: ReturnType<typeof makeController>,
+  assessments?: NonNullable<Parameters<typeof createApp>[1]>["assessments"],
+) {
+  return createApp(env, {
+    auth: testAuth(store.repositories),
+    exam: {
+      sources: store.repositories.sources,
+      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+      assessments: store.repositories.assessments,
+      liveExamGeneration,
+    },
+    assessments,
+  });
+}
+
+// Drops the caller's abort signal, so the loopback reply can still arrive after the deadline.
+function abortIgnoringTransport(
+  baseUrl: string,
+): NonNullable<ControllerOptions["transportOverrideForTest"]> {
+  return async ({ request }) => {
+    const client = new GoogleGenAI({
+      vertexai: false,
+      apiKey: SYNTHETIC_API_KEY,
+      apiVersion: "v1beta",
+      httpOptions: { baseUrl, retryOptions: { attempts: 1 } },
+    });
+    const { abortSignal: _ignored, httpOptions: _ignoredHttp, ...restConfig } = request.config;
+    return client.models.generateContent({
+      model: request.model,
+      contents: request.contents,
+      config: { ...restConfig, httpOptions: { retryOptions: { attempts: 1 } } },
+    });
+  };
+}
+
+async function seedConfirmedWorkspace(store: TestStore) {
   const pastPaperId = randomUUID();
   const lecture1Id = randomUUID();
   const lecture2Id = randomUUID();
@@ -535,25 +478,11 @@ async function seedConfirmedWorkspace(store: ReturnType<typeof openRawLocalPersi
   );
 
   // Confirm the primary draft via the lifecycle HTTP route to verify full lifecycle integration.
-  const bootstrapApp = createApp(makeDisabledEnv(), {
-    auth: testAuth(store.repositories),
-    exam: {
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
-    },
-  });
+  const bootstrapApp = makeApp(makeDisabledEnv(), store);
 
   const confirmRes = await bootstrapApp.request(
-    new Request(`${ORIGIN}/api/v1/exams/blueprint-drafts/${draftId}/confirm`, {
-      method: "POST",
-      headers: {
-        host: HOST,
-        origin: ORIGIN,
-        "content-type": "application/json",
-        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-      },
-      body: JSON.stringify({ expectedRevision: 1 }),
+    examPostRequest(`blueprint-drafts/${draftId}/confirm`, EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE, {
+      expectedRevision: 1,
     }),
   );
   expect(confirmRes.status).toBe(201);
@@ -577,7 +506,7 @@ async function seedConfirmedWorkspace(store: ReturnType<typeof openRawLocalPersi
 }
 
 function issueAuth(
-  store: ReturnType<typeof openRawLocalPersistence>,
+  store: TestStore,
   blueprint: ExamBlueprint,
   instructionalReferences: readonly SourceReference[],
   overrides: Partial<Parameters<typeof createSingleUseHydrogenExamPilotAuthorization>[0]> = {},
@@ -717,25 +646,12 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const coordinator = new VisionExecutionCoordinator();
     let authorizations: readonly LiveEducationalExamAuthorization[] = [];
     const env = makeLiveEnv();
-    const controller = createLiveExamGenerationController({
+    const controller = makeController(store, {
       env,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
       listAuthorizations: () => authorizations,
       coordinator,
-      now: () => FIXED_NOW,
     });
-    const app = createApp(env, {
-      auth: testAuth(store.repositories),
-      exam: {
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        liveExamGeneration: controller,
-      },
-    });
+    const app = makeApp(env, store, controller);
 
     // 1. Invalid query combinations -> 400
     expect((await app.request(capabilitiesRequest("?blueprintId=not-a-uuid"))).status).toBe(400);
@@ -746,9 +662,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     ).toBe(400);
 
     // 2. Enabled server with no registered authorizations -> authorization-unavailable
-    const noAuthCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (await app.request(capabilitiesRequest())).json(),
-    );
+    const noAuthCaps = await fetchCapabilities(app);
     expect(noAuthCaps).toMatchObject({
       defaultMode: "mock",
       liveEnabled: true,
@@ -760,48 +674,22 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     });
 
     // 3. Blueprint/selection error states
-    const missingBpCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (await app.request(capabilitiesRequest(`?blueprintId=${randomUUID()}`))).json(),
-    );
+    const missingBpCaps = await fetchCapabilities(app, randomUUID());
     expect(missingBpCaps.unavailableCode).toBe("blueprint-not-found");
 
-    const unconfirmedBpCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (await app.request(capabilitiesRequest(`?blueprintId=${unconfirmedDraftId}`))).json(),
-    );
+    const unconfirmedBpCaps = await fetchCapabilities(app, unconfirmedDraftId);
     expect(unconfirmedBpCaps.unavailableCode).toBe("blueprint-not-confirmed");
 
-    const noSelectionCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}`))
-      ).json(),
-    );
+    const noSelectionCaps = await fetchCapabilities(app, confirmed.blueprintId);
     expect(noSelectionCaps.unavailableCode).toBe("selection-required");
 
-    const overlapCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${pastPaper.id}`),
-        )
-      ).json(),
-    );
+    const overlapCaps = await fetchCapabilities(app, confirmed.blueprintId, pastPaper.id);
     expect(overlapCaps.unavailableCode).toBe("structural-source-overlap");
 
-    const missingSrcCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${randomUUID()}`),
-        )
-      ).json(),
-    );
+    const missingSrcCaps = await fetchCapabilities(app, confirmed.blueprintId, randomUUID());
     expect(missingSrcCaps.unavailableCode).toBe("source-not-found");
 
-    const unusableSrcCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${unusable.id}`),
-        )
-      ).json(),
-    );
+    const unusableSrcCaps = await fetchCapabilities(app, confirmed.blueprintId, unusable.id);
     expect(unusableSrcCaps.unavailableCode).toBe("source-unusable");
 
     // 4. Register exact selection authorization -> authorized & zero secret/private material leaked
@@ -834,24 +722,14 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     });
 
     // Different instructional selection (segment-level or different doc) -> authorization-unavailable
-    const segmentMismatchCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(
-            `?blueprintId=${confirmed.blueprintId}&ref=${lecture1.id}:${lecture1.segments[0]!.id}`,
-          ),
-        )
-      ).json(),
+    const segmentMismatchCaps = await fetchCapabilities(
+      app,
+      confirmed.blueprintId,
+      `${lecture1.id}:${lecture1.segments[0]!.id}`,
     );
     expect(segmentMismatchCaps.unavailableCode).toBe("authorization-unavailable");
 
-    const docMismatchCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${lecture2.id}`),
-        )
-      ).json(),
-    );
+    const docMismatchCaps = await fetchCapabilities(app, confirmed.blueprintId, lecture2.id);
     expect(docMismatchCaps.unavailableCode).toBe("authorization-unavailable");
 
     // 5. Active cross-operation transport -> active-operation
@@ -879,13 +757,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     ).toBe(true);
     expect(bpGuard.claimDispatch(bpAttemptId, { trackTransport: true }).ok).toBe(true);
 
-    const activeOpCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${lecture1.id}`),
-        )
-      ).json(),
-    );
+    const activeOpCaps = await fetchCapabilities(app, confirmed.blueprintId, lecture1.id);
     expect(activeOpCaps.unavailableCode).toBe("active-operation");
 
     expect(
@@ -917,13 +789,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       tamperDb
         .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
         .run(JSON.stringify(mutatedLecture1), lecture1.id);
-      const staleCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-        await (
-          await app.request(
-            capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${lecture1.id}`),
-          )
-        ).json(),
-      );
+      const staleCaps = await fetchCapabilities(app, confirmed.blueprintId, lecture1.id);
       expect(staleCaps.unavailableCode).toBe("source-evidence-changed");
       tamperDb
         .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
@@ -934,13 +800,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
 
     // 7. Accounting faulted -> accounting-faulted
     coordinator.latchAccountingFault("simulated accounting fault");
-    const faultedCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${lecture1.id}`),
-        )
-      ).json(),
-    );
+    const faultedCaps = await fetchCapabilities(app, confirmed.blueprintId, lecture1.id);
     expect(faultedCaps.unavailableCode).toBe("accounting-faulted");
 
     // 8. Insufficient budget controller -> insufficient-budget
@@ -948,15 +808,9 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "5000000",
       PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "5000000",
     });
-    const lowBudgetController = createLiveExamGenerationController({
+    const lowBudgetController = makeController(store, {
       env: lowBudgetEnv,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
       authorizations: [auth],
-      coordinator: new VisionExecutionCoordinator(),
-      now: () => FIXED_NOW,
     });
     expect(
       lowBudgetController.getCapabilities({
@@ -975,32 +829,18 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
     const auth = issueAuth(store, confirmed.blueprint, authorizedRefs);
     const env = makeLiveEnv();
-    const controller = createLiveExamGenerationController({
+    const controller = makeController(store, {
       env,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
       authorizations: [auth],
       testEndpointBaseUrl: loopback.baseUrl,
-      coordinator: new VisionExecutionCoordinator(),
-      now: () => FIXED_NOW,
     });
     pendingIdleWaiters.push(() => controller.whenIdle());
 
-    const app = createApp(env, {
-      auth: testAuth(store.repositories),
-      exam: {
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        liveExamGeneration: controller,
-      },
-    });
+    const app = makeApp(env, store, controller);
 
     // 1. Default mock generation (mode omitted) still works without touching loopback or ledger
     const mockRes = await app.request(
-      generateRequest({
+      examPostRequest("generate", EXAM_GENERATION_INTENT_VALUE, {
         blueprintId: confirmed.blueprintId,
         instructionalReferences: authorizedRefs,
       }),
@@ -1014,25 +854,19 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(store.usageLedger.listForMonth("2026-12")).toHaveLength(0);
 
     // 2. Unauthorized instructional selection (extra doc or segment-level) -> 403, 0 loopback calls
-    const wrongDocRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: [{ documentId: lecture2.id }],
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: randomUUID(),
-      }),
+    const wrongDocRes = await generateLive(
+      app,
+      confirmed.blueprintId,
+      [{ documentId: lecture2.id }],
+      randomUUID(),
     );
     expect(wrongDocRes.status).toBe(403);
 
-    const wrongSegmentRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: [{ documentId: lecture1.id, segmentId: lecture1.segments[0]!.id }],
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: randomUUID(),
-      }),
+    const wrongSegmentRes = await generateLive(
+      app,
+      confirmed.blueprintId,
+      [{ documentId: lecture1.id, segmentId: lecture1.segments[0]!.id }],
+      randomUUID(),
     );
     expect(wrongSegmentRes.status).toBe(403);
     expect(loopback.captured).toHaveLength(0);
@@ -1040,15 +874,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     // 3. Explicit authorized live-gemini generation -> 201, exact loopback v1beta request,
     //    validated canonical ExamAssessment, atomic live-gemini provenance, measured accounting
     const liveRequestId = randomUUID();
-    const liveRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: liveRequestId,
-      }),
-    );
+    const liveRes = await generateLive(app, confirmed.blueprintId, authorizedRefs, liveRequestId);
     expect(liveRes.status).toBe(201);
     expect(loopback.captured).toHaveLength(1);
     expect(loopback.captured[0]!.method).toBe("POST");
@@ -1083,38 +909,22 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(ledgerAttempts[0]!.measuredMicroMyr).toBe(liveBody.execution?.measuredMicroMyr);
 
     // 4. Single-use authorization is now consumed: capabilities and fresh requestId refuse with 403
-    const consumedCaps = ExamGenerationCapabilitiesResponseSchema.parse(
-      await (
-        await app.request(
-          capabilitiesRequest(`?blueprintId=${confirmed.blueprintId}&ref=${lecture1.id}`),
-        )
-      ).json(),
-    );
+    const consumedCaps = await fetchCapabilities(app, confirmed.blueprintId, lecture1.id);
     expect(consumedCaps.liveAvailable).toBe(false);
     expect(consumedCaps.unavailableCode).toBe("authorization-already-consumed");
 
-    const reuseAuthRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: randomUUID(),
-      }),
+    const reuseAuthRes = await generateLive(
+      app,
+      confirmed.blueprintId,
+      authorizedRefs,
+      randomUUID(),
     );
     expect(reuseAuthRes.status).toBe(403);
     expect(loopback.captured).toHaveLength(1);
 
     store.close();
     const reopened = openLocalPersistence(root);
-    const restartedApp = createApp(makeDisabledEnv(), {
-      auth: testAuth(reopened.repositories),
-      exam: {
-        sources: reopened.repositories.sources,
-        blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
-        assessments: reopened.repositories.assessments,
-      },
-    });
+    const restartedApp = makeApp(makeDisabledEnv(), reopened);
     const listBody = GeneratedExamAssessmentListResponseSchema.parse(
       await (await restartedApp.request("/api/v1/exams/assessments")).json(),
     );
@@ -1137,39 +947,17 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
     const auth = issueAuth(store, confirmed.blueprint, authorizedRefs);
     const env = makeLiveEnv();
-    const controller = createLiveExamGenerationController({
+    const controller = makeController(store, {
       env,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
       authorizations: [auth],
       testEndpointBaseUrl: loopback.baseUrl,
-      coordinator: new VisionExecutionCoordinator(),
-      now: () => FIXED_NOW,
     });
     pendingIdleWaiters.push(() => controller.whenIdle());
 
-    const app = createApp(env, {
-      auth: testAuth(store.repositories),
-      exam: {
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        liveExamGeneration: controller,
-      },
-    });
+    const app = makeApp(env, store, controller);
 
     const reqId = randomUUID();
-    const invalidRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: reqId,
-      }),
-    );
+    const invalidRes = await generateLive(app, confirmed.blueprintId, authorizedRefs, reqId);
     expect(invalidRes.status).toBe(422);
     expect(loopback.captured).toHaveLength(1);
     expect(store.repositories.assessments.listExams()).toHaveLength(0);
@@ -1181,13 +969,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(attempts[0]!.transportState).toBe("completed");
 
     // Recovery must report 404 and NEVER redispatch
-    const recoverRes = await app.request(
-      recoverRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        requestId: reqId,
-      }),
-    );
+    const recoverRes = await recoverGeneration(app, confirmed.blueprintId, authorizedRefs, reqId);
     expect(recoverRes.status).toBe(404);
     expect(loopback.captured).toHaveLength(1);
   });
@@ -1211,73 +993,33 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
     const auth = issueAuth(store, confirmed.blueprint, authorizedRefs);
     const env = makeLiveEnv();
-    const controller = createLiveExamGenerationController({
+    const controller = makeController(store, {
       env,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
       authorizations: [auth],
       maxRequestDeadlineMs: 30,
       postAbortSettleGraceMs: 25,
-      transportOverrideForTest: async ({ request }) => {
-        const client = new GoogleGenAI({
-          vertexai: false,
-          apiKey: SYNTHETIC_API_KEY,
-          apiVersion: "v1beta",
-          httpOptions: { baseUrl: loopback.baseUrl, retryOptions: { attempts: 1 } },
-        });
-        const { abortSignal: _ignored, httpOptions: _ignoredHttp, ...restConfig } = request.config;
-        return client.models.generateContent({
-          model: request.model,
-          contents: request.contents,
-          config: { ...restConfig, httpOptions: { retryOptions: { attempts: 1 } } },
-        });
-      },
-      coordinator: new VisionExecutionCoordinator(),
-      now: () => FIXED_NOW,
+      transportOverrideForTest: abortIgnoringTransport(loopback.baseUrl),
     });
     pendingIdleWaiters.push(() => controller.whenIdle());
 
-    const app = createApp(env, {
-      auth: testAuth(store.repositories),
-      exam: {
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        liveExamGeneration: controller,
-      },
-    });
+    const app = makeApp(env, store, controller);
 
     // 1. Pre-dispatch cancellation -> 408, 0 loopback calls, authorization still unused
     const preAborted = new AbortController();
     preAborted.abort();
-    const preAbortRes = await app.request(
-      generateRequest(
-        {
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: authorizedRefs,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: randomUUID(),
-        },
-        preAborted.signal,
-      ),
+    const preAbortRes = await generateLive(
+      app,
+      confirmed.blueprintId,
+      authorizedRefs,
+      randomUUID(),
+      preAborted.signal,
     );
     expect(preAbortRes.status).toBe(408);
     expect(loopback.captured).toHaveLength(0);
     expect(store.usageLedger.listForAuthorization(auth.authorizationId)).toHaveLength(0);
 
     // 2. Timeout exceeding abort grace -> 408/503, 0 assessments, active transport held until late response settles
-    const timeoutRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: randomUUID(),
-      }),
-    );
+    const timeoutRes = await generateLive(app, confirmed.blueprintId, authorizedRefs, randomUUID());
     expect([408, 503]).toContain(timeoutRes.status);
     expect(loopback.captured).toHaveLength(1);
     expect(store.repositories.assessments.listExams()).toHaveLength(0);
@@ -1328,36 +1070,22 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       },
     };
 
-    const controller = createLiveExamGenerationController({
+    const controller = makeController(store, {
       env,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
       assessments: wrappedAssessments,
       authorizations: [auth],
       testEndpointBaseUrl: loopback.baseUrl,
-      coordinator: new VisionExecutionCoordinator(),
-      now: () => FIXED_NOW,
     });
     pendingIdleWaiters.push(() => controller.whenIdle());
 
-    const app = createApp(env, {
-      auth: testAuth(store.repositories),
-      exam: {
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        liveExamGeneration: controller,
-      },
-    });
+    const app = makeApp(env, store, controller);
 
     // 1. Recovery for an unknown requestId returns 404 and NEVER dispatches or consumes auth
-    const missingRecoverRes = await app.request(
-      recoverRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        requestId: randomUUID(),
-      }),
+    const missingRecoverRes = await recoverGeneration(
+      app,
+      confirmed.blueprintId,
+      authorizedRefs,
+      randomUUID(),
     );
     expect(missingRecoverRes.status).toBe(404);
     expect(loopback.captured).toHaveLength(0);
@@ -1366,17 +1094,12 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     // 2. Live generation commits to SQLite, then client connection drops (408)
     const logicalRequestId = randomUUID();
     abortAfterCommitController = new AbortController();
-    const lostResponseRes = await app.request(
-      generateRequest(
-        {
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: authorizedRefs,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: logicalRequestId,
-        },
-        abortAfterCommitController.signal,
-      ),
+    const lostResponseRes = await generateLive(
+      app,
+      confirmed.blueprintId,
+      authorizedRefs,
+      logicalRequestId,
+      abortAfterCommitController.signal,
     );
     expect(lostResponseRes.status).toBe(408);
     expect(loopback.captured).toHaveLength(1);
@@ -1385,45 +1108,40 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const committedId = persistedExams[0]!.id;
 
     // 3. Mismatched blueprint or instructional selection on same requestId -> 409 on both routes
-    const mismatchedRecoverRes = await app.request(
-      recoverRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: [{ documentId: lecture2.id }],
-        requestId: logicalRequestId,
-      }),
+    const mismatchedRefs = [{ documentId: lecture2.id }];
+    const mismatchedRecoverRes = await recoverGeneration(
+      app,
+      confirmed.blueprintId,
+      mismatchedRefs,
+      logicalRequestId,
     );
     expect(mismatchedRecoverRes.status).toBe(409);
 
-    const mismatchedReplayRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: [{ documentId: lecture2.id }],
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: logicalRequestId,
-      }),
+    const mismatchedReplayRes = await generateLive(
+      app,
+      confirmed.blueprintId,
+      mismatchedRefs,
+      logicalRequestId,
     );
     expect(mismatchedReplayRes.status).toBe(409);
 
     // 4. Temporary SQLite read failure during recovery -> 500 WITHOUT losing recovery record
     failNextRecoveryRead = true;
-    const transientFailureRes = await app.request(
-      recoverRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        requestId: logicalRequestId,
-      }),
+    const transientFailureRes = await recoverGeneration(
+      app,
+      confirmed.blueprintId,
+      authorizedRefs,
+      logicalRequestId,
     );
     expect(transientFailureRes.status).toBe(500);
     expect(loopback.captured).toHaveLength(1);
 
     // 5. Subsequent recovery succeeds with 200, deduplicated: true, exact committed assessment, 0 redispatch
-    const recoveredRes = await app.request(
-      recoverRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        requestId: logicalRequestId,
-      }),
+    const recoveredRes = await recoverGeneration(
+      app,
+      confirmed.blueprintId,
+      authorizedRefs,
+      logicalRequestId,
     );
     expect(recoveredRes.status).toBe(200);
     const recoveredBody = GenerateExamAssessmentResponseSchema.parse(await recoveredRes.json());
@@ -1437,14 +1155,11 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
 
     // 6. Idempotent POST /generate replay with same requestId also returns 200 with 0 redispatch
     //    even though the single-use authorization is already consumed!
-    const idempotentReplayRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: logicalRequestId,
-      }),
+    const idempotentReplayRes = await generateLive(
+      app,
+      confirmed.blueprintId,
+      authorizedRefs,
+      logicalRequestId,
     );
     expect(idempotentReplayRes.status).toBe(200);
     const replayBody = GenerateExamAssessmentResponseSchema.parse(await idempotentReplayRes.json());
@@ -1463,43 +1178,20 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
     const auth = issueAuth(store, confirmed.blueprint, authorizedRefs);
     const env = makeLiveEnv();
-    const controller = createLiveExamGenerationController({
+    const controller = makeController(store, {
       env,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
       authorizations: [auth],
       testEndpointBaseUrl: loopback.baseUrl,
-      coordinator: new VisionExecutionCoordinator(),
-      now: () => FIXED_NOW,
     });
     pendingIdleWaiters.push(() => controller.whenIdle());
 
-    const app = createApp(env, {
-      auth: testAuth(store.repositories),
-      exam: {
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        liveExamGeneration: controller,
-      },
-      assessments: {
-        repository: store.repositories.assessments,
-        privateDir: path.resolve(root, env.DATA_DIR ?? ".data"),
-      },
+    const app = makeApp(env, store, controller, {
+      repository: store.repositories.assessments,
+      privateDir: path.resolve(root, env.DATA_DIR ?? ".data"),
     });
 
     // Generate live Gemini exam
-    const liveRes = await app.request(
-      generateRequest({
-        blueprintId: confirmed.blueprintId,
-        instructionalReferences: authorizedRefs,
-        mode: "live-gemini",
-        externalProviderAcknowledged: true,
-        requestId: randomUUID(),
-      }),
-    );
+    const liveRes = await generateLive(app, confirmed.blueprintId, authorizedRefs, randomUUID());
     expect(liveRes.status).toBe(201);
     const generated = GenerateExamAssessmentResponseSchema.parse(await liveRes.json());
     const examId = generated.assessment.id;
@@ -1522,14 +1214,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
 
     store.close();
     const reopened = openLocalPersistence(root);
-    const restartedApp = createApp(makeDisabledEnv(), {
-      auth: testAuth(reopened.repositories),
-      exam: {
-        sources: reopened.repositories.sources,
-        blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
-        assessments: reopened.repositories.assessments,
-      },
-    });
+    const restartedApp = makeApp(makeDisabledEnv(), reopened);
     const detailRes = await restartedApp.request(`/api/v1/exams/assessments/${examId}`);
     expect(detailRes.status).toBe(200);
     const detail = GeneratedExamAssessmentDetailResponseSchema.parse(await detailRes.json());
@@ -1553,16 +1238,11 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const coordinator = new VisionExecutionCoordinator();
     const settledRecords: string[] = [];
 
-    const controller = createLiveExamGenerationController({
+    const controller = makeController(store, {
       env,
-      usageLedger: store.usageLedger,
-      sources: store.repositories.sources,
-      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-      assessments: store.repositories.assessments,
       authorizations: [auth1, auth2],
       testEndpointBaseUrl: loopback.baseUrl,
       coordinator,
-      now: () => FIXED_NOW,
       onSettlement: (record) => {
         settledRecords.push(
           `${record.attemptId}:${record.accountingState}:${record.transportState}`,
@@ -1571,15 +1251,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     });
     pendingIdleWaiters.push(() => controller.whenIdle());
 
-    const app = createApp(env, {
-      auth: testAuth(store.repositories),
-      exam: {
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
-        liveExamGeneration: controller,
-      },
-    });
+    const app = makeApp(env, store, controller);
 
     // 1. Temporarily reject final measured settlement in SQLite via trigger
     const faultDb = new DatabaseSync(dbPath);
@@ -1594,15 +1266,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     `);
 
       const reqId = randomUUID();
-      const failedRes = await app.request(
-        generateRequest({
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: authorizedRefs,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: reqId,
-        }),
-      );
+      const failedRes = await generateLive(app, confirmed.blueprintId, authorizedRefs, reqId);
 
       // 2. Verify HTTP 503, 0 persisted assessments, 1 SDK call, reserved/active attempt, retained payload
       expect(failedRes.status).toBe(503);
@@ -1653,14 +1317,11 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
         }).unavailableCode,
       ).toBe("accounting-faulted");
 
-      const blockedExamRes = await app.request(
-        generateRequest({
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: authorizedRefs,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-          requestId: randomUUID(),
-        }),
+      const blockedExamRes = await generateLive(
+        app,
+        confirmed.blueprintId,
+        authorizedRefs,
+        randomUUID(),
       );
       expect(blockedExamRes.status).toBe(503);
       expect(loopback.captured).toHaveLength(1);
@@ -1744,12 +1405,11 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       expect(settledRecords).toEqual([`${attemptId}:measured:completed`]);
 
       // Recovery endpoint for the failed requestId still returns 404 (no assessment was auto-created)
-      const recoverFailedRes = await app.request(
-        recoverRequest({
-          blueprintId: confirmed.blueprintId,
-          instructionalReferences: authorizedRefs,
-          requestId: reqId,
-        }),
+      const recoverFailedRes = await recoverGeneration(
+        app,
+        confirmed.blueprintId,
+        authorizedRefs,
+        reqId,
       );
       expect(recoverFailedRes.status).toBe(404);
       expect(loopback.captured).toHaveLength(1);
@@ -1804,16 +1464,11 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       // --- Sub-case A: Missing usageMetadata during SQLite failure -> conservative reserve committed on retry ---
       const authMissing = issueAuth(store, confirmed.blueprint, authorizedRefs);
       const coordA = new VisionExecutionCoordinator();
-      const ctrlA = createLiveExamGenerationController({
+      const ctrlA = makeController(store, {
         env,
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
         authorizations: [authMissing],
         testEndpointBaseUrl: loopback.baseUrl,
         coordinator: coordA,
-        now: () => FIXED_NOW,
       });
       pendingIdleWaiters.push(() => ctrlA.whenIdle());
 
@@ -1849,16 +1504,10 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
 
       // Simulate process loss on a brand-new controller against the same SQLite DB:
       // conservative audited recovery is preserved (fresh controller has no retained payload and refuses retry).
-      const restartedCtrl = createLiveExamGenerationController({
+      const restartedCtrl = makeController(store, {
         env,
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
         authorizations: [],
         testEndpointBaseUrl: loopback.baseUrl,
-        coordinator: new VisionExecutionCoordinator(),
-        now: () => FIXED_NOW,
       });
       expect(restartedCtrl.listPendingSettlements()).toEqual([]);
       const processLossRetry = restartedCtrl.retryPendingSettlement(missingAttempt.attemptId);
@@ -1884,35 +1533,13 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       // --- Sub-case B: Post-abort late settlement write failure -> retained after whenIdle() and recovered ---
       const authLate = issueAuth(store, confirmed.blueprint, authorizedRefs);
       const coordB = new VisionExecutionCoordinator();
-      const ctrlB = createLiveExamGenerationController({
+      const ctrlB = makeController(store, {
         env,
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
         authorizations: [authLate],
         maxRequestDeadlineMs: 30,
         postAbortSettleGraceMs: 25,
-        transportOverrideForTest: async ({ request }) => {
-          const client = new GoogleGenAI({
-            vertexai: false,
-            apiKey: SYNTHETIC_API_KEY,
-            apiVersion: "v1beta",
-            httpOptions: { baseUrl: loopback.baseUrl, retryOptions: { attempts: 1 } },
-          });
-          const {
-            abortSignal: _ignored,
-            httpOptions: _ignoredHttp,
-            ...restConfig
-          } = request.config;
-          return client.models.generateContent({
-            model: request.model,
-            contents: request.contents,
-            config: { ...restConfig, httpOptions: { retryOptions: { attempts: 1 } } },
-          });
-        },
+        transportOverrideForTest: abortIgnoringTransport(loopback.baseUrl),
         coordinator: coordB,
-        now: () => FIXED_NOW,
       });
       pendingIdleWaiters.push(() => ctrlB.whenIdle());
 
@@ -1966,16 +1593,11 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       //     commits conservative halt and KEEPS durable exceptional halt latched ---
       const authInvalid = issueAuth(store, confirmed.blueprint, authorizedRefs);
       const coordC = new VisionExecutionCoordinator();
-      const ctrlC = createLiveExamGenerationController({
+      const ctrlC = makeController(store, {
         env,
-        usageLedger: store.usageLedger,
-        sources: store.repositories.sources,
-        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
-        assessments: store.repositories.assessments,
         authorizations: [authInvalid],
         testEndpointBaseUrl: loopback.baseUrl,
         coordinator: coordC,
-        now: () => FIXED_NOW,
       });
       pendingIdleWaiters.push(() => ctrlC.whenIdle());
 
